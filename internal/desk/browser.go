@@ -695,6 +695,21 @@ func GenerateFirefoxPrefs(proxyCfg *ProxyConfig, fpCfg *FingerprintConfig, mario
 	sb.WriteString("user_pref(\"browser.cache.disk.enable\", false);\n")
 	sb.WriteString("user_pref(\"media.peerconnection.enabled\", false);\n")
 	sb.WriteString("user_pref(\"media.peerconnection.ice.default_address_only\", true);\n")
+	// 减少启动与首次访问时的后台网络请求：经代理或在受限网络里，这些请求各自要等很久才超时，Firefox 就显得很慢。
+	for _, p := range []string{
+		`"network.captive-portal-service.enabled", false`, `"network.connectivity-service.enabled", false`,
+		`"browser.region.update.enabled", false`, `"browser.discovery.enabled", false`,
+		`"datareporting.healthreport.uploadEnabled", false`, `"datareporting.policy.dataSubmissionEnabled", false`,
+		`"browser.newtabpage.activity-stream.feeds.section.topstories", false`, `"browser.newtabpage.activity-stream.feeds.topsites", false`,
+		`"browser.newtabpage.activity-stream.showSponsored", false`, `"browser.newtabpage.activity-stream.showSponsoredTopSites", false`,
+		`"extensions.getAddons.cache.enabled", false`, `"extensions.pocket.enabled", false`,
+		`"network.prefetch-next", false`, `"network.dns.disablePrefetch", true`, `"network.predictor.enabled", false`,
+		`"network.http.speculative-parallel-limit", 0`, `"browser.urlbar.speculativeConnect.enabled", false`,
+		`"browser.urlbar.suggest.quicksuggest.sponsored", false`, `"browser.search.suggest.enabled", false`,
+		`"security.OCSP.enabled", 0`, `"services.sync.engine.addons", false`, `"identity.fxaccounts.enabled", false`,
+	} {
+		sb.WriteString("user_pref(" + p + ");\n")
+	}
 
 	reqLang := ""
 	if fpCfg != nil && len(fpCfg.Languages) > 0 {
@@ -886,6 +901,19 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	activeFirefoxMu.Lock()
 	activeFirefox[profileID] = inst
 	activeFirefoxMu.Unlock()
+
+	// 记录 Firefox 真正就绪（Marionette 端口可连）的耗时，慢的话能区分“Firefox 自己启动慢”与“网络慢”。
+	go func(t0 time.Time) {
+		for time.Since(t0) < 90*time.Second && inst.IsRunning() {
+			if c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(mPort)), 300*time.Millisecond); err == nil {
+				_ = c.Close() // 只探测端口
+				log.Printf("[BROWSER] Firefox 环境 #%d 就绪耗时 %dms", profileID, time.Since(t0).Milliseconds())
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		log.Printf("[BROWSER] Firefox 环境 #%d 在 90 秒内未就绪（Marionette 端口不可连）", profileID)
+	}(time.Now())
 
 	go func() {
 		defer func() {

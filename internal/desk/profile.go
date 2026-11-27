@@ -210,7 +210,8 @@ func (s *AppService) StartProfile(id int64) error {
 	}
 
 	// 没有自定义启动页时，每次启动都先打开本环境的“基本信息 / 指纹自检”页（此前只有首次启动才开，之后是空白页）。
-	if !hasCustomURL {
+	// 自检页只在首次启动时打开（此前每次启动都开，用户反感）；之后恢复上次会话 / 空白页。
+	if !hasCustomURL && !lastLaunchedAt.Valid {
 		checkLocale := GetHostSystemLocale()
 		if len(fp.Languages) > 0 && fp.Languages[0] != "" && !strings.EqualFold(fp.Languages[0], "system") {
 			checkLocale = fp.Languages[0]
@@ -355,6 +356,7 @@ type CreateProfileRequest struct {
 	ProxyViaAero  bool   `json:"proxy_via_aero"` // 旧字段：等价于 ProxyChain="aero"
 	ProxyChain    string `json:"proxy_chain"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | ""
 	ProxyProtocol string `json:"proxy_protocol"` // 住宅代理协议：http | https | socks5；空或 auto 按代理串（没有则 http）
+	SystemProxy   string `json:"system_proxy"`   // 系统代理方式下指定的本机代理 scheme://host:port；空为自动
 	StartupURL    string `json:"startup_url"`
 }
 
@@ -451,6 +453,9 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	}
 	fp.ProxyMode = mode
 	if fp.ProxyChain, err = resolveRequestedChain(mode, req); err != nil {
+		return nil, err
+	}
+	if fp.SystemProxy, err = resolveRequestedSystemProxy(mode, req); err != nil {
 		return nil, err
 	}
 	fp.ProxyViaAero = false // 旧字段不再写，读时由 EffectiveChain 兼容
@@ -598,6 +603,9 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	}
 	fp.ProxyMode = mode
 	if fp.ProxyChain, err = resolveRequestedChain(mode, req); err != nil {
+		return nil, err
+	}
+	if fp.SystemProxy, err = resolveRequestedSystemProxy(mode, req); err != nil {
 		return nil, err
 	}
 	fp.ProxyViaAero = false // 旧字段不再写，读时由 EffectiveChain 兼容

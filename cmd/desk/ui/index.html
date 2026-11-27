@@ -165,6 +165,10 @@
                   </div>
                 </div>
                 <div class="net-pop-row">
+                  <span class="net-pop-key">本机代理工具（常驻端口）</span>
+                  <div id="localProxyList" class="local-proxy-list"><span class="mode-note">扫描中…</span></div>
+                </div>
+                <div class="net-pop-row">
                   <span class="net-pop-key">Aero 虚拟网卡</span>
                   <div class="status-badge" id="aeroTunStatus">检测中</div>
                 </div>
@@ -343,8 +347,14 @@
                     <button type="button" class="btn btn-outline btn-sm" id="btnCheckSysVPN" onclick="checkSystemProxyAction()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg><span>检查状态</span></button>
                     <span id="sysVPNProxyStatus" class="inline-status">尚未检测</span>
                   </div>
+                  <div class="inline-check">
+                    <select id="modalProfSystemProxy" class="form-select">
+                      <option value="">自动：系统代理设置（没有则沿用宿主网络）</option>
+                    </select>
+                    <button type="button" class="btn btn-outline btn-sm" id="btnScanLocalProxies" onclick="loadLocalProxies(true)"><span>重新扫描</span></button>
+                  </div>
                   <div id="sysVPNProxyPorts" class="port-chips"></div>
-                  <p class="mode-note">只使用检测到的宿主系统代理（静态设置）。检测到 TUN 型 VPN 或没有代理时沿用宿主网络；不包含 Aero。</p>
+                  <p class="mode-note">列表里是本机正在运行的代理工具（Clash、v2rayN、sing-box……按监听进程识别，端口改过也能认出）和系统代理设置；选一个就只走它，连不上拒绝启动。选“自动”时用系统代理设置，没有则沿用宿主网络（TUN 型 VPN）。不包含 Aero。</p>
                 </div>
 
                 <div class="form-group mode-box" id="modalCustomProxyGroup" style="display:none;">
@@ -353,7 +363,7 @@
                     <select id="modalProfProxyProtocol" class="form-select proto-select" title="商家给的 host:port:user:pass 不带协议；SOCKS5 代理请显式选择">
                       <option value="auto">协议：自动</option>
                       <option value="http">HTTP</option>
-                      <option value="https">HTTPS</option>
+                      <option value="https">HTTPS（代理自身走 TLS，少见）</option>
                       <option value="socks5">SOCKS5</option>
                     </select>
                     <input type="text" id="modalProfProxy" class="form-input mono" placeholder="host:port:user:pass 或 socks5://user:pass@host:port">

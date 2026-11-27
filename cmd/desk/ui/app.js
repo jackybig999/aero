@@ -712,6 +712,7 @@ function escapeHtml(str) {
 
                 // 2. 后台异步并行更新系统信息与内核列表，绝不阻塞首屏交互
                 refreshSysInfo().catch(() => {});
+                loadLocalProxies().catch(() => {});
                 loadKernels().catch(() => {});
                 startProfileStatusSync();
             } catch(e) {
@@ -912,15 +913,107 @@ function escapeHtml(str) {
             const l = document.getElementById('netBadgeLabel');
             if (l) l.textContent = label;
         }
+        /* 本机代理工具（Clash、v2rayN、sing-box……）常驻端口：后端按监听进程与常见端口发现，这里渲染成
+           ①系统出口徽章弹窗里的列表（可逐个测速）②“系统代理”方式的下拉 ③住宅 IP 链式上一跳的下拉 */
+        let localProxies = [];
+        let localProxyScanning = false;
+        async function loadLocalProxies(showBusy) {
+            if (!window.goGetLocalProxies || localProxyScanning) return;
+            localProxyScanning = true;
+            const btn = document.getElementById('btnScanLocalProxies');
+            const box = document.getElementById('localProxyList');
+            if (showBusy && btn) btn.disabled = true;
+            if (box && !localProxies.length) box.innerHTML = '<span class="mode-note">扫描中…</span>';
+            try {
+                localProxies = (await window.goGetLocalProxies()) || [];
+            } catch (e) {
+                console.warn('扫描本机代理失败', e);
+                localProxies = [];
+            } finally {
+                localProxyScanning = false;
+                if (btn) btn.disabled = false;
+            }
+            renderLocalProxies();
+        }
+
+        function renderLocalProxies() {
+            const box = document.getElementById('localProxyList');
+            if (box) {
+                if (!localProxies.length) {
+                    box.innerHTML = '<span class="mode-note">没有发现本机代理工具。常见工具（Clash、v2rayN、sing-box 等）运行后点“重新检测”。</span>';
+                } else {
+                    box.innerHTML = localProxies.map((p, i) =>
+                        '<div class="lp-row"><span class="lp-name">' + escapeHTML(p.label) + '<em>' + escapeHTML(p.scheme.toUpperCase()) +
+                        (p.source === 'process' ? ' · 按进程识别' : (p.source === 'system' ? ' · 系统设置' : '')) + '</em></span>' +
+                        '<span class="lp-result" id="lpRes_' + i + '"></span>' +
+                        '<button type="button" class="btn btn-outline btn-sm" onclick="testLocalProxy(' + i + ')">测速</button></div>').join('');
+                }
+            }
+            // 系统代理方式的下拉：保留当前选择（含已保存但此刻未检测到的）
+            const sel = document.getElementById('modalProfSystemProxy');
+            if (sel) {
+                const cur = sel.value;
+                sel.innerHTML = '<option value="">自动：系统代理设置（没有则沿用宿主网络）</option>' +
+                    localProxies.map(p => '<option value="' + escapeHTML(p.url) + '">' + escapeHTML(p.label) + '（' + p.scheme.toUpperCase() + '）</option>').join('');
+                setSelectValueKeeping(sel, cur, '指定的本机代理');
+            }
+            // 住宅 IP 链式上一跳的下拉：Aero / 系统代理（自动）/ 各个本机代理
+            const chain = document.getElementById('modalProfChainVia');
+            if (chain) {
+                const cur = chain.value;
+                chain.innerHTML = '<option value="aero">上一跳：Aero 代理</option><option value="system">上一跳：系统代理（自动检测）</option>' +
+                    localProxies.filter(p => p.source !== 'system').map(p => '<option value="local:' + escapeHTML(p.url) + '">上一跳：' + escapeHTML(p.label) + '</option>').join('');
+                setSelectValueKeeping(chain, cur, '指定的本机代理');
+            }
+        }
+
+        // 设置下拉值；值不在选项里（保存过但此刻没检测到）就临时加一项，避免静默改成别的值
+        function setSelectValueKeeping(sel, value, hint) {
+            if (!value) { sel.value = sel.options[0] ? sel.options[0].value : ''; return; }
+            if (![...sel.options].some(o => o.value === value)) {
+                const o = document.createElement('option');
+                o.value = value;
+                o.textContent = '已保存：' + value.replace(/^local:/, '') + '（当前未检测到' + (hint ? '；' + hint : '') + '）';
+                sel.appendChild(o);
+            }
+            sel.value = value;
+        }
+
+        async function testLocalProxy(i) {
+            const p = localProxies[i];
+            const el = document.getElementById('lpRes_' + i);
+            if (!p || !el || !window.goTestEgress) return;
+            el.className = 'lp-result';
+            el.textContent = '测速中…';
+            try {
+                const req = p.source === 'system' ? { proxy_mode: 'vpn' } : { proxy_mode: 'vpn', system_proxy: p.url };
+                const res = await window.goTestEgress(JSON.stringify(req));
+                if (res && res.outbound_ip) {
+                    el.className = 'lp-result ok';
+                    el.textContent = res.outbound_ip + (res.country_code ? ' ' + res.country_code : '') + (res.latency_ms ? ' ' + res.latency_ms + 'ms' : '');
+                } else {
+                    el.className = 'lp-result bad';
+                    el.textContent = '不通';
+                    el.title = (res && res.message) || '';
+                }
+            } catch (e) {
+                el.className = 'lp-result bad';
+                el.textContent = '出错';
+            }
+        }
+
         // 第一次展开时才探测系统出口 IP（会请求第三方 IP 查询站，不在程序启动时自动做）
         let sysEgressProbed = false;
         function toggleNetBadge() {
             const b = document.getElementById('netBadge');
             if (!b) return;
             b.classList.toggle('open');
-            if (b.classList.contains('open') && !sysEgressProbed) {
-                sysEgressProbed = true;
-                probeSysEgress();
+            if (b.classList.contains('open')) {
+                loadLocalProxies();
+                if (!sysEgressProbed) {
+                    sysEgressProbed = true;
+                    probeSysEgress();
+                }
             }
         }
 
@@ -976,7 +1069,7 @@ function escapeHtml(str) {
             } catch (err) {
                 console.error(err);
             }
-            if (withProbe) await probeSysEgress();
+            if (withProbe) { loadLocalProxies(); await probeSysEgress(); }
         }
 
         async function probeSysEgress() {
@@ -1100,10 +1193,16 @@ function escapeHtml(str) {
         function profileHue(id) { return (Number(id) * 47 + 150) % 360; }
         function profileEgressLabel(p, fp) {
             const m = fp.proxy_mode || (p.proxy_id > 0 ? 'custom' : 'aero');
+            const hostPort = (u) => String(u || '').replace(/^[a-z0-9]+:\/\//i, '');
             if (m === 'custom') {
                 const chain = fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : '');
-                return '住宅 IP' + (chain === 'aero' ? ' · 经 Aero' : (chain === 'system' ? ' · 经系统代理' : ''));
+                let via = '';
+                if (chain === 'aero') via = ' · 经 Aero';
+                else if (chain === 'system') via = ' · 经系统代理';
+                else if (chain.indexOf('local:') === 0) via = ' · 经 ' + hostPort(chain.slice(6));
+                return '住宅 IP' + via;
             }
+            if ((m === 'vpn' || m === 'system') && fp.system_proxy) return '系统代理 · ' + hostPort(fp.system_proxy);
             return { aero: 'Aero 代理', vpn: '系统代理 / VPN', system: '系统代理 / VPN', direct: '直连（暴露本机 IP）' }[m] || 'Aero 代理';
         }
         function profileKernelLabel(p) {
@@ -1382,6 +1481,7 @@ function escapeHtml(str) {
             document.getElementById('modalProfProxy').value = "";
             document.getElementById('modalProfViaAero').checked = false;
             document.getElementById('modalProfChainVia').value = 'aero';
+            document.getElementById('modalProfSystemProxy').value = '';
             document.getElementById('modalProfProxyProtocol').value = 'auto';
             document.getElementById('modalProfProxy').placeholder = 'host:port:user:pass 或 socks5://user:pass@host:port';
             document.getElementById('modalProxyFeedback').style.display = "none";
@@ -1456,7 +1556,8 @@ function escapeHtml(str) {
                     document.getElementById('modalProfGeoFollow').checked = !!fp.geo_follow;
                     const chain = fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : '');
                     document.getElementById('modalProfViaAero').checked = !!chain;
-                    document.getElementById('modalProfChainVia').value = chain || 'aero';
+                    setSelectValueKeeping(document.getElementById('modalProfChainVia'), chain || 'aero', '指定的本机代理');
+                    setSelectValueKeeping(document.getElementById('modalProfSystemProxy'), fp.system_proxy || '', '指定的本机代理');
                     onChainToggle();
                     if (fp.timezone) document.getElementById('modalProfTimezone').value = fp.timezone;
                     if (fp.languages) {
@@ -1552,6 +1653,7 @@ function escapeHtml(str) {
                 proxy_raw: proxyRaw,
                 proxy_protocol: collectEgressReq().proxy_protocol,
                 proxy_chain: collectEgressReq().proxy_chain,
+                system_proxy: collectEgressReq().system_proxy,
                 timezone: timezone,
                 languages: languages,
                 platform: platform,
@@ -1909,7 +2011,10 @@ function escapeHtml(str) {
             if (customGroup) customGroup.style.display = mode === 'custom' ? 'block' : 'none';
             onChainToggle();
             // 选到系统代理 / Aero 时自动检测一次，不必再手点按钮
-            if (mode === 'vpn' && typeof checkSystemProxyAction === 'function') checkSystemProxyAction();
+            if (mode === 'vpn') {
+                loadLocalProxies();
+                if (typeof checkSystemProxyAction === 'function') checkSystemProxyAction();
+            }
             if (mode === 'aero' && typeof checkAeroProxyAction === 'function') checkAeroProxyAction();
         }
 
@@ -1953,16 +2058,9 @@ function escapeHtml(str) {
 
         // 检测到的本机代理端口：点一下即切到“购买代理”模式并填好地址（Aero 自己的端口不列，Aero 有专门的模式）
         function renderDetectedPorts(res) {
+            // 端口列表改由 loadLocalProxies 渲染（按监听进程识别，且可选用）；这里不再单独列
             const box = document.getElementById('sysVPNProxyPorts');
-            if (!box) return;
-            box.innerHTML = '';
-            const ports = (res && res.ports) || [];
-            ports.filter(p => !p.aero && (p.kind === 'socks5' || p.kind === 'http')).forEach(p => {
-                const b = document.createElement('span');
-                b.className = 'tag-badge';
-                b.textContent = p.label + ' :' + p.port + ' (' + p.kind + ')';
-                box.appendChild(b);
-            });
+            if (box) box.innerHTML = '';
         }
 
         async function checkSystemProxyAction() {
@@ -2119,7 +2217,8 @@ function escapeHtml(str) {
                 proxy_mode: mode,
                 proxy_raw: document.getElementById('modalProfProxy').value.trim(),
                 proxy_protocol: proto === 'auto' ? '' : proto,
-                proxy_chain: chainOn ? document.getElementById('modalProfChainVia').value : ''
+                proxy_chain: chainOn ? document.getElementById('modalProfChainVia').value : '',
+                system_proxy: mode === 'vpn' ? document.getElementById('modalProfSystemProxy').value : ''
             };
         }
 
@@ -2144,17 +2243,21 @@ function escapeHtml(str) {
                     document.getElementById('modalProfProxyProtocol').value = res.detected_protocol;
                 }
                 const where = [res.country_code || res.country, res.city, res.isp].filter(Boolean).join(' · ');
+                const stageHtml = (res.stages && res.stages.length)
+                    ? '<div class="stage-list">' + res.stages.map(st => '<div class="' + (st.ok ? 'st-ok' : 'st-bad') + '">' + escapeHTML(st.name) +
+                        (st.ok ? '' : '<span class="st-detail">' + escapeHTML(st.detail || '') + '</span>') + '</div>').join('') + '</div>'
+                    : '';
                 if (res.status === 'ok') {
                     fb.className = 'proxy-feedback fb-ok';
                     fb.innerHTML = '出站正常：<b class="mono">' + escapeHTML(res.outbound_ip) + '</b>' + (where ? '（' + escapeHTML(where) + '）' : '') +
                         (res.latency_ms ? ' · ' + res.latency_ms + ' ms' : '') +
-                        (res.detected_protocol ? '<br>协议自动识别为 ' + escapeHTML(res.detected_protocol.toUpperCase()) + '，已为你选中。' : '');
+                        (res.detected_protocol ? '<br>协议自动识别为 ' + escapeHTML(res.detected_protocol.toUpperCase()) + '，已为你选中。' : '') + stageHtml;
                 } else if (res.status === 'warn') {
                     fb.className = 'proxy-feedback fb-warn';
-                    fb.textContent = res.message;
+                    fb.innerHTML = escapeHTML(res.message) + stageHtml;
                 } else {
                     fb.className = 'proxy-feedback fb-bad';
-                    fb.textContent = res.message || '出站失败';
+                    fb.innerHTML = escapeHTML(res.message || '出站失败') + stageHtml;
                 }
             } catch (e) {
                 fb.className = 'proxy-feedback fb-bad';

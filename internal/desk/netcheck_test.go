@@ -349,6 +349,9 @@ func (f fakeSysDetector) Detect() (*ProxyConfig, error) { return f.cfg, nil }
 
 // 系统出站：检测到静态系统代理就明确使用（经本地中继）；没检测到则不传代理参数。
 func TestOpenProfileEgressSystemUsesDetectedProxy(t *testing.T) {
+	old := egressLinkCheck
+	egressLinkCheck = func(context.Context, *BrowserEgressHandle) error { return nil } // 离线：不真正去公网检查
+	defer func() { egressLinkCheck = old }()
 	s := &AppService{SysProxyDetector: fakeSysDetector{&ProxyConfig{Enabled: true, Protocol: "http", Host: "127.0.0.1", Port: 7890}}}
 	h, local, _, err := s.openProfileEgress(&FingerprintConfig{ProxyMode: BrowserEgressSystem}, 0)
 	if err != nil {

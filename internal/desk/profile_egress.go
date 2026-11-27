@@ -118,7 +118,7 @@ func (s *AppService) saveProxyConfig(userID int64, cfg *ProxyConfig) (int64, err
 
 // egressSpec 把出站方式、链式上一跳与（住宅 IP 的）代理配置整理成浏览器模块的出站描述。
 // 返回的 checkLink 表示是否需要在使用前做链路连通检查（只有住宅 IP 需要）。启动环境与界面“测速”共用这一份。
-func (s *AppService) egressSpec(mode, chain string, custom *ProxyConfig) (e BrowserEgress, checkLink bool, err error) {
+func (s *AppService) egressSpec(mode, chain, systemProxy string, custom *ProxyConfig) (e BrowserEgress, checkLink bool, err error) {
 	e = BrowserEgress{Mode: mode}
 	checkLink = mode == BrowserEgressCustom // 系统代理映射成的 custom 出站不在此列
 	if mode == BrowserEgressCustom {
@@ -137,8 +137,25 @@ func (s *AppService) egressSpec(mode, chain string, custom *ProxyConfig) (e Brow
 			}
 			e.Chain, e.ChainHop = BrowserChainSystem, BrowserHop{Scheme: sp.Protocol, Host: sp.Host, Port: sp.Port, Username: sp.Username, Password: sp.Password}
 		default:
-			return e, false, fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 未知的链式上一跳 %q", chain)
+			if !strings.HasPrefix(chain, chainLocalPrefix) {
+				return e, false, fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 未知的链式上一跳 %q", chain)
+			}
+			hop, perr := parseLocalProxyURL(strings.TrimPrefix(chain, chainLocalPrefix))
+			if perr != nil {
+				return e, false, fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: %w", perr)
+			}
+			e.Chain, e.ChainHop = BrowserChainSystem, BrowserHop{Scheme: hop.Protocol, Host: hop.Host, Port: hop.Port}
 		}
+	}
+	if mode == BrowserEgressSystem && systemProxy != "" {
+		// 用户指定了本机代理工具的端口（Clash、v2rayN……）：只用它，连不上就拒绝启动，不会退回直连。
+		sp, perr := parseLocalProxyURL(systemProxy)
+		if perr != nil {
+			return e, false, fmt.Errorf("DESK_SYSTEM_PROXY_UNAVAILABLE: %w", perr)
+		}
+		e = BrowserEgress{Mode: BrowserEgressCustom, Protocol: sp.Protocol, Host: sp.Host, Port: sp.Port}
+		log.Printf("[BROWSER] 系统出站：使用指定的本机代理 %s://%s", sp.Protocol, sp.Address())
+		return e, true, nil
 	}
 	if mode == BrowserEgressSystem {
 		// 检测到宿主有静态系统代理时，明确使用它（经本地中继，失败即拒绝启动，出口 IP 也能用于时区/语言跟随）。
@@ -146,6 +163,7 @@ func (s *AppService) egressSpec(mode, chain string, custom *ProxyConfig) (e Brow
 		if sp := s.detectSystemProxy(); sp != nil {
 			e = BrowserEgress{Mode: BrowserEgressCustom, Protocol: sp.Protocol, Host: sp.Host, Port: sp.Port, Username: sp.Username, Password: sp.Password}
 			log.Printf("[BROWSER] 系统出站：使用检测到的宿主系统代理 %s://%s", sp.Protocol, sp.Address())
+			checkLink = true // 检测到的系统代理也先验证链路，不通就拒绝启动
 		}
 	}
 	return e, checkLink, nil
@@ -161,7 +179,7 @@ func (s *AppService) openEgress(e BrowserEgress, checkLink bool) (*BrowserEgress
 	}
 	if checkLink {
 		ctx, cancel := context.WithTimeout(context.Background(), egressCheckTimeout)
-		cerr := h.Check(ctx)
+		cerr := egressLinkCheck(ctx, h)
 		cancel()
 		if cerr != nil {
 			h.Close()
@@ -194,7 +212,7 @@ func (s *AppService) openProfileEgress(fp *FingerprintConfig, proxyID int64) (*B
 			return nil, nil, nil, err
 		}
 	}
-	e, checkLink, err := s.egressSpec(mode, fp.EffectiveChain(), custom)
+	e, checkLink, err := s.egressSpec(mode, fp.EffectiveChain(), fp.SystemProxy, custom)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -241,6 +259,9 @@ func (s *AppService) localCheckURL(fp *FingerprintConfig) string {
 	return url
 }
 
+// egressLinkCheck 是启动前的链路连通检查；测试里替换（离线环境到不了公网检查目标）。
+var egressLinkCheck = func(ctx context.Context, h *BrowserEgressHandle) error { return h.Check(ctx) }
+
 // egressCheckTimeout 是启动前出站连通检查的总时限。
 const egressCheckTimeout = 10 * time.Second
 
@@ -278,7 +299,35 @@ func resolveRequestedChain(mode string, req *CreateProfileRequest) (string, erro
 		}
 		return chain, nil
 	}
+	if strings.HasPrefix(chain, chainLocalPrefix) { // 保留原大小写的 URL，只规整前缀
+		if mode != BrowserEgressCustom {
+			return "", fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 只有住宅 IP（自备代理）可以链式出站，当前出站方式 %q 不能设置链式", mode)
+		}
+		raw := strings.TrimSpace(req.ProxyChain)[len(chainLocalPrefix):]
+		if _, err := parseLocalProxyURL(raw); err != nil {
+			return "", fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: %w", err)
+		}
+		return chainLocalPrefix + raw, nil
+	}
 	return "", fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 未知的链式上一跳 %q", req.ProxyChain)
+}
+
+// chainLocalPrefix 是链式上一跳取“指定的本机代理”时的前缀：local:socks5://127.0.0.1:7890。
+const chainLocalPrefix = "local:"
+
+// resolveRequestedSystemProxy 归一化系统代理模式下指定的本机代理；其他模式带了它则报错（各方式互不交叉）。
+func resolveRequestedSystemProxy(mode string, req *CreateProfileRequest) (string, error) {
+	raw := strings.TrimSpace(req.SystemProxy)
+	if raw == "" {
+		return "", nil
+	}
+	if mode != BrowserEgressSystem {
+		return "", fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 只有“系统代理”方式可以指定本机代理，当前出站方式 %q", mode)
+	}
+	if _, err := parseLocalProxyURL(raw); err != nil {
+		return "", err
+	}
+	return raw, nil
 }
 
 // ProxyInfo 是环境已保存的住宅代理的展示信息（不含密码），供编辑弹窗回显。

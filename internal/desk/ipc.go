@@ -98,6 +98,13 @@ func RegisterFingerprintHandlers(w IPCBinder, appService *AppService, dataDir st
 		return CheckAeroProxy(ctx)
 	})
 
+	// 本机代理工具（Clash、v2rayN、sing-box……）的常驻端口发现：系统代理设置 + 按监听进程认出的端口 + 常见默认端口。
+	w.Bind("goGetLocalProxies", func() []LocalProxyEndpoint {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		return ScanLocalProxyEndpoints(ctx, detector)
+	})
+
 	// 2. Register all shared core business IPC methods (24 methods)
 	RegisterSharedIPCHandlers(w, appService, dataDir, appDB)
 }

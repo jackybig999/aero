@@ -356,6 +356,44 @@ func (r *browserRelay) checkUpstream(ctx context.Context, host string, port int)
 	return nil
 }
 
+// checkRoundTrip 经上游建隧道并发一个最小 HTTP 请求，确认有数据返回。
+// 只验证“隧道已建立”不够：有的 SOCKS5 网关对任何目标都先回成功，之后并不真正转发，浏览器就是什么都打不开。
+func (r *browserRelay) checkRoundTrip(ctx context.Context, host string, port int) error {
+	c, err := r.dialUpstream(ctx, host, port)
+	if err != nil {
+		return err
+	}
+	defer c.Close() // 只做检查，关闭失败无影响
+	if dl, ok := ctx.Deadline(); ok {
+		_ = c.SetDeadline(dl) // 连接已坏时后续读写会直接报错
+	}
+	if _, err := io.WriteString(c, "HEAD / HTTP/1.0\r\nHost: "+host+"\r\nConnection: close\r\n\r\n"); err != nil {
+		return fmt.Errorf("隧道已建立，但发送请求失败: %w", err)
+	}
+	var buf [5]byte
+	if _, err := io.ReadFull(c, buf[:]); err != nil {
+		return fmt.Errorf("隧道已建立（%s:%d），但发出请求后没有收到数据（%v）：上游代理可能并不真正转发该目标，或代理协议选错", host, port, err)
+	}
+	if string(buf[:]) != "HTTP/" {
+		return fmt.Errorf("隧道已建立（%s:%d），但返回的不是 HTTP 响应：上游代理可能不是你选的协议", host, port)
+	}
+	return nil
+}
+
+// checkTLS 经上游建隧道并完成一次到 host:443 的 TLS 握手（含证书校验），验证 HTTPS 端到端可用。
+func (r *browserRelay) checkTLS(ctx context.Context, host string) error {
+	c, err := r.dialUpstream(ctx, host, 443)
+	if err != nil {
+		return err
+	}
+	defer c.Close() // 只做检查，关闭失败无影响
+	tc := tls.Client(c, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	if err := tc.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("隧道已建立，但经它与 %s 的 TLS 握手失败: %w", host, err)
+	}
+	return nil
+}
+
 // noteFailure 记录一次上游失败；日志按时间间隔限频，且不含目标主机。
 func (r *browserRelay) noteFailure(err error) {
 	r.mu.Lock()

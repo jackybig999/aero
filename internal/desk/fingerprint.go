@@ -38,7 +38,8 @@ type FingerprintConfig struct {
 	WebRTCBlock         bool     `json:"webrtc_block,omitempty"`
 	GeoFollow           bool     `json:"geo_follow,omitempty"`     // 启动时按出口 IP 更新国家、时区与语言
 	ProxyViaAero        bool     `json:"proxy_via_aero,omitempty"` // 旧字段：住宅代理经 Aero 串联；只读兼容，新数据写 ProxyChain
-	ProxyChain          string   `json:"proxy_chain,omitempty"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | ""（直连住宅代理）
+	ProxyChain          string   `json:"proxy_chain,omitempty"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | "local:<url>" | ""（直连住宅代理）
+	SystemProxy         string   `json:"system_proxy,omitempty"`   // 系统代理模式下指定使用的本机代理（scheme://host:port）；空表示自动（系统代理设置，没有则沿用宿主网络）
 	ProxyMode           string   `json:"proxy_mode,omitempty"`     // 出站模式 aero/custom/direct/system；空表示旧环境，见 effectiveEgressMode
 }
 
@@ -299,7 +300,7 @@ func (c *FingerprintConfig) Regenerate(kernelType, kernelVersion string) {
 	*c = *fresh
 	c.Timezone, c.Languages, c.Country = keep.Timezone, keep.Languages, keep.Country
 	c.ProxyMode, c.GeoFollow, c.WebRTCBlock = keep.ProxyMode, keep.GeoFollow, keep.WebRTCBlock
-	c.ProxyViaAero, c.ProxyChain = keep.ProxyViaAero, keep.ProxyChain
+	c.ProxyViaAero, c.ProxyChain, c.SystemProxy = keep.ProxyViaAero, keep.ProxyChain, keep.SystemProxy
 	if keep.CanvasNoise == 0 { // 用户关掉的噪声保持关闭
 		c.CanvasNoise = 0
 	}

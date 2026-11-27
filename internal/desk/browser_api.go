@@ -98,21 +98,52 @@ func (h *BrowserEgressHandle) ExtraFlags() []string {
 	return append([]string(nil), h.flags...)
 }
 
-// Check 经完整出站链路（含链式上一跳、上游认证）向一个公网地址建一次隧道，验证出站可用，用于启动前的快速失败与界面“测速”。
-// direct / system 模式没有中继，直接返回 nil。失败信息按阶段给出（连不上代理、TLS、认证、CONNECT 状态……）。
+// 检查目标：先试 IP 直连目标，被拒绝时再试域名目标（个别代理禁止 IP 直连或屏蔽某地址）。
+const (
+	browserCheckIP     = "1.1.1.1"
+	browserCheckDomain = "www.cloudflare.com"
+)
+
+// Check 经完整出站链路（含链式上一跳、上游认证）向公网目标建隧道并确认有数据往返，用于启动前的快速失败。
+// direct / system 模式没有中继，直接返回 nil。失败信息按阶段给出（连不上代理、TLS、认证、CONNECT 状态、隧道无数据……）。
 func (h *BrowserEgressHandle) Check(ctx context.Context) error {
 	if h == nil || h.relay == nil {
 		return nil
 	}
-	err := h.relay.checkUpstream(ctx, "1.1.1.1", 443)
-	if err == nil || ctx.Err() != nil || errors.Is(err, errBrowserRelayAuth) || !strings.Contains(err.Error(), "CONNECT") {
-		return err // 通过，或失败原因不是“上游拒绝了这个目标”（连不上、认证、TLS、超时），换目标没有意义
+	err := h.relay.checkRoundTrip(ctx, browserCheckIP, 80)
+	if err == nil || ctx.Err() != nil || errors.Is(err, errBrowserRelayAuth) || strings.Contains(err.Error(), "连接代理") || strings.Contains(err.Error(), "TLS 握手失败") {
+		return err // 通过，或失败原因与目标无关（连不上、认证、TLS、超时），换目标没有意义
 	}
-	// 个别代理禁止 IP 直连或屏蔽该地址：换一个域名目标再试一次，仍失败就报第一个错误。
-	if err2 := h.relay.checkUpstream(ctx, "www.cloudflare.com", 443); err2 == nil {
+	if err2 := h.relay.checkRoundTrip(ctx, browserCheckDomain, 80); err2 == nil {
 		return nil
 	}
 	return err
+}
+
+// BrowserStage 是一次诊断里的一个阶段结果。
+type BrowserStage struct {
+	Name   string
+	OK     bool
+	Detail string // 失败原因（成功时为空）
+}
+
+// Diagnose 分阶段检查出站链路：IP 目标的数据往返、域名目标（由代理解析 DNS）、HTTPS（TLS 握手）。
+// 用于界面“测试出站”：哪一步坏了一目了然。direct / system 模式没有中继，返回 nil。
+func (h *BrowserEgressHandle) Diagnose(ctx context.Context) []BrowserStage {
+	if h == nil || h.relay == nil {
+		return nil
+	}
+	run := func(name string, f func() error) BrowserStage {
+		if err := f(); err != nil {
+			return BrowserStage{Name: name, Detail: err.Error()}
+		}
+		return BrowserStage{Name: name, OK: true}
+	}
+	return []BrowserStage{
+		run("连接代理并建立隧道（IP 目标，数据往返）", func() error { return h.relay.checkRoundTrip(ctx, browserCheckIP, 80) }),
+		run("域名目标（域名交给代理解析）", func() error { return h.relay.checkRoundTrip(ctx, browserCheckDomain, 80) }),
+		run("HTTPS（TLS 握手与证书）", func() error { return h.relay.checkTLS(ctx, browserCheckDomain) }),
+	}
 }
 
 // Close 关闭本地中继；可重复调用，nil 安全。
