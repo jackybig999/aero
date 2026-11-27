@@ -150,10 +150,20 @@ func ParseProxyString(raw string) (*ProxyConfig, error) {
 	} else {
 		parts := strings.Split(raw, ":")
 		if len(parts) == 4 {
-			cfg.Host = parts[0]
-			cfg.Port, _ = strconv.Atoi(parts[1])
-			cfg.Username = parts[2]
-			cfg.Password = parts[3]
+			// 商家常见两种顺序：host:port:user:pass 与 user:pass:host:port，按“哪一段是端口号”区分
+			if _, err := strconv.Atoi(parts[1]); err == nil {
+				cfg.Host = parts[0]
+				cfg.Port, _ = strconv.Atoi(parts[1])
+				cfg.Username = parts[2]
+				cfg.Password = parts[3]
+			} else if _, err := strconv.Atoi(parts[3]); err == nil {
+				cfg.Username = parts[0]
+				cfg.Password = parts[1]
+				cfg.Host = parts[2]
+				cfg.Port, _ = strconv.Atoi(parts[3])
+			} else {
+				return nil, errors.New("无法识别的代理格式（四段中找不到端口号）")
+			}
 		} else if len(parts) == 2 {
 			cfg.Host = parts[0]
 			cfg.Port, _ = strconv.Atoi(parts[1])
@@ -196,7 +206,50 @@ func BuildHTTPClient(cfg *ProxyConfig, timeout time.Duration) (*http.Client, err
 	}, nil
 }
 
-// TestOutbound 发起真实公网出站探测
+// 出站探测地址：主用 ip-api（仅 HTTP），失败时回退到 HTTPS 的 api.ip.sb（两者字段不同，见 parseProbeBody）。
+// 作为变量是为了测试时指向本地服务。
+var outboundProbeURLs = []string{
+	"http://ip-api.com/json/?fields=status,message,country,countryCode,city,isp,query,timezone",
+	"https://api.ip.sb/geoip",
+}
+
+// parseProbeBody 解析两类探测服务的 JSON；解析不出 IP 时返回 false。
+func parseProbeBody(body []byte, info *OutboundInfo) bool {
+	var res struct {
+		Status      string `json:"status"`
+		Query       string `json:"query"` // ip-api
+		IP          string `json:"ip"`    // ip.sb
+		Country     string `json:"country"`
+		CountryCode string `json:"countryCode"`
+		CountryCd2  string `json:"country_code"`
+		City        string `json:"city"`
+		ISP         string `json:"isp"`
+		Timezone    string `json:"timezone"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return false
+	}
+	ip := res.Query
+	if ip == "" {
+		ip = res.IP
+	}
+	if ip == "" || (res.Status != "" && res.Status != "success") {
+		return false
+	}
+	info.OutboundIP = ip
+	info.Country = res.Country
+	info.CountryCode = res.CountryCode
+	if info.CountryCode == "" {
+		info.CountryCode = res.CountryCd2
+	}
+	info.City = res.City
+	info.ISP = res.ISP
+	info.Timezone = res.Timezone
+	return true
+}
+
+// TestOutbound 发起真实公网出站探测（经 cfg 指定的代理；cfg 为 nil 时直连）。
+// 代理本身不可用（认证失败 / 连接失败）时不回退探测地址，避免把“探测站不可达”误报成“代理可用”。
 func TestOutbound(ctx context.Context, cfg *ProxyConfig, timeout time.Duration) (*OutboundInfo, error) {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -230,65 +283,65 @@ func TestOutbound(ctx context.Context, cfg *ProxyConfig, timeout time.Duration) 
 	}
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://ip-api.com/json/?fields=status,message,country,countryCode,city,isp,query,timezone", nil)
-	if err != nil {
-		info.Status = "failed"
-		info.ErrorMsg = err.Error()
-		return info, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-
-	resp, err := client.Do(req)
-	info.LatencyMs = time.Since(start).Milliseconds()
-
-	if err != nil {
-		if strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "timeout") {
-			info.Status = "timeout"
-		} else if strings.Contains(err.Error(), "407") || strings.Contains(err.Error(), "Proxy Authentication Required") {
-			info.Status = "auth_error"
-		} else {
+	for i, probeURL := range outboundProbeURLs {
+		req, err := http.NewRequestWithContext(ctx, "GET", probeURL, nil)
+		if err != nil {
 			info.Status = "failed"
+			info.ErrorMsg = err.Error()
+			return info, err
 		}
-		info.ErrorMsg = err.Error()
-		return info, nil
-	}
-	defer resp.Body.Close()
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
-	if resp.StatusCode == 407 {
-		info.Status = "auth_error"
-		info.ErrorMsg = "代理账密认证失败 (HTTP 407)"
-		return info, nil
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
+		resp, err := client.Do(req)
+		info.LatencyMs = time.Since(start).Milliseconds()
+		if err != nil {
+			msg := err.Error()
+			switch {
+			case strings.Contains(msg, "407") || strings.Contains(msg, "Proxy Authentication Required") ||
+				strings.Contains(msg, "username/password authentication failed") || strings.Contains(msg, "authentication failed"):
+				info.Status = "auth_error"
+				info.ErrorMsg = "代理账密认证失败: " + msg
+				return info, nil // 认证失败换探测站没有意义
+			case strings.Contains(msg, "context deadline exceeded") || strings.Contains(msg, "timeout"):
+				info.Status = "timeout"
+			default:
+				info.Status = "failed"
+			}
+			info.ErrorMsg = msg
+			if ctx.Err() != nil {
+				return info, nil
+			}
+			continue // 换下一个探测地址再试
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		if resp.StatusCode == 407 {
+			info.Status = "auth_error"
+			info.ErrorMsg = "代理账密认证失败 (HTTP 407)"
+			return info, nil
+		}
+		if rerr != nil {
+			info.Status = "failed"
+			info.ErrorMsg = fmt.Sprintf("读取响应失败: %v", rerr)
+			continue
+		}
+		if parseProbeBody(body, info) {
+			info.Status = "ok"
+			info.ErrorMsg = ""
+			return info, nil
+		}
+		// 能通但内容不是预期 JSON：若是最后一个探测地址，退化为用纯文本当 IP；否则换下一个
+		if i == len(outboundProbeURLs)-1 {
+			if t := strings.TrimSpace(string(body)); t != "" && len(t) < 64 && net.ParseIP(t) != nil {
+				info.Status = "ok"
+				info.ErrorMsg = ""
+				info.OutboundIP = t
+				return info, nil
+			}
+		}
 		info.Status = "failed"
-		info.ErrorMsg = fmt.Sprintf("读取响应失败: %v", err)
-		return info, nil
+		info.ErrorMsg = fmt.Sprintf("探测服务返回无法识别的内容 (HTTP %d)", resp.StatusCode)
 	}
-
-	var res struct {
-		Status      string `json:"status"`
-		Message     string `json:"message"`
-		Country     string `json:"country"`
-		CountryCode string `json:"countryCode"`
-		City        string `json:"city"`
-		ISP         string `json:"isp"`
-		Query       string `json:"query"`
-		Timezone    string `json:"timezone"`
-	}
-
-	if err := json.Unmarshal(body, &res); err == nil && res.Status == "success" {
-		info.OutboundIP = res.Query
-		info.Country = res.Country
-		info.CountryCode = res.CountryCode
-		info.City = res.City
-		info.ISP = res.ISP
-		info.Timezone = res.Timezone
-	} else {
-		info.OutboundIP = strings.TrimSpace(string(body))
-	}
-
 	return info, nil
 }
 

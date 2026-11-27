@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright 2026 Aero AI System
+
+package desk
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func kdlTestBlob(t *testing.T, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// rangeServer 支持 Range；http.ServeContent 已处理 206 与 Content-Range。
+func rangeServer(t *testing.T, blob []byte) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "k.zip", time.Time{}, bytes.NewReader(blob))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func withRoutes(t *testing.T, routes ...*kdlRoute) {
+	old := kdlRoutesFn
+	kdlRoutesFn = func() []*kdlRoute { return routes }
+	t.Cleanup(func() { kdlRoutesFn = old })
+}
+
+func TestDownloadParallelAssemblesFileAndReportsProgress(t *testing.T) {
+	blob := kdlTestBlob(t, 3*kdlChunk+12345) // 不是块大小的整数倍
+	srv := rangeServer(t, blob)
+	withRoutes(t, &kdlRoute{label: "a", client: srv.Client()})
+	dest := filepath.Join(t.TempDir(), "k.zip")
+	var last atomic.Int64
+	err := downloadParallel(context.Background(), srv.URL, dest, func(p int) {
+		if p < 1 || p > 70 {
+			t.Errorf("进度越界: %d", p)
+		}
+		last.Store(int64(p))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(dest)
+	if !bytes.Equal(got, blob) {
+		t.Fatalf("内容不一致: %d vs %d 字节", len(got), len(blob))
+	}
+	if last.Load() != 70 {
+		t.Errorf("最终进度应为 70，得到 %d", last.Load())
+	}
+}
+
+// stallTransport 返回响应头后永远不给数据，模拟“慢但没断”的线路。
+type stallTransport struct{ inner http.RoundTripper }
+
+type stallBody struct{ ctx context.Context }
+
+func (b stallBody) Read([]byte) (int, error) { <-b.ctx.Done(); return 0, b.ctx.Err() }
+func (b stallBody) Close() error             { return nil }
+
+func (s stallTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := s.inner.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") && strings.HasSuffix(r.Header.Get("Range"), strconv.Itoa(kdlProbeBytes-1)) {
+		return resp, nil // 试读正常（让它排在前面被选为首选线路），之后的块全部卡住
+	}
+	_ = resp.Body.Close()
+	resp.Body = stallBody{ctx: r.Context()}
+	return resp, nil
+}
+
+func TestDownloadParallelFailsOverFromStalledRoute(t *testing.T) {
+	blob := kdlTestBlob(t, 2*kdlChunk+777)
+	srv := rangeServer(t, blob)
+	oldIdle := kdlIdleTimeout
+	kdlIdleTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { kdlIdleTimeout = oldIdle })
+
+	stalled := &http.Client{Transport: stallTransport{inner: srv.Client().Transport}}
+	good := srv.Client()
+	// 停滞线路试读更快，所以排在前面：所有块先走它、卡住、20 秒（此处 0.3 秒）后换到正常线路。
+	rs := []*kdlRoute{{label: "stalled", client: stalled}, {label: "good", client: good}}
+	withRoutes(t, rs...)
+	dest := filepath.Join(t.TempDir(), "k.zip")
+	start := time.Now()
+	if err := downloadParallel(context.Background(), srv.URL, dest, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(dest)
+	if !bytes.Equal(got, blob) {
+		t.Fatal("故障转移后内容不一致")
+	}
+	if time.Since(start) > 20*time.Second {
+		t.Errorf("故障转移过慢: %v", time.Since(start))
+	}
+}
+
+func TestDownloadParallelRejectsServerWithoutRange(t *testing.T) {
+	blob := kdlTestBlob(t, 1<<20+5)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(blob) // 忽略 Range，总是 200
+	}))
+	defer srv.Close()
+	withRoutes(t, &kdlRoute{label: "a", client: srv.Client()})
+	if err := downloadParallel(context.Background(), srv.URL, filepath.Join(t.TempDir(), "k.zip"), nil); err == nil {
+		t.Fatal("不支持 Range 时应返回错误，由调用方退回单流")
+	}
+}
+
+func TestDownloadParallelHonorsCancel(t *testing.T) {
+	blob := kdlTestBlob(t, 4*kdlChunk)
+	srv := rangeServer(t, blob)
+	withRoutes(t, &kdlRoute{label: "a", client: srv.Client()})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := downloadParallel(ctx, srv.URL, filepath.Join(t.TempDir(), "k.zip"), nil); err == nil {
+		t.Fatal("已取消的上下文应返回错误")
+	}
+}
+
+func TestOfficialKernelListIsRecentTwoOfEach(t *testing.T) {
+	list := fallbackOfficialKernels()
+	counts := map[string]int{}
+	for _, k := range list {
+		counts[k.Type]++
+		if k.DownloadURL == "" || k.Milestone == "" {
+			t.Errorf("条目不完整: %+v", k)
+		}
+	}
+	if counts["chrome"] != 2 || counts["firefox"] != 2 {
+		t.Errorf("每种内核应恰好两个: %v", counts)
+	}
+	if !versionLess("159.0", "160.0") || versionLess("160.0", "160.0") || !versionLess("9.1", "10.0") {
+		t.Error("versionLess 比较错误")
+	}
+	noteFirefoxBuild("999.0", "9999")
+	defer func() { // 还原，避免影响其他测试
+		firefoxBuildsMu.Lock()
+		firefoxBuilds = firefoxBuilds[1:]
+		firefoxBuildsMu.Unlock()
+	}()
+	if r := recentFirefoxBuilds(1); r[0].Version != "999.0" {
+		t.Errorf("更新的版本应排在最前: %v", r)
+	}
+	if !strings.Contains(getFirefoxDownloadURL("999.0"), "/9999/") {
+		t.Error("登记的构建号应用于下载地址")
+	}
+}

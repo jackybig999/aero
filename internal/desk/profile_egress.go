@@ -119,6 +119,17 @@ func (s *AppService) openProfileEgress(fp *FingerprintConfig, proxyID int64) (*B
 			return nil, nil, nil, err
 		}
 		e.Protocol, e.Host, e.Port, e.Username, e.Password = pc.Protocol, pc.Host, pc.Port, pc.Username, pc.Password
+		e.ChainAero = fp.ProxyViaAero
+	}
+	if mode == BrowserEgressSystem {
+		// 检测到宿主有静态系统代理时，明确使用它（经本地中继，失败即拒绝启动，出口 IP 也能用于时区/语言跟随）。
+		// 没检测到（TUN VPN、PAC 脚本、确实没有）则不传代理参数，沿用宿主网络。
+		if det := s.SysProxyDetector; det != nil {
+			if sp, _ := det.Detect(); sp != nil && sp.Enabled && sp.Host != "" {
+				e = BrowserEgress{Mode: BrowserEgressCustom, Protocol: sp.Protocol, Host: sp.Host, Port: sp.Port, Username: sp.Username, Password: sp.Password}
+				log.Printf("[BROWSER] 系统出站：使用检测到的宿主系统代理 %s://%s", sp.Protocol, sp.Address())
+			}
+		}
 	}
 	h, err := s.browserPorts().OpenEgress(e)
 	if err != nil {

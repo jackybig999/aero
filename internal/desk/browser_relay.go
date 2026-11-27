@@ -720,3 +720,39 @@ func browserProbeTCP(addr string) error {
 	_ = c.Close() // 仅探测，关闭失败无影响
 	return nil
 }
+
+// browserChainDial 返回一个拨号函数：先连 Aero 常驻代理，再用 HTTP CONNECT 让它接通 addr（购买代理的地址）。
+// 之后调用方在这条隧道里照常与购买代理握手。任何一步失败都返回错误，不回落直连。
+func browserChainDial(aeroAddr string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, ps, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		port, err := strconv.Atoi(ps)
+		if err != nil {
+			return nil, err
+		}
+		d := &net.Dialer{}
+		raw, err := d.DialContext(ctx, "tcp", aeroAddr)
+		if err != nil {
+			return nil, fmt.Errorf("连接 Aero 常驻代理失败: %w", err)
+		}
+		stop := context.AfterFunc(ctx, func() { _ = raw.Close() }) // ctx 结束时打断握手；关闭失败无可补救
+		if dl, ok := ctx.Deadline(); ok {
+			_ = raw.SetDeadline(dl) // 连接已坏时后续读写会直接报错
+		}
+		c, err := browserRelayHTTPConnect(raw, host, port, "", "")
+		if err != nil {
+			stop()
+			_ = raw.Close() // 关闭失败无可补救
+			return nil, fmt.Errorf("经 Aero 连接购买代理失败: %w", err)
+		}
+		if !stop() {
+			_ = raw.Close() // ctx 已结束
+			return nil, ctx.Err()
+		}
+		_ = raw.SetDeadline(time.Time{}) // 清除握手期限
+		return c, nil
+	}
+}

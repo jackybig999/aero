@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -261,9 +260,13 @@ func initDPIAwareness() {
 
 func runDesktopWindow(deps *desk.IPCDependencies, netDaemon *desk.ClientDaemon) {
 	initDPIAwareness()
-	wvData := filepath.Join(os.TempDir(), "aero-os-wv-"+strconv.Itoa(os.Getpid()))
+	// WebView2 的用户数据放在应用目录（data/webview2），随应用一起删除，不写系统用户目录。
+	wvBase := "."
+	if exe, err := os.Executable(); err == nil {
+		wvBase = filepath.Dir(exe)
+	}
+	wvData := filepath.Join(wvBase, "data", "webview2")
 	_ = os.MkdirAll(wvData, 0700)
-	defer os.RemoveAll(wvData)
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,

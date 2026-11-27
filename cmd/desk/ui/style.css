@@ -23,6 +23,20 @@
   --glass-border: #2a3548;
   --glass-inner-shadow: none;
   --glass-elevation: 0 4px 16px rgba(0,0,0,0.3);
+  /* 指纹浏览器页面用到、此前没有定义的变量（未定义时表格内边距为 0、强调色与文字色失效） */
+  --accent: #6366f1;
+  --accent-gradient: linear-gradient(135deg, #6366f1, #8b5cf6);
+  --success: #10b981;
+  --success-gradient: linear-gradient(135deg, rgba(16, 185, 129, 0.95), rgba(5, 150, 105, 0.95));
+  --warning: #f59e0b;
+  --warning-gradient: linear-gradient(135deg, rgba(245, 158, 11, 0.95), rgba(217, 119, 6, 0.95));
+  --danger: #ef4444;
+  --text-main: var(--text);
+  --text-muted: var(--muted);
+  --text-dim: var(--dim);
+  --apple-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --table-py: 9px;
+  --table-px: 12px;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -1146,6 +1160,7 @@ html, body {
         /* 专业紧凑数据表格 (Table View) - 悬浮液态卡片包�?*/
         .table-responsive {
             width: 100%;
+            max-width: 100%;
             overflow-x: auto;
             background: var(--glass-card);
             border: 1px solid var(--glass-border);
@@ -1272,9 +1287,9 @@ html, body {
             background: rgba(18, 22, 34, 0.88);
             border: 1px solid rgba(255, 255, 255, 0.16);
             border-radius: 16px;
-            width: 760px;
+            width: 820px;
             max-width: 96vw;
-            max-height: 92vh;
+            max-height: 94vh;
             display: flex;
             flex-direction: column;
             box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.25), 0 25px 65px rgba(0, 0, 0, 0.8);
@@ -1300,6 +1315,26 @@ html, body {
             align-items: center;
             gap: 8px;
             letter-spacing: 0.2px;
+        }
+        /* 弹窗三段式：头部与底部按钮条固定，只有中间内容区滚动；按钮条永远可见（此前缺少 .modal-body 样式，内容被压扁、底部按钮被裁掉） */
+        .modal-header, .modal-footer { flex: none; }
+        .modal-body {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            overflow-x: hidden;
+            padding: 14px 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            scrollbar-gutter: stable;
+        }
+        .modal-body > .section-card { flex: none; }
+        .modal-body .form-grid-2 > *, .modal-body .form-grid-3 > * { min-width: 0; }
+        .modal-body .form-select, .modal-body .form-input { min-width: 0; max-width: 100%; }
+        @media (max-width: 760px) {
+            .modal-body .form-grid-3 { grid-template-columns: 1fr 1fr; }
+            .modal-body .form-grid-2 { grid-template-columns: 1fr; }
         }
         .modal-footer {
             padding: 12px 20px;

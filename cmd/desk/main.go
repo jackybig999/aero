@@ -56,6 +56,7 @@ func main() {
 	}
 	dataDir := filepath.Join(baseDir, "data")
 	_ = os.MkdirAll(dataDir, 0755)
+	usePortableDirs(dataDir) // 临时文件与客户端数据都放进应用目录，见 portable.go
 
 	// 2. Setup persistent file logging
 	logFile, err := os.OpenFile(filepath.Join(baseDir, "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
@@ -91,7 +92,7 @@ func main() {
 	}()
 
 	// 5. Initialize Subsystems (Zero host tampering)
-	detector := &desk.NoopSysProxyDetector{}
+	detector := &desk.HostSysProxyDetector{}
 	appService := desk.InitAppService(appDB, detector, dataDir, 0)
 
 	netBridge := desk.NewClientBridge(desk.DefaultAPIEndpoint)

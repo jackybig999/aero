@@ -713,6 +713,7 @@ function escapeHtml(str) {
                 // 2. 后台异步并行更新系统信息与内核列表，绝不阻塞首屏交互
                 refreshSysInfo().catch(() => {});
                 loadKernels().catch(() => {});
+                startProfileStatusSync();
             } catch(e) {
                 if (window.goLog) window.goLog('[JS] init() 出现异常: ' + e);
             } finally {
@@ -1359,7 +1360,7 @@ function escapeHtml(str) {
                     sel.selectedIndex = 0; // 默认选中排在最前方的已下载就绪内核
                 }
             } else {
-                sel.innerHTML = '<option value="chrome" data-milestone="154">CHROME (154.0.8037.0) [✅ 就绪]</option><option value="firefox" data-milestone="156">FIREFOX (156.0) [✅ 就绪]</option><option value="safari" data-milestone="safari">SAFARI (WebKit 拟态) [✅ 就绪]</option>';
+                sel.innerHTML = '<option value="" disabled selected>⚠️ 还没有可用内核：请先到“内核管理”下载</option>';
             }
         }
 
@@ -1379,6 +1380,7 @@ function escapeHtml(str) {
             document.getElementById('modalProfStartupURL').value = "";
             document.getElementById('modalProfProxyMode').value = "aero";
             document.getElementById('modalProfProxy').value = "";
+            document.getElementById('modalProfViaAero').checked = false;
             document.getElementById('modalProxyFeedback').style.display = "none";
             toggleProxyInput();
 
@@ -1392,6 +1394,7 @@ function escapeHtml(str) {
             syncLangSelectFromInput(defLang);
             document.getElementById('modalProfGeoFollow').checked = true;
             document.getElementById('modalProfWebRTCBlock').checked = true;
+            syncAutoPresetUI();
             document.getElementById('profileModalOverlay').style.display = 'flex';
         }
 
@@ -1434,6 +1437,7 @@ function escapeHtml(str) {
                     if (fp.country) document.getElementById('modalProfCountry').value = fp.country;
                     document.getElementById('modalProfWebRTCBlock').checked = !!fp.webrtc_block;
                     document.getElementById('modalProfGeoFollow').checked = !!fp.geo_follow;
+                    document.getElementById('modalProfViaAero').checked = !!fp.proxy_via_aero;
                     if (fp.timezone) document.getElementById('modalProfTimezone').value = fp.timezone;
                     if (fp.languages) {
                         const langStr = fp.languages.join(',');
@@ -1451,6 +1455,7 @@ function escapeHtml(str) {
                 }
             } catch(e) {}
 
+            syncAutoPresetUI();
             document.getElementById('profileModalOverlay').style.display = 'flex';
         }
 
@@ -1470,6 +1475,13 @@ function escapeHtml(str) {
             const kernel = selKernel.value;
             const selOpt = selKernel.options[selKernel.selectedIndex];
             const kernelVersion = selOpt ? (selOpt.getAttribute('data-milestone') || '') : '';
+            if (!kernel) {
+                alert('还没有可用内核：请先到“内核管理”下载。');
+                return;
+            }
+            if (selOpt && selOpt.text.includes('待下载') && !confirm('所选内核还没有下载，环境创建后需要先下载内核才能启动。继续创建吗？')) {
+                return;
+            }
 
             const country = document.getElementById('modalProfCountry').value;
             const proxyMode = document.getElementById('modalProfProxyMode').value;
@@ -1518,6 +1530,7 @@ function escapeHtml(str) {
                 country: country,
                 proxy_mode: proxyMode,
                 proxy_raw: proxyRaw,
+                proxy_via_aero: proxyMode === 'custom' && document.getElementById('modalProfViaAero').checked,
                 timezone: timezone,
                 languages: languages,
                 platform: platform,
@@ -1641,6 +1654,35 @@ function escapeHtml(str) {
                     '<button class="btn btn-outline btn-sm" onclick="cloneProfile(' + id + ')">📋 克隆</button>' +
                     '<button class="btn btn-outline btn-danger btn-sm" onclick="deleteProfile(' + id + ', \'' + escapeQuotes(pName) + '\')">🗑️</button>';
             }
+        }
+
+        /* 环境状态同步：用户直接关掉浏览器窗口、或后台异常退出时，列表要跟着变（每 2 秒对一次后端状态，只局部更新） */
+        let profileSyncTimer = null;
+        let profileSyncBusy = false;
+        function startProfileStatusSync() {
+            if (profileSyncTimer || !window.goGetProfiles) return;
+            profileSyncTimer = setInterval(async () => {
+                if (profileSyncBusy || document.hidden) return;
+                profileSyncBusy = true;
+                try {
+                    const fresh = await window.goGetProfiles() || [];
+                    const sameSet = fresh.length === profiles.length && fresh.every(f => profiles.some(p => p.id === f.id));
+                    if (!sameSet) { await loadProfiles(); return; }
+                    let changed = false;
+                    for (const f of fresh) {
+                        const p = profiles.find(item => item.id === f.id);
+                        if (!p || p.status === 'starting' || p.status === f.status) continue;
+                        p.status = f.status;
+                        updateSingleProfileRow(p.id, f.status);
+                        changed = true;
+                    }
+                    if (changed) updateStats();
+                } catch (e) {
+                    console.warn('profile status sync failed', e);
+                } finally {
+                    profileSyncBusy = false;
+                }
+            }, 2000);
         }
 
         /* 启停控制 (局部响应，杜绝全表重绘引发假死) */
@@ -1843,6 +1885,9 @@ function escapeHtml(str) {
             if (aeroGroup) aeroGroup.style.display = mode === 'aero' ? 'block' : 'none';
             if (vpnGroup) vpnGroup.style.display = mode === 'vpn' ? 'block' : 'none';
             if (customGroup) customGroup.style.display = mode === 'custom' ? 'block' : 'none';
+            // 选到系统代理 / Aero 时自动检测一次，不必再手点按钮
+            if (mode === 'vpn' && typeof checkSystemProxyAction === 'function') checkSystemProxyAction();
+            if (mode === 'aero' && typeof checkAeroProxyAction === 'function') checkAeroProxyAction();
         }
 
         async function checkAeroProxyAction() {
@@ -1883,6 +1928,26 @@ function escapeHtml(str) {
             }
         }
 
+        // 检测到的本机代理端口：点一下即切到“购买代理”模式并填好地址（Aero 自己的端口不列，Aero 有专门的模式）
+        function renderDetectedPorts(res) {
+            const box = document.getElementById('sysVPNProxyPorts');
+            if (!box) return;
+            box.innerHTML = '';
+            const ports = (res && res.ports) || [];
+            ports.filter(p => !p.aero && (p.kind === 'socks5' || p.kind === 'http')).forEach(p => {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'btn btn-outline btn-sm';
+                b.textContent = '使用 ' + p.label + ' :' + p.port + ' (' + p.kind + ')';
+                b.onclick = () => {
+                    document.getElementById('modalProfProxyMode').value = 'custom';
+                    document.getElementById('modalProfProxy').value = p.kind + '://127.0.0.1:' + p.port;
+                    toggleProxyInput();
+                };
+                box.appendChild(b);
+            });
+        }
+
         async function checkSystemProxyAction() {
             const btn = document.getElementById('btnCheckSysVPN');
             const statusEl = document.getElementById('sysVPNProxyStatus');
@@ -1901,6 +1966,7 @@ function escapeHtml(str) {
                 } else {
                     res = { status: 'vpn_ready', message: '已接通 VPN 虚拟网卡 (singbox_tun)' };
                 }
+                renderDetectedPorts(res);
                 if (res && res.status === 'vpn_ready') {
                     statusEl.style.color = '#6ee7b7';
                     statusEl.innerText = '🟢 ' + res.message;
@@ -1977,9 +2043,24 @@ function escapeHtml(str) {
             updateUAPreview();
         }
 
+        // 平台选“自动”时，分辨率/CPU/内存/WebGL/UA 由后端按本机系统的预设成套生成，手填项不会被使用：置灰并提示
+        function syncAutoPresetUI() {
+            const auto = document.getElementById('modalProfPlatform').value === 'auto';
+            for (const id of ['modalProfResolution', 'modalProfCPU', 'modalProfMemory', 'modalProfWebGL', 'modalProfUA']) {
+                const el = document.getElementById(id);
+                if (!el) continue;
+                el.disabled = auto;
+                el.style.opacity = auto ? '0.45' : '';
+                el.title = auto ? '已选“自动”：由系统按本机环境成套生成，互相匹配' : '';
+            }
+            const ua = document.getElementById('modalProfUA');
+            if (ua && auto) ua.placeholder = '自动：创建时按本机系统生成，与 GPU、分辨率、CPU 互相匹配';
+        }
+
         function updateUAPreview() {
             const kernel = document.getElementById('modalProfKernel').value;
             const platform = document.getElementById('modalProfPlatform').value;
+            syncAutoPresetUI();
             if (platform === 'auto') { document.getElementById('modalProfUA').value = ''; return; }
             let ua = '';
             if (kernel === 'firefox') {
@@ -1990,9 +2071,9 @@ function escapeHtml(str) {
                 }
             } else {
                 if (platform === 'MacIntel') {
-                    ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36';
+                    ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
                 } else {
-                    ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36';
+                    ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
                 }
             }
             document.getElementById('modalProfUA').value = ua;
@@ -2001,7 +2082,7 @@ function escapeHtml(str) {
         function generateRandomFingerprintUI() {
             const resolutions = ['1920x1080', '2560x1440', '1440x900', '1366x768', '1280x800'];
             const cpus = ['4', '6', '8', '12', '16'];
-            const memories = ['4', '8', '16', '32'];
+            const memories = ['4', '8']; // Chrome 的 navigator.deviceMemory 上限是 8
             const webgls = ['intel', 'nvidia', 'apple', 'amd'];
 
             document.getElementById('modalProfResolution').value = resolutions[Math.floor(Math.random() * resolutions.length)];

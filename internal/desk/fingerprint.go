@@ -36,8 +36,9 @@ type FingerprintConfig struct {
 	Preset              string   `json:"preset,omitempty"`  // win | mac | linux
 	Country             string   `json:"country,omitempty"` // ISO 国家码
 	WebRTCBlock         bool     `json:"webrtc_block,omitempty"`
-	GeoFollow           bool     `json:"geo_follow,omitempty"` // 启动时按出口 IP 更新国家、时区与语言
-	ProxyMode           string   `json:"proxy_mode,omitempty"` // 出站模式 aero/custom/direct/system；空表示旧环境，见 effectiveEgressMode
+	GeoFollow           bool     `json:"geo_follow,omitempty"`     // 启动时按出口 IP 更新国家、时区与语言
+	ProxyViaAero        bool     `json:"proxy_via_aero,omitempty"` // 购买代理是否经 Aero 常驻端口串联出站（浏览器 → Aero → 购买代理）；仅 custom 模式有效
+	ProxyMode           string   `json:"proxy_mode,omitempty"`     // 出站模式 aero/custom/direct/system；空表示旧环境，见 effectiveEgressMode
 }
 
 // CountryConfigMapping 国家代码对应推荐时区与语言
@@ -297,6 +298,7 @@ func (c *FingerprintConfig) Regenerate(kernelType, kernelVersion string) {
 	*c = *fresh
 	c.Timezone, c.Languages, c.Country = keep.Timezone, keep.Languages, keep.Country
 	c.ProxyMode, c.GeoFollow, c.WebRTCBlock = keep.ProxyMode, keep.GeoFollow, keep.WebRTCBlock
+	c.ProxyViaAero = keep.ProxyViaAero
 	if keep.CanvasNoise == 0 { // 用户关掉的噪声保持关闭
 		c.CanvasNoise = 0
 	}

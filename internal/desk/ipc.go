@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"runtime"
 	"time"
 )
@@ -87,6 +86,18 @@ func RegisterFingerprintHandlers(w IPCBinder, appService *AppService, dataDir st
 			res["proxy_proto"] = sysProxy.Protocol
 		}
 		return res
+	})
+
+	// 系统网络检测：VPN 网卡 + 系统代理 + 本机代理端口（只读）
+	w.Bind("goCheckSystemNetworkStatus", func() map[string]interface{} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return CheckSystemNetwork(ctx, detector)
+	})
+	w.Bind("goCheckAeroProxyStatus", func() map[string]interface{} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return CheckAeroProxy(ctx)
 	})
 
 	// 2. Register all shared core business IPC methods (24 methods)
@@ -309,47 +320,6 @@ func RegisterSharedIPCHandlers(w IPCBinder, appService *AppService, dataDir stri
 		defer cancel()
 		info, _ := TestOutbound(ctx, cfg, 6*time.Second)
 		return info
-	})
-
-	w.Bind("goCheckSystemNetworkStatus", func() map[string]interface{} {
-		vpn, _ := DetectSystemVPN()
-		if vpn != nil && (vpn.Detected || vpn.IsActive) {
-			return map[string]interface{}{
-				"status":  "vpn_ready",
-				"message": fmt.Sprintf("已接通 VPN 虚拟网卡 (%s)", vpn.Name),
-				"type":    vpn.Type,
-			}
-		}
-		for _, k := range []string{"HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-			if val := os.Getenv(k); val != "" {
-				return map[string]interface{}{
-					"status":  "proxy_ready",
-					"message": fmt.Sprintf("系统代理在线 (%s)", val),
-				}
-			}
-		}
-		return map[string]interface{}{
-			"status":  "direct",
-			"message": "未检测到活跃系统代理或 VPN",
-		}
-	})
-
-	w.Bind("goCheckAeroProxyStatus", func() map[string]interface{} {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		defer cancel()
-		info, err := TestOutbound(ctx, nil, 3*time.Second)
-		if err != nil || info == nil || info.Status != "ok" {
-			return map[string]interface{}{
-				"status":  "warning",
-				"message": "Aero 节点握手准备就绪",
-			}
-		}
-		return map[string]interface{}{
-			"status":  "ok",
-			"latency": info.LatencyMs,
-			"ip":      info.OutboundIP,
-			"message": fmt.Sprintf("Aero 专线就绪 (延迟: %dms)", info.LatencyMs),
-		}
 	})
 
 	w.Bind("goLog", func(msg string) {

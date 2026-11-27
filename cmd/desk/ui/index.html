@@ -136,6 +136,25 @@
           </div>
         </header>
 
+        <!-- 顶部：系统出口探测与环境计数 -->
+        <div class="top-banner" style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; padding:8px 12px; border:1px solid var(--glass-border, rgba(255,255,255,0.08)); border-radius:10px; background:rgba(255,255,255,0.025);">
+            <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap; min-width:0;">
+                <div class="status-badge" id="vpnStatus" style="font-size:11.5px;">
+                    <span class="badge-dot badge-yellow"></span>
+                    <span>正在嗅探系统 VPN/TUN 出口...</span>
+                </div>
+                <div class="status-badge" style="color:var(--text-muted); font-size:11px;" id="sysProxyStatus">系统代理: 检测中</div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex:none;">
+                <span style="font-size:11px; color:var(--text-muted);">
+                    环境: <b id="statTotal" style="color:#fff;">0</b> |
+                    运行: <b id="statRunning" style="color:#10b981;">0</b> |
+                    停止: <b id="statStopped" style="color:#94a3b8;">0</b>
+                </span>
+                <button class="btn btn-outline btn-sm" onclick="loadProfiles(); refreshSysInfo();" title="刷新系统状态与环境">🔄</button>
+            </div>
+        </div>
+
         <!-- 页面一：环境工作台 (Profiles) -->
         <div id="profilesSection" style="display:flex; flex-direction:column; gap:10px;">
             <!-- 全功能搜索过滤与批量操作工具栏 -->
@@ -173,7 +192,42 @@
                         <option value="stopped">⚪ 已停止</option>
                     </select>
                     <!-- 视图切换 -->
-                    <div style="display:flex; border:1px s" style="display:none; flex-direction:column; gap:12px;">
+                    <div style="display:flex; border:1px solid var(--glass-border); border-radius:6px; overflow:hidden;">
+                        <button id="viewBtnTable" class="btn btn-outline btn-sm" style="border:none; border-radius:0; background:rgba(99,102,241,0.3);" onclick="switchView('table')">📊 表格</button>
+                        <button id="viewBtnCard" class="btn btn-outline btn-sm" style="border:none; border-radius:0;" onclick="switchView('card')">🎴 卡片</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 表格视图容器 -->
+            <div id="tableViewContainer" class="table-responsive">
+                <table class="profile-table">
+                    <thead>
+                        <tr>
+                            <th style="width:36px; text-align:center;">
+                                <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)">
+                            </th>
+                            <th style="width:50px;">ID</th>
+                            <th style="min-width:140px;">环境名称 / 备注</th>
+                            <th style="width:110px;">内核版本</th>
+                            <th style="width:160px;">网络出口 / 代理</th>
+                            <th style="width:230px;">核心指纹特征</th>
+                            <th style="width:80px;">状态</th>
+                            <th style="width:165px; text-align:right;">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="profileTableBody">
+                        <tr><td colspan="8" style="text-align:center; padding:30px; color:var(--text-muted);">正在加载环境...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <!-- 卡片视图容器 -->
+            <div id="cardViewContainer" class="card-grid" style="display:none;"></div>
+        </div>
+
+        <!-- 页面二：便携内核仓 (Kernels) -->
+        <div id="kernelsSection" style="display:none; flex-direction:column; gap:12px;">
             <div class="toolbar-panel">
                 <div class="toolbar-left">
                     <span style="font-weight:700;">🧩 官方便携内核与本地安装版 (最近两代版本)</span>
@@ -210,7 +264,6 @@
             <!-- 内核卡片视图容器 -->
             <div id="kernelCardViewContainer" class="card-grid" style="display:none;"></div>
         </div>
-    </div>
 
     <!-- 全维度指纹环境 创建 / 编辑 统一模态弹窗 -->
     <div class="modal-overlay" id="profileModalOverlay">
@@ -258,7 +311,7 @@
                             <label class="form-label">出站模式</label>
                             <select id="modalProfProxyMode" class="form-select" onchange="toggleProxyInput()">
                                 <option value="aero">🚀 Aero 代理 (推荐)</option>
-                                <option value="vpn">🌐 检测系统代理 / VPN</option>
+                                <option value="vpn">🌐 使用系统代理 / VPN（自动采用检测到的系统代理）</option>
                                 <option value="custom">🛒 购买代理 IP 出站 (自定义)</option>
                                 <option value="direct">⚠️ 直连（不经代理，暴露本机出口 IP）</option>
                             </select>
@@ -267,19 +320,20 @@
                         <!-- 1. Aero 代理状态区 -->
                         <div class="form-group" id="modalAeroProxyGroup">
                             <label class="form-label">Aero 专属加速通道检测</label>
-                            <div style="display:flex; align-items:center; gap:8px; height:36px;">
+                            <div style="display:flex; align-items:center; gap:8px; min-height:36px; flex-wrap:wrap;">
                                 <button type="button" class="btn btn-outline btn-sm" id="btnCheckAeroProxy" onclick="checkAeroProxyAction()">⚡ 检测通道</button>
-                                <span id="aeroProxyStatus" style="font-size:11.5px; color:#6ee7b7; font-weight:500;">🟢 专属节点握手已就绪</span>
+                                <span id="aeroProxyStatus" style="font-size:11.5px; color:#6ee7b7; font-weight:500;">尚未检测，点左侧按钮</span>
                             </div>
                         </div>
 
                         <!-- 2. 系统代理 / VPN 状态区 -->
                         <div class="form-group" id="modalSysVPNProxyGroup" style="display:none;">
                             <label class="form-label">系统环境与 VPN 检测</label>
-                            <div style="display:flex; align-items:center; gap:8px; height:36px;">
+                            <div style="display:flex; align-items:center; gap:8px; min-height:36px; flex-wrap:wrap;">
                                 <button type="button" class="btn btn-outline btn-sm" id="btnCheckSysVPN" onclick="checkSystemProxyAction()">🔍 检查状态</button>
-                                <span id="sysVPNProxyStatus" style="font-size:11.5px; color:#38bdf8; font-weight:500;">点击快速检查系统代理或 TUN</span>
+                                <span id="sysVPNProxyStatus" style="font-size:11.5px; color:#38bdf8; font-weight:500;">尚未检测，点左侧按钮</span>
                             </div>
+                            <div id="sysVPNProxyPorts" style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;"></div>
                         </div>
 
                         <!-- 3. 自定义购买代理录入区 -->
@@ -289,6 +343,10 @@
                                 <input type="text" id="modalProfProxy" class="form-input" placeholder="104.28.19.45:8080:user:pass">
                                 <button type="button" class="btn btn-outline btn-sm" onclick="testModalProxy()">⚡ 测速</button>
                             </div>
+                            <label style="display:flex; align-items:flex-start; gap:6px; margin-top:8px; font-size:11.5px; color:var(--text-muted); cursor:pointer;">
+                                <input type="checkbox" id="modalProfViaAero" style="margin-top:2px;">
+                                <span>经 Aero 常驻端口串联出站（浏览器 → Aero → 购买代理）<br><span style="color:var(--text-dim)">不勾选则浏览器直接连购买代理；勾选后 Aero 不可用会拒绝启动，不会改走直连。</span></span>
+                            </label>
                         </div>
                     </div>
                     <div id="modalProxyFeedback" style="display:none; font-size:11px; margin-top:2px;"></div>
@@ -395,10 +453,7 @@
                             <select id="modalProfMemory" class="form-select">
                                 <option value="2">2 GB (极简环境)</option>
                                 <option value="4">4 GB (标准配置)</option>
-                                <option value="8">8 GB (推荐配置)</option>
-                                <option value="16">16 GB (高性能)</option>
-                                <option value="32">32 GB (专业工作站)</option>
-                                <option value="64">64 GB (海量内存)</option>
+                                <option value="8" selected>8 GB (推荐配置，Chrome 浏览器上限)</option>
                             </select>
                         </div>
                     </div>

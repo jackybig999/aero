@@ -5,7 +5,9 @@ package desk
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -68,6 +70,14 @@ var (
 // browserKernelVersion 返回内核的完整版本号（如 156.0.8078.79），取不到返回空串。
 // 先看路径（下载的内核目录名带版本），再在非 Windows 上运行 --version（Windows 的 chrome.exe 不向控制台输出版本）。
 func browserKernelVersion(chromePath string) string {
+	// 下载时写下的 kernel.version（在内核目录里，可能在 chromePath 的上几级）。
+	for dir, i := filepath.Dir(chromePath), 0; i < 6 && dir != filepath.Dir(dir); dir, i = filepath.Dir(dir), i+1 {
+		if b, err := os.ReadFile(filepath.Join(dir, "kernel.version")); err == nil {
+			if v := browserFullVerRe.FindString(string(b)); v != "" {
+				return v
+			}
+		}
+	}
 	// 只认内核目录名（chrome_<版本>），不在整条路径里乱找四段数字（数据目录本身可能带版本样的名字）。
 	if m := browserPathVerRe.FindStringSubmatch(chromePath); m != nil {
 		return m[1]

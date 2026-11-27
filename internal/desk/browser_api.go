@@ -51,6 +51,10 @@ type BrowserEgress struct {
 	Port     int
 	Username string
 	Password string
+	// ChainAero 仅 custom 有效：先连本机 Aero 常驻代理（HTTP CONNECT 到购买代理的地址），
+	// 再在这条隧道里完成购买代理的握手，即 浏览器 → 本地中继 → Aero → 购买代理 → 目标。
+	// 为 false 时中继直接连购买代理。Aero 不可用时拒绝启动，不会退回直连购买代理。
+	ChainAero bool
 }
 
 // BrowserEgressHandle 是一次环境启动所持有的出站资源（本地中继）；环境退出后必须 Close。
@@ -99,6 +103,7 @@ func (p *browserPorts) OpenEgress(e BrowserEgress) (*BrowserEgressHandle, error)
 	}
 
 	var up browserRelayUpstream
+	cfg := browserRelayConfig{Logf: p.logf}
 	if mode == BrowserEgressAero {
 		addr := p.aeroProxyAddr()
 		if addr == "" {
@@ -114,8 +119,19 @@ func (p *browserPorts) OpenEgress(e BrowserEgress) (*BrowserEgressHandle, error)
 		if up.Scheme == "" {
 			up.Scheme = "http"
 		}
+		if e.ChainAero {
+			addr := p.aeroProxyAddr()
+			if addr == "" {
+				return nil, errors.New("DESK_AERO_PROXY_UNAVAILABLE: 选择了经 Aero 串联出站，但 Aero 代理不可用；已拒绝启动，不会改为直连购买代理")
+			}
+			if err := browserProbeTCP(addr); err != nil {
+				return nil, fmt.Errorf("DESK_AERO_PROXY_UNAVAILABLE: 无法连接 Aero 本地代理 %s；已拒绝启动，不会改为直连购买代理: %w", addr, err)
+			}
+			cfg.dial = browserChainDial(addr)
+		}
 	}
-	r, err := startBrowserRelay(browserRelayConfig{Upstream: up, Logf: p.logf})
+	cfg.Upstream = up
+	r, err := startBrowserRelay(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("DESK_EGRESS_RELAY_FAILED: 启动代理中继失败: %w", err)
 	}

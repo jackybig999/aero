@@ -500,6 +500,10 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	}
 
 	args = append(args, BrowserCDPFlags(cdpPort)...)
+	if runtime.GOOS == "darwin" {
+		// 不读写 macOS 系统钥匙串（Chrome Safe Storage 条目会留在宿主上，且会弹授权框）；数据加密只在环境目录内。
+		args = append(args, "--use-mock-keychain")
+	}
 
 	var fpScript string
 	if fpCfg != nil {

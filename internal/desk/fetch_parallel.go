@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright 2026 Aero AI System
+
+package desk
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// 内核包的多线路并行下载。
+//
+// 单连接下载一个 150 MB 的内核包，在被限速或高延迟的链路上会长时间停在个位数百分比，而且“慢但没断”不会触发代理回退。
+// 这里改为：先对每条线路（直连、经本机 Aero 代理）各试读 1 MiB 测速，按速度排序；
+// 再把文件切成 4 MiB 的块，多个工作线程并行用 Range 取块，每个块在 20 秒没有数据或失败时换下一条线路重试。
+// 只用已有的下载来源白名单（checkKernelRedirect 仍然生效），不引入新的镜像主机。
+
+const (
+	kdlChunk        = 4 << 20
+	kdlWorkers      = 6
+	kdlProbeBytes   = 1 << 20
+	kdlProbeTimeout = 8 * time.Second
+	kdlChunkTries   = 6
+)
+
+// kdlIdleTimeout 是块内无数据的容忍时间；测试里缩短。
+var kdlIdleTimeout = 20 * time.Second
+
+// kdlRoutesFn 返回候选线路；测试里替换。
+var kdlRoutesFn = kdlRoutes
+
+type kdlRoute struct {
+	label  string
+	client *http.Client
+	speed  float64 // 试读测得的字节/秒
+}
+
+// kdlRoutes 返回可用的线路：直连一定有；本机 Aero 代理可连时再加一条。
+func kdlRoutes() []*kdlRoute {
+	routes := []*kdlRoute{{label: "直连", client: createKernelHTTPClient(false)}}
+	if c, err := net.DialTimeout("tcp", MixedProxyAddr(), 2*time.Second); err == nil {
+		_ = c.Close() // 只探测本机代理是否在监听
+		routes = append(routes, &kdlRoute{label: "Aero 代理 " + MixedProxyAddr(), client: createKernelHTTPClient(true)})
+	}
+	return routes
+}
+
+// kdlGetRange 取 [start,end] 字节，返回响应（调用方负责关闭）与文件总长（从 Content-Range 读）。
+func kdlGetRange(ctx context.Context, c *http.Client, url string, start, end int64) (*http.Response, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		_ = resp.Body.Close() // 状态不对，丢弃响应
+		return nil, 0, fmt.Errorf("服务器未按 Range 返回（状态 %d）", resp.StatusCode)
+	}
+	var total int64 = -1
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		if i := strings.LastIndexByte(cr, '/'); i >= 0 {
+			if n, err := strconv.ParseInt(cr[i+1:], 10, 64); err == nil {
+				total = n
+			}
+		}
+	}
+	return resp, total, nil
+}
+
+// kdlProbe 试读 1 MiB 测速；失败返回错误。
+func kdlProbe(ctx context.Context, r *kdlRoute, url string) (total int64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, kdlProbeTimeout)
+	defer cancel()
+	start := time.Now()
+	resp, total, err := kdlGetRange(ctx, r.client, url, 0, kdlProbeBytes-1)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, kdlProbeBytes))
+	if err != nil && n == 0 {
+		return 0, err
+	}
+	el := time.Since(start).Seconds()
+	if el <= 0 {
+		el = 0.001
+	}
+	r.speed = float64(n) / el
+	if total <= 0 {
+		return 0, errors.New("无法得知文件大小")
+	}
+	return total, nil
+}
+
+// downloadParallel 并行多线路下载到 dest。progress 收到 0–70 的百分比（与单流下载一致）。
+// 任一前置条件不满足（不支持 Range、所有线路试读失败）时返回错误，由调用方退回单流下载。
+func downloadParallel(ctx context.Context, url, dest string, progress func(pct int)) error {
+	routes := kdlRoutesFn()
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var ok []*kdlRoute
+	var total int64
+	var lastErr error
+	for _, r := range routes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			t, err := kdlProbe(ctx, r, url)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				lastErr = fmt.Errorf("%s: %w", r.label, err)
+				log.Printf("[KERNEL-FETCH] 线路 %s 试读失败: %v", r.label, err)
+				return
+			}
+			log.Printf("[KERNEL-FETCH] 线路 %s 试读速度 %.0f KB/s", r.label, r.speed/1024)
+			ok = append(ok, r)
+			total = t
+		}()
+	}
+	wg.Wait()
+	if len(ok) == 0 {
+		return fmt.Errorf("所有线路试读失败: %v", lastErr)
+	}
+	sort.Slice(ok, func(i, j int) bool { return ok[i].speed > ok[j].speed })
+	if total <= 0 || total > 2<<30 {
+		return fmt.Errorf("文件大小异常: %d", total)
+	}
+
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("打开临时安装包失败: %w", err)
+	}
+	defer f.Close()
+	if err := f.Truncate(total); err != nil {
+		return fmt.Errorf("预分配磁盘空间失败（可能空间不足）: %w", err)
+	}
+
+	nChunks := int((total + kdlChunk - 1) / kdlChunk)
+	jobs := make(chan int, nChunks)
+	for i := 0; i < nChunks; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var done atomic.Int64
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var firstErr atomic.Value
+	var pmu sync.Mutex // 多个工作线程同时汇报，回调不一定线程安全
+	report := func() {
+		if progress == nil {
+			return
+		}
+		pct := int(float64(done.Load()) / float64(total) * 70)
+		pmu.Lock()
+		progress(min(max(pct, 1), 70))
+		pmu.Unlock()
+	}
+
+	var wwg sync.WaitGroup
+	workers := min(kdlWorkers, nChunks)
+	for w := 0; w < workers; w++ {
+		wwg.Add(1)
+		go func(w int) {
+			defer wwg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				start := int64(idx) * kdlChunk
+				end := min(start+kdlChunk, total) - 1
+				var err error
+				for try := 0; try < kdlChunkTries; try++ {
+					// 同一个块失败后换下一条线路，实现“慢线路自动让位”。
+					r := ok[(w+try)%len(ok)]
+					if err = kdlFetchChunk(ctx, r, url, f, start, end, &done, report); err == nil {
+						break
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					log.Printf("[KERNEL-FETCH] 块 %d 经 %s 失败（第 %d 次）: %v", idx, r.label, try+1, err)
+				}
+				if err != nil {
+					firstErr.CompareAndSwap(nil, err)
+					cancel()
+					return
+				}
+			}
+		}(w)
+	}
+	wwg.Wait()
+	if e := firstErr.Load(); e != nil {
+		return e.(error)
+	}
+	if err := ctx.Err(); err != nil && done.Load() < total {
+		return err
+	}
+	if done.Load() != total {
+		return fmt.Errorf("下载不完整: %d / %d", done.Load(), total)
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// kdlFetchChunk 取一个块并写到文件对应位置；20 秒没有新数据就放弃本次（由调用方换线路重试）。
+// 失败时已写入的字节从计数里扣回，保证进度不会超过真实完成量。
+func kdlFetchChunk(ctx context.Context, r *kdlRoute, url string, f *os.File, start, end int64, done *atomic.Int64, report func()) error {
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(kdlIdleTimeout, cancel)
+	defer idle.Stop()
+
+	resp, _, err := kdlGetRange(cctx, r.client, url, start, end)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	var wrote int64
+	buf := make([]byte, 64<<10)
+	pos := start
+	for pos <= end {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			idle.Reset(kdlIdleTimeout)
+			if int64(n) > end-pos+1 {
+				n = int(end - pos + 1)
+			}
+			if _, werr := f.WriteAt(buf[:n], pos); werr != nil {
+				done.Add(-wrote)
+				return fmt.Errorf("写入失败（可能磁盘空间不足）: %w", werr)
+			}
+			pos += int64(n)
+			wrote += int64(n)
+			done.Add(int64(n))
+			report()
+		}
+		if rerr != nil {
+			if rerr == io.EOF && pos > end {
+				return nil
+			}
+			done.Add(-wrote)
+			if rerr == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			return rerr
+		}
+	}
+	return nil
+}

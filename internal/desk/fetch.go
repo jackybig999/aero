@@ -17,7 +17,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +29,6 @@ import (
 var (
 	cachedOfficialKernels   []KernelVersionInfo
 	cachedOfficialKernelsMu sync.RWMutex
-	fetchOfficialOnce       sync.Once
 )
 
 func copyDir(src, dst string) error {
@@ -162,14 +164,76 @@ func getSystemFirefoxLocale() string {
 	return "en-US"
 }
 
+// Firefox 内核来自 Playwright 发布的 Firefox 构建（cdn.playwright.dev/builds/firefox/<构建号>/…），构建号与 Firefox 版本一一对应。
+// 下表是已核实可下载的（2026-11-27 实测 HTTP 200），按版本从新到旧；运行时会用 Playwright 的 browsers.json 补充更新的版本。
+var (
+	firefoxBuildsMu sync.RWMutex
+	firefoxBuilds   = []firefoxBuild{
+		{"160.0", "1584"}, {"159.0", "1578"}, {"158.0", "1570"}, {"157.0", "1562"}, {"156.0", "1549"},
+	}
+)
+
+type firefoxBuild struct{ Version, Revision string }
+
+// recentFirefoxBuilds 返回最新的 n 个已知构建（按版本从新到旧）。
+func recentFirefoxBuilds(n int) []firefoxBuild {
+	firefoxBuildsMu.RLock()
+	defer firefoxBuildsMu.RUnlock()
+	if n > len(firefoxBuilds) {
+		n = len(firefoxBuilds)
+	}
+	return append([]firefoxBuild(nil), firefoxBuilds[:n]...)
+}
+
+// noteFirefoxBuild 登记一个构建（运行时从 Playwright 取到更新的版本时），保持从新到旧且不重复。
+func noteFirefoxBuild(version, revision string) {
+	if version == "" || revision == "" {
+		return
+	}
+	firefoxBuildsMu.Lock()
+	defer firefoxBuildsMu.Unlock()
+	for _, b := range firefoxBuilds {
+		if b.Version == version {
+			return
+		}
+	}
+	firefoxBuilds = append(firefoxBuilds, firefoxBuild{version, revision})
+	sort.SliceStable(firefoxBuilds, func(i, j int) bool { return versionLess(firefoxBuilds[j].Version, firefoxBuilds[i].Version) })
+}
+
+// versionLess 按数字段比较版本号（"159.0" < "160.0"）。
+func versionLess(a, b string) bool {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(as) || i < len(bs); i++ {
+		var x, y int
+		if i < len(as) {
+			x, _ = strconv.Atoi(as[i])
+		}
+		if i < len(bs) {
+			y, _ = strconv.Atoi(bs[i])
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return false
+}
+
 func getFirefoxPlaywrightRevision(version string) string {
-	if strings.HasPrefix(version, "156") {
-		return "1549" // 对应 Firefox 156.0 官方稳定构建
+	firefoxBuildsMu.RLock()
+	defer firefoxBuildsMu.RUnlock()
+	major := strings.Split(version, ".")[0]
+	for _, b := range firefoxBuilds {
+		if b.Version == version {
+			return b.Revision
+		}
 	}
-	if strings.HasPrefix(version, "140") {
-		return "1525" // 对应 Firefox 140 ESR 体系构建
+	for _, b := range firefoxBuilds { // 版本号带小版本（如 160.0.2）时按主版本匹配
+		if strings.Split(b.Version, ".")[0] == major {
+			return b.Revision
+		}
 	}
-	return "1549"
+	return firefoxBuilds[0].Revision
 }
 
 func getFirefoxDownloadURL(version string) string {
@@ -229,42 +293,72 @@ func fileExistsAndNonEmpty(path string) bool {
 	return info.Size() > 0
 }
 
-// GetFastOfficialKernels 毫秒级返回官方版本清单
+// 官方版本清单的离线兜底：没有网络时界面也显示最近两代（2026-11-27 核实：Chrome 稳定版 158，上一代 157；Firefox 160、159）。
+func fallbackOfficialKernels() []KernelVersionInfo {
+	list := []KernelVersionInfo{
+		{Type: "chrome", Version: "158.0.8127.88", Milestone: "158", DownloadURL: getChromeCfTDownloadURL("158.0.8127.88")},
+		{Type: "chrome", Version: "157.0.8103.78", Milestone: "157", DownloadURL: getChromeCfTDownloadURL("157.0.8103.78")},
+	}
+	for _, b := range recentFirefoxBuilds(2) {
+		list = append(list, KernelVersionInfo{Type: "firefox", Version: b.Version, Milestone: strings.Split(b.Version, ".")[0], DownloadURL: getFirefoxDownloadURL(b.Version)})
+	}
+	return list
+}
+
+var (
+	officialOnline      bool      // 缓存的清单是否来自在线查询（否则是离线兜底）
+	officialLastAttempt time.Time // 最近一次在线查询的时间
+)
+
+// GetFastOfficialKernels 毫秒级返回官方版本清单（最近两代 Chrome 与 Firefox）。
+// 立即返回缓存或离线兜底；后台在线刷新（先直连，失败再经本机 Aero 代理），失败后最多每分钟重试一次，不会永远停在旧清单上。
 func GetFastOfficialKernels() []KernelVersionInfo {
-	cachedOfficialKernelsMu.RLock()
-	if len(cachedOfficialKernels) > 0 {
-		res := make([]KernelVersionInfo, len(cachedOfficialKernels))
-		copy(res, cachedOfficialKernels)
-		cachedOfficialKernelsMu.RUnlock()
-		return res
-	}
-	cachedOfficialKernelsMu.RUnlock()
-
-	defaults := []KernelVersionInfo{
-		{Type: "chrome", Version: "133.0.6943.98", Milestone: "133", DownloadURL: getChromeCfTDownloadURL("133.0.6943.98")},
-		{Type: "chrome", Version: "132.0.6834.160", Milestone: "132", DownloadURL: getChromeCfTDownloadURL("132.0.6834.160")},
-		{Type: "firefox", Version: "134.0.2", Milestone: "134", DownloadURL: getFirefoxDownloadURL("134.0.2")},
-		{Type: "firefox", Version: "133.0.3", Milestone: "133", DownloadURL: getFirefoxDownloadURL("133.0.3")},
-	}
-
 	cachedOfficialKernelsMu.Lock()
-	cachedOfficialKernels = defaults
+	if len(cachedOfficialKernels) == 0 {
+		cachedOfficialKernels = fallbackOfficialKernels()
+		officialOnline = false
+	}
+	res := make([]KernelVersionInfo, len(cachedOfficialKernels))
+	copy(res, cachedOfficialKernels)
+	refresh := !officialOnline && time.Since(officialLastAttempt) > time.Minute
+	if refresh {
+		officialLastAttempt = time.Now()
+	}
 	cachedOfficialKernelsMu.Unlock()
 
-	fetchOfficialOnce.Do(func() {
+	if refresh {
 		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-			defer cancel()
-			latest, err := FetchRecentKernels(bgCtx, nil)
-			if err == nil && len(latest) > 0 {
-				cachedOfficialKernelsMu.Lock()
-				cachedOfficialKernels = latest
-				cachedOfficialKernelsMu.Unlock()
+			latest, ok := fetchOfficialKernelsOnline()
+			if !ok {
+				return
 			}
+			cachedOfficialKernelsMu.Lock()
+			cachedOfficialKernels = latest
+			officialOnline = true
+			cachedOfficialKernelsMu.Unlock()
 		}()
-	})
+	}
+	return res
+}
 
-	return defaults
+// fetchOfficialKernelsOnline 先直连、再经本机代理查询在线版本；只有 Chrome 与 Firefox 都取到才算成功。
+func fetchOfficialKernelsOnline() ([]KernelVersionInfo, bool) {
+	var proxies []*ProxyConfig
+	proxies = append(proxies, nil)
+	if h, ps, err := net.SplitHostPort(MixedProxyAddr()); err == nil {
+		if p, err := strconv.Atoi(ps); err == nil && p > 0 {
+			proxies = append(proxies, &ProxyConfig{Enabled: true, Protocol: "http", Host: h, Port: p})
+		}
+	}
+	for _, pc := range proxies {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		list, ok := fetchRecentKernelsOnline(ctx, pc)
+		cancel()
+		if ok {
+			return list, true
+		}
+	}
+	return nil, false
 }
 
 // InvalidateOfficialKernelsCache 清理官方内核内存缓存
@@ -322,180 +416,120 @@ func DetectLocalBrowsers() []LocalBrowserPath {
 	return results
 }
 
-// FetchRecentKernels 获取 Chrome 与 Firefox 官方最近两代版本信息
+// FetchRecentKernels 获取 Chrome 与 Firefox 官方最近两代版本信息；某一项取不到时用离线兜底补齐。
 func FetchRecentKernels(ctx context.Context, proxyCfg *ProxyConfig) ([]KernelVersionInfo, error) {
+	list, _ := fetchRecentKernelsOnline(ctx, proxyCfg)
+	return list, nil
+}
+
+// fetchRecentKernelsOnline 返回清单与“是否全部来自在线查询”。
+func fetchRecentKernelsOnline(ctx context.Context, proxyCfg *ProxyConfig) ([]KernelVersionInfo, bool) {
 	client, err := BuildHTTPClient(proxyCfg, 8*time.Second)
 	if err != nil {
 		client = &http.Client{Timeout: 8 * time.Second}
 	}
-
+	fb := fallbackOfficialKernels()
 	var list []KernelVersionInfo
+	okAll := true
 
-	// 1. Chrome for Testing (CfT) 最近两版
-	chromeVersions, err := fetchChromeCfTVersions(ctx, client)
-	if err == nil && len(chromeVersions) > 0 {
-		list = append(list, chromeVersions...)
+	if chrome, err := fetchChromeCfTVersions(ctx, client); err == nil && len(chrome) > 0 {
+		list = append(list, chrome...)
 	} else {
-		list = append(list,
-			KernelVersionInfo{
-				Type:        "chrome",
-				Version:     "133.0.6943.98",
-				Milestone:   "133",
-				DownloadURL: getChromeCfTDownloadURL("133.0.6943.98"),
-			},
-			KernelVersionInfo{
-				Type:        "chrome",
-				Version:     "132.0.6834.160",
-				Milestone:   "132",
-				DownloadURL: getChromeCfTDownloadURL("132.0.6834.160"),
-			},
-		)
+		okAll = false
+		list = append(list, fb[:2]...)
 	}
-
-	// 2. Firefox 最近两版
-	firefoxVersions, err := fetchFirefoxVersions(ctx, client)
-	if err == nil && len(firefoxVersions) > 0 {
-		list = append(list, firefoxVersions...)
+	if ff, err := fetchFirefoxVersions(ctx, client); err == nil && len(ff) > 0 {
+		list = append(list, ff...)
 	} else {
-		list = append(list,
-			KernelVersionInfo{
-				Type:        "firefox",
-				Version:     "134.0.2",
-				Milestone:   "134",
-				DownloadURL: getFirefoxDownloadURL("134.0.2"),
-			},
-			KernelVersionInfo{
-				Type:        "firefox",
-				Version:     "133.0.3",
-				Milestone:   "133",
-				DownloadURL: getFirefoxDownloadURL("133.0.3"),
-			},
-		)
+		okAll = false
+		list = append(list, fb[2:]...)
 	}
-
-	return list, nil
+	return list, okAll
 }
 
+// fetchChromeCfTVersions 取 Chrome for Testing 最近两代稳定版：当前稳定版与上一个里程碑的最新版。
 func fetchChromeCfTVersions(ctx context.Context, client *http.Client) ([]KernelVersionInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json", nil)
-	if err != nil {
-		return nil, err
+	getJSON := func(url string, v any) error {
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s 状态 %d", url, resp.StatusCode)
+		}
+		return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(v)
 	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("CfT API 状态非200: %d", resp.StatusCode)
-	}
-
-	var data struct {
+	var good struct {
 		Channels struct {
 			Stable struct {
-				Version   string `json:"version"`
-				Downloads struct {
-					Chrome []struct {
-						Platform string `json:"platform"`
-						URL      string `json:"url"`
-					} `json:"chrome"`
-				} `json:"downloads"`
+				Version string `json:"version"`
 			} `json:"Stable"`
-			Beta struct {
-				Version   string `json:"version"`
-				Downloads struct {
-					Chrome []struct {
-						Platform string `json:"platform"`
-						URL      string `json:"url"`
-					} `json:"chrome"`
-				} `json:"downloads"`
-			} `json:"Beta"`
 		} `json:"channels"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	if err := getJSON("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json", &good); err != nil {
 		return nil, err
 	}
-
-	platform := getCfTPlatform()
-	var res []KernelVersionInfo
-
-	if data.Channels.Stable.Version != "" {
-		dl := ""
-		for _, item := range data.Channels.Stable.Downloads.Chrome {
-			if item.Platform == platform {
-				dl = item.URL
-				break
-			}
-		}
-		res = append(res, KernelVersionInfo{
-			Type:        "chrome",
-			Version:     data.Channels.Stable.Version,
-			Milestone:   strings.Split(data.Channels.Stable.Version, ".")[0],
-			DownloadURL: dl,
-		})
+	cur := good.Channels.Stable.Version
+	curMajor, err := strconv.Atoi(strings.Split(cur, ".")[0])
+	if err != nil || curMajor < 100 {
+		return nil, fmt.Errorf("稳定版版本号异常: %q", cur)
 	}
+	res := []KernelVersionInfo{{Type: "chrome", Version: cur, Milestone: strconv.Itoa(curMajor), DownloadURL: getChromeCfTDownloadURL(cur)}}
 
-	if data.Channels.Beta.Version != "" {
-		dl := ""
-		for _, item := range data.Channels.Beta.Downloads.Chrome {
-			if item.Platform == platform {
-				dl = item.URL
-				break
-			}
-		}
-		res = append(res, KernelVersionInfo{
-			Type:        "chrome",
-			Version:     data.Channels.Beta.Version,
-			Milestone:   strings.Split(data.Channels.Beta.Version, ".")[0],
-			DownloadURL: dl,
-		})
+	var per struct {
+		Milestones map[string]struct {
+			Version string `json:"version"`
+		} `json:"milestones"`
 	}
-
+	if err := getJSON("https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone.json", &per); err != nil {
+		return res, nil // 只拿到当前稳定版也可用；上一代由调用方用兜底补
+	}
+	prevKey := strconv.Itoa(curMajor - 1)
+	if m, ok := per.Milestones[prevKey]; ok && m.Version != "" {
+		res = append(res, KernelVersionInfo{Type: "chrome", Version: m.Version, Milestone: prevKey, DownloadURL: getChromeCfTDownloadURL(m.Version)})
+	}
 	return res, nil
 }
 
+// fetchFirefoxVersions 取 Firefox 最近两代：以 Playwright 的 browsers.json 为准（它决定有哪个构建可下载），
+// 取到更新的版本就登记进构建表；返回表里最新的两个。
 func fetchFirefoxVersions(ctx context.Context, client *http.Client) ([]KernelVersionInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://product-details.mozilla.org/1.0/firefox_versions.json", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://raw.githubusercontent.com/microsoft/playwright/main/packages/playwright-core/browsers.json", nil)
 	if err != nil {
 		return nil, err
 	}
-
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Mozilla API 状态非200: %d", resp.StatusCode)
+		return nil, fmt.Errorf("Playwright browsers.json 状态 %d", resp.StatusCode)
 	}
-
-	var data map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	var data struct {
+		Browsers []struct {
+			Name           string `json:"name"`
+			Revision       string `json:"revision"`
+			BrowserVersion string `json:"browserVersion"`
+		} `json:"browsers"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&data); err != nil {
 		return nil, err
 	}
-
+	for _, b := range data.Browsers {
+		if b.Name == "firefox" && b.BrowserVersion != "" && b.Revision != "" {
+			noteFirefoxBuild(b.BrowserVersion, b.Revision)
+		}
+	}
 	var res []KernelVersionInfo
-	if v, ok := data["LATEST_FIREFOX_VERSION"]; ok && v != "" {
-		res = append(res, KernelVersionInfo{
-			Type:        "firefox",
-			Version:     v,
-			Milestone:   strings.Split(v, ".")[0],
-			DownloadURL: getFirefoxDownloadURL(v),
-		})
+	for _, b := range recentFirefoxBuilds(2) {
+		res = append(res, KernelVersionInfo{Type: "firefox", Version: b.Version, Milestone: strings.Split(b.Version, ".")[0], DownloadURL: getFirefoxDownloadURL(b.Version)})
 	}
-	if v, ok := data["FIREFOX_ESR"]; ok && v != "" {
-		res = append(res, KernelVersionInfo{
-			Type:        "firefox",
-			Version:     v,
-			Milestone:   strings.Split(v, ".")[0],
-			DownloadURL: getFirefoxDownloadURL(v),
-		})
-	}
-
 	return res, nil
 }
 
@@ -524,6 +558,8 @@ func createKernelHTTPClient(useProxy bool) *http.Client {
 }
 
 // DownloadAndExtractKernel 下载并解压内核至目标目录
+var kernelURLVersionRe = regexp.MustCompile(`/(\d+\.\d+\.\d+\.\d+)/`)
+
 func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, progressFn func(percent int)) error {
 	if dlURL == "" {
 		return errors.New("下载链接为空")
@@ -564,6 +600,19 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 	maxRetries := 5
 	var lastErr error
 	useProxy := false
+
+	// 先走多线路并行下载（测速选线、分块并行、慢线路自动让位）；成功则跳过下面的单流循环，
+	// 服务器不支持 Range 或所有线路试读失败时才退回单流。
+	if !isExe && !isDmg {
+		if perr := downloadParallel(ctx, dlURL, tmpPackage, progressFn); perr == nil {
+			maxRetries = 0
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		} else {
+			log.Printf("[KERNEL-FETCH] 并行下载未成功，退回单流下载: %v", perr)
+			_ = os.Remove(tmpPackage) // 清掉并行下载留下的半截文件
+		}
+	}
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		select {
@@ -787,6 +836,10 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		_ = exec.Command("xattr", "-dr", "com.apple.quarantine", targetDir).Run()
 	}
 
+	// 记下完整版本号（下载地址里带），启动时据此对齐 UA 与 Client Hints；Windows 上 chrome.exe 无法用 --version 取版本。
+	if m := kernelURLVersionRe.FindStringSubmatch(dlURL); m != nil {
+		_ = os.WriteFile(filepath.Join(targetDir, "kernel.version"), []byte(m[1]+"\n"), 0o644) // 写失败只是少了一个提示文件
+	}
 	CleanInstallerArtifacts(targetDir)
 	if kernelType == "firefox" {
 		SanitizeFirefoxKernel(targetDir)

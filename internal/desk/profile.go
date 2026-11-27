@@ -148,7 +148,8 @@ func (s *AppService) StartProfile(id int64) error {
 		}
 	}
 
-	if !hasCustomURL && !lastLaunchedAt.Valid {
+	// 没有自定义启动页时，每次启动都先打开本环境的“基本信息 / 指纹自检”页（此前只有首次启动才开，之后是空白页）。
+	if !hasCustomURL {
 		checkLocale := GetHostSystemLocale()
 		if len(fp.Languages) > 0 && fp.Languages[0] != "" && !strings.EqualFold(fp.Languages[0], "system") {
 			checkLocale = fp.Languages[0]
@@ -274,7 +275,8 @@ type CreateProfileRequest struct {
 	CanvasNoise   bool   `json:"canvas_noise"`
 	AudioNoise    bool   `json:"audio_noise"`
 	WebRTCBlock   bool   `json:"webrtc_block"`
-	GeoFollow     bool   `json:"geo_follow"` // 启动时按出口 IP 更新国家、时区与语言
+	GeoFollow     bool   `json:"geo_follow"`     // 启动时按出口 IP 更新国家、时区与语言
+	ProxyViaAero  bool   `json:"proxy_via_aero"` // 购买代理经 Aero 常驻端口串联出站（仅 custom 有效）
 	StartupURL    string `json:"startup_url"`
 }
 
@@ -370,6 +372,7 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 		}
 	}
 	fp.ProxyMode = mode
+	fp.ProxyViaAero = mode == BrowserEgressCustom && req.ProxyViaAero
 	fpBytes, _ = json.Marshal(fp)
 
 	notes := req.Notes
@@ -499,6 +502,7 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 		proxyID = 0
 	}
 	fp.ProxyMode = mode
+	fp.ProxyViaAero = mode == BrowserEgressCustom && req.ProxyViaAero
 	fpBytes, _ = json.Marshal(fp)
 
 	notes := req.Notes
