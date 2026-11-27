@@ -292,7 +292,7 @@ func TestBrowserEgressChainViaAero(t *testing.T) {
 
 	pp := purchased.Addr().(*net.TCPAddr).Port
 	ports := NewBrowserPorts(func() string { return aero.Addr().String() }, nil)
-	h, err := ports.OpenEgress(BrowserEgress{Mode: BrowserEgressCustom, Protocol: "http", Host: "127.0.0.1", Port: pp, Username: "u", Password: "p", ChainAero: true})
+	h, err := ports.OpenEgress(BrowserEgress{Mode: BrowserEgressCustom, Protocol: "http", Host: "127.0.0.1", Port: pp, Username: "u", Password: "p", Chain: BrowserChainAero})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func TestBrowserEgressChainFailsClosedWhenAeroDown(t *testing.T) {
 	addr := ln.Addr().String()
 	ln.Close()
 	ports := NewBrowserPorts(func() string { return addr }, nil)
-	if h, err := ports.OpenEgress(BrowserEgress{Mode: BrowserEgressCustom, Protocol: "http", Host: "127.0.0.1", Port: 9, ChainAero: true}); err == nil {
+	if h, err := ports.OpenEgress(BrowserEgress{Mode: BrowserEgressCustom, Protocol: "http", Host: "127.0.0.1", Port: 9, Chain: BrowserChainAero}); err == nil {
 		h.Close()
 		t.Fatal("Aero 不可用时必须拒绝，而不是改直连购买代理")
 	}

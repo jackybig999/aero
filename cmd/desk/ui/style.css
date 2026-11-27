@@ -269,8 +269,10 @@ input[type="checkbox"] { accent-color: var(--mint); cursor: pointer; }
 .net-badge-btn .ico { width: 12px; height: 12px; transition: transform 0.18s; }
 .net-badge.open .net-badge-btn .ico { transform: rotate(180deg); }
 .net-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
-.net-badge:has(#vpnStatus .badge-green) .net-dot { background: var(--mint); box-shadow: 0 0 0 3px var(--mint-soft); }
-.net-badge:has(#sysProxyStatus b) .net-dot { background: var(--mint); box-shadow: 0 0 0 3px var(--mint-soft); }
+.net-badge[data-state="ok"] .net-dot { background: var(--mint); box-shadow: 0 0 0 3px var(--mint-soft); }
+.net-badge[data-state="warn"] .net-dot { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
+.net-badge[data-state="bad"] .net-dot { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+.net-badge-btn span { max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .net-pop {
   display: none; position: absolute; right: 0; top: calc(100% + 8px); z-index: 30;
@@ -283,6 +285,7 @@ input[type="checkbox"] { accent-color: var(--mint); cursor: pointer; }
 .net-pop-key { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; color: var(--dim); }
 .net-pop-foot { display: flex; justify-content: flex-end; padding-top: 8px; border-top: 1px solid var(--line); }
 .status-badge { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); }
+#sysProxyStatus, #aeroTunStatus, #sysEgressStatus { display: block; line-height: 1.5; user-select: text; }
 .badge-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
 .badge-green { /* 同时作为 .badge-green 徽章与状态点使用；点只在 .badge-dot 上生效 */ }
 .badge-dot.badge-green { background: var(--mint); box-shadow: 0 0 8px var(--mint-glow); border: 0; padding: 0; }
@@ -476,7 +479,17 @@ input[type="checkbox"] { accent-color: var(--mint); cursor: pointer; }
 .inline-check .lang-code { flex: none; width: 120px; }
 .inline-status { font-size: 12px; color: var(--muted); }
 .port-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
-.proxy-feedback { font-size: 12px; }
+.proxy-feedback { font-size: 12px; line-height: 1.55; padding: 10px 12px; border-radius: var(--radius-md); border: 1px solid var(--line); user-select: text; word-break: break-all; }
+.fb-wait { color: var(--muted); }
+.fb-ok { color: var(--mint); background: var(--mint-soft); border-color: var(--mint-line); }
+.fb-warn { color: var(--amber); background: var(--amber-soft); border-color: var(--amber-line); }
+.fb-bad { color: var(--red); background: var(--red-soft); border-color: var(--red-line); }
+.mode-box { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--bg-2); }
+.mode-note { font-size: 11.5px; color: var(--dim); line-height: 1.5; margin-top: 2px; }
+.proto-select { flex: none !important; width: 112px !important; }
+.chain-box { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; padding-top: 10px; border-top: 1px dashed var(--line-strong); }
+.chain-box .form-select:disabled { opacity: 0.45; }
+
 
 .check-row { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; font-size: 12px; color: var(--muted); cursor: pointer; line-height: 1.5; }
 .check-row input { margin-top: 3px; }

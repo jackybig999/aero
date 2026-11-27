@@ -905,7 +905,27 @@ function escapeHtml(str) {
         }
 
         /* 系统信息与网络状态 */
-        async function refreshSysInfo() {
+        /* 系统出口徽章：系统代理 / VPN 检测与 Aero 分开；withProbe 时再真实探测一次系统出口 IP */
+        function setNetBadge(state, label) {
+            const b = document.getElementById('netBadge');
+            if (b) b.setAttribute('data-state', state);
+            const l = document.getElementById('netBadgeLabel');
+            if (l) l.textContent = label;
+        }
+        // 第一次展开时才探测系统出口 IP（会请求第三方 IP 查询站，不在程序启动时自动做）
+        let sysEgressProbed = false;
+        function toggleNetBadge() {
+            const b = document.getElementById('netBadge');
+            if (!b) return;
+            b.classList.toggle('open');
+            if (b.classList.contains('open') && !sysEgressProbed) {
+                sysEgressProbed = true;
+                probeSysEgress();
+            }
+        }
+
+        let sysEgressBase = { state: 'none', label: '系统出口' };
+        async function refreshSysInfo(withProbe) {
             try {
                 let data = null;
                 if (window.goGetSysInfo) {
@@ -920,25 +940,68 @@ function escapeHtml(str) {
                 if (data && data.system_locale) {
                     const sysOpt = document.querySelector('#modalProfLangSelect option[value="system"]');
                     if (sysOpt) {
-                        sysOpt.textContent = '🖥️ 跟随系统语言 (当前宿主: ' + data.system_locale + ')';
+                        sysOpt.textContent = '跟随系统语言（当前宿主: ' + data.system_locale + '）';
                     }
                 }
 
                 const vpnEl = document.getElementById('vpnStatus');
                 if (data && data.vpn_detected) {
-                    vpnEl.innerHTML = '<span class="badge-dot badge-green"></span><span>🟢 系统已开启 VPN: <b>' + escapeHTML(data.vpn_name) + '</b> (' + escapeHTML(data.vpn_type) + (data.vpn_ip ? ', ' + escapeHTML(data.vpn_ip) : '') + ')</span>';
+                    vpnEl.innerHTML = '<span class="badge-dot badge-green"></span><span>已开启: <b>' + escapeHTML(data.vpn_name) + '</b> (' + escapeHTML(data.vpn_type) + (data.vpn_ip ? ', ' + escapeHTML(data.vpn_ip) : '') + ')</span>';
                 } else {
-                    vpnEl.innerHTML = '<span class="badge-dot badge-yellow"></span><span>未检测到系统虚拟网卡 VPN (直连/按环境出站)</span>';
+                    vpnEl.innerHTML = '<span class="badge-dot badge-yellow"></span><span>未检测到系统虚拟网卡 VPN</span>';
                 }
 
                 const proxyEl = document.getElementById('sysProxyStatus');
                 if (data && data.proxy_enabled) {
-                    proxyEl.innerHTML = '宿主系统代理: <b>' + escapeHTML(data.proxy_host) + ':' + escapeHTML(data.proxy_port) + '</b> (' + escapeHTML((data.proxy_proto||'').toUpperCase()) + ')';
+                    proxyEl.innerHTML = '<b>' + escapeHTML(data.proxy_host) + ':' + escapeHTML(data.proxy_port) + '</b> (' + escapeHTML((data.proxy_proto || '').toUpperCase()) + ')';
                 } else {
-                    proxyEl.innerHTML = '宿主系统代理: 未配置';
+                    proxyEl.innerHTML = '未配置（PAC 脚本无法解析）';
                 }
+
+                const aeroEl = document.getElementById('aeroTunStatus');
+                if (aeroEl) {
+                    aeroEl.textContent = (data && data.aero_tun)
+                        ? '已开启：宿主网络的流量会被 Aero 按分流规则接管，系统出口 / 直连不独立于 Aero'
+                        : '未开启';
+                }
+
+                if (data && data.proxy_enabled) {
+                    sysEgressBase = { state: 'ok', label: '系统代理 ' + data.proxy_host + ':' + data.proxy_port };
+                } else if (data && data.vpn_detected) {
+                    sysEgressBase = { state: 'ok', label: 'VPN ' + data.vpn_name };
+                } else {
+                    sysEgressBase = { state: 'none', label: '系统出口：未检测到代理/VPN' };
+                }
+                setNetBadge(sysEgressBase.state, sysEgressBase.label);
             } catch (err) {
                 console.error(err);
+            }
+            if (withProbe) await probeSysEgress();
+        }
+
+        async function probeSysEgress() {
+            sysEgressProbed = true;
+            const el = document.getElementById('sysEgressStatus');
+            const btn = document.getElementById('btnProbeSysEgress');
+            if (!window.goTestEgress) return;
+            if (el) el.textContent = '探测中…';
+            if (btn) btn.disabled = true;
+            try {
+                const res = await window.goTestEgress(JSON.stringify({ proxy_mode: 'system' }));
+                if (res && res.outbound_ip) {
+                    const where = [res.country_code || res.country, res.city].filter(Boolean).join(' ');
+                    if (el) el.innerHTML = '<b class="mono">' + escapeHTML(res.outbound_ip) + '</b>' + (where ? ' · ' + escapeHTML(where) : '') + (res.latency_ms ? ' · ' + res.latency_ms + ' ms' : '') +
+                        (res.source ? '<br><span class="mode-note">' + escapeHTML(res.source) + '</span>' : '');
+                    setNetBadge('ok', '系统出口 · ' + res.outbound_ip + (res.country_code ? ' (' + res.country_code + ')' : ''));
+                } else {
+                    if (el) el.textContent = (res && res.message) || '探测失败';
+                    setNetBadge(sysEgressBase.state === 'ok' ? 'warn' : 'bad', sysEgressBase.label + '（出口探测失败）');
+                }
+            } catch (e) {
+                if (el) el.textContent = '探测异常: ' + e;
+                setNetBadge('bad', sysEgressBase.label + '（出口探测失败）');
+            } finally {
+                if (btn) btn.disabled = false;
             }
         }
 
@@ -1037,7 +1100,11 @@ function escapeHtml(str) {
         function profileHue(id) { return (Number(id) * 47 + 150) % 360; }
         function profileEgressLabel(p, fp) {
             const m = fp.proxy_mode || (p.proxy_id > 0 ? 'custom' : 'aero');
-            return { aero: 'Aero 代理', vpn: '系统代理', system: '系统代理', custom: '自备代理', direct: '直连（暴露本机 IP）' }[m] || 'Aero 代理';
+            if (m === 'custom') {
+                const chain = fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : '');
+                return '住宅 IP' + (chain === 'aero' ? ' · 经 Aero' : (chain === 'system' ? ' · 经系统代理' : ''));
+            }
+            return { aero: 'Aero 代理', vpn: '系统代理 / VPN', system: '系统代理 / VPN', direct: '直连（暴露本机 IP）' }[m] || 'Aero 代理';
         }
         function profileKernelLabel(p) {
             const name = p.kernel_type === 'firefox' ? 'Firefox' : (p.kernel_type === 'safari' ? 'Safari' : 'Chromium');
@@ -1314,6 +1381,9 @@ function escapeHtml(str) {
             document.getElementById('modalProfProxyMode').value = "aero";
             document.getElementById('modalProfProxy').value = "";
             document.getElementById('modalProfViaAero').checked = false;
+            document.getElementById('modalProfChainVia').value = 'aero';
+            document.getElementById('modalProfProxyProtocol').value = 'auto';
+            document.getElementById('modalProfProxy').placeholder = 'host:port:user:pass 或 socks5://user:pass@host:port';
             document.getElementById('modalProxyFeedback').style.display = "none";
             toggleProxyInput();
 
@@ -1364,6 +1434,19 @@ function escapeHtml(str) {
             modeSel.value = (savedMode === 'system') ? 'vpn' : savedMode;
             if (!modeSel.value) modeSel.value = 'aero';
             toggleProxyInput();
+            // 住宅代理：协议与地址回显（密码不回显；地址留空表示不修改）
+            document.getElementById('modalProfProxy').value = '';
+            document.getElementById('modalProfProxyProtocol').value = 'auto';
+            document.getElementById('modalProxyFeedback').style.display = 'none';
+            if (savedMode === 'custom' && window.goGetProfileProxyInfo) {
+                try {
+                    const info = await window.goGetProfileProxyInfo(p.id);
+                    if (info && info.has) {
+                        document.getElementById('modalProfProxyProtocol').value = info.protocol || 'auto';
+                        document.getElementById('modalProfProxy').placeholder = '已保存 ' + info.address + '（不修改请留空）';
+                    }
+                } catch (e) { console.warn('读取已保存代理失败', e); }
+            }
 
             try {
                 if (p.fingerprint_config) {
@@ -1371,7 +1454,10 @@ function escapeHtml(str) {
                     if (fp.country) document.getElementById('modalProfCountry').value = fp.country;
                     document.getElementById('modalProfWebRTCBlock').checked = !!fp.webrtc_block;
                     document.getElementById('modalProfGeoFollow').checked = !!fp.geo_follow;
-                    document.getElementById('modalProfViaAero').checked = !!fp.proxy_via_aero;
+                    const chain = fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : '');
+                    document.getElementById('modalProfViaAero').checked = !!chain;
+                    document.getElementById('modalProfChainVia').value = chain || 'aero';
+                    onChainToggle();
                     if (fp.timezone) document.getElementById('modalProfTimezone').value = fp.timezone;
                     if (fp.languages) {
                         const langStr = fp.languages.join(',');
@@ -1464,7 +1550,8 @@ function escapeHtml(str) {
                 country: country,
                 proxy_mode: proxyMode,
                 proxy_raw: proxyRaw,
-                proxy_via_aero: proxyMode === 'custom' && document.getElementById('modalProfViaAero').checked,
+                proxy_protocol: collectEgressReq().proxy_protocol,
+                proxy_chain: collectEgressReq().proxy_chain,
                 timezone: timezone,
                 languages: languages,
                 platform: platform,
@@ -1618,7 +1705,14 @@ function escapeHtml(str) {
             try {
                 if (window.goStartProfile) {
                     const res = await window.goStartProfile(id);
-                    if (res && res.status === 'error') {
+                    if (res && res.status === 'busy') {
+                        return; // 该环境已在启动中，保持“启动中”，不重复提示
+                    } else if (res && res.status === 'cancelled') {
+                        if (p) {
+                            p.status = 'stopped';
+                            updateSingleProfileRow(id, 'stopped');
+                        }
+                    } else if (res && res.status === 'error') {
                         alert('启动浏览器窗口失败:\n' + res.message);
                         if (p) {
                             p.status = 'stopped';
@@ -1796,6 +1890,12 @@ function escapeHtml(str) {
         }
 
         /* 辅助工具方法与出站联动 */
+        // 链式只属于住宅 IP：勾选后才能选上一跳（Aero / 系统代理）
+        function onChainToggle() {
+            const on = document.getElementById('modalProfViaAero').checked;
+            document.getElementById('modalProfChainVia').disabled = !on;
+        }
+
         function toggleProxyInput() {
             const mode = document.getElementById('modalProfProxyMode').value;
             const aeroGroup = document.getElementById('modalAeroProxyGroup');
@@ -1807,6 +1907,7 @@ function escapeHtml(str) {
             if (aeroGroup) aeroGroup.style.display = mode === 'aero' ? 'block' : 'none';
             if (vpnGroup) vpnGroup.style.display = mode === 'vpn' ? 'block' : 'none';
             if (customGroup) customGroup.style.display = mode === 'custom' ? 'block' : 'none';
+            onChainToggle();
             // 选到系统代理 / Aero 时自动检测一次，不必再手点按钮
             if (mode === 'vpn' && typeof checkSystemProxyAction === 'function') checkSystemProxyAction();
             if (mode === 'aero' && typeof checkAeroProxyAction === 'function') checkAeroProxyAction();
@@ -1857,15 +1958,9 @@ function escapeHtml(str) {
             box.innerHTML = '';
             const ports = (res && res.ports) || [];
             ports.filter(p => !p.aero && (p.kind === 'socks5' || p.kind === 'http')).forEach(p => {
-                const b = document.createElement('button');
-                b.type = 'button';
-                b.className = 'btn btn-outline btn-sm';
-                b.textContent = '使用 ' + p.label + ' :' + p.port + ' (' + p.kind + ')';
-                b.onclick = () => {
-                    document.getElementById('modalProfProxyMode').value = 'custom';
-                    document.getElementById('modalProfProxy').value = p.kind + '://127.0.0.1:' + p.port;
-                    toggleProxyInput();
-                };
+                const b = document.createElement('span');
+                b.className = 'tag-badge';
+                b.textContent = p.label + ' :' + p.port + ' (' + p.kind + ')';
                 box.appendChild(b);
             });
         }
@@ -2015,29 +2110,57 @@ function escapeHtml(str) {
             onCountryChange();
         }
 
+        // 界面当前的出站设置（测试与保存共用）
+        function collectEgressReq() {
+            const mode = document.getElementById('modalProfProxyMode').value;
+            const proto = document.getElementById('modalProfProxyProtocol').value;
+            const chainOn = mode === 'custom' && document.getElementById('modalProfViaAero').checked;
+            return {
+                proxy_mode: mode,
+                proxy_raw: document.getElementById('modalProfProxy').value.trim(),
+                proxy_protocol: proto === 'auto' ? '' : proto,
+                proxy_chain: chainOn ? document.getElementById('modalProfChainVia').value : ''
+            };
+        }
+
         async function testModalProxy() {
-            const raw = document.getElementById('modalProfProxy').value.trim();
+            const req = collectEgressReq();
             const fb = document.getElementById('modalProxyFeedback');
-            if (!raw) {
-                alert('请输入代理格式');
+            const btn = document.getElementById('btnTestEgress');
+            if (req.proxy_mode === 'custom' && !req.proxy_raw) {
+                alert(document.getElementById('modalProfileId').value !== '0'
+                    ? '已保存的代理含密码，不会回显；要测试请重新填写完整的代理地址。'
+                    : '请先填写住宅代理地址');
                 return;
             }
             fb.style.display = 'block';
-            fb.innerHTML = '⚡ 正在测试出站握手...';
+            fb.className = 'proxy-feedback fb-wait';
+            fb.textContent = '正在按当前设置走一遍出站…';
+            if (btn) btn.disabled = true;
             try {
-                let info = null;
-                if (window.goTestProxy) {
-                    info = await window.goTestProxy(raw);
-                } else {
-                    info = {status: 'ok', outbound_ip: '104.28.19.45', country: 'US', latency_ms: 45};
+                if (!window.goTestEgress) throw new Error('后端未就绪');
+                const res = await window.goTestEgress(JSON.stringify(req));
+                if (res.detected_protocol) {
+                    document.getElementById('modalProfProxyProtocol').value = res.detected_protocol;
                 }
-                if (info.status === 'ok') {
-                    fb.innerHTML = '<span style="color:#6ee7b7;">✅ 握手成功! 出站IP: <b>' + escapeHTML(info.outbound_ip) + '</b> (' + escapeHTML(info.country || '') + ') 延迟: ' + escapeHTML(info.latency_ms) + 'ms</span>';
+                const where = [res.country_code || res.country, res.city, res.isp].filter(Boolean).join(' · ');
+                if (res.status === 'ok') {
+                    fb.className = 'proxy-feedback fb-ok';
+                    fb.innerHTML = '出站正常：<b class="mono">' + escapeHTML(res.outbound_ip) + '</b>' + (where ? '（' + escapeHTML(where) + '）' : '') +
+                        (res.latency_ms ? ' · ' + res.latency_ms + ' ms' : '') +
+                        (res.detected_protocol ? '<br>协议自动识别为 ' + escapeHTML(res.detected_protocol.toUpperCase()) + '，已为你选中。' : '');
+                } else if (res.status === 'warn') {
+                    fb.className = 'proxy-feedback fb-warn';
+                    fb.textContent = res.message;
                 } else {
-                    fb.innerHTML = '<span style="color:#f87171;">❌ 连接失败: ' + escapeHTML(info.error_msg || info.status) + '</span>';
+                    fb.className = 'proxy-feedback fb-bad';
+                    fb.textContent = res.message || '出站失败';
                 }
-            } catch(e) {
-                fb.innerHTML = '<span style="color:#f87171;">测试异常: ' + escapeHTML(String(e)) + '</span>';
+            } catch (e) {
+                fb.className = 'proxy-feedback fb-bad';
+                fb.textContent = '测试异常: ' + e;
+            } finally {
+                if (btn) btn.disabled = false;
             }
         }
 

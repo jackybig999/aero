@@ -7,6 +7,7 @@ package desk
 // desk 其余文件只能引用本文件声明的标识符；这里只用基本类型与标准库类型，不引用 desk 其他标识符。
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -51,10 +52,27 @@ type BrowserEgress struct {
 	Port     int
 	Username string
 	Password string
-	// ChainAero 仅 custom 有效：先连本机 Aero 常驻代理（HTTP CONNECT 到购买代理的地址），
-	// 再在这条隧道里完成购买代理的握手，即 浏览器 → 本地中继 → Aero → 购买代理 → 目标。
-	// 为 false 时中继直接连购买代理。Aero 不可用时拒绝启动，不会退回直连购买代理。
-	ChainAero bool
+	// Chain 仅 custom（住宅 IP）有效：空串表示中继直接连住宅代理；
+	//   BrowserChainAero   先连本机 Aero 常驻代理，再经它连住宅代理（浏览器 → 中继 → Aero → 住宅代理 → 目标）；
+	//   BrowserChainSystem 先连宿主系统代理（ChainHop），再经它连住宅代理。
+	// 上一跳不可用时拒绝启动，不会退回直连住宅代理。
+	Chain    string
+	ChainHop BrowserHop
+}
+
+// 链式出站的上一跳（住宅 IP 专用）。
+const (
+	BrowserChainAero   = "aero"
+	BrowserChainSystem = "system"
+)
+
+// BrowserHop 描述链式的上一跳代理（系统代理）。Scheme 取 http、https、socks5。
+type BrowserHop struct {
+	Scheme   string
+	Host     string
+	Port     int
+	Username string
+	Password string
 }
 
 // BrowserEgressHandle 是一次环境启动所持有的出站资源（本地中继）；环境退出后必须 Close。
@@ -80,6 +98,23 @@ func (h *BrowserEgressHandle) ExtraFlags() []string {
 	return append([]string(nil), h.flags...)
 }
 
+// Check 经完整出站链路（含链式上一跳、上游认证）向一个公网地址建一次隧道，验证出站可用，用于启动前的快速失败与界面“测速”。
+// direct / system 模式没有中继，直接返回 nil。失败信息按阶段给出（连不上代理、TLS、认证、CONNECT 状态……）。
+func (h *BrowserEgressHandle) Check(ctx context.Context) error {
+	if h == nil || h.relay == nil {
+		return nil
+	}
+	err := h.relay.checkUpstream(ctx, "1.1.1.1", 443)
+	if err == nil || ctx.Err() != nil || errors.Is(err, errBrowserRelayAuth) || !strings.Contains(err.Error(), "CONNECT") {
+		return err // 通过，或失败原因不是“上游拒绝了这个目标”（连不上、认证、TLS、超时），换目标没有意义
+	}
+	// 个别代理禁止 IP 直连或屏蔽该地址：换一个域名目标再试一次，仍失败就报第一个错误。
+	if err2 := h.relay.checkUpstream(ctx, "www.cloudflare.com", 443); err2 == nil {
+		return nil
+	}
+	return err
+}
+
 // Close 关闭本地中继；可重复调用，nil 安全。
 func (h *BrowserEgressHandle) Close() {
 	if h == nil || h.relay == nil {
@@ -94,6 +129,9 @@ func (p *browserPorts) OpenEgress(e BrowserEgress) (*BrowserEgressHandle, error)
 	mode, err := BrowserNormalizeEgressMode(e.Mode)
 	if err != nil {
 		return nil, err
+	}
+	if e.Chain != "" && mode != BrowserEgressCustom {
+		return nil, fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 只有住宅 IP（自备代理）可以链式出站，当前模式 %q 不能设置链式上一跳 %q", mode, e.Chain)
 	}
 	switch mode {
 	case BrowserEgressDirect:
@@ -119,15 +157,34 @@ func (p *browserPorts) OpenEgress(e BrowserEgress) (*BrowserEgressHandle, error)
 		if up.Scheme == "" {
 			up.Scheme = "http"
 		}
-		if e.ChainAero {
+		switch e.Chain {
+		case "":
+		case BrowserChainAero:
 			addr := p.aeroProxyAddr()
 			if addr == "" {
-				return nil, errors.New("DESK_AERO_PROXY_UNAVAILABLE: 选择了经 Aero 串联出站，但 Aero 代理不可用；已拒绝启动，不会改为直连购买代理")
+				return nil, errors.New("DESK_AERO_PROXY_UNAVAILABLE: 选择了经 Aero 链式出站，但 Aero 代理不可用；已拒绝启动，不会改为直连住宅代理")
 			}
 			if err := browserProbeTCP(addr); err != nil {
-				return nil, fmt.Errorf("DESK_AERO_PROXY_UNAVAILABLE: 无法连接 Aero 本地代理 %s；已拒绝启动，不会改为直连购买代理: %w", addr, err)
+				return nil, fmt.Errorf("DESK_AERO_PROXY_UNAVAILABLE: 无法连接 Aero 本地代理 %s；已拒绝启动，不会改为直连住宅代理: %w", addr, err)
 			}
 			cfg.dial = browserChainDial(addr)
+		case BrowserChainSystem:
+			hop := browserRelayUpstream{Scheme: strings.ToLower(e.ChainHop.Scheme), Host: e.ChainHop.Host, Port: e.ChainHop.Port, Username: e.ChainHop.Username, Password: e.ChainHop.Password}
+			if hop.Scheme == "" {
+				hop.Scheme = "http"
+			}
+			if hop.Host == "" {
+				return nil, errors.New("DESK_SYSTEM_PROXY_UNAVAILABLE: 选择了经系统代理链式出站，但没有检测到系统代理；已拒绝启动，不会改为直连住宅代理")
+			}
+			if err := hop.validate(); err != nil {
+				return nil, fmt.Errorf("DESK_SYSTEM_PROXY_UNAVAILABLE: 系统代理地址无效: %w", err)
+			}
+			if err := browserProbeTCP(hop.addr()); err != nil {
+				return nil, fmt.Errorf("DESK_SYSTEM_PROXY_UNAVAILABLE: 无法连接系统代理 %s；已拒绝启动，不会改为直连住宅代理: %w", hop, err)
+			}
+			cfg.dial = browserHopDial("系统代理", hop)
+		default:
+			return nil, fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 未知的链式上一跳 %q", e.Chain)
 		}
 	}
 	cfg.Upstream = up

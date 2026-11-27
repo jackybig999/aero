@@ -346,6 +346,16 @@ func (r *browserRelay) handle(c net.Conn) {
 	r.pipe(c, up)
 }
 
+// checkUpstream 经完整链路（含链式上一跳）向 host:port 建一次隧道再立即关闭，用于启动前与“测速”的连通检查。
+func (r *browserRelay) checkUpstream(ctx context.Context, host string, port int) error {
+	c, err := r.dialUpstream(ctx, host, port)
+	if err != nil {
+		return err
+	}
+	_ = c.Close() // 只验证握手，关闭失败无影响
+	return nil
+}
+
 // noteFailure 记录一次上游失败；日志按时间间隔限频，且不含目标主机。
 func (r *browserRelay) noteFailure(err error) {
 	r.mu.Lock()
@@ -358,10 +368,15 @@ func (r *browserRelay) noteFailure(err error) {
 
 // dialUpstream 连接上游并让它建立到 host:port 的隧道。失败时不会回落直连。
 func (r *browserRelay) dialUpstream(ctx context.Context, host string, port int) (net.Conn, error) {
-	u := r.cfg.Upstream
-	raw, err := r.cfg.dial(ctx, "tcp", u.addr())
+	return browserDialVia(ctx, r.cfg.dial, r.cfg.Upstream, r.cfg.tlsConfig, host, port)
+}
+
+// browserDialVia 经代理 u（http / https / socks5）建立到 host:port 的隧道；dial 用来连 u 本身。
+// 中继的上游拨号与“链式”的上一跳共用这一份握手代码。
+func browserDialVia(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), u browserRelayUpstream, tlsConfig *tls.Config, host string, port int) (net.Conn, error) {
+	raw, err := dial(ctx, "tcp", u.addr())
 	if err != nil {
-		return nil, fmt.Errorf("连接上游代理失败: %w", err)
+		return nil, fmt.Errorf("连接代理 %s 失败: %w", u, err)
 	}
 	// ctx 结束（超时或中继关闭）时关闭连接，打断下面的握手读写。
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() }) // 关闭失败无可补救，资源随进程回收
@@ -376,7 +391,7 @@ func (r *browserRelay) dialUpstream(ctx context.Context, host string, port int) 
 
 	var c net.Conn = raw
 	if u.Scheme == "https" {
-		tcfg := r.cfg.tlsConfig
+		tcfg := tlsConfig
 		if tcfg == nil {
 			tcfg = &tls.Config{}
 		} else {
@@ -390,7 +405,7 @@ func (r *browserRelay) dialUpstream(ctx context.Context, host string, port int) 
 		}
 		tc := tls.Client(raw, tcfg)
 		if err := tc.HandshakeContext(ctx); err != nil {
-			return fail(fmt.Errorf("与上游代理 TLS 握手失败: %w", err))
+			return fail(fmt.Errorf("与代理 %s 的 TLS 握手失败: %w", u, err))
 		}
 		c = tc
 	}
@@ -721,9 +736,15 @@ func browserProbeTCP(addr string) error {
 	return nil
 }
 
-// browserChainDial 返回一个拨号函数：先连 Aero 常驻代理，再用 HTTP CONNECT 让它接通 addr（购买代理的地址）。
-// 之后调用方在这条隧道里照常与购买代理握手。任何一步失败都返回错误，不回落直连。
+// browserChainDial 返回一个拨号函数：先连 Aero 常驻代理，再用 HTTP CONNECT 让它接通 addr（住宅代理的地址）。
 func browserChainDial(aeroAddr string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	h, p := browserSplitHostPort(aeroAddr)
+	return browserHopDial("Aero", browserRelayUpstream{Scheme: "http", Host: h, Port: p})
+}
+
+// browserHopDial 返回一个拨号函数：先连上一跳代理 hop（Aero 或系统代理），再让它接通 addr（住宅代理的地址），
+// 之后调用方在这条隧道里照常与住宅代理握手。任何一步失败都返回错误，不回落直连。label 只用于错误信息。
+func browserHopDial(label string, hop browserRelayUpstream) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, ps, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -733,26 +754,10 @@ func browserChainDial(aeroAddr string) func(ctx context.Context, network, addr s
 		if err != nil {
 			return nil, err
 		}
-		d := &net.Dialer{}
-		raw, err := d.DialContext(ctx, "tcp", aeroAddr)
+		c, err := browserDialVia(ctx, (&net.Dialer{}).DialContext, hop, nil, host, port)
 		if err != nil {
-			return nil, fmt.Errorf("连接 Aero 常驻代理失败: %w", err)
+			return nil, fmt.Errorf("经%s连接住宅代理失败: %w", label, err)
 		}
-		stop := context.AfterFunc(ctx, func() { _ = raw.Close() }) // ctx 结束时打断握手；关闭失败无可补救
-		if dl, ok := ctx.Deadline(); ok {
-			_ = raw.SetDeadline(dl) // 连接已坏时后续读写会直接报错
-		}
-		c, err := browserRelayHTTPConnect(raw, host, port, "", "")
-		if err != nil {
-			stop()
-			_ = raw.Close() // 关闭失败无可补救
-			return nil, fmt.Errorf("经 Aero 连接购买代理失败: %w", err)
-		}
-		if !stop() {
-			_ = raw.Close() // ctx 已结束
-			return nil, ctx.Err()
-		}
-		_ = raw.SetDeadline(time.Time{}) // 清除握手期限
 		return c, nil
 	}
 }

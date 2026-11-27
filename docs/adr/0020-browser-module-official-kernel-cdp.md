@@ -38,6 +38,7 @@
 **6. 代理：每环境一个本地认证中继。**
 - 中继监听 127.0.0.1 随机端口，浏览器只连中继；上游支持 http、https、socks5，含用户名密码；域名交给上游解析（不在本机解析，避免 DNS 泄漏）。
 - 出站模式语义：`aero` = 上游指向本机 Aero 客户端常驻代理（地址经接口注入，浏览器模块不直接依赖网络组件）；`custom` = 用户录入的购买代理；`direct` / `system` = 不设代理，走宿主当前路由。后端对未知模式 **MUST** 拒绝，而不是静默直连。
+  - 2026-11-27 补充：四种方式互相独立，**只有 `custom`（界面称“住宅 IP”）可以链式**，上一跳为 `aero`（本机 Aero 常驻代理）或 `system`（检测到的宿主静态系统代理），上一跳不可用时拒绝启动，不会改走直连。其他模式带链式设置一律报错（`DESK_EGRESS_CHAIN_INVALID`），不悄悄忽略。系统代理检测不含 Aero 自己的虚拟网卡 aero0（它单独显示，且开启时系统/直连出口会被 Aero 按分流接管）。住宅 IP 启动前先经完整链路做一次连通检查，失败即报出阶段（`DESK_EGRESS_PROBE_FAILED`）。
 - `browser` 场景在出口不可用时 fail-closed（PROJECT_RULES“流量场景”）：`aero` 与 `custom` 模式上游不可达时中继直接拒绝连接，**MUST NOT** 回落直连。
 - WebRTC：保持 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`。
 - 凭据落盘：代理密码加密保存（AES-256-GCM）。密钥来源：Windows 用 DPAPI（`CryptProtectData`）；其他平台用数据目录里权限 0600 的随机密钥文件。旧的明文行在首次读取时迁移，迁移前先备份数据库（沿用“破坏性变更先归档”）。

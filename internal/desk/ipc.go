@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"runtime"
@@ -57,15 +58,11 @@ func RegisterAll(w IPCBinder, deps *IPCDependencies) {
 func RegisterFingerprintHandlers(w IPCBinder, appService *AppService, dataDir string, appDB *sql.DB, detector SysProxyDetector) {
 	// 1. Host system information and proxy/VPN detection
 	w.Bind("goGetSysInfo", func() map[string]interface{} {
-		curCfg := GetUnifiedConfig()
 		var sysProxy *ProxyConfig
 		if detector != nil {
 			sysProxy, _ = detector.Detect()
 		}
-		vpn, _ := DetectSystemVPN()
-		if vpn != nil && vpn.Detected && curCfg != nil {
-			curCfg.VPN = *vpn
-		}
+		vpn, _ := DetectSystemVPN() // 只用本次检测结果，不写共享的全局配置（绑定现在并发执行）
 		sysLocale := GetHostSystemLocale()
 		res := map[string]interface{}{
 			"os":                  runtime.GOOS,
@@ -73,12 +70,13 @@ func RegisterFingerprintHandlers(w IPCBinder, appService *AppService, dataDir st
 			"default_startup_url": GetDefaultFingerprintCheckURL(sysLocale),
 			"vpn_detected":        false,
 		}
-		if curCfg != nil && curCfg.VPN.Detected {
+		if vpn != nil && vpn.Detected {
 			res["vpn_detected"] = true
-			res["vpn_name"] = curCfg.VPN.Name
-			res["vpn_type"] = curCfg.VPN.Type
-			res["vpn_ip"] = curCfg.VPN.IP
+			res["vpn_name"] = vpn.Name
+			res["vpn_type"] = vpn.Type
+			res["vpn_ip"] = vpn.IP
 		}
+		res["aero_tun"] = DetectAeroTUN()
 		if sysProxy != nil && sysProxy.Enabled {
 			res["proxy_enabled"] = true
 			res["proxy_host"] = sysProxy.Host
@@ -138,6 +136,12 @@ func RegisterSharedIPCHandlers(w IPCBinder, appService *AppService, dataDir stri
 
 	w.Bind("goStartProfile", func(id int64) map[string]interface{} {
 		err := appService.StartProfile(id)
+		if errors.Is(err, errStartCancelled) {
+			return map[string]interface{}{"status": "cancelled"}
+		}
+		if errors.Is(err, errStartBusy) {
+			return map[string]interface{}{"status": "busy"}
+		}
 		if err != nil {
 			log.Printf("[ERROR] 启动环境 %d 失败: %v\n", id, err)
 			return map[string]interface{}{"status": "error", "message": err.Error()}
@@ -320,6 +324,19 @@ func RegisterSharedIPCHandlers(w IPCBinder, appService *AppService, dataDir stri
 		defer cancel()
 		info, _ := TestOutbound(ctx, cfg, 6*time.Second)
 		return info
+	})
+
+	// 全链路出站测试：按界面当前的出站设置真实走一遍（含链式上一跳、账密），分阶段报告失败原因。
+	w.Bind("goTestEgress", func(reqJSON string) *EgressTestResult {
+		var req CreateProfileRequest
+		if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+			return &EgressTestResult{Status: "failed", Message: "解析出站设置失败: " + err.Error()}
+		}
+		return appService.TestEgress(&req)
+	})
+
+	w.Bind("goGetProfileProxyInfo", func(id int64) *ProxyInfo {
+		return appService.GetProfileProxyInfo(id)
 	})
 
 	w.Bind("goLog", func(msg string) {

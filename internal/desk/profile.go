@@ -33,6 +33,50 @@ type AppService struct {
 	checkMu          sync.Mutex
 	checkSvc         *BrowserCheckService // 本地自检页服务，首次需要时启动
 	mu               sync.RWMutex
+	startMu          sync.Mutex
+	starting         map[int64]*startState // 正在启动的环境（启动含出口检查与探测，可能持续十几秒）
+}
+
+// startState 记录一次进行中的启动；用户在启动期间点停止时置 stopRequested，启动在各个阶段检查它并撤销。
+type startState struct{ stopRequested bool }
+
+// beginStart 登记一次启动；该环境已在启动中则返回 false（重复启动会起两个中继和两个浏览器抢同一个数据目录）。
+func (s *AppService) beginStart(id int64) (*startState, bool) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if s.starting == nil {
+		s.starting = map[int64]*startState{}
+	}
+	if _, busy := s.starting[id]; busy {
+		return nil, false
+	}
+	st := &startState{}
+	s.starting[id] = st
+	return st, true
+}
+
+func (s *AppService) endStart(id int64) {
+	s.startMu.Lock()
+	delete(s.starting, id)
+	s.startMu.Unlock()
+}
+
+// requestStopDuringStart 若该环境正在启动，标记“用户要求停止”并返回 true。
+func (s *AppService) requestStopDuringStart(id int64) bool {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	st, ok := s.starting[id]
+	if ok {
+		st.stopRequested = true
+	}
+	return ok
+}
+
+func (s *AppService) stopWasRequested(id int64) bool {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	st, ok := s.starting[id]
+	return ok && st.stopRequested
 }
 
 var (
@@ -112,6 +156,10 @@ func (s *AppService) getCurrentUserID() int64 {
 
 // StartProfile 启动指定环境的浏览器进程
 func (s *AppService) StartProfile(id int64) error {
+	if _, ok := s.beginStart(id); !ok {
+		return errStartBusy
+	}
+	defer s.endStart(id)
 	var kernelType, kernelVersion, fpJSON, notes string
 	var proxyID int64
 	var lastLaunchedAt sql.NullTime
@@ -123,14 +171,27 @@ func (s *AppService) StartProfile(id int64) error {
 	var fp FingerprintConfig
 	_ = json.Unmarshal([]byte(fpJSON), &fp)
 
+	t0 := time.Now()
 	egress, proxyCfg, extraFlags, err := s.openProfileEgress(&fp, proxyID)
 	if err != nil {
 		s.SetProfileStatusCache(id, "error")
 		_, _ = s.DB.Exec(`UPDATE profiles SET status = 'error' WHERE id = ?`, id)
 		return err
 	}
+	tEgress := time.Since(t0)
+	if s.stopWasRequested(id) {
+		egress.Close()
+		s.SetProfileStatusCache(id, "stopped")
+		return errStartCancelled
+	}
 	if fp.GeoFollow {
 		s.followExitGeo(&fp, proxyCfg) // 出口所在地决定时区与语言；探测失败时沿用已存值
+	}
+	tGeo := time.Since(t0) - tEgress
+	if s.stopWasRequested(id) {
+		egress.Close()
+		s.SetProfileStatusCache(id, "stopped")
+		return errStartCancelled
 	}
 
 	hasCustomURL := false
@@ -191,6 +252,14 @@ func (s *AppService) StartProfile(id int64) error {
 		return launchErr
 	}
 
+	if s.stopWasRequested(id) { // 浏览器已起来但用户在启动期间点了停止：撤销
+		_ = StopProfileInstance(id)
+		s.SetProfileStatusCache(id, "stopped")
+		_, _ = s.DB.Exec(`UPDATE profiles SET status = 'stopped' WHERE id = ?`, id)
+		return errStartCancelled
+	}
+	log.Printf("[BROWSER] 环境 #%d 启动耗时：出站准备 %dms，出口位置跟随 %dms，浏览器就绪 %dms，合计 %dms",
+		id, tEgress.Milliseconds(), tGeo.Milliseconds(), (time.Since(t0) - tEgress - tGeo).Milliseconds(), time.Since(t0).Milliseconds())
 	s.SetProfileStatusCache(id, "running")
 	now := time.Now()
 	_, _ = s.DB.Exec(`UPDATE profiles SET status = 'running', last_launched_at = ? WHERE id = ?`, now, id)
@@ -212,8 +281,15 @@ func (s *AppService) StartProfile(id int64) error {
 	return nil
 }
 
+// errStartCancelled 表示启动期间用户点了停止，启动已撤销。
+var errStartCancelled = errors.New("启动已被用户停止")
+
+// errStartBusy 表示该环境已经在启动中，本次重复请求被忽略。
+var errStartBusy = errors.New("该环境正在启动中，请稍候")
+
 // StopProfile 停止运行中的环境
 func (s *AppService) StopProfile(id int64) error {
+	s.requestStopDuringStart(id) // 正在启动的环境：让启动流程在下一个检查点撤销
 	s.SetProfileStatusCache(id, "stopped")
 	_ = StopProfileInstance(id)
 	_, err := s.DB.Exec(`UPDATE profiles SET status = 'stopped' WHERE id = ?`, id)
@@ -276,7 +352,9 @@ type CreateProfileRequest struct {
 	AudioNoise    bool   `json:"audio_noise"`
 	WebRTCBlock   bool   `json:"webrtc_block"`
 	GeoFollow     bool   `json:"geo_follow"`     // 启动时按出口 IP 更新国家、时区与语言
-	ProxyViaAero  bool   `json:"proxy_via_aero"` // 购买代理经 Aero 常驻端口串联出站（仅 custom 有效）
+	ProxyViaAero  bool   `json:"proxy_via_aero"` // 旧字段：等价于 ProxyChain="aero"
+	ProxyChain    string `json:"proxy_chain"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | ""
+	ProxyProtocol string `json:"proxy_protocol"` // 住宅代理协议：http | https | socks5；空或 auto 按代理串（没有则 http）
 	StartupURL    string `json:"startup_url"`
 }
 
@@ -366,13 +444,16 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 		if strings.TrimSpace(req.ProxyRaw) == "" {
 			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为购买代理，请填写代理地址")
 		}
-		proxyID, err = s.saveCustomProxy(userID, req.ProxyRaw)
+		proxyID, err = s.saveCustomProxyProto(userID, req.ProxyRaw, req.ProxyProtocol)
 		if err != nil {
 			return nil, fmt.Errorf("保存代理失败: %w", err)
 		}
 	}
 	fp.ProxyMode = mode
-	fp.ProxyViaAero = mode == BrowserEgressCustom && req.ProxyViaAero
+	if fp.ProxyChain, err = resolveRequestedChain(mode, req); err != nil {
+		return nil, err
+	}
+	fp.ProxyViaAero = false // 旧字段不再写，读时由 EffectiveChain 兼容
 	fpBytes, _ = json.Marshal(fp)
 
 	notes := req.Notes
@@ -491,18 +572,35 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	proxyID := oldProxyID
 	if mode == BrowserEgressCustom {
 		if strings.TrimSpace(req.ProxyRaw) != "" {
-			proxyID, err = s.saveCustomProxy(s.getCurrentUserID(), req.ProxyRaw)
+			proxyID, err = s.saveCustomProxyProto(s.getCurrentUserID(), req.ProxyRaw, req.ProxyProtocol)
 			if err != nil {
 				return nil, fmt.Errorf("保存代理失败: %w", err)
 			}
 		} else if proxyID <= 0 {
-			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为购买代理，请填写代理地址")
+			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为住宅 IP，请填写代理地址")
+		} else if p := strings.ToLower(strings.TrimSpace(req.ProxyProtocol)); p != "" && p != "auto" {
+			// 没重填地址只改了协议：取出已保存的代理（含解密后的密码），换协议后另存/复用一条。
+			cfg, lerr := s.loadProxyConfig(proxyID)
+			if lerr != nil {
+				return nil, fmt.Errorf("读取已保存的代理失败: %w", lerr)
+			}
+			if cfg.Protocol != p { // 协议没变就不动（编辑弹窗会回显已保存的协议，每次保存都会带上）
+				if cfg, lerr = ApplyProxyProtocol(cfg, p); lerr != nil {
+					return nil, lerr
+				}
+				if proxyID, err = s.saveProxyConfig(s.getCurrentUserID(), cfg); err != nil {
+					return nil, fmt.Errorf("保存代理失败: %w", err)
+				}
+			}
 		}
 	} else {
 		proxyID = 0
 	}
 	fp.ProxyMode = mode
-	fp.ProxyViaAero = mode == BrowserEgressCustom && req.ProxyViaAero
+	if fp.ProxyChain, err = resolveRequestedChain(mode, req); err != nil {
+		return nil, err
+	}
+	fp.ProxyViaAero = false // 旧字段不再写，读时由 EffectiveChain 兼容
 	fpBytes, _ = json.Marshal(fp)
 
 	notes := req.Notes
@@ -1101,6 +1199,9 @@ func DetectSystemVPN() (*VPNInfo, error) {
 		}
 
 		nameLower := strings.ToLower(iface.Name)
+		if isAeroTUNName(nameLower) {
+			continue // Aero 自己的虚拟网卡不算“系统 VPN”：系统出口检测与 Aero 要分开（见 DetectAeroTUN）
+		}
 		for _, kw := range vpnKeywords {
 			if strings.Contains(nameLower, kw) {
 				addrs, _ := iface.Addrs()
@@ -1141,6 +1242,26 @@ func DetectSystemVPN() (*VPNInfo, error) {
 		Detected:  false,
 		CheckedAt: time.Now().Format("15:04:05"),
 	}, nil
+}
+
+// isAeroTUNName 判断（小写的）网卡名是否是 Aero 客户端自己的虚拟网卡 aero0。
+func isAeroTUNName(nameLower string) bool {
+	return nameLower == "aero0" || strings.HasPrefix(nameLower, "aero0 ")
+}
+
+// DetectAeroTUN 报告 Aero 客户端自己的虚拟网卡是否在运行。它开着时，宿主网络（直连、系统出口）的流量会被它按分流规则接管，
+// 系统出口就不再独立于 Aero；界面据此提示。
+func DetectAeroTUN() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp != 0 && isAeroTUNName(strings.ToLower(iface.Name)) {
+			return true
+		}
+	}
+	return false
 }
 
 // BackgroundAsyncVPNCheck 异步后台执行 VPN 探测并自动写入单配置文件

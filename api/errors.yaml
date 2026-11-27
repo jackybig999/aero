@@ -31,5 +31,8 @@ DESK_EGRESS_CUSTOM_MISSING: {desc: "出站模式为购买代理但没有可用�
 DESK_EGRESS_RELAY_FAILED:   {desc: "启动本地代理中继失败"}
 DESK_AERO_PROXY_UNAVAILABLE: {desc: "Aero 本地代理不可用（客户端未运行或未监听）；环境拒绝启动（fail-closed）"}
 DESK_PROXY_SECRET_UNREADABLE: {desc: "代理密码无法解密（密钥文件缺失、损坏或属于其他系统用户）"}
+DESK_EGRESS_CHAIN_INVALID:  {desc: "链式出站设置无效：只有住宅 IP 可以链式，上一跳只能是 aero 或 system"}
+DESK_SYSTEM_PROXY_UNAVAILABLE: {desc: "住宅 IP 选择经系统代理链式出站，但没有检测到可用的系统代理；拒绝启动，不会改走直连"}
+DESK_EGRESS_PROBE_FAILED:   {desc: "住宅 IP 出站链路连通检查失败（连不上代理、认证失败、链式上一跳不通等）；拒绝启动"}
 DESK_CDP_NOT_READY:         {desc: "常驻 CDP 注入会话未能在时限内建立；已终止浏览器"}
 DESK_KERNEL_UNSUPPORTED:    {desc: "指纹环境需要下载的官方 Chrome 内核；本机安装的 Chrome 不支持"}

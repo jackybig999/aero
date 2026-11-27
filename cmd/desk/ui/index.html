@@ -149,23 +149,31 @@
 
             <!-- 系统代理与 VPN：收成一个小徽章，点开看详情 -->
             <div class="net-badge" id="netBadge">
-              <button type="button" class="net-badge-btn" onclick="this.parentNode.classList.toggle('open')" title="系统出口：VPN 与系统代理">
-                <i class="net-dot"></i><span>系统出口</span><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              <button type="button" class="net-badge-btn" onclick="toggleNetBadge()" title="系统出口：系统代理 / VPN 检测（与 Aero 分开）">
+                <i class="net-dot"></i><span id="netBadgeLabel">系统出口</span><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
               </button>
               <div class="net-pop top-banner">
                 <div class="net-pop-row">
-                  <span class="net-pop-key">VPN / TUN</span>
+                  <span class="net-pop-key">系统代理</span>
+                  <div class="status-badge" id="sysProxyStatus">系统代理: 检测中</div>
+                </div>
+                <div class="net-pop-row">
+                  <span class="net-pop-key">VPN / TUN（不含 Aero）</span>
                   <div class="status-badge" id="vpnStatus">
                     <span class="badge-dot badge-yellow"></span>
                     <span>正在嗅探系统 VPN/TUN 出口...</span>
                   </div>
                 </div>
                 <div class="net-pop-row">
-                  <span class="net-pop-key">系统代理</span>
-                  <div class="status-badge" id="sysProxyStatus">系统代理: 检测中</div>
+                  <span class="net-pop-key">Aero 虚拟网卡</span>
+                  <div class="status-badge" id="aeroTunStatus">检测中</div>
+                </div>
+                <div class="net-pop-row">
+                  <span class="net-pop-key">系统出口 IP</span>
+                  <div class="status-badge" id="sysEgressStatus">尚未探测</div>
                 </div>
                 <div class="net-pop-foot">
-                  <button class="btn btn-outline btn-sm" onclick="loadProfiles(); refreshSysInfo();" title="刷新系统状态与环境"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.5L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 14.3 4.5L20 15.5M20 20v-4.5h-4.5"/></svg><span>重新检测</span></button>
+                  <button class="btn btn-outline btn-sm" id="btnProbeSysEgress" onclick="refreshSysInfo(true)" title="重新检测系统代理 / VPN，并探测系统出口 IP"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.5L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 14.3 4.5L20 15.5M20 20v-4.5h-4.5"/></svg><span>重新检测</span></button>
                 </div>
               </div>
             </div>
@@ -308,45 +316,63 @@
                 </div>
               </div>
 
-              <!-- 代理 -->
+              <!-- 代理：Aero、系统代理、住宅 IP、直连四种方式各自独立；只有住宅 IP 可以链式（经 Aero 或系统代理） -->
               <div class="tab-pane" data-pane="proxy">
                 <div class="form-group">
                   <label class="form-label">出站方式</label>
                   <select id="modalProfProxyMode" class="form-select" onchange="toggleProxyInput()">
                     <option value="aero">Aero 代理（推荐）</option>
-                    <option value="vpn">系统代理 / VPN（自动采用检测到的系统代理）</option>
-                    <option value="custom">自备代理 IP</option>
+                    <option value="vpn">系统代理 / VPN（自动检测）</option>
+                    <option value="custom">住宅 IP（自备代理）</option>
                     <option value="direct">直连（不经代理，暴露本机出口 IP）</option>
                   </select>
                 </div>
 
-                <div class="form-group" id="modalAeroProxyGroup">
+                <div class="form-group mode-box" id="modalAeroProxyGroup">
                   <label class="form-label">Aero 通道</label>
                   <div class="inline-check">
                     <button type="button" class="btn btn-outline btn-sm" id="btnCheckAeroProxy" onclick="checkAeroProxyAction()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/></svg><span>检测通道</span></button>
                     <span id="aeroProxyStatus" class="inline-status">尚未检测</span>
                   </div>
+                  <p class="mode-note">浏览器经本机 Aero 常驻代理出站，与系统代理、住宅 IP 互不混用。</p>
                 </div>
 
-                <div class="form-group" id="modalSysVPNProxyGroup" style="display:none;">
-                  <label class="form-label">系统环境与 VPN</label>
+                <div class="form-group mode-box" id="modalSysVPNProxyGroup" style="display:none;">
+                  <label class="form-label">系统代理 / VPN</label>
                   <div class="inline-check">
                     <button type="button" class="btn btn-outline btn-sm" id="btnCheckSysVPN" onclick="checkSystemProxyAction()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg><span>检查状态</span></button>
                     <span id="sysVPNProxyStatus" class="inline-status">尚未检测</span>
                   </div>
                   <div id="sysVPNProxyPorts" class="port-chips"></div>
+                  <p class="mode-note">只使用检测到的宿主系统代理（静态设置）。检测到 TUN 型 VPN 或没有代理时沿用宿主网络；不包含 Aero。</p>
                 </div>
 
-                <div class="form-group" id="modalCustomProxyGroup" style="display:none;">
-                  <label class="form-label">代理地址</label>
+                <div class="form-group mode-box" id="modalCustomProxyGroup" style="display:none;">
+                  <label class="form-label">住宅代理</label>
                   <div class="inline-check">
-                    <input type="text" id="modalProfProxy" class="form-input mono" placeholder="104.28.19.45:8080:user:pass">
-                    <button type="button" class="btn btn-outline btn-sm" onclick="testModalProxy()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 18v-2M9 18v-6M14 18V9M19 18V5"/></svg><span>测速</span></button>
+                    <select id="modalProfProxyProtocol" class="form-select proto-select" title="商家给的 host:port:user:pass 不带协议；SOCKS5 代理请显式选择">
+                      <option value="auto">协议：自动</option>
+                      <option value="http">HTTP</option>
+                      <option value="https">HTTPS</option>
+                      <option value="socks5">SOCKS5</option>
+                    </select>
+                    <input type="text" id="modalProfProxy" class="form-input mono" placeholder="host:port:user:pass 或 socks5://user:pass@host:port">
                   </div>
-                  <label class="check-row">
-                    <input type="checkbox" id="modalProfViaAero">
-                    <span>经 Aero 常驻端口串联出站（浏览器 → Aero → 自备代理）<em>不勾选则浏览器直接连自备代理；勾选后 Aero 不可用会拒绝启动，不会改走直连。</em></span>
-                  </label>
+                  <div class="chain-box">
+                    <label class="check-row">
+                      <input type="checkbox" id="modalProfViaAero" onchange="onChainToggle()">
+                      <span>链式出站：先经上一跳，再连住宅代理<em>浏览器 → 上一跳 → 住宅代理 → 目标。上一跳不可用时拒绝启动，不会改为直连住宅代理。</em></span>
+                    </label>
+                    <select id="modalProfChainVia" class="form-select" disabled>
+                      <option value="aero">上一跳：Aero 代理</option>
+                      <option value="system">上一跳：系统代理</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="inline-check" id="modalTestRow">
+                  <button type="button" class="btn btn-outline btn-sm" id="btnTestEgress" onclick="testModalProxy()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 18v-2M9 18v-6M14 18V9M19 18V5"/></svg><span>测试出站</span></button>
+                  <span class="inline-status">按上面的设置真实走一遍出站（含链式、账密），并探测出口 IP</span>
                 </div>
                 <div id="modalProxyFeedback" class="proxy-feedback" style="display:none;"></div>
               </div>

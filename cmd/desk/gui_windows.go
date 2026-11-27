@@ -287,7 +287,8 @@ func runDesktopWindow(deps *desk.IPCDependencies, netDaemon *desk.ClientDaemon) 
 
 	w.SetSize(1200, 780, webview2.HintNone)
 
-	desk.RegisterAll(w, deps)
+	// 绑定回调默认在界面线程里同步执行，慢操作会卡死窗口：统一经异步层在 goroutine 里执行（见 desk/ipc_async.go 与 bridge.js）。
+	desk.RegisterAll(desk.NewAsyncBinder(w), deps)
 
 	w.Bind("goMinimizeToTray", func() {
 		if appHWND != 0 {

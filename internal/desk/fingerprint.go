@@ -37,7 +37,8 @@ type FingerprintConfig struct {
 	Country             string   `json:"country,omitempty"` // ISO 国家码
 	WebRTCBlock         bool     `json:"webrtc_block,omitempty"`
 	GeoFollow           bool     `json:"geo_follow,omitempty"`     // 启动时按出口 IP 更新国家、时区与语言
-	ProxyViaAero        bool     `json:"proxy_via_aero,omitempty"` // 购买代理是否经 Aero 常驻端口串联出站（浏览器 → Aero → 购买代理）；仅 custom 模式有效
+	ProxyViaAero        bool     `json:"proxy_via_aero,omitempty"` // 旧字段：住宅代理经 Aero 串联；只读兼容，新数据写 ProxyChain
+	ProxyChain          string   `json:"proxy_chain,omitempty"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | ""（直连住宅代理）
 	ProxyMode           string   `json:"proxy_mode,omitempty"`     // 出站模式 aero/custom/direct/system；空表示旧环境，见 effectiveEgressMode
 }
 
@@ -298,7 +299,7 @@ func (c *FingerprintConfig) Regenerate(kernelType, kernelVersion string) {
 	*c = *fresh
 	c.Timezone, c.Languages, c.Country = keep.Timezone, keep.Languages, keep.Country
 	c.ProxyMode, c.GeoFollow, c.WebRTCBlock = keep.ProxyMode, keep.GeoFollow, keep.WebRTCBlock
-	c.ProxyViaAero = keep.ProxyViaAero
+	c.ProxyViaAero, c.ProxyChain = keep.ProxyViaAero, keep.ProxyChain
 	if keep.CanvasNoise == 0 { // 用户关掉的噪声保持关闭
 		c.CanvasNoise = 0
 	}
@@ -512,4 +513,15 @@ func (c *FingerprintConfig) checkExpect() BrowserCheckExpect {
 		e.UAContains, e.UADPlatform = "Linux", "Linux"
 	}
 	return e
+}
+
+// EffectiveChain 返回住宅 IP 的链式上一跳；旧数据只有 ProxyViaAero 时按 aero 处理。
+func (c *FingerprintConfig) EffectiveChain() string {
+	if c.ProxyChain != "" {
+		return c.ProxyChain
+	}
+	if c.ProxyViaAero {
+		return BrowserChainAero
+	}
+	return ""
 }

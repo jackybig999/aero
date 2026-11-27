@@ -113,6 +113,13 @@ func ParseProxyString(raw string) (*ProxyConfig, error) {
 			return nil, errors.New("解析代理 URI 失败（格式不正确）")
 		}
 		cfg.Protocol = strings.ToLower(u.Scheme)
+		switch cfg.Protocol {
+		case "socks5h", "socks", "socks5":
+			cfg.Protocol = "socks5" // socks5h：域名交给代理解析，中继本来就这样做
+		case "http", "https":
+		default:
+			return nil, fmt.Errorf("不支持的代理协议 %q（支持 http、https、socks5）", u.Scheme)
+		}
 		cfg.Host = u.Hostname()
 		portStr := u.Port()
 		if portStr != "" {
@@ -179,6 +186,18 @@ func ParseProxyString(raw string) (*ProxyConfig, error) {
 		return nil, fmt.Errorf("非法代理端口号: %d", cfg.Port)
 	}
 	return cfg, nil
+}
+
+// ApplyProxyProtocol 用界面显式选择的协议（http | https | socks5）覆盖解析结果；空串表示不覆盖（自动，按代理串里的协议，没有则 http）。
+func ApplyProxyProtocol(cfg *ProxyConfig, protocol string) (*ProxyConfig, error) {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "", "auto":
+		return cfg, nil
+	case "http", "https", "socks5":
+		cfg.Protocol = strings.ToLower(strings.TrimSpace(protocol))
+		return cfg, nil
+	}
+	return nil, fmt.Errorf("不支持的代理协议 %q（支持 http、https、socks5）", protocol)
 }
 
 // BuildHTTPClient 根据 ProxyConfig 创建带超时的测试客户端

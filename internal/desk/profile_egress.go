@@ -62,10 +62,24 @@ func (s *AppService) loadProxyConfig(proxyID int64) (*ProxyConfig, error) {
 
 // saveCustomProxy 保存（或复用）一条自定义代理，密码加密入库，raw_input 不含密码。
 func (s *AppService) saveCustomProxy(userID int64, raw string) (int64, error) {
+	return s.saveCustomProxyProto(userID, raw, "")
+}
+
+// saveCustomProxyProto 同 saveCustomProxy；protocol 非空（http | https | socks5）时覆盖代理串里的协议，
+// 用于界面上显式选择了协议的情况（商家给的 host:port:user:pass 不带协议，默认按 http 解析，socks5 代理必须显式选）。
+func (s *AppService) saveCustomProxyProto(userID int64, raw, protocol string) (int64, error) {
 	cfg, err := ParseProxyString(raw)
 	if err != nil {
 		return 0, err
 	}
+	if cfg, err = ApplyProxyProtocol(cfg, protocol); err != nil {
+		return 0, err
+	}
+	return s.saveProxyConfig(userID, cfg)
+}
+
+// saveProxyConfig 保存（或复用）一条代理配置，密码加密入库。
+func (s *AppService) saveProxyConfig(userID int64, cfg *ProxyConfig) (int64, error) {
 	rows, err := s.DB.Query(`SELECT id, COALESCE(password,'') FROM proxies WHERE user_id = ? AND protocol = ? AND host = ? AND port = ? AND COALESCE(username,'') = ?`,
 		userID, cfg.Protocol, cfg.Host, cfg.Port, cfg.Username)
 	if err != nil {
@@ -102,6 +116,67 @@ func (s *AppService) saveCustomProxy(userID int64, raw string) (int64, error) {
 	return res.LastInsertId()
 }
 
+// egressSpec 把出站方式、链式上一跳与（住宅 IP 的）代理配置整理成浏览器模块的出站描述。
+// 返回的 checkLink 表示是否需要在使用前做链路连通检查（只有住宅 IP 需要）。启动环境与界面“测速”共用这一份。
+func (s *AppService) egressSpec(mode, chain string, custom *ProxyConfig) (e BrowserEgress, checkLink bool, err error) {
+	e = BrowserEgress{Mode: mode}
+	checkLink = mode == BrowserEgressCustom // 系统代理映射成的 custom 出站不在此列
+	if mode == BrowserEgressCustom {
+		if custom == nil {
+			return e, false, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站方式为住宅 IP，但没有可用的代理记录；已拒绝启动，不会改走直连")
+		}
+		e.Protocol, e.Host, e.Port, e.Username, e.Password = custom.Protocol, custom.Host, custom.Port, custom.Username, custom.Password
+		switch chain {
+		case "":
+		case BrowserChainAero:
+			e.Chain = BrowserChainAero
+		case BrowserChainSystem:
+			sp := s.detectSystemProxy()
+			if sp == nil {
+				return e, false, errors.New("DESK_SYSTEM_PROXY_UNAVAILABLE: 住宅 IP 选择了经系统代理链式出站，但没有检测到系统代理（PAC 脚本、TUN 型 VPN 无法作为链式上一跳）；已拒绝启动，不会改为直连住宅代理")
+			}
+			e.Chain, e.ChainHop = BrowserChainSystem, BrowserHop{Scheme: sp.Protocol, Host: sp.Host, Port: sp.Port, Username: sp.Username, Password: sp.Password}
+		default:
+			return e, false, fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 未知的链式上一跳 %q", chain)
+		}
+	}
+	if mode == BrowserEgressSystem {
+		// 检测到宿主有静态系统代理时，明确使用它（经本地中继，失败即拒绝启动，出口 IP 也能用于时区/语言跟随）。
+		// 没检测到（TUN VPN、PAC 脚本、确实没有）则不传代理参数，沿用宿主网络。
+		if sp := s.detectSystemProxy(); sp != nil {
+			e = BrowserEgress{Mode: BrowserEgressCustom, Protocol: sp.Protocol, Host: sp.Host, Port: sp.Port, Username: sp.Username, Password: sp.Password}
+			log.Printf("[BROWSER] 系统出站：使用检测到的宿主系统代理 %s://%s", sp.Protocol, sp.Address())
+		}
+	}
+	return e, checkLink, nil
+}
+
+// openEgress 按描述打开出站；checkLink 时先经完整链路（含链式上一跳与账密）建一次隧道。
+// 不通就立刻报出失败阶段，而不是起一个什么网页都打不开的浏览器（此前还要白等出口探测超时）。
+func (s *AppService) openEgress(e BrowserEgress, checkLink bool) (*BrowserEgressHandle, *ProxyConfig, []string, error) {
+	t0 := time.Now()
+	h, err := s.browserPorts().OpenEgress(e)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if checkLink {
+		ctx, cancel := context.WithTimeout(context.Background(), egressCheckTimeout)
+		cerr := h.Check(ctx)
+		cancel()
+		if cerr != nil {
+			h.Close()
+			log.Printf("[BROWSER] 住宅 IP 出站链路检查失败（%dms）: %v", time.Since(t0).Milliseconds(), cerr)
+			return nil, nil, nil, fmt.Errorf("DESK_EGRESS_PROBE_FAILED: 住宅 IP 出站链路不通：%w%s", cerr, proxyProtocolHint(e.Protocol))
+		}
+		log.Printf("[BROWSER] 住宅 IP 出站链路已连通（%dms）", time.Since(t0).Milliseconds())
+	}
+	var local *ProxyConfig
+	if host, port, ok := h.LocalProxy(); ok {
+		local = &ProxyConfig{Enabled: true, Protocol: "socks5", Host: host, Port: port}
+	}
+	return h, local, h.ExtraFlags(), nil
+}
+
 // openProfileEgress 为一次启动准备出站：返回需要在环境退出后关闭的句柄、
 // 交给内核启动函数的代理配置（本地中继的 SOCKS5 地址，或 nil）与附加命令行参数。
 func (s *AppService) openProfileEgress(fp *FingerprintConfig, proxyID int64) (*BrowserEgressHandle, *ProxyConfig, []string, error) {
@@ -109,37 +184,21 @@ func (s *AppService) openProfileEgress(fp *FingerprintConfig, proxyID int64) (*B
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	e := BrowserEgress{Mode: mode}
+	var custom *ProxyConfig
 	if mode == BrowserEgressCustom {
-		pc, err := s.loadProxyConfig(proxyID)
+		custom, err = s.loadProxyConfig(proxyID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) || proxyID <= 0 {
-				return nil, nil, nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为购买代理，但没有可用的代理记录；已拒绝启动，不会改走直连")
+				return nil, nil, nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站方式为住宅 IP，但没有可用的代理记录；已拒绝启动，不会改走直连")
 			}
 			return nil, nil, nil, err
 		}
-		e.Protocol, e.Host, e.Port, e.Username, e.Password = pc.Protocol, pc.Host, pc.Port, pc.Username, pc.Password
-		e.ChainAero = fp.ProxyViaAero
 	}
-	if mode == BrowserEgressSystem {
-		// 检测到宿主有静态系统代理时，明确使用它（经本地中继，失败即拒绝启动，出口 IP 也能用于时区/语言跟随）。
-		// 没检测到（TUN VPN、PAC 脚本、确实没有）则不传代理参数，沿用宿主网络。
-		if det := s.SysProxyDetector; det != nil {
-			if sp, _ := det.Detect(); sp != nil && sp.Enabled && sp.Host != "" {
-				e = BrowserEgress{Mode: BrowserEgressCustom, Protocol: sp.Protocol, Host: sp.Host, Port: sp.Port, Username: sp.Username, Password: sp.Password}
-				log.Printf("[BROWSER] 系统出站：使用检测到的宿主系统代理 %s://%s", sp.Protocol, sp.Address())
-			}
-		}
-	}
-	h, err := s.browserPorts().OpenEgress(e)
+	e, checkLink, err := s.egressSpec(mode, fp.EffectiveChain(), custom)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	var local *ProxyConfig
-	if host, port, ok := h.LocalProxy(); ok {
-		local = &ProxyConfig{Enabled: true, Protocol: "socks5", Host: host, Port: port}
-	}
-	return h, local, h.ExtraFlags(), nil
+	return s.openEgress(e, checkLink)
 }
 
 // browserPorts 返回浏览器模块依赖；测试里未装配时退回只含 Aero 代理地址的默认值。
@@ -156,9 +215,9 @@ var probeOutbound = TestOutbound
 // followExitGeo 经本次启动的出站（本地中继，或 direct/system 时的宿主网络）探测出口 IP，
 // 按其所在地更新本次启动用的国家、时区与语言（不写回数据库：换代理后下次启动自动跟随）。
 func (s *AppService) followExitGeo(fp *FingerprintConfig, via *ProxyConfig) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	info, _ := probeOutbound(ctx, via, 8*time.Second)
+	info, _ := probeOutbound(ctx, via, 5*time.Second)
 	if fp.applyOutbound(info) {
 		log.Printf("[BROWSER] 已按出口位置 %s 设置时区 %s、语言 %v", fp.Country, fp.Timezone, fp.Languages)
 		return
@@ -180,4 +239,65 @@ func (s *AppService) localCheckURL(fp *FingerprintConfig) string {
 	}
 	url, _ := s.checkSvc.Register(fp.checkExpect())
 	return url
+}
+
+// egressCheckTimeout 是启动前出站连通检查的总时限。
+const egressCheckTimeout = 10 * time.Second
+
+// proxyProtocolHint 在代理协议是 http 时提示可能选错协议（socks5 代理按 http 握手必然失败）。
+func proxyProtocolHint(protocol string) string {
+	if strings.EqualFold(protocol, "http") || protocol == "" {
+		return "。当前按 HTTP 代理握手；如果这是 SOCKS5 代理，请在环境的“代理”页把协议改成 SOCKS5"
+	}
+	return ""
+}
+
+// detectSystemProxy 返回检测到的宿主静态系统代理；没有（TUN 型 VPN、PAC 脚本、确实没有）返回 nil。
+func (s *AppService) detectSystemProxy() *ProxyConfig {
+	if det := s.SysProxyDetector; det != nil {
+		if sp, _ := det.Detect(); sp != nil && sp.Enabled && sp.Host != "" {
+			return sp
+		}
+	}
+	return nil
+}
+
+// resolveRequestedChain 归一化请求里的链式上一跳：只有住宅 IP（custom）可以链式；
+// Aero、系统代理、直连各自独立，不允许交叉（请求里带了链式则报错，而不是悄悄忽略）。
+func resolveRequestedChain(mode string, req *CreateProfileRequest) (string, error) {
+	chain := strings.ToLower(strings.TrimSpace(req.ProxyChain))
+	if chain == "" && req.ProxyViaAero {
+		chain = BrowserChainAero // 旧前端
+	}
+	switch chain {
+	case "":
+		return "", nil
+	case BrowserChainAero, BrowserChainSystem:
+		if mode != BrowserEgressCustom {
+			return "", fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 只有住宅 IP（自备代理）可以链式出站，当前出站方式 %q 不能设置链式", mode)
+		}
+		return chain, nil
+	}
+	return "", fmt.Errorf("DESK_EGRESS_CHAIN_INVALID: 未知的链式上一跳 %q", req.ProxyChain)
+}
+
+// ProxyInfo 是环境已保存的住宅代理的展示信息（不含密码），供编辑弹窗回显。
+type ProxyInfo struct {
+	Has      bool   `json:"has"`
+	Protocol string `json:"protocol,omitempty"`
+	Address  string `json:"address,omitempty"` // protocol://user@host:port
+}
+
+// GetProfileProxyInfo 返回环境已保存的住宅代理信息；没有则 Has 为 false。
+func (s *AppService) GetProfileProxyInfo(id int64) *ProxyInfo {
+	var proxyID int64
+	if err := s.DB.QueryRow(`SELECT proxy_id FROM profiles WHERE id = ?`, id).Scan(&proxyID); err != nil || proxyID <= 0 {
+		return &ProxyInfo{}
+	}
+	var proto, host, user string
+	var port int
+	if err := s.DB.QueryRow(`SELECT protocol, host, port, COALESCE(username,'') FROM proxies WHERE id = ?`, proxyID).Scan(&proto, &host, &port, &user); err != nil {
+		return &ProxyInfo{}
+	}
+	return &ProxyInfo{Has: true, Protocol: proto, Address: BrowserMaskedProxyAddr(proto, user, host, port)}
 }
