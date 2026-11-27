@@ -5,7 +5,6 @@ package desk
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,20 +78,21 @@ func (p *ProxyConfig) ChromeProxyArg() string {
 
 // OutboundInfo 出站探测结果
 type OutboundInfo struct {
-	ProxyID    int64     `json:"proxy_id"`
-	RawInput   string    `json:"raw_input"`
-	Protocol   string    `json:"protocol"`
-	Host       string    `json:"host"`
-	Port       int       `json:"port"`
-	OutboundIP string    `json:"outbound_ip"`
-	Country    string    `json:"country"`
-	City       string    `json:"city"`
-	ISP        string    `json:"isp"`
-	Timezone   string    `json:"timezone"`
-	LatencyMs  int64     `json:"latency_ms"`
-	Status     string    `json:"status"` // "ok", "timeout", "auth_error", "failed"
-	ErrorMsg   string    `json:"error_msg,omitempty"`
-	CheckedAt  time.Time `json:"checked_at"`
+	ProxyID     int64     `json:"proxy_id"`
+	RawInput    string    `json:"raw_input"`
+	Protocol    string    `json:"protocol"`
+	Host        string    `json:"host"`
+	Port        int       `json:"port"`
+	OutboundIP  string    `json:"outbound_ip"`
+	Country     string    `json:"country"`
+	CountryCode string    `json:"country_code"`
+	City        string    `json:"city"`
+	ISP         string    `json:"isp"`
+	Timezone    string    `json:"timezone"`
+	LatencyMs   int64     `json:"latency_ms"`
+	Status      string    `json:"status"` // "ok", "timeout", "auth_error", "failed"
+	ErrorMsg    string    `json:"error_msg,omitempty"`
+	CheckedAt   time.Time `json:"checked_at"`
 }
 
 // ParseProxyString 解析主流商用购买 IP 格式
@@ -110,7 +110,7 @@ func ParseProxyString(raw string) (*ProxyConfig, error) {
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil {
-			return nil, fmt.Errorf("解析代理 URI 失败: %w", err)
+			return nil, errors.New("解析代理 URI 失败（格式不正确）")
 		}
 		cfg.Protocol = strings.ToLower(u.Scheme)
 		cfg.Host = u.Hostname()
@@ -143,7 +143,7 @@ func ParseProxyString(raw string) (*ProxyConfig, error) {
 
 		host, portStr, err := net.SplitHostPort(hostPart)
 		if err != nil {
-			return nil, fmt.Errorf("解析代理主机端口失败: %w", err)
+			return nil, errors.New("解析代理主机端口失败（格式不正确）")
 		}
 		cfg.Host = host
 		cfg.Port, _ = strconv.Atoi(portStr)
@@ -158,12 +158,12 @@ func ParseProxyString(raw string) (*ProxyConfig, error) {
 			cfg.Host = parts[0]
 			cfg.Port, _ = strconv.Atoi(parts[1])
 		} else {
-			return nil, fmt.Errorf("无法识别的代理格式: %s", raw)
+			return nil, errors.New("无法识别的代理格式")
 		}
 	}
 
 	if cfg.Host == "" {
-		return nil, fmt.Errorf("代理主机不能为空: %s", raw)
+		return nil, errors.New("代理主机不能为空")
 	}
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("非法代理端口号: %d", cfg.Port)
@@ -230,7 +230,7 @@ func TestOutbound(ctx context.Context, cfg *ProxyConfig, timeout time.Duration) 
 	}
 
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://ip-api.com/json/?fields=status,message,country,city,isp,query,timezone", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://ip-api.com/json/?fields=status,message,country,countryCode,city,isp,query,timezone", nil)
 	if err != nil {
 		info.Status = "failed"
 		info.ErrorMsg = err.Error()
@@ -268,18 +268,20 @@ func TestOutbound(ctx context.Context, cfg *ProxyConfig, timeout time.Duration) 
 	}
 
 	var res struct {
-		Status   string `json:"status"`
-		Message  string `json:"message"`
-		Country  string `json:"country"`
-		City     string `json:"city"`
-		ISP      string `json:"isp"`
-		Query    string `json:"query"`
-		Timezone string `json:"timezone"`
+		Status      string `json:"status"`
+		Message     string `json:"message"`
+		Country     string `json:"country"`
+		CountryCode string `json:"countryCode"`
+		City        string `json:"city"`
+		ISP         string `json:"isp"`
+		Query       string `json:"query"`
+		Timezone    string `json:"timezone"`
 	}
 
 	if err := json.Unmarshal(body, &res); err == nil && res.Status == "success" {
 		info.OutboundIP = res.Query
 		info.Country = res.Country
+		info.CountryCode = res.CountryCode
 		info.City = res.City
 		info.ISP = res.ISP
 		info.Timezone = res.Timezone
@@ -329,39 +331,4 @@ func FormatOutboundTable(list []*OutboundInfo) string {
 	}
 	sb.WriteString("==========================================================================================\n")
 	return sb.String()
-}
-
-// SaveProxyToDB 将代理及其出站检测结果保存入库
-func SaveProxyToDB(db *sql.DB, userID int64, cfg *ProxyConfig, info *OutboundInfo) (int64, error) {
-	stmt := `INSERT INTO proxies (
-		user_id, raw_input, protocol, host, port, username, password,
-		outbound_ip, country, city, isp, timezone, latency_ms, status, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`
-
-	outIP := ""
-	country := ""
-	city := ""
-	isp := ""
-	tz := ""
-	var latency int64
-	status := "unknown"
-
-	if info != nil {
-		outIP = info.OutboundIP
-		country = info.Country
-		city = info.City
-		isp = info.ISP
-		tz = info.Timezone
-		latency = info.LatencyMs
-		status = info.Status
-	}
-
-	res, err := db.Exec(stmt,
-		userID, cfg.URLString(), cfg.Protocol, cfg.Host, cfg.Port, cfg.Username, cfg.Password,
-		outIP, country, city, isp, tz, latency, status,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
 }

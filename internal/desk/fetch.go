@@ -176,11 +176,11 @@ func getFirefoxDownloadURL(version string) string {
 	rev := getFirefoxPlaywrightRevision(version)
 	if runtime.GOOS == "darwin" {
 		if runtime.GOARCH == "arm64" {
-			return fmt.Sprintf("https://playwright.azureedge.net/builds/firefox/%s/firefox-mac-arm64.zip", rev)
+			return fmt.Sprintf("https://cdn.playwright.dev/builds/firefox/%s/firefox-mac-arm64.zip", rev)
 		}
-		return fmt.Sprintf("https://playwright.azureedge.net/builds/firefox/%s/firefox-mac.zip", rev)
+		return fmt.Sprintf("https://cdn.playwright.dev/builds/firefox/%s/firefox-mac.zip", rev)
 	}
-	return fmt.Sprintf("https://playwright.azureedge.net/builds/firefox/%s/firefox-win64.zip", rev)
+	return fmt.Sprintf("https://cdn.playwright.dev/builds/firefox/%s/firefox-win64.zip", rev)
 }
 
 // isKernelExecutableValid 严格校验内核主程序及必备动态链接库完整性，杜绝空壳、残缺文件

@@ -126,6 +126,7 @@ func main() {
 	go func() {
 		<-sigCh
 		log.Println("[SHUTDOWN] 收到终止信号，正在关闭 AERO OS...")
+		appService.StopAllProfiles()
 		netDaemon.Stop()
 		os.Exit(0)
 	}()
@@ -148,4 +149,5 @@ func main() {
 	}
 
 	runDesktopWindow(deps, netDaemon)
+	appService.StopAllProfiles() // 窗口关闭：先软关闭运行中的环境，再退出
 }

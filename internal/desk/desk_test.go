@@ -542,30 +542,11 @@ func TestProfileMultiUserIsolationAndExportImport(t *testing.T) {
 	}
 }
 
-func TestBrowserEmbeddedExtensionCreation(t *testing.T) {
+func TestFirefoxEmbeddedExtensionCreation(t *testing.T) {
 	tempDir := t.TempDir()
 
-	// 1. Chrome extension
-	chromeExtDir := filepath.Join(tempDir, "chrome_ext")
 	dummyScript := "console.log('fp injected');"
-	err := BuildChromeFingerprintExtension(chromeExtDir, dummyScript)
-	if err != nil {
-		t.Fatalf("BuildChromeFingerprintExtension failed: %v", err)
-	}
-
-	manifestBytes, err := os.ReadFile(filepath.Join(chromeExtDir, "manifest.json"))
-	if err != nil {
-		t.Fatalf("read Chrome manifest failed: %v", err)
-	}
-	if !strings.Contains(string(manifestBytes), `"manifest_version": 3`) ||
-		!strings.Contains(string(manifestBytes), `"world": "MAIN"`) {
-		t.Errorf("Chrome extension manifest missing required MV3 / MAIN world attributes")
-	}
-
-	contentBytes, err := os.ReadFile(filepath.Join(chromeExtDir, "content.js"))
-	if err != nil || string(contentBytes) != dummyScript {
-		t.Errorf("Chrome extension content.js mismatch: %s", string(contentBytes))
-	}
+	// Chrome 不再用扩展注入（ADR-0020 决定 4），由常驻 CDP 会话负责；这里只验证 Firefox 扩展。
 
 	// 2. Firefox extension
 	ffExtDir := filepath.Join(tempDir, "ff_ext")

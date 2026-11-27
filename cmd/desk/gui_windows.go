@@ -299,6 +299,10 @@ func runDesktopWindow(deps *desk.IPCDependencies, netDaemon *desk.ClientDaemon) 
 	log.Println("[READY] AERO OS 桌面窗口就绪，进入消息循环")
 	w.Run()
 
+	// 先软关闭环境（aero 模式的环境要经本机代理保存会话），再停网络守护
+	if deps.AppService != nil {
+		deps.AppService.StopAllProfiles()
+	}
 	netDaemon.Stop()
 	log.Println("[EXIT] AERO OS 已正常退出")
 }

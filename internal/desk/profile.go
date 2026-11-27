@@ -28,7 +28,10 @@ type AppService struct {
 	ServerPort       int
 	healthTicker     *time.Ticker
 	healthStopChan   chan struct{}
-	statusCache      sync.Map // profID(int64) -> status(string)
+	statusCache      sync.Map      // profID(int64) -> status(string)
+	browser          *BrowserPorts // 浏览器模块依赖（见 browser_api.go）
+	checkMu          sync.Mutex
+	checkSvc         *BrowserCheckService // 本地自检页服务，首次需要时启动
 	mu               sync.RWMutex
 }
 
@@ -49,6 +52,13 @@ func InitAppService(db *sql.DB, detector SysProxyDetector, dataDir string, port 
 			DataDir:          dataDir,
 			ServerPort:       port,
 			healthStopChan:   make(chan struct{}),
+			browser:          NewBrowserPorts(func() string { return MixedProxyAddr() }, log.Printf),
+		}
+		// 把旧版明文代理密码加密（迁移前自动备份）；失败只记日志，旧明文仍可读取。
+		if db != nil && dataDir != "" {
+			if err := BrowserMigrateProxySecrets(db, dataDir); err != nil {
+				log.Printf("[BROWSER] 代理密码加密迁移失败（保持原状）: %v", err)
+			}
 		}
 	})
 
@@ -113,20 +123,14 @@ func (s *AppService) StartProfile(id int64) error {
 	var fp FingerprintConfig
 	_ = json.Unmarshal([]byte(fpJSON), &fp)
 
-	var proxyCfg *ProxyConfig
-	if proxyID > 0 {
-		var proto, host, user, pass string
-		var port int
-		if err := s.DB.QueryRow(`SELECT protocol, host, port, username, password FROM proxies WHERE id = ?`, proxyID).Scan(&proto, &host, &port, &user, &pass); err == nil {
-			proxyCfg = &ProxyConfig{
-				Enabled:  true,
-				Protocol: proto,
-				Host:     host,
-				Port:     port,
-				Username: user,
-				Password: pass,
-			}
-		}
+	egress, proxyCfg, extraFlags, err := s.openProfileEgress(&fp, proxyID)
+	if err != nil {
+		s.SetProfileStatusCache(id, "error")
+		_, _ = s.DB.Exec(`UPDATE profiles SET status = 'error' WHERE id = ?`, id)
+		return err
+	}
+	if fp.GeoFollow {
+		s.followExitGeo(&fp, proxyCfg) // 出口所在地决定时区与语言；探测失败时沿用已存值
 	}
 
 	hasCustomURL := false
@@ -150,6 +154,11 @@ func (s *AppService) StartProfile(id int64) error {
 			checkLocale = fp.Languages[0]
 		}
 		startupURL = GetDefaultFingerprintCheckURL(checkLocale)
+		if kernelType != "firefox" { // Firefox 没有注入，自检页必然不一致
+			if u := s.localCheckURL(&fp); u != "" {
+				startupURL = u
+			}
+		}
 	}
 
 	var specificPath string
@@ -171,10 +180,11 @@ func (s *AppService) StartProfile(id int64) error {
 	} else if kernelType == "safari" {
 		sInst, launchErr = LaunchSafari(specificPath, s.DataDir, id, proxyCfg, &fp, startupURL)
 	} else {
-		cInst, launchErr = LaunchChrome(specificPath, s.DataDir, id, proxyCfg, &fp, startupURL, nil)
+		cInst, launchErr = LaunchChrome(specificPath, s.DataDir, id, proxyCfg, &fp, startupURL, extraFlags)
 	}
 
 	if launchErr != nil {
+		egress.Close()
 		s.SetProfileStatusCache(id, "error")
 		_, _ = s.DB.Exec(`UPDATE profiles SET status = 'error' WHERE id = ?`, id)
 		return launchErr
@@ -192,6 +202,7 @@ func (s *AppService) StartProfile(id int64) error {
 		} else if sf != nil {
 			<-sf.ExitChan
 		}
+		egress.Close() // 环境退出后释放本地代理中继
 		s.SetProfileStatusCache(profID, "stopped")
 		_, _ = s.DB.Exec(`UPDATE profiles SET status = 'stopped' WHERE id = ?`, profID)
 		log.Printf("[INFO] 环境 #%d 浏览器已关闭，状态已自动变更为 [stopped]\n", profID)
@@ -206,6 +217,38 @@ func (s *AppService) StopProfile(id int64) error {
 	_ = StopProfileInstance(id)
 	_, err := s.DB.Exec(`UPDATE profiles SET status = 'stopped' WHERE id = ?`, id)
 	return err
+}
+
+// StopAllProfiles 软关闭所有运行中的环境（让浏览器保存会话）。桌面端退出前必须先调用：
+// 常驻注入会话随桌面进程结束，新开的标签页之后会失去引擎层覆写（ADR-0020 决定 4）。
+func (s *AppService) StopAllProfiles() {
+	ids := map[int64]bool{}
+	activeInstancesMu.RLock()
+	for id := range activeInstances {
+		ids[id] = true
+	}
+	activeInstancesMu.RUnlock()
+	activeFirefoxMu.RLock()
+	for id := range activeFirefox {
+		ids[id] = true
+	}
+	activeFirefoxMu.RUnlock()
+	activeSafariMu.RLock()
+	for id := range activeSafari {
+		ids[id] = true
+	}
+	activeSafariMu.RUnlock()
+	var wg sync.WaitGroup
+	for id := range ids { // 并行：每个环境的优雅关闭最多要等 1.2 秒
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.StopProfile(id); err != nil {
+				log.Printf("[SHUTDOWN] 停止环境 #%d 失败: %v", id, err)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // CreateProfileRequest 高级指纹环境创建与编辑参数
@@ -231,6 +274,7 @@ type CreateProfileRequest struct {
 	CanvasNoise   bool   `json:"canvas_noise"`
 	AudioNoise    bool   `json:"audio_noise"`
 	WebRTCBlock   bool   `json:"webrtc_block"`
+	GeoFollow     bool   `json:"geo_follow"` // 启动时按出口 IP 更新国家、时区与语言
 	StartupURL    string `json:"startup_url"`
 }
 
@@ -256,12 +300,15 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 		req.Country = "US"
 	}
 
-	fp := GenerateFingerprintConfig("", req.Country, req.KernelType, req.KernelVersion)
+	fp := GenerateFingerprintForPreset("", req.Country, req.KernelType, req.KernelVersion, requestedPreset(req))
 
 	if req.Timezone != "" {
 		fp.Timezone = req.Timezone
 	}
-	fp.Languages = ResolveProfileLanguages(req.Languages)
+	// 语言没填时跟随国家预设，不取宿主系统语言（会与出口地区矛盾，ADR-0020 决定 7）；显式选“跟随系统”才取宿主。
+	if strings.TrimSpace(req.Languages) != "" {
+		fp.Languages = ResolveProfileLanguages(req.Languages)
+	}
 	if req.Platform != "" {
 		fp.Platform = req.Platform
 	}
@@ -297,6 +344,9 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	if !req.AudioNoise {
 		fp.AudioNoise = 0
 	}
+	fp.WebRTCBlock = req.WebRTCBlock
+	fp.GeoFollow = req.GeoFollow
+	fp.Normalize()
 
 	fpBytes, _ := json.Marshal(fp)
 
@@ -305,18 +355,22 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 		userID = s.getCurrentUserID()
 	}
 
-	var proxyID int64 = 0
-	if req.ProxyMode == "custom" && req.ProxyRaw != "" {
-		proxyCfg, _ := ParseProxyString(req.ProxyRaw)
-		if proxyCfg != nil {
-			r, err := s.DB.Exec(`INSERT INTO proxies (user_id, raw_input, protocol, host, port, username, password, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'ready')`,
-				userID, req.ProxyRaw, proxyCfg.Protocol, proxyCfg.Host, proxyCfg.Port, proxyCfg.Username, proxyCfg.Password,
-			)
-			if err == nil {
-				proxyID, _ = r.LastInsertId()
-			}
+	mode, err := resolveRequestedEgressMode(req.ProxyMode, req.ProxyRaw)
+	if err != nil {
+		return nil, err
+	}
+	var proxyID int64
+	if mode == BrowserEgressCustom {
+		if strings.TrimSpace(req.ProxyRaw) == "" {
+			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为购买代理，请填写代理地址")
+		}
+		proxyID, err = s.saveCustomProxy(userID, req.ProxyRaw)
+		if err != nil {
+			return nil, fmt.Errorf("保存代理失败: %w", err)
 		}
 	}
+	fp.ProxyMode = mode
+	fpBytes, _ = json.Marshal(fp)
 
 	notes := req.Notes
 	if req.StartupURL != "" {
@@ -368,7 +422,12 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 
 	var fp FingerprintConfig
 	if err := json.Unmarshal([]byte(oldFP), &fp); err != nil {
-		fp = *GenerateFingerprintConfig("", req.Country, req.KernelType, req.KernelVersion)
+		fp = *GenerateFingerprintForPreset("", req.Country, req.KernelType, req.KernelVersion, requestedPreset(req))
+	}
+	if cc := strings.ToUpper(strings.TrimSpace(req.Country)); cc != "" {
+		if _, ok := CountryConfigMapping[cc]; ok {
+			fp.Country = cc
+		}
 	}
 
 	if req.Timezone != "" {
@@ -416,23 +475,31 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	} else if fp.AudioNoise == 0 {
 		fp.AudioNoise = 0.0001
 	}
+	fp.WebRTCBlock = req.WebRTCBlock
+	fp.GeoFollow = req.GeoFollow
+	fp.Normalize()
 
 	fpBytes, _ := json.Marshal(fp)
 
+	mode, err := resolveRequestedEgressMode(req.ProxyMode, req.ProxyRaw)
+	if err != nil {
+		return nil, err
+	}
 	proxyID := oldProxyID
-	if req.ProxyMode == "custom" && req.ProxyRaw != "" {
-		proxyCfg, _ := ParseProxyString(req.ProxyRaw)
-		if proxyCfg != nil {
-			r, err := s.DB.Exec(`INSERT INTO proxies (user_id, raw_input, protocol, host, port, username, password, status) VALUES (1, ?, ?, ?, ?, ?, ?, 'ready')`,
-				req.ProxyRaw, proxyCfg.Protocol, proxyCfg.Host, proxyCfg.Port, proxyCfg.Username, proxyCfg.Password,
-			)
-			if err == nil {
-				proxyID, _ = r.LastInsertId()
+	if mode == BrowserEgressCustom {
+		if strings.TrimSpace(req.ProxyRaw) != "" {
+			proxyID, err = s.saveCustomProxy(s.getCurrentUserID(), req.ProxyRaw)
+			if err != nil {
+				return nil, fmt.Errorf("保存代理失败: %w", err)
 			}
+		} else if proxyID <= 0 {
+			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为购买代理，请填写代理地址")
 		}
-	} else if req.ProxyMode != "custom" {
+	} else {
 		proxyID = 0
 	}
+	fp.ProxyMode = mode
+	fpBytes, _ = json.Marshal(fp)
 
 	notes := req.Notes
 	if req.StartupURL != "" {
@@ -633,8 +700,7 @@ func (s *AppService) CloneProfile(id int64) (*Profile, error) {
 
 	var fp FingerprintConfig
 	_ = json.Unmarshal([]byte(p.FingerprintConfig), &fp)
-	fp.CanvasNoise = -0.0001 - float64(time.Now().UnixNano()%1000)/1000000.0
-	fp.AudioNoise = 0.0001 + float64(time.Now().UnixNano()%1000)/1000000.0
+	fp.Regenerate(p.KernelType, p.KernelVersion) // 新种子与新硬件参数：克隆体不能和原环境指纹相同
 	fpBytes, _ := json.Marshal(fp)
 
 	userID := p.UserID
@@ -671,27 +737,9 @@ func (s *AppService) GetProfile(id int64) (*Profile, error) {
 	return &p, nil
 }
 
-// GetProxyConfig 获取关联的代理配置
+// GetProxyConfig 获取关联的代理配置（密码已解密，仅供进程内使用，不得返回给界面）
 func (s *AppService) GetProxyConfig(proxyID int64) (*ProxyConfig, error) {
-	if proxyID <= 0 {
-		return nil, nil
-	}
-	var proto, host, user, pass string
-	var port int
-	err := s.DB.QueryRow(`SELECT protocol, host, port, username, password FROM proxies WHERE id = ?`, proxyID).Scan(
-		&proto, &host, &port, &user, &pass,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return &ProxyConfig{
-		Enabled:  true,
-		Protocol: proto,
-		Host:     host,
-		Port:     port,
-		Username: user,
-		Password: pass,
-	}, nil
+	return s.loadProxyConfig(proxyID)
 }
 
 // ExportProfileConfig 将指定环境导出为外部 JSON 配置文件
@@ -808,7 +856,7 @@ func (s *AppService) StartProxyHealthPoller(interval time.Duration) {
 
 // CheckAllProxiesHealth 检查所有已保存代理的健康状态
 func (s *AppService) CheckAllProxiesHealth() {
-	rows, err := s.DB.Query(`SELECT id, raw_input, protocol, host, port, username, password FROM proxies`)
+	rows, err := s.DB.Query(`SELECT id, raw_input, protocol, host, port, COALESCE(username,''), COALESCE(password,'') FROM proxies`)
 	if err != nil {
 		return
 	}
@@ -824,6 +872,12 @@ func (s *AppService) CheckAllProxiesHealth() {
 		var raw, proto, host, user, pass string
 		var port int
 		if err := rows.Scan(&id, &raw, &proto, &host, &port, &user, &pass); err != nil {
+			continue
+		}
+		if plain, err := BrowserOpenSecret(s.DataDir, pass); err == nil {
+			pass = plain
+		} else {
+			log.Printf("[BROWSER] 代理 #%d 密码无法解密，跳过健康检测: %v", id, err)
 			continue
 		}
 		items = append(items, proxyItem{
@@ -1104,4 +1158,15 @@ func BackgroundAsyncVPNCheck(onDetected func(info *VPNInfo)) {
 			}
 		}
 	}()
+}
+
+// requestedPreset 决定新建环境用哪个 OS 预设：显式平台或 UA 优先，否则与宿主系统同族。
+func requestedPreset(req *CreateProfileRequest) string {
+	if id := presetForPlatform(req.Platform); id != "" {
+		return id
+	}
+	if id := presetForUA(req.UserAgent); id != "" {
+		return id
+	}
+	return HostPresetID()
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -21,8 +22,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/net/websocket"
 )
 
 // KernelVersionInfo 内核版本元数据
@@ -53,6 +52,8 @@ type ChromeInstance struct {
 	Cmd         *exec.Cmd     `json:"-"`
 	ExitChan    chan struct{} `json:"-"`
 	mu          sync.Mutex    `json:"-"`
+
+	Injection *BrowserInjectionHandle `json:"-"` // 常驻 CDP 注入会话（无指纹配置时为 nil）
 }
 
 // FirefoxInstance 活跃的 Firefox 实例
@@ -399,7 +400,11 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	}
 	activeInstancesMu.Unlock()
 
-	if chromePath == "" {
+	// 指纹环境只用下载的官方内核（Chrome for Testing / Chromium）：本机安装的 Chrome 正式版 137 起忽略
+	// --load-extension，没有扩展就覆盖不到新标签页的首个文档（ADR-0020 决定 3、4），所以不再回退。
+	fingerprinted := fpCfg != nil
+
+	if chromePath == "" && !fingerprinted {
 		cachedChromeMu.RLock()
 		cand := cachedChromePath
 		cachedChromeMu.RUnlock()
@@ -424,7 +429,7 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 			}
 		}
 
-		if chromePath == "" {
+		if chromePath == "" && !fingerprinted {
 			detected := DetectLocalBrowsers()
 			for _, b := range detected {
 				if b.Type == "chrome" {
@@ -435,12 +440,26 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		}
 
 		if chromePath == "" {
+			if fingerprinted {
+				return nil, fmt.Errorf("DESK_KERNEL_UNSUPPORTED: 指纹环境需要下载的官方 Chrome 内核，本机安装的 Chrome 不支持指纹环境；请在 [内核管理] 中下载官方内核")
+			}
 			return nil, fmt.Errorf("未找到可用 Chrome 内核，请在 [内核管理] 中点击下载官方内核或安装 Chrome")
 		}
 
-		cachedChromeMu.Lock()
-		cachedChromePath = chromePath
-		cachedChromeMu.Unlock()
+		if !fingerprinted {
+			cachedChromeMu.Lock()
+			cachedChromePath = chromePath
+			cachedChromeMu.Unlock()
+		}
+	}
+
+	// UA 的 Chrome 版本对齐实装内核；不改调用方传入的配置。
+	kernelVer := ""
+	if fpCfg != nil {
+		kernelVer = BrowserKernelVersion(chromePath)
+		c := *fpCfg
+		c.UserAgent = BrowserAlignUA(c.UserAgent, kernelVer)
+		fpCfg = &c
 	}
 
 	cdpPort, err := FindFreePort(9222)
@@ -460,7 +479,6 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 
 	args := []string{
 		"--no-sandbox",
-		fmt.Sprintf("--remote-debugging-port=%d", cdpPort),
 		fmt.Sprintf("--user-data-dir=%s", profileUserData),
 		fmt.Sprintf("--lang=%s", appLocale),
 		fmt.Sprintf("--accept-lang=%s", acceptLang),
@@ -481,6 +499,8 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		"--disable-features=AudioServiceOutOfProcess,OptimizationHints,MediaRouter",
 	}
 
+	args = append(args, BrowserCDPFlags(cdpPort)...)
+
 	var fpScript string
 	if fpCfg != nil {
 		if fpCfg.ScreenWidth > 0 && fpCfg.ScreenHeight > 0 {
@@ -490,19 +510,29 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 			args = append(args, fmt.Sprintf("--user-agent=%s", fpCfg.UserAgent))
 		}
 
-		// 方案双轨保障 (a): 自动生成内嵌扩展并通过 --load-extension 挂载注入，最早时机抹除真实指纹
-		fpScript = BuildFingerprintScript(fpCfg)
-		extDir := filepath.Join(profileUserData, "aero_fp_ext")
-		if err := BuildChromeFingerprintExtension(extDir, fpScript); err == nil {
-			args = append(args, fmt.Sprintf("--load-extension=%s", extDir))
+		// 指纹脚本由常驻 CDP 会话在每个 target 恢复前注入（ADR-0020 决定 4），不再用扩展。
+		sp := fpCfg.browserScriptParams()
+		sp.UAFullVersion = kernelVer
+		fpScript = BrowserBuildScript(sp)
+		if fpScript == "" {
+			return nil, fmt.Errorf("生成注入脚本失败，拒绝在没有指纹保护的状态下启动")
 		}
+		// 扩展负责每个页面文档（含新标签页的首个文档），CDP 负责 Worker 与引擎层覆写，见 browser_ext.go。
+		flag, err := BrowserExtensionFlag(profileUserData, fpScript)
+		if err != nil {
+			return nil, fmt.Errorf("生成注入扩展失败: %w", err)
+		}
+		args = append(args, flag)
 	}
 
 	if proxyCfg != nil && proxyCfg.Enabled && proxyCfg.Host != "" {
 		args = append(args, proxyCfg.ChromeProxyArg())
 	}
 
-	if startupURL != "" {
+	if startupURL != "" && fpScript != "" {
+		// 先开空白页，等常驻会话配置好之后再导航，保证第一个页面也在注入之后加载。
+		args = append(args, "about:blank")
+	} else if startupURL != "" {
 		args = append(args, startupURL)
 	} else {
 		args = append(args, "--restore-last-session")
@@ -539,26 +569,34 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	activeInstances[profileID] = inst
 	activeInstancesMu.Unlock()
 
-	// 方案双轨保障 (b): 若 CDP 端口就绪，调用 CDP 方法 Page.addScriptToEvaluateOnNewDocument 注册注入并下发时区覆写
+	// 常驻 CDP 会话：同步等待它就绪；失败就终止浏览器，不让它在没有指纹保护的状态下运行。
 	if fpScript != "" {
-		tz := ""
-		if fpCfg != nil {
-			tz = fpCfg.Timezone
+		inj := BrowserInjection{
+			Script: fpScript,
+			// Worker 里同样要先改写再运行；同一份脚本按全局对象自行分支。
+			WorkerScript: fpScript,
+			UserAgent:    fpCfg.UserAgent,
+			Platform:     fpCfg.Platform,
+			Timezone:     fpCfg.Timezone,
+			Locale:       appLocale,
+			StartURL:     startupURL,
 		}
-		go func(targetTz string) {
-			if err := inst.CheckCDPReady(4 * time.Second); err == nil {
-				for retry := 0; retry < 3; retry++ {
-					if err := RegisterCDPFingerprintScript(inst.CDPPort, fpScript, targetTz); err == nil {
-						break
-					}
-					time.Sleep(200 * time.Millisecond)
-				}
-			}
-		}(tz)
+		inj.AcceptLanguage = acceptLang
+		h, err := StartBrowserInjection(cdpPort, inj, log.Printf)
+		if err != nil {
+			_ = cmd.Process.Kill() // 浏览器没有注入保护，不保留；Wait 的 goroutine 会清理登记
+			go func() { _ = cmd.Wait() }()
+			activeInstancesMu.Lock()
+			delete(activeInstances, profileID)
+			activeInstancesMu.Unlock()
+			return nil, fmt.Errorf("指纹注入未能建立，已终止浏览器: %w", err)
+		}
+		inst.Injection = h
 	}
 
 	go func() {
 		_ = cmd.Wait()
+		inst.Injection.Close() // 浏览器已退出，结束常驻会话
 		close(inst.ExitChan)
 		activeInstancesMu.Lock()
 		delete(activeInstances, profileID)
@@ -920,128 +958,6 @@ func (f *FirefoxInstance) Stop() error {
 	_ = os.Remove(filepath.Join(f.ProfileDir, "parent.lock"))
 	_ = os.Remove(filepath.Join(f.ProfileDir, "lock"))
 	_ = os.Remove(filepath.Join(f.ProfileDir, ".parentlock"))
-	return nil
-}
-
-// BuildChromeFingerprintExtension 动态生成 Chrome 内嵌扩展目录 (manifest v3, run_at: document_start, all_frames: true, match_about_blank: true)
-func BuildChromeFingerprintExtension(targetDir string, jsCode string) error {
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		return err
-	}
-
-	manifest := `{
-  "manifest_version": 3,
-  "name": "AERO Fingerprint Shield",
-  "version": "1.0.0",
-  "description": "Native embedded fingerprint defense extension",
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_start",
-      "all_frames": true,
-      "match_about_blank": true,
-      "world": "MAIN"
-    }
-  ]
-}`
-
-	if err := os.WriteFile(filepath.Join(targetDir, "manifest.json"), []byte(manifest), 0644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(targetDir, "content.js"), []byte(jsCode), 0644); err != nil {
-		return err
-	}
-	return nil
-}
-
-// RegisterCDPFingerprintScript 通过 CDP 接口调用 Page.addScriptToEvaluateOnNewDocument 注入指纹对抗代码并设置底层时区覆写
-func RegisterCDPFingerprintScript(cdpPort int, script string, timezone ...string) error {
-	client := &http.Client{Timeout: 1500 * time.Millisecond}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/json", cdpPort))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	var targets []struct {
-		Type                 string `json:"type"`
-		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
-		return err
-	}
-
-	tz := ""
-	if len(timezone) > 0 && timezone[0] != "" {
-		tz = timezone[0]
-	}
-
-	var lastErr error
-	injected := false
-	for _, target := range targets {
-		if (target.Type == "page" || target.Type == "other") && target.WebSocketDebuggerURL != "" {
-			if err := sendCDPAddScript(target.WebSocketDebuggerURL, script, tz); err != nil {
-				lastErr = err
-			} else {
-				injected = true
-			}
-		}
-	}
-	if !injected && lastErr != nil {
-		return lastErr
-	}
-	return nil
-}
-
-func sendCDPAddScript(wsURL, script string, timezone ...string) error {
-	ws, err := websocket.Dial(wsURL, "", "http://127.0.0.1")
-	if err != nil {
-		return err
-	}
-	defer ws.Close()
-
-	enableReq := map[string]interface{}{
-		"id":     1,
-		"method": "Page.enable",
-	}
-	if err := json.NewEncoder(ws).Encode(enableReq); err != nil {
-		return err
-	}
-
-	_ = ws.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	var dummy map[string]interface{}
-	_ = json.NewDecoder(ws).Decode(&dummy)
-
-	addScriptReq := map[string]interface{}{
-		"id":     2,
-		"method": "Page.addScriptToEvaluateOnNewDocument",
-		"params": map[string]interface{}{
-			"source": script,
-		},
-	}
-	if err := json.NewEncoder(ws).Encode(addScriptReq); err != nil {
-		return err
-	}
-
-	_ = ws.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	_ = json.NewDecoder(ws).Decode(&dummy)
-
-	// 下发底层 CDP 时区覆写 (解决 Windows Chromium 忽略 TZ 环境变量缺陷)
-	if len(timezone) > 0 && timezone[0] != "" {
-		tzReq := map[string]interface{}{
-			"id":     3,
-			"method": "Emulation.setTimezoneOverride",
-			"params": map[string]interface{}{
-				"timezoneId": timezone[0],
-			},
-		}
-		if err := json.NewEncoder(ws).Encode(tzReq); err == nil {
-			_ = ws.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-			_ = json.NewDecoder(ws).Decode(&dummy)
-		}
-	}
-
 	return nil
 }
 

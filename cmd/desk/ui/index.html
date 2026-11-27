@@ -260,6 +260,7 @@
                                 <option value="aero">🚀 Aero 代理 (推荐)</option>
                                 <option value="vpn">🌐 检测系统代理 / VPN</option>
                                 <option value="custom">🛒 购买代理 IP 出站 (自定义)</option>
+                                <option value="direct">⚠️ 直连（不经代理，暴露本机出口 IP）</option>
                             </select>
                         </div>
 
@@ -355,6 +356,7 @@
                         <div class="form-group">
                             <label class="form-label">模拟平台 (Platform)</label>
                             <select id="modalProfPlatform" class="form-select" onchange="updateUAPreview()">
+                                <option value="auto">自动（按本机系统成套生成，推荐）</option>
                                 <option value="Win32">Windows (Win32)</option>
                                 <option value="MacIntel">macOS (MacIntel)</option>
                                 <option value="Linux x86_64">Linux (x86_64)</option>
@@ -425,6 +427,7 @@
                                 <label class="checkbox-item"><input type="checkbox" id="modalProfCanvasNoise" checked> Canvas 噪点微扰</label>
                                 <label class="checkbox-item"><input type="checkbox" id="modalProfAudioNoise" checked> Audio 混淆扰动</label>
                                 <label class="checkbox-item"><input type="checkbox" id="modalProfWebRTCBlock" checked> WebRTC 真实IP拦截</label>
+                                <label class="checkbox-item"><input type="checkbox" id="modalProfGeoFollow" checked> 启动时按出口 IP 自动设置国家、时区与语言</label>
                                 <label class="checkbox-item"><input type="checkbox" id="modalProfWebdriver" checked disabled> 抹除 WebDriver</label>
                             </div>
                         </div>

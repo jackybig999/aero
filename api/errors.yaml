@@ -26,3 +26,10 @@ CLIENT_ALL_PORTS_FAILED:    {desc: "全部候选端口不可达"}
 CLIENT_TUN_CONFLICT:        {desc: "检测到第三方 TUN"}
 SUB_TOKEN_ISSUE_FAILED:     {desc: "token 签发失败"}
 DESK_ENV_EGRESS_CHANGED:    {desc: "环境出口变更，需要同步指纹"}
+DESK_EGRESS_MODE_UNKNOWN:   {desc: "环境出站模式未知；拒绝创建或启动，不会静默直连（ADR-0020）"}
+DESK_EGRESS_CUSTOM_MISSING: {desc: "出站模式为购买代理但没有可用的代理记录；拒绝启动，不会改走直连"}
+DESK_EGRESS_RELAY_FAILED:   {desc: "启动本地代理中继失败"}
+DESK_AERO_PROXY_UNAVAILABLE: {desc: "Aero 本地代理不可用（客户端未运行或未监听）；环境拒绝启动（fail-closed）"}
+DESK_PROXY_SECRET_UNREADABLE: {desc: "代理密码无法解密（密钥文件缺失、损坏或属于其他系统用户）"}
+DESK_CDP_NOT_READY:         {desc: "常驻 CDP 注入会话未能在时限内建立；已终止浏览器"}
+DESK_KERNEL_UNSUPPORTED:    {desc: "指纹环境需要下载的官方 Chrome 内核；本机安装的 Chrome 不支持"}

@@ -140,6 +140,7 @@ func TestKernelDownloadClientRejectsUnofficialRedirect(t *testing.T) {
 	// 官方放行：Chrome 源，以及 azureedge 实测 307 的目标（微软官方主机）。
 	for _, ok := range []string{
 		"https://storage.googleapis.com/chrome-for-testing-public/1/a.zip",
+		"https://cdn.playwright.dev/builds/firefox/1549/firefox-win64.zip",
 		"https://playwright.download.prss.microsoft.com/dbazure/download/playwright/builds/firefox/1495/firefox-win64.zip",
 	} {
 		if err := checkKernelRedirect(mk(ok), nil); err != nil {

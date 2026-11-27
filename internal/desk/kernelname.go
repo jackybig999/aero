@@ -25,8 +25,9 @@ var kernelTypes = map[string]bool{"chrome": true, "firefox": true}
 // kernelDownloadSources 是内核包允许的下载来源：主机 → 路径前缀（与 fetch.go 里内核目录使用的官方来源一致）。
 // 只限主机不够：storage.googleapis.com 是公共存储主机，任何人的 bucket 都在它下面。
 var kernelDownloadSources = map[string][]string{
-	"storage.googleapis.com":   {"/chrome-for-testing-public/"}, // Chrome for Testing
-	"playwright.azureedge.net": {"/builds/firefox/"},            // Firefox（旧地址，现在会 307 到下面的微软官方主机）
+	"storage.googleapis.com":   {"/chrome-for-testing-public/"},                                      // Chrome for Testing
+	"cdn.playwright.dev":       {"/builds/firefox/", "/dbazure/download/playwright/builds/firefox/"}, // Firefox（2026-11-27 实测 /builds/… 直接 200；旧 playwright.azureedge.net 已无法连接）
+	"playwright.azureedge.net": {"/builds/firefox/"},                                                 // Firefox 旧地址（已退役，仅为兼容已保存的下载记录保留放行）
 	// Firefox：azureedge 的重定向目标（2026-11-24 实测 307 → 此主机，200 返回 zip）。
 	"playwright.download.prss.microsoft.com": {"/dbazure/download/playwright/builds/firefox/"},
 }

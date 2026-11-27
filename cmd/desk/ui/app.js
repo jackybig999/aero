@@ -1383,9 +1383,15 @@ function escapeHtml(str) {
             toggleProxyInput();
 
             generateRandomFingerprintUI();
-            // 默认优先跟随系统语言自动同步
-            document.getElementById('modalProfLanguages').value = 'system';
-            syncLangSelectFromInput('system');
+            // 新环境默认：平台自动（按本机系统成套生成），语言跟随国家（不取宿主系统语言，会与出口地区矛盾），启动时跟随出口 IP
+            document.getElementById('modalProfPlatform').value = 'auto';
+            document.getElementById('modalProfUA').value = '';
+            const defCountry = document.getElementById('modalProfCountry').value;
+            const defLang = (countryMap[defCountry] && countryMap[defCountry].lang) || 'en-US,en';
+            document.getElementById('modalProfLanguages').value = defLang;
+            syncLangSelectFromInput(defLang);
+            document.getElementById('modalProfGeoFollow').checked = true;
+            document.getElementById('modalProfWebRTCBlock').checked = true;
             document.getElementById('profileModalOverlay').style.display = 'flex';
         }
 
@@ -1413,17 +1419,21 @@ function escapeHtml(str) {
             }
             document.getElementById('modalProfStartupURL').value = startupURL;
 
-            if (p.proxy_id > 0) {
-                document.getElementById('modalProfProxyMode').value = 'custom';
-            } else {
-                document.getElementById('modalProfProxyMode').value = 'aero';
-            }
+            // 出站模式以后端存的 proxy_mode 为准；旧环境没有该字段时：有代理按购买代理，否则按 Aero。
+            let savedMode = '';
+            try { savedMode = (JSON.parse(p.fingerprint_config || '{}').proxy_mode || ''); } catch (e) {}
+            if (!savedMode) savedMode = p.proxy_id > 0 ? 'custom' : 'aero';
+            const modeSel = document.getElementById('modalProfProxyMode');
+            modeSel.value = (savedMode === 'system') ? 'vpn' : savedMode;
+            if (!modeSel.value) modeSel.value = 'aero';
             toggleProxyInput();
 
             try {
                 if (p.fingerprint_config) {
                     const fp = JSON.parse(p.fingerprint_config);
                     if (fp.country) document.getElementById('modalProfCountry').value = fp.country;
+                    document.getElementById('modalProfWebRTCBlock').checked = !!fp.webrtc_block;
+                    document.getElementById('modalProfGeoFollow').checked = !!fp.geo_follow;
                     if (fp.timezone) document.getElementById('modalProfTimezone').value = fp.timezone;
                     if (fp.languages) {
                         const langStr = fp.languages.join(',');
@@ -1465,19 +1475,25 @@ function escapeHtml(str) {
             const proxyMode = document.getElementById('modalProfProxyMode').value;
             const proxyRaw = document.getElementById('modalProfProxy').value.trim();
             const timezone = document.getElementById('modalProfTimezone').value;
-            const languages = document.getElementById('modalProfLanguages').value.trim() || 'system';
-            const platform = document.getElementById('modalProfPlatform').value;
-            const userAgent = document.getElementById('modalProfUA').value.trim();
-            const resolution = document.getElementById('modalProfResolution').value;
-            const cpuCores = parseInt(document.getElementById('modalProfCPU').value) || 8;
-            const memoryGB = parseInt(document.getElementById('modalProfMemory').value) || 8;
+            const languages = document.getElementById('modalProfLanguages').value.trim();
+            // 平台选“自动”时，下面这些都不传，由后端按本机系统的预设成套生成（UA、GPU、分辨率、CPU、内存互相匹配）
+            const platformSel = document.getElementById('modalProfPlatform').value;
+            const autoPreset = platformSel === 'auto';
+            const platform = autoPreset ? '' : platformSel;
+            const userAgent = autoPreset ? '' : document.getElementById('modalProfUA').value.trim();
+            const resolution = autoPreset ? '' : document.getElementById('modalProfResolution').value;
+            const cpuCores = autoPreset ? 0 : (parseInt(document.getElementById('modalProfCPU').value) || 8);
+            const memoryGB = autoPreset ? 0 : (parseInt(document.getElementById('modalProfMemory').value) || 8);
             const startupURL = document.getElementById('modalProfStartupURL').value.trim();
             const notes = document.getElementById('modalProfNotes').value.trim();
 
             const webglVal = document.getElementById('modalProfWebGL').value;
             let webglVendor = 'Google Inc. (Intel)';
             let webglRenderer = 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11)';
-            if (webglVal === 'nvidia') {
+            if (autoPreset) {
+                webglVendor = '';
+                webglRenderer = '';
+            } else if (webglVal === 'nvidia') {
                 webglVendor = 'Google Inc. (NVIDIA)';
                 webglRenderer = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11)';
             } else if (webglVal === 'apple') {
@@ -1491,6 +1507,7 @@ function escapeHtml(str) {
             const canvasNoise = document.getElementById('modalProfCanvasNoise').checked;
             const audioNoise = document.getElementById('modalProfAudioNoise').checked;
             const webrtcBlock = document.getElementById('modalProfWebRTCBlock').checked;
+            const geoFollow = document.getElementById('modalProfGeoFollow').checked;
 
             const req = {
                 id: id,
@@ -1513,6 +1530,7 @@ function escapeHtml(str) {
                 canvas_noise: canvasNoise,
                 audio_noise: audioNoise,
                 webrtc_block: webrtcBlock,
+                geo_follow: geoFollow,
                 startup_url: startupURL
             };
 
@@ -1962,6 +1980,7 @@ function escapeHtml(str) {
         function updateUAPreview() {
             const kernel = document.getElementById('modalProfKernel').value;
             const platform = document.getElementById('modalProfPlatform').value;
+            if (platform === 'auto') { document.getElementById('modalProfUA').value = ''; return; }
             let ua = '';
             if (kernel === 'firefox') {
                 if (platform === 'MacIntel') {
@@ -2332,4 +2351,4 @@ function escapeHtml(str) {
             document.addEventListener('DOMContentLoaded', init);
         } else {
             init();
-        }
+        }
