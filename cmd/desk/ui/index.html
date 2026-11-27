@@ -8,10 +8,10 @@
 </head>
 <body>
   <div class="aero-app">
-    <!-- 1. 左侧统一侧边栏 -->
+    <!-- 左侧侧边栏：两个一级入口 + 工具分组 -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="logo">A</div>
+        <div class="logo"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4L5 20M12 4l7 16M8 14h8"/></svg></div>
         <div class="brand-text">
           <h1>AERO OS</h1>
           <span class="version-tag">v1.8.3 Workspace</span>
@@ -27,36 +27,38 @@
 
       <nav class="nav-list">
         <button class="nav-item active" data-target="network">
-          <span class="nav-icon">⚡</span>
+          <span class="nav-icon"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18"/></svg></span>
           <span>网络中枢</span>
         </button>
         <button class="nav-item" data-target="browser">
-          <span class="nav-icon">🌐</span>
-          <span>指纹浏览器</span>
+          <span class="nav-icon"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><path d="M17 13.5v7M13.5 17h7"/></svg></span>
+          <span>指纹环境</span>
         </button>
-        <button class="nav-item" data-target="ai-tools">
-          <span class="nav-icon">🤖</span>
+
+        <div class="nav-label">工具</div>
+        <button class="nav-item nav-sub" data-target="ai-tools">
+          <span class="nav-icon"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 18h7"/></svg></span>
           <span>AI 工具箱</span>
         </button>
-        <button class="nav-item" data-target="api-matrix">
-          <span class="nav-icon">🔑</span>
+        <button class="nav-item nav-sub" data-target="api-matrix">
+          <span class="nav-icon"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L20 3M16 7l3 3"/></svg></span>
           <span>密钥矩阵</span>
         </button>
-        <button class="nav-item" data-target="audit-logs">
-          <span class="nav-icon">📋</span>
+        <button class="nav-item nav-sub" data-target="audit-logs">
+          <span class="nav-icon"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14M5 10h14M5 15h9M5 20h6"/></svg></span>
           <span>审计与日志</span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
         <span class="port-badge">PORT <span id="sideListen">127.0.0.1:55555</span></span>
-        <button class="btn btn-outline" style="padding:4px 8px" onclick="alert('AERO OS: 全平台桌面工作台已激活')">⚙️</button>
+        <button class="icon-btn" title="关于" onclick="alert('AERO OS: 全平台桌面工作台已激活')"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></svg></button>
       </div>
     </aside>
 
-    <!-- 2. 右侧工作视窗 -->
+    <!-- 右侧工作视窗 -->
     <main class="main-content">
-      
+
       <!-- 视窗 1: 网络中枢 (严格跟客户端对齐，消灭模糊感，超清视觉重构) -->
       <section class="view-panel active" id="view-network">
         <div class="net-container" style="max-width:440px;margin:0 auto;display:flex;flex-direction:column;gap:10px">
@@ -126,376 +128,385 @@
         </div>
       </section>
 
-      <!-- 视窗 2: 指纹浏览器 -->
-            <!-- 视窗 2: 指纹浏览器 (100% 完整原装指纹工作台与内核仓) -->
+      <!-- 视窗 2: 指纹环境（环境 / 内核） -->
       <section class="view-panel" id="view-browser">
-        <header class="panel-header" style="margin-bottom: 10px;">
-          <div class="segmented-control">
-            <button class="seg-btn active" id="segProfilesBtn" onclick="switchBrowserTab('profiles')">🖥️ 沙箱环境工作台</button>
-            <button class="seg-btn" id="segKernelsBtn" onclick="switchBrowserTab('kernels')">⚡ 便携内核仓</button>
+        <header class="page-head">
+          <div class="page-title">
+            <h2>指纹环境</h2>
+            <div class="segmented-control">
+              <button class="seg-btn active" id="segProfilesBtn" onclick="switchBrowserTab('profiles')">环境</button>
+              <button class="seg-btn" id="segKernelsBtn" onclick="switchBrowserTab('kernels')">内核</button>
+            </div>
+          </div>
+
+          <div class="head-right">
+            <!-- 计数 -->
+            <div class="stats">
+              <span class="stat"><i>环境</i><b id="statTotal">0</b></span>
+              <span class="stat stat-run"><i>运行</i><b id="statRunning">0</b></span>
+              <span class="stat"><i>停止</i><b id="statStopped">0</b></span>
+            </div>
+
+            <!-- 系统代理与 VPN：收成一个小徽章，点开看详情 -->
+            <div class="net-badge" id="netBadge">
+              <button type="button" class="net-badge-btn" onclick="this.parentNode.classList.toggle('open')" title="系统出口：VPN 与系统代理">
+                <i class="net-dot"></i><span>系统出口</span><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="net-pop top-banner">
+                <div class="net-pop-row">
+                  <span class="net-pop-key">VPN / TUN</span>
+                  <div class="status-badge" id="vpnStatus">
+                    <span class="badge-dot badge-yellow"></span>
+                    <span>正在嗅探系统 VPN/TUN 出口...</span>
+                  </div>
+                </div>
+                <div class="net-pop-row">
+                  <span class="net-pop-key">系统代理</span>
+                  <div class="status-badge" id="sysProxyStatus">系统代理: 检测中</div>
+                </div>
+                <div class="net-pop-foot">
+                  <button class="btn btn-outline btn-sm" onclick="loadProfiles(); refreshSysInfo();" title="刷新系统状态与环境"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.5L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 14.3 4.5L20 15.5M20 20v-4.5h-4.5"/></svg><span>重新检测</span></button>
+                </div>
+              </div>
+            </div>
           </div>
         </header>
 
-        <!-- 顶部：系统出口探测与环境计数 -->
-        <div class="top-banner" style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; padding:8px 12px; border:1px solid var(--glass-border, rgba(255,255,255,0.08)); border-radius:10px; background:rgba(255,255,255,0.025);">
-            <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap; min-width:0;">
-                <div class="status-badge" id="vpnStatus" style="font-size:11.5px;">
-                    <span class="badge-dot badge-yellow"></span>
-                    <span>正在嗅探系统 VPN/TUN 出口...</span>
-                </div>
-                <div class="status-badge" style="color:var(--text-muted); font-size:11px;" id="sysProxyStatus">系统代理: 检测中</div>
+        <!-- 页面一：环境工作台 -->
+        <div id="profilesSection" class="subsection" style="display:flex;">
+          <div class="toolbar-panel">
+            <div class="toolbar-left">
+              <label class="search-box">
+                <svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>
+                <input type="text" id="searchFilter" class="form-input" placeholder="搜索名称 / 备注 / IP" oninput="applyFilters()">
+              </label>
+              <select id="kernelFilter" class="form-select" onchange="applyFilters()">
+                <option value="">全部内核</option>
+                <option value="chrome">Chromium</option>
+                <option value="firefox">Firefox</option>
+                <option value="safari">Safari</option>
+              </select>
+              <select id="statusFilter" class="form-select" onchange="applyFilters()">
+                <option value="">全部状态</option>
+                <option value="running">运行中</option>
+                <option value="stopped">已停止</option>
+              </select>
             </div>
-            <div style="display:flex; align-items:center; gap:8px; flex:none;">
-                <span style="font-size:11px; color:var(--text-muted);">
-                    环境: <b id="statTotal" style="color:#fff;">0</b> |
-                    运行: <b id="statRunning" style="color:#10b981;">0</b> |
-                    停止: <b id="statStopped" style="color:#94a3b8;">0</b>
-                </span>
-                <button class="btn btn-outline btn-sm" onclick="loadProfiles(); refreshSysInfo();" title="刷新系统状态与环境">🔄</button>
+
+            <div class="toolbar-right">
+              <!-- 批量操作：勾选环境后才显示（按钮 disabled 时整组隐藏） -->
+              <div class="bulk">
+                <span id="selectedCountText" class="bulk-count" style="display:none;">已选: 0</span>
+                <button class="btn btn-outline btn-success btn-sm" id="btnBatchStart" onclick="batchStart()" disabled><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg><span>启动</span></button>
+                <button class="btn btn-outline btn-warning btn-sm" id="btnBatchStop" onclick="batchStop()" disabled><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor"/></svg><span>停止</span></button>
+                <button class="btn btn-outline btn-danger btn-sm" id="btnBatchDelete" onclick="batchDelete()" disabled><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/></svg><span>删除</span></button>
+              </div>
+
+              <div class="view-toggle">
+                <button id="viewBtnCard" class="active" title="卡片" onclick="switchView('card')"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg></button>
+                <button id="viewBtnTable" title="列表" onclick="switchView('table')"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></button>
+              </div>
+
+              <button class="btn btn-blue" onclick="openNewProfileModal()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>新建环境</span></button>
             </div>
+          </div>
+
+          <!-- 卡片视图（默认） -->
+          <div id="cardViewContainer" class="card-grid env-grid"></div>
+
+          <!-- 列表视图 -->
+          <div id="tableViewContainer" class="table-responsive" style="display:none;">
+            <table class="profile-table">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)"></th>
+                  <th class="col-id">ID</th>
+                  <th>环境</th>
+                  <th>内核</th>
+                  <th>出站</th>
+                  <th>指纹</th>
+                  <th>状态</th>
+                  <th class="col-act">操作</th>
+                </tr>
+              </thead>
+              <tbody id="profileTableBody">
+                <tr><td colspan="8" class="empty-cell">正在加载环境...</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        <!-- 页面一：环境工作台 (Profiles) -->
-        <div id="profilesSection" style="display:flex; flex-direction:column; gap:10px;">
-            <!-- 全功能搜索过滤与批量操作工具栏 -->
-            <div class="toolbar-panel">
-                <div class="toolbar-left">
-                    <button class="btn" onclick="openNewProfileModal()">
-                        <span>+</span> <span>新建环境</span>
-                    </button>
-                    <button class="btn btn-outline btn-success btn-sm" id="btnBatchStart" onclick="batchStart()" disabled>
-                        <span>▶</span> <span>批量启动</span>
-                    </button>
-                    <button class="btn btn-outline btn-warning btn-sm" id="btnBatchStop" onclick="batchStop()" disabled>
-                        <span>⏹</span> <span>批量停止</span>
-                    </button>
-                    <button class="btn btn-outline btn-danger btn-sm" id="btnBatchDelete" onclick="batchDelete()" disabled>
-                        <span>🗑️</span> <span>批量删除</span>
-                    </button>
-                    <span id="selectedCountText" style="font-size:11px; color:#38bdf8; display:none;">已选: 0</span>
-                </div>
-
-                <div class="toolbar-right">
-                    <!-- 搜索框 -->
-                    <input type="text" id="searchFilter" class="form-input" placeholder="🔍 搜索名称/备注/IP..." style="width:160px;" oninput="applyFilters()">
-                    <!-- 内核筛选 -->
-                    <select id="kernelFilter" class="form-select" onchange="applyFilters()" style="width:95px;">
-                        <option value="">全部内核</option>
-                        <option value="chrome">Chromium</option>
-                        <option value="firefox">Firefox</option>
-                        <option value="safari">Safari</option>
-                    </select>
-                    <!-- 状态筛选 -->
-                    <select id="statusFilter" class="form-select" onchange="applyFilters()" style="width:85px;">
-                        <option value="">全部状态</option>
-                        <option value="running">🟢 运行中</option>
-                        <option value="stopped">⚪ 已停止</option>
-                    </select>
-                    <!-- 视图切换 -->
-                    <div style="display:flex; border:1px solid var(--glass-border); border-radius:6px; overflow:hidden;">
-                        <button id="viewBtnTable" class="btn btn-outline btn-sm" style="border:none; border-radius:0; background:rgba(99,102,241,0.3);" onclick="switchView('table')">📊 表格</button>
-                        <button id="viewBtnCard" class="btn btn-outline btn-sm" style="border:none; border-radius:0;" onclick="switchView('card')">🎴 卡片</button>
-                    </div>
-                </div>
+        <!-- 页面二：内核（已下载 / 可下载） -->
+        <div id="kernelsSection" class="subsection" style="display:none;">
+          <div class="toolbar-panel">
+            <div class="toolbar-left">
+              <span class="toolbar-title">官方便携内核</span>
+              <span class="toolbar-hint">保留最近两代版本，下载自 Chrome for Testing / Playwright，已核对官方校验值</span>
             </div>
-
-            <!-- 表格视图容器 -->
-            <div id="tableViewContainer" class="table-responsive">
-                <table class="profile-table">
-                    <thead>
-                        <tr>
-                            <th style="width:36px; text-align:center;">
-                                <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this.checked)">
-                            </th>
-                            <th style="width:50px;">ID</th>
-                            <th style="min-width:140px;">环境名称 / 备注</th>
-                            <th style="width:110px;">内核版本</th>
-                            <th style="width:160px;">网络出口 / 代理</th>
-                            <th style="width:230px;">核心指纹特征</th>
-                            <th style="width:80px;">状态</th>
-                            <th style="width:165px; text-align:right;">操作</th>
-                        </tr>
-                    </thead>
-                    <tbody id="profileTableBody">
-                        <tr><td colspan="8" style="text-align:center; padding:30px; color:var(--text-muted);">正在加载环境...</td></tr>
-                    </tbody>
-                </table>
+            <div class="toolbar-right">
+              <button class="btn btn-outline btn-sm" id="btnRefreshKernels" onclick="refreshKernelsAction()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.5L4 8.5M4 4v4.5h4.5M4 13a8 8 0 0 0 14.3 4.5L20 15.5M20 20v-4.5h-4.5"/></svg><span>重新检查</span></button>
             </div>
+          </div>
 
-            <!-- 卡片视图容器 -->
-            <div id="cardViewContainer" class="card-grid" style="display:none;"></div>
+          <div id="kernelTableViewContainer" class="table-responsive kern-wrap">
+            <table class="profile-table kern-table">
+              <thead>
+                <tr>
+                  <th>内核</th>
+                  <th>版本</th>
+                  <th>状态</th>
+                  <th>本地路径</th>
+                  <th class="col-act">操作</th>
+                </tr>
+              </thead>
+              <tbody id="kernelTableBody">
+                <tr><td colspan="5" class="empty-cell">正在检测便携内核状态...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
         </div>
 
-        <!-- 页面二：便携内核仓 (Kernels) -->
-        <div id="kernelsSection" style="display:none; flex-direction:column; gap:12px;">
-            <div class="toolbar-panel">
-                <div class="toolbar-left">
-                    <span style="font-weight:700;">🧩 官方便携内核与本地安装版 (最近两代版本)</span>
-                    <button class="btn btn-outline btn-sm" id="btnRefreshKernels" onclick="refreshKernelsAction()">
-                        <span>🔄</span> <span>重新检查内核状态</span>
-                    </button>
-                </div>
-                <div class="toolbar-right">
-                    <div style="display:flex; border:1px solid var(--glass-border); border-radius:6px; overflow:hidden;">
-                        <button id="kernelViewBtnTable" class="btn btn-outline btn-sm" style="border:none; border-radius:0; background:rgba(99,102,241,0.3);" onclick="switchKernelView('table')">📊 表格</button>
-                        <button id="kernelViewBtnCard" class="btn btn-outline btn-sm" style="border:none; border-radius:0;" onclick="switchKernelView('card')">🎴 卡片</button>
-                    </div>
-                </div>
-            </div>
-
-            <!-- 内核表格视图容器 -->
-            <div id="kernelTableViewContainer" class="table-responsive">
-                <table class="profile-table">
-                    <thead>
-                        <tr>
-                            <th style="width:130px;">内核类型</th>
-                            <th style="width:140px;">版本 / Milestone</th>
-                            <th style="width:200px;">部署就绪状态</th>
-                            <th style="min-width:220px;">本地部署路径</th>
-                            <th style="width:210px; text-align:right;">操作管理</th>
-                        </tr>
-                    </thead>
-                    <tbody id="kernelTableBody">
-                        <tr><td colspan="5" style="text-align:center; padding:30px; color:var(--text-muted);">正在检测便携内核状态...</td></tr>
-                    </tbody>
-                </table>
-            </div>
-
-            <!-- 内核卡片视图容器 -->
-            <div id="kernelCardViewContainer" class="card-grid" style="display:none;"></div>
-        </div>
-
-    <!-- 全维度指纹环境 创建 / 编辑 统一模态弹窗 -->
-    <div class="modal-overlay" id="profileModalOverlay">
-        <div class="modal">
+        <!-- 新建 / 编辑环境：四个页签（基础 / 代理 / 指纹 / 高级），默认全自动 -->
+        <div class="modal-overlay" id="profileModalOverlay">
+          <div class="modal" id="profileModal" data-tab="basic">
             <div class="modal-header">
-                <div class="modal-title">
-                    <span id="modalTitleIcon">🚀</span>
-                    <span id="modalTitleText">新建指纹环境</span>
-                </div>
-                <button class="btn btn-outline btn-sm" onclick="closeProfileModal()">✕</button>
+              <div class="modal-title">
+                <span id="modalTitleIcon" class="modal-title-icon"></span>
+                <span id="modalTitleText">新建指纹环境</span>
+              </div>
+              <button class="icon-btn" onclick="closeProfileModal()" title="关闭"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
             </div>
+
+            <nav class="modal-tabs">
+              <button type="button" class="modal-tab active" data-tab="basic" onclick="modalTab('basic')">基础</button>
+              <button type="button" class="modal-tab" data-tab="proxy" onclick="modalTab('proxy')">代理</button>
+              <button type="button" class="modal-tab" data-tab="fp" onclick="modalTab('fp')">指纹</button>
+              <button type="button" class="modal-tab" data-tab="adv" onclick="modalTab('adv')">高级</button>
+            </nav>
+
             <div class="modal-body">
-                <input type="hidden" id="modalProfileId" value="0">
+              <input type="hidden" id="modalProfileId" value="0">
 
-                <!-- 1. 基础配置 -->
-                <div class="section-card">
-                    <div class="section-title"><span>📝 基础信息与内核</span></div>
-                    <div class="form-grid-2">
-                        <div class="form-group">
-                            <label class="form-label">环境名称 *</label>
-                            <input type="text" id="modalProfName" class="form-input" placeholder="例如：跨境店铺_US_01">
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">便携内核选择 *</label>
-                            <select id="modalProfKernel" class="form-select" onchange="onKernelChange()"></select>
-                        </div>
-                    </div>
-                    <div class="form-grid-2">
-                        <div class="form-group">
-                            <label class="form-label">启动目标网址 (留空则随系统语言同步)</label>
-                            <input type="text" id="modalProfStartupURL" class="form-input" value="" placeholder="留空自动根据系统语言同步环境检测页">
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">环境备注</label>
-                            <input type="text" id="modalProfNotes" class="form-input" placeholder="可填写账号信息、用途标签">
-                        </div>
-                    </div>
+              <!-- 基础 -->
+              <div class="tab-pane" data-pane="basic">
+                <div class="form-group">
+                  <label class="form-label">环境名称 *</label>
+                  <input type="text" id="modalProfName" class="form-input" placeholder="例如：跨境店铺_US_01">
+                </div>
+                <div class="form-group">
+                  <label class="form-label">浏览器内核 *</label>
+                  <select id="modalProfKernel" class="form-select" onchange="onKernelChange()"></select>
+                </div>
+                <div class="form-group">
+                  <label class="form-label">启动网址</label>
+                  <input type="text" id="modalProfStartupURL" class="form-input" value="" placeholder="留空则打开环境自检页">
+                </div>
+                <div class="form-group">
+                  <label class="form-label">备注</label>
+                  <input type="text" id="modalProfNotes" class="form-input" placeholder="账号信息、用途标签">
+                </div>
+              </div>
+
+              <!-- 代理 -->
+              <div class="tab-pane" data-pane="proxy">
+                <div class="form-group">
+                  <label class="form-label">出站方式</label>
+                  <select id="modalProfProxyMode" class="form-select" onchange="toggleProxyInput()">
+                    <option value="aero">Aero 代理（推荐）</option>
+                    <option value="vpn">系统代理 / VPN（自动采用检测到的系统代理）</option>
+                    <option value="custom">自备代理 IP</option>
+                    <option value="direct">直连（不经代理，暴露本机出口 IP）</option>
+                  </select>
                 </div>
 
-                <!-- 2. 网络出站与代理配置 -->
-                <div class="section-card">
-                    <div class="section-title"><span>🌐 出站网络与代理模式</span></div>
-                    <div class="form-grid-2">
-                        <div class="form-group">
-                            <label class="form-label">出站模式</label>
-                            <select id="modalProfProxyMode" class="form-select" onchange="toggleProxyInput()">
-                                <option value="aero">🚀 Aero 代理 (推荐)</option>
-                                <option value="vpn">🌐 使用系统代理 / VPN（自动采用检测到的系统代理）</option>
-                                <option value="custom">🛒 购买代理 IP 出站 (自定义)</option>
-                                <option value="direct">⚠️ 直连（不经代理，暴露本机出口 IP）</option>
-                            </select>
-                        </div>
-
-                        <!-- 1. Aero 代理状态区 -->
-                        <div class="form-group" id="modalAeroProxyGroup">
-                            <label class="form-label">Aero 专属加速通道检测</label>
-                            <div style="display:flex; align-items:center; gap:8px; min-height:36px; flex-wrap:wrap;">
-                                <button type="button" class="btn btn-outline btn-sm" id="btnCheckAeroProxy" onclick="checkAeroProxyAction()">⚡ 检测通道</button>
-                                <span id="aeroProxyStatus" style="font-size:11.5px; color:#6ee7b7; font-weight:500;">尚未检测，点左侧按钮</span>
-                            </div>
-                        </div>
-
-                        <!-- 2. 系统代理 / VPN 状态区 -->
-                        <div class="form-group" id="modalSysVPNProxyGroup" style="display:none;">
-                            <label class="form-label">系统环境与 VPN 检测</label>
-                            <div style="display:flex; align-items:center; gap:8px; min-height:36px; flex-wrap:wrap;">
-                                <button type="button" class="btn btn-outline btn-sm" id="btnCheckSysVPN" onclick="checkSystemProxyAction()">🔍 检查状态</button>
-                                <span id="sysVPNProxyStatus" style="font-size:11.5px; color:#38bdf8; font-weight:500;">尚未检测，点左侧按钮</span>
-                            </div>
-                            <div id="sysVPNProxyPorts" style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;"></div>
-                        </div>
-
-                        <!-- 3. 自定义购买代理录入区 -->
-                        <div class="form-group" id="modalCustomProxyGroup" style="display:none;">
-                            <label class="form-label">自定义代理地址</label>
-                            <div style="display:flex; gap:6px;">
-                                <input type="text" id="modalProfProxy" class="form-input" placeholder="104.28.19.45:8080:user:pass">
-                                <button type="button" class="btn btn-outline btn-sm" onclick="testModalProxy()">⚡ 测速</button>
-                            </div>
-                            <label style="display:flex; align-items:flex-start; gap:6px; margin-top:8px; font-size:11.5px; color:var(--text-muted); cursor:pointer;">
-                                <input type="checkbox" id="modalProfViaAero" style="margin-top:2px;">
-                                <span>经 Aero 常驻端口串联出站（浏览器 → Aero → 购买代理）<br><span style="color:var(--text-dim)">不勾选则浏览器直接连购买代理；勾选后 Aero 不可用会拒绝启动，不会改走直连。</span></span>
-                            </label>
-                        </div>
-                    </div>
-                    <div id="modalProxyFeedback" style="display:none; font-size:11px; margin-top:2px;"></div>
+                <div class="form-group" id="modalAeroProxyGroup">
+                  <label class="form-label">Aero 通道</label>
+                  <div class="inline-check">
+                    <button type="button" class="btn btn-outline btn-sm" id="btnCheckAeroProxy" onclick="checkAeroProxyAction()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/></svg><span>检测通道</span></button>
+                    <span id="aeroProxyStatus" class="inline-status">尚未检测</span>
+                  </div>
                 </div>
 
-                <!-- 3. 核心指纹高级参数 -->
-                <div class="section-card">
-                    <div class="section-title">
-                        <span>🛡️ 核心软硬件指纹伪装</span>
-                        <div style="display:flex; gap:6px;">
-                            <select id="modalProfCountry" class="form-select" style="width:auto; padding:2px 6px; font-size:11px;" onchange="onCountryChange()">
-                                <option value="US">🇺🇸 美国 (New_York)</option>
-                                <option value="JP">🇯🇵 日本 (Tokyo)</option>
-                                <option value="GB">🇬🇧 英国 (London)</option>
-                                <option value="DE">🇩🇪 德国 (Berlin)</option>
-                                <option value="SG">🇸🇬 新加坡 (Singapore)</option>
-                                <option value="HK">🇭🇰 香港 (Hong_Kong)</option>
-                                <option value="TW">🇹🇼 台湾 (Taipei)</option>
-                                <option value="CN">🇨🇳 中国 (Shanghai)</option>
-                            </select>
-                            <button class="btn btn-outline btn-sm" onclick="generateRandomFingerprintUI()">🎲 随机指纹</button>
+                <div class="form-group" id="modalSysVPNProxyGroup" style="display:none;">
+                  <label class="form-label">系统环境与 VPN</label>
+                  <div class="inline-check">
+                    <button type="button" class="btn btn-outline btn-sm" id="btnCheckSysVPN" onclick="checkSystemProxyAction()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg><span>检查状态</span></button>
+                    <span id="sysVPNProxyStatus" class="inline-status">尚未检测</span>
+                  </div>
+                  <div id="sysVPNProxyPorts" class="port-chips"></div>
+                </div>
+
+                <div class="form-group" id="modalCustomProxyGroup" style="display:none;">
+                  <label class="form-label">代理地址</label>
+                  <div class="inline-check">
+                    <input type="text" id="modalProfProxy" class="form-input mono" placeholder="104.28.19.45:8080:user:pass">
+                    <button type="button" class="btn btn-outline btn-sm" onclick="testModalProxy()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 18v-2M9 18v-6M14 18V9M19 18V5"/></svg><span>测速</span></button>
+                  </div>
+                  <label class="check-row">
+                    <input type="checkbox" id="modalProfViaAero">
+                    <span>经 Aero 常驻端口串联出站（浏览器 → Aero → 自备代理）<em>不勾选则浏览器直接连自备代理；勾选后 Aero 不可用会拒绝启动，不会改走直连。</em></span>
+                  </label>
+                </div>
+                <div id="modalProxyFeedback" class="proxy-feedback" style="display:none;"></div>
+              </div>
+
+              <!-- 指纹：国家 + 平台，其余折叠 -->
+              <div class="tab-pane" data-pane="fp">
+                <div class="auto-note">
+                  <b>默认全自动</b>
+                  <span>按所选国家与本机系统成套生成设备参数，并在启动时跟随出口 IP 校正时区与语言。</span>
+                </div>
+                <div class="form-grid-2">
+                  <div class="form-group">
+                    <label class="form-label">国家 / 地区</label>
+                    <select id="modalProfCountry" class="form-select" onchange="onCountryChange()">
+                      <option value="US">美国 (New_York)</option>
+                      <option value="JP">日本 (Tokyo)</option>
+                      <option value="GB">英国 (London)</option>
+                      <option value="DE">德国 (Berlin)</option>
+                      <option value="SG">新加坡 (Singapore)</option>
+                      <option value="HK">香港 (Hong_Kong)</option>
+                      <option value="TW">台湾 (Taipei)</option>
+                      <option value="CN">中国 (Shanghai)</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label class="form-label">设备平台</label>
+                    <select id="modalProfPlatform" class="form-select" onchange="updateUAPreview()">
+                      <option value="auto">自动（与本机系统同族，推荐）</option>
+                      <option value="Win32">Windows (Win32)</option>
+                      <option value="MacIntel">macOS (MacIntel)</option>
+                      <option value="Linux x86_64">Linux (x86_64)</option>
+                    </select>
+                  </div>
+                </div>
+                <div><button class="btn btn-outline btn-sm" onclick="generateRandomFingerprintUI()">重新随机生成</button></div>
+
+                <details class="fold">
+                  <summary>手动调整设备参数<em>一般无需修改</em></summary>
+                  <div class="fold-body">
+                    <div class="form-grid-2">
+                      <div class="form-group">
+                        <label class="form-label">时区</label>
+                        <select id="modalProfTimezone" class="form-select">
+                          <option value="America/New_York">America/New_York (UTC-5)</option>
+                          <option value="America/Los_Angeles">America/Los_Angeles (UTC-8)</option>
+                          <option value="America/Chicago">America/Chicago (UTC-6)</option>
+                          <option value="Europe/London">Europe/London (UTC+0)</option>
+                          <option value="Europe/Berlin">Europe/Berlin (UTC+1)</option>
+                          <option value="Europe/Paris">Europe/Paris (UTC+1)</option>
+                          <option value="Asia/Tokyo">Asia/Tokyo (UTC+9)</option>
+                          <option value="Asia/Shanghai">Asia/Shanghai (UTC+8)</option>
+                          <option value="Asia/Hong_Kong">Asia/Hong_Kong (UTC+8)</option>
+                          <option value="Asia/Singapore">Asia/Singapore (UTC+8)</option>
+                          <option value="Australia/Sydney">Australia/Sydney (UTC+10)</option>
+                        </select>
+                      </div>
+                      <div class="form-group">
+                        <label class="form-label">语言</label>
+                        <div class="inline-check">
+                          <select id="modalProfLangSelect" class="form-select" onchange="onLangSelectChange()">
+                            <option value="system" selected>跟随系统语言</option>
+                            <option value="zh-CN,zh">中文(简体) zh-CN,zh</option>
+                            <option value="en-US,en">英语(美国) en-US,en</option>
+                            <option value="en-GB,en">英语(英国) en-GB,en</option>
+                            <option value="zh-TW,zh">中文(繁体) zh-TW,zh</option>
+                            <option value="zh-HK,zh">中文(香港) zh-HK,zh</option>
+                            <option value="ja-JP,ja">日语(日本) ja-JP,ja</option>
+                            <option value="de-DE,de">德语(德国) de-DE,de</option>
+                            <option value="fr-FR,fr">法语(法国) fr-FR,fr</option>
+                            <option value="es-ES,es">西班牙语 es-ES,es</option>
+                            <option value="ru-RU,ru">俄语 ru-RU,ru</option>
+                            <option value="ko-KR,ko">韩语 ko-KR,ko</option>
+                            <option value="pt-BR,pt">葡萄牙语 pt-BR,pt</option>
+                            <option value="vi-VN,vi">越南语 vi-VN,vi</option>
+                            <option value="custom">自定义…</option>
+                          </select>
+                          <input type="text" id="modalProfLanguages" class="form-input mono lang-code" value="system" placeholder="system 或 zh-CN,zh" oninput="syncLangSelectFromInput(this.value)">
                         </div>
-                    </div>
-                    <div class="form-grid-3">
-                        <div class="form-group">
-                            <label class="form-label">时区选择 (Timezone) *</label>
-                            <select id="modalProfTimezone" class="form-select">
-                                <option value="America/New_York">America/New_York (UTC-5)</option>
-                                <option value="America/Los_Angeles">America/Los_Angeles (UTC-8)</option>
-                                <option value="America/Chicago">America/Chicago (UTC-6)</option>
-                                <option value="Europe/London">Europe/London (UTC+0)</option>
-                                <option value="Europe/Berlin">Europe/Berlin (UTC+1)</option>
-                                <option value="Europe/Paris">Europe/Paris (UTC+1)</option>
-                                <option value="Asia/Tokyo">Asia/Tokyo (UTC+9)</option>
-                                <option value="Asia/Shanghai">Asia/Shanghai (UTC+8)</option>
-                                <option value="Asia/Hong_Kong">Asia/Hong_Kong (UTC+8)</option>
-                                <option value="Asia/Singapore">Asia/Singapore (UTC+8)</option>
-                                <option value="Australia/Sydney">Australia/Sydney (UTC+10)</option>
-                            </select>
-                        </div>
-                        <!-- 语言选择 + 自定义代码输入联动 -->
-                        <div class="form-group">
-                            <label class="form-label">语言设置 (Languages) *</label>
-                            <div style="display:flex; gap:6px;">
-                                <select id="modalProfLangSelect" class="form-select" style="flex:1;" onchange="onLangSelectChange()">
-                                    <option value="system" selected>🖥️ 跟随系统语言 (自动同步)</option>
-                                    <option value="zh-CN,zh">🇨🇳 中文(简体) - zh-CN,zh</option>
-                                    <option value="en-US,en">🇺🇸 英语(美国) - en-US,en</option>
-                                    <option value="en-GB,en">🇬🇧 英语(英国) - en-GB,en</option>
-                                    <option value="zh-TW,zh">🇹🇼 中文(繁体) - zh-TW,zh</option>
-                                    <option value="zh-HK,zh">🇭🇰 中文(香港) - zh-HK,zh</option>
-                                    <option value="ja-JP,ja">🇯🇵 日语(日本) - ja-JP,ja</option>
-                                    <option value="de-DE,de">🇩🇪 德语(德国) - de-DE,de</option>
-                                    <option value="fr-FR,fr">🇫🇷 法语(法国) - fr-FR,fr</option>
-                                    <option value="es-ES,es">🇪🇸 西班牙语 - es-ES,es</option>
-                                    <option value="ru-RU,ru">🇷🇺 俄语 - ru-RU,ru</option>
-                                    <option value="ko-KR,ko">🇰🇷 韩语 - ko-KR,ko</option>
-                                    <option value="pt-BR,pt">🇧🇷 葡萄牙语 - pt-BR,pt</option>
-                                    <option value="vi-VN,vi">🇻🇳 越南语 - vi-VN,vi</option>
-                                    <option value="custom">✏️ 自定义输入代码...</option>
-                                </select>
-                                <input type="text" id="modalProfLanguages" class="form-input" style="width:110px;" value="system" placeholder="system 或 zh-CN,zh" oninput="syncLangSelectFromInput(this.value)">
-                            </div>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">模拟平台 (Platform)</label>
-                            <select id="modalProfPlatform" class="form-select" onchange="updateUAPreview()">
-                                <option value="auto">自动（按本机系统成套生成，推荐）</option>
-                                <option value="Win32">Windows (Win32)</option>
-                                <option value="MacIntel">macOS (MacIntel)</option>
-                                <option value="Linux x86_64">Linux (x86_64)</option>
-                            </select>
-                        </div>
-                    </div>
-                    <div class="form-grid-3">
-                        <div class="form-group">
-                            <label class="form-label">屏幕分辨率 (Resolution)</label>
-                            <select id="modalProfResolution" class="form-select">
-                                <option value="1920x1080">1920 x 1080 (1080P)</option>
-                                <option value="2560x1440">2560 x 1440 (2K)</option>
-                                <option value="1440x900">1440 x 900 (MacBook)</option>
-                                <option value="1366x768">1366 x 768 (便携本)</option>
-                                <option value="1280x800">1280 x 800</option>
-                                <option value="3840x2160">3840 x 2160 (4K)</option>
-                            </select>
-                        </div>
-                        <!-- CPU 核心数: 严格从低到高升序排列 -->
-                        <div class="form-group">
-                            <label class="form-label">CPU 核心数 (升序排列)</label>
-                            <select id="modalProfCPU" class="form-select">
-                                <option value="2">2 核心 (轻量环境)</option>
-                                <option value="4">4 核心 (主流标准)</option>
-                                <option value="6">6 核心 (中端配置)</option>
-                                <option value="8">8 核心 (推荐配置)</option>
-                                <option value="12">12 核心 (高性能)</option>
-                                <option value="16">16 核心 (工作站)</option>
-                                <option value="24">24 核心 (极高配置)</option>
-                                <option value="32">32 核心 (顶级规格)</option>
-                            </select>
-                        </div>
-                        <!-- 内存大小: 严格从低到高升序排列 -->
-                        <div class="form-group">
-                            <label class="form-label">设备内存 (升序排列)</label>
-                            <select id="modalProfMemory" class="form-select">
-                                <option value="2">2 GB (极简环境)</option>
-                                <option value="4">4 GB (标准配置)</option>
-                                <option value="8" selected>8 GB (推荐配置，Chrome 浏览器上限)</option>
-                            </select>
-                        </div>
+                      </div>
+                      <div class="form-group">
+                        <label class="form-label">屏幕分辨率</label>
+                        <select id="modalProfResolution" class="form-select">
+                          <option value="1920x1080">1920 x 1080 (1080P)</option>
+                          <option value="2560x1440">2560 x 1440 (2K)</option>
+                          <option value="1440x900">1440 x 900 (MacBook)</option>
+                          <option value="1366x768">1366 x 768 (便携本)</option>
+                          <option value="1280x800">1280 x 800</option>
+                          <option value="3840x2160">3840 x 2160 (4K)</option>
+                        </select>
+                      </div>
+                      <div class="form-group">
+                        <label class="form-label">WebGL 显卡</label>
+                        <select id="modalProfWebGL" class="form-select">
+                          <option value="intel">ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11)</option>
+                          <option value="nvidia">ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11)</option>
+                          <option value="apple">ANGLE (Apple, Apple M2 Pro, OpenGL 4.1)</option>
+                          <option value="amd">ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11)</option>
+                        </select>
+                      </div>
+                      <div class="form-group">
+                        <label class="form-label">CPU 核心数</label>
+                        <select id="modalProfCPU" class="form-select">
+                          <option value="2">2 核心</option>
+                          <option value="4">4 核心</option>
+                          <option value="6">6 核心</option>
+                          <option value="8">8 核心（推荐）</option>
+                          <option value="12">12 核心</option>
+                          <option value="16">16 核心</option>
+                          <option value="24">24 核心</option>
+                          <option value="32">32 核心</option>
+                        </select>
+                      </div>
+                      <div class="form-group">
+                        <label class="form-label">设备内存</label>
+                        <select id="modalProfMemory" class="form-select">
+                          <option value="2">2 GB</option>
+                          <option value="4">4 GB</option>
+                          <option value="8" selected>8 GB（推荐，Chrome 上报上限）</option>
+                        </select>
+                      </div>
                     </div>
                     <div class="form-group">
-                        <label class="form-label">User-Agent 自动对齐预览</label>
-                        <input type="text" id="modalProfUA" class="form-input" style="font-size:11px; font-family:monospace;">
+                      <label class="form-label">User-Agent（随内核版本自动对齐）</label>
+                      <input type="text" id="modalProfUA" class="form-input mono">
                     </div>
-                </div>
+                  </div>
+                </details>
+              </div>
 
-                <!-- 4. 防反爬深度保护开关 -->
-                <div class="section-card">
-                    <div class="section-title"><span>🔒 防反爬深度保护开关</span></div>
-                    <div class="form-grid-2">
-                        <div class="form-group">
-                            <label class="form-label">WebGL 渲染显卡掩饰</label>
-                            <select id="modalProfWebGL" class="form-select">
-                                <option value="intel">ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11)</option>
-                                <option value="nvidia">ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 Direct3D11)</option>
-                                <option value="apple">ANGLE (Apple, Apple M2 Pro, OpenGL 4.1)</option>
-                                <option value="amd">ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11)</option>
-                            </select>
-                        </div>
-                        <div>
-                            <label class="form-label">核心防御开关</label>
-                            <div class="checkbox-group">
-                                <label class="checkbox-item"><input type="checkbox" id="modalProfCanvasNoise" checked> Canvas 噪点微扰</label>
-                                <label class="checkbox-item"><input type="checkbox" id="modalProfAudioNoise" checked> Audio 混淆扰动</label>
-                                <label class="checkbox-item"><input type="checkbox" id="modalProfWebRTCBlock" checked> WebRTC 真实IP拦截</label>
-                                <label class="checkbox-item"><input type="checkbox" id="modalProfGeoFollow" checked> 启动时按出口 IP 自动设置国家、时区与语言</label>
-                                <label class="checkbox-item"><input type="checkbox" id="modalProfWebdriver" checked disabled> 抹除 WebDriver</label>
-                            </div>
-                        </div>
-                    </div>
-                </div>
+              <!-- 高级：防护开关 -->
+              <div class="tab-pane" data-pane="adv">
+                <label class="switch-row">
+                  <input type="checkbox" id="modalProfGeoFollow" checked>
+                  <span><b>跟随出口 IP</b><em>启动时按出口 IP 自动设置国家、时区与语言</em></span>
+                </label>
+                <label class="switch-row">
+                  <input type="checkbox" id="modalProfWebRTCBlock" checked>
+                  <span><b>WebRTC 防泄漏</b><em>拦截会暴露真实 IP 的 WebRTC 候选地址</em></span>
+                </label>
+                <label class="switch-row">
+                  <input type="checkbox" id="modalProfCanvasNoise" checked>
+                  <span><b>Canvas 噪点</b><em>对导出的画布数据做稳定的微扰</em></span>
+                </label>
+                <label class="switch-row">
+                  <input type="checkbox" id="modalProfAudioNoise" checked>
+                  <span><b>Audio 扰动</b><em>对音频指纹做一次性微扰</em></span>
+                </label>
+                <label class="switch-row is-locked">
+                  <input type="checkbox" id="modalProfWebdriver" checked disabled>
+                  <span><b>抹除 WebDriver</b><em>始终开启</em></span>
+                </label>
+              </div>
             </div>
+
             <div class="modal-footer">
-                <button class="btn btn-outline" onclick="closeProfileModal()">取消</button>
-                <button class="btn" id="modalSubmitBtn" onclick="submitProfileForm()">🚀 立即创建环境</button>
+              <button class="btn btn-outline" onclick="closeProfileModal()">取消</button>
+              <button class="btn btn-blue" id="modalSubmitBtn" onclick="submitProfileForm()">创建环境</button>
             </div>
+          </div>
         </div>
-    </div>
-
 
       </section>
 
@@ -578,6 +589,21 @@
       </div>
     </div>
   </div>
+
+  <script>
+    /* 纯界面行为：环境弹窗页签与系统出口徽章的开合；业务逻辑都在 app.js */
+    function modalTab(t) {
+      var m = document.getElementById('profileModal');
+      if (!m) return;
+      m.setAttribute('data-tab', t);
+      var tabs = m.querySelectorAll('.modal-tab');
+      for (var i = 0; i < tabs.length; i++) tabs[i].classList.toggle('active', tabs[i].getAttribute('data-tab') === t);
+    }
+    document.addEventListener('click', function (e) {
+      var b = document.getElementById('netBadge');
+      if (b && !b.contains(e.target)) b.classList.remove('open');
+    });
+  </script>
 
   <script src="bridge.js"></script>
   <script src="app.js"></script>

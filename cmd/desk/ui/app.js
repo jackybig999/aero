@@ -276,17 +276,17 @@ function renderNodesList(nodes) {
       latencyText = '< 1 ms';
     }
 
-    const itemBorder = n.active ? '1px solid #3b82f6' : '1px solid var(--line)';
-    const itemBg = n.active ? 'rgba(59, 130, 246, 0.1)' : 'rgba(255, 255, 255, 0.02)';
+    const itemBorder = n.active ? '1px solid var(--mint)' : '1px solid var(--line)';
+    const itemBg = n.active ? 'var(--mint-soft)' : 'rgba(255, 255, 255, 0.02)';
 
     item.style.cssText = `display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:6px;border:${itemBorder};background:${itemBg};cursor:pointer;transition:all 0.15s ease`;
     item.innerHTML = `
       <div style="display:flex;align-items:center;gap:8px;overflow:hidden">
-        <span style="font-size:13px">${n.active ? '🟢' : '⚪'}</span>
+        <span class="status-dot${n.active ? ' online' : ''}"></span>
         <div style="display:flex;flex-direction:column;overflow:hidden">
           <div style="display:flex;align-items:center;gap:6px">
             <span style="font-size:12px;font-weight:${n.active ? '700' : '500'};color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHTML(n.name || n.address)}</span>
-            ${n.active ? '<span style="font-size:9px;background:#3b82f6;color:#fff;padding:0 4px;border-radius:3px">已连</span>' : ''}
+            ${n.active ? '<span style="font-size:9px;background:var(--mint);color:var(--mint-ink);padding:0 4px;border-radius:3px;font-weight:700">已连</span>' : ''}
           </div>
           <span style="font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHTML(n.address)}</span>
         </div>
@@ -657,7 +657,7 @@ function escapeHtml(str) {
         let filteredProfiles = [];
         let availableKernels = [];
         let selectedProfileIds = new Set();
-        let currentView = 'table'; // 'table' or 'card'
+        let currentView = 'card'; // 'card'（默认）或 'table'
         let defaultStartupURL = 'https://whoer.net/en';
 
         let isInitializing = false;
@@ -998,8 +998,8 @@ function escapeHtml(str) {
             currentView = mode;
             document.getElementById('tableViewContainer').style.display = mode === 'table' ? 'block' : 'none';
             document.getElementById('cardViewContainer').style.display = mode === 'card' ? 'grid' : 'none';
-            document.getElementById('viewBtnTable').style.background = mode === 'table' ? 'rgba(99,102,241,0.3)' : 'transparent';
-            document.getElementById('viewBtnCard').style.background = mode === 'card' ? 'rgba(99,102,241,0.3)' : 'transparent';
+            document.getElementById('viewBtnTable').classList.toggle('active', mode === 'table');
+            document.getElementById('viewBtnCard').classList.toggle('active', mode === 'card');
             renderCurrentView();
         }
 
@@ -1011,116 +1011,107 @@ function escapeHtml(str) {
             }
         }
 
+        /* ── 环境展示用的共用辅助（卡片、列表、局部状态更新都用这一份，样式全在 style.css） ── */
+        const PF_ICONS = {
+            play: '<path d="M8 5.5v13l11-6.5z" fill="currentColor"/>',
+            stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor"/>',
+            edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
+            copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+            del: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/>',
+            dl: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>'
+        };
+        function pfIcon(name, size) {
+            size = size || 15;
+            return '<svg class="ico" viewBox="0 0 24 24" width="' + size + '" height="' + size + '" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + PF_ICONS[name] + '</svg>';
+        }
+
+        function parseFP(p) {
+            try { return JSON.parse(p.fingerprint_config || '{}') || {}; } catch (e) { return {}; }
+        }
+        function profileInitials(p, fp) {
+            const c = String(fp.country || '').toUpperCase();
+            if (/^[A-Z]{2}$/.test(c)) return c;
+            const n = String(p.name || '').trim();
+            return n ? Array.from(n)[0].toUpperCase() : '?';
+        }
+        function profileHue(id) { return (Number(id) * 47 + 150) % 360; }
+        function profileEgressLabel(p, fp) {
+            const m = fp.proxy_mode || (p.proxy_id > 0 ? 'custom' : 'aero');
+            return { aero: 'Aero 代理', vpn: '系统代理', system: '系统代理', custom: '自备代理', direct: '直连（暴露本机 IP）' }[m] || 'Aero 代理';
+        }
+        function profileKernelLabel(p) {
+            const name = p.kernel_type === 'firefox' ? 'Firefox' : (p.kernel_type === 'safari' ? 'Safari' : 'Chromium');
+            return name + (p.kernel_version ? ' ' + p.kernel_version : '');
+        }
+        function profileKernelTagClass(p) {
+            return p.kernel_type === 'firefox' ? 'tag-firefox' : (p.kernel_type === 'safari' ? 'tag-safari' : 'tag-chrome');
+        }
+        function profileStatusInfo(status) {
+            switch (status) {
+                case 'running': return { cls: 'run', text: '运行中' };
+                case 'starting': return { cls: 'busy', text: '启动中…' };
+                case 'stopping': return { cls: 'busy', text: '正在停止…' };
+                case 'error': return { cls: 'err', text: '异常' };
+            }
+            return { cls: '', text: '已停止' };
+        }
+        function profileCardClass(status) {
+            if (status === 'running') return ' is-running';
+            if (status === 'error') return ' is-error';
+            if (status === 'starting' || status === 'stopping') return ' is-busy';
+            return '';
+        }
+        function profileFpSummary(fp) {
+            return {
+                tz: fp.timezone || '-',
+                res: fp.screen_width ? fp.screen_width + '×' + fp.screen_height : '-',
+                hw: fp.hardware_concurrency ? fp.hardware_concurrency + ' 核 / ' + (fp.device_memory || '?') + ' GB' : '-'
+            };
+        }
+        function langSelectHtml(p, fp) {
+            const cur = (fp.languages && fp.languages.length) ? fp.languages.join(',') : 'system';
+            const opts = [
+                ['system', '跟随系统'], ['zh-CN,zh', '中文(简体)'], ['en-US,en', '英语(美国)'], ['ja-JP,ja', '日语(日本)'],
+                ['zh-TW,zh', '中文(繁体)'], ['zh-HK,zh', '中文(香港)'], ['de-DE,de', '德语(德国)'], ['fr-FR,fr', '法语(法国)']
+            ];
+            const known = opts.some(o => o[0] === cur);
+            let html = '<select class="form-select" onchange="quickUpdateLanguage(' + p.id + ', this.value)" title="选择启动语言（立即保存）">';
+            html += opts.map(o => '<option value="' + o[0] + '"' + (o[0] === cur ? ' selected' : '') + '>' + o[1] + '</option>').join('');
+            html += '<option value="custom"' + (known ? '' : ' selected') + '>' + (known ? '自定义…' : '自定义: ' + escapeHTML(cur)) + '</option></select>';
+            return html;
+        }
+        function profileActionIcons(id, name) {
+            return '<button class="icon-btn" onclick="openEditProfileModal(' + id + ')" title="编辑环境">' + pfIcon('edit') + '</button>' +
+                '<button class="icon-btn" onclick="cloneProfile(' + id + ')" title="克隆环境">' + pfIcon('copy') + '</button>' +
+                '<button class="icon-btn danger" onclick="deleteProfile(' + id + ', \'' + escapeQuotes(name) + '\')" title="删除环境">' + pfIcon('del') + '</button>';
+        }
+
         function renderTableView() {
             const tbody = document.getElementById('profileTableBody');
             if (!filteredProfiles || filteredProfiles.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:32px; color:var(--text-muted);">暂无符合条件的环境，可点击 "+ 新建环境" 添加</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">暂无符合条件的环境，点击右上角“新建环境”添加</td></tr>';
                 return;
             }
 
             tbody.innerHTML = filteredProfiles.map(p => {
-                const isRunning = p.status === 'running';
-                const isStarting = p.status === 'starting';
-                const isStopping = p.status === 'stopping';
-                const isError = p.status === 'error';
+                const st = p.status || 'stopped';
+                const fp = parseFP(p);
+                const sum = profileFpSummary(fp);
                 const isChecked = selectedProfileIds.has(p.id);
-
-                let statusBadge = isRunning ? 
-                    '<span style="color:#6ee7b7; font-weight:600; display:inline-flex; align-items:center; gap:4px;"><span class="pulse-dot"></span> 运行中</span>' : 
-                    (isStarting ? '<span style="color:#fcd34d; font-weight:600;">⏳ 启动中...</span>' :
-                    (isStopping ? '<span style="color:#fcd34d; font-weight:600;">⏳ 正在停止...</span>' :
-                    (isError ? '<span style="color:#ef4444; font-weight:600;">🔴 异常</span>' : 
-                    '<span style="color:#94a3b8;">⚪ 已停止</span>')));
-
-                let kernelTag = p.kernel_type === 'firefox' ? 
-                    '<span class="tag-badge tag-firefox">🦊 Firefox</span>' : 
-                    (p.kernel_type === 'safari' ?
-                    '<span class="tag-badge tag-safari">🧭 Safari</span>' :
-                    '<span class="tag-badge tag-chrome">🌐 Chromium</span>');
-
-                let tz = '-', lang = '-', res = '-', hw = '-', countryFlag = '🌐';
-                try {
-                    if (p.fingerprint_config) {
-                        const fp = JSON.parse(p.fingerprint_config);
-                        if (fp.timezone) tz = fp.timezone;
-                        if (fp.languages) lang = fp.languages.join(',');
-                        if (fp.screen_width) res = fp.screen_width + 'x' + fp.screen_height;
-                        if (fp.hardware_concurrency) hw = fp.hardware_concurrency + '核/' + fp.device_memory + 'G';
-                        if (fp.country === 'US') countryFlag = '🇺🇸';
-                        else if (fp.country === 'JP') countryFlag = '🇯🇵';
-                        else if (fp.country === 'GB') countryFlag = '🇬🇧';
-                        else if (fp.country === 'DE') countryFlag = '🇩🇪';
-                        else if (fp.country === 'SG') countryFlag = '🇸🇬';
-                        else if (fp.country === 'HK') countryFlag = '🇭🇰';
-                        else if (fp.country === 'TW') countryFlag = '🇹🇼';
-                    }
-                } catch(e) {}
-
-                let currentLang = lang || 'system';
-                let isSystem = currentLang === 'system';
-                let isZh = currentLang.startsWith('zh-CN') || currentLang === 'zh';
-                let isEn = currentLang.startsWith('en-US') || currentLang === 'en';
-                let isJa = currentLang.startsWith('ja');
-                let isTw = currentLang.startsWith('zh-TW');
-                let isHk = currentLang.startsWith('zh-HK');
-                let isDe = currentLang.startsWith('de');
-                let isFr = currentLang.startsWith('fr');
-
-                let langSelectHtml = '<select class="form-select" style="padding:1px 4px; font-size:10.5px; height:22px; width:128px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.16); border-radius:4px;" onchange="quickUpdateLanguage(' + p.id + ', this.value)" title="选择启动时界面语言 (自动永久保存入配置)">' +
-                    '<option value="system"' + (isSystem ? ' selected' : '') + '>🖥️ 跟随系统</option>' +
-                    '<option value="zh-CN,zh"' + (isZh && !isSystem ? ' selected' : '') + '>🇨🇳 中文(简体)</option>' +
-                    '<option value="en-US,en"' + (isEn ? ' selected' : '') + '>🇺🇸 英语(美国)</option>' +
-                    '<option value="ja-JP,ja"' + (isJa ? ' selected' : '') + '>🇯🇵 日语(日本)</option>' +
-                    '<option value="zh-TW,zh"' + (isTw ? ' selected' : '') + '>🇹🇼 中文(繁体)</option>' +
-                    '<option value="zh-HK,zh"' + (isHk ? ' selected' : '') + '>🇭🇰 中文(香港)</option>' +
-                    '<option value="de-DE,de"' + (isDe ? ' selected' : '') + '>🇩🇪 德语(德国)</option>' +
-                    '<option value="fr-FR,fr"' + (isFr ? ' selected' : '') + '>🇫🇷 法语(法国)</option>' +
-                    '<option value="custom"' + (!isSystem && !isZh && !isEn && !isJa && !isTw && !isHk && !isDe && !isFr ? ' selected' : '') + '>✏️ 自定义: ' + escapeHTML(currentLang) + '</option>' +
-                '</select>';
-
-                let netBadge = p.proxy_id > 0 ? 
-                    '<span style="color:#fcd34d;">🛒 购买代理</span>' : 
-                    '<span style="color:#6ee7b7;">🚀 Aero / 系统</span>';
-
-                let actionBtn = '';
-                if (isStarting) {
-                    actionBtn = '<button class="btn btn-outline btn-sm" disabled style="opacity:0.75; cursor:not-allowed;">⏳ 启动中...</button>';
-                } else if (isStopping) {
-                    actionBtn = '<button class="btn btn-outline btn-sm" disabled style="opacity:0.75; cursor:not-allowed;">⏳ 正在停止...</button>';
-                } else if (isRunning) {
-                    actionBtn = '<button class="btn btn-warning btn-sm" onclick="stopProfile(' + p.id + ')">⏹ 停止</button>';
-                } else {
-                    actionBtn = '<button class="btn btn-success btn-sm" id="btnStart_' + p.id + '" onclick="startProfile(' + p.id + ')">▶ 启动</button>';
-                }
-
-                return '<tr id="profileRow_' + p.id + '" class="' + (isRunning ? 'row-running' : '') + '">' +
-                    '<td style="text-align:center;"><input type="checkbox" ' + (isChecked ? 'checked' : '') + ' onchange="toggleSelectProfile(' + p.id + ', this.checked)"></td>' +
-                    '<td style="color:var(--text-dim); font-weight:600;">#' + p.id + '</td>' +
-                    '<td style="min-width:140px;">' +
-                        '<div style="font-weight:600; color:#fff; display:flex; align-items:center; gap:6px;">' +
-                            '<span>' + countryFlag + '</span>' +
-                            '<span>' + escapeHTML(p.name) + '</span>' +
-                        '</div>' +
-                        (p.notes ? '<div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">' + escapeHTML(p.notes) + '</div>' : '') +
-                    '</td>' +
-                    '<td>' + kernelTag + '</td>' +
-                    '<td>' + netBadge + '</td>' +
-                    '<td style="font-size:11px; color:#cbd5e1;">' +
-                        '<div style="display:flex; align-items:center; gap:5px; margin-bottom:3px;">' +
-                            '<span style="color:var(--text-muted); font-size:10.5px;">启动语言:</span>' +
-                            langSelectHtml +
-                        '</div>' +
-                        '<div style="color:var(--text-muted); font-size:10px;">时区: ' + tz + ' | ' + res + ' | ' + hw + '</div>' +
-                    '</td>' +
-                    '<td id="statusCell_' + p.id + '">' + statusBadge + '</td>' +
-                    '<td style="text-align:right;">' +
-                        '<div id="actionCell_' + p.id + '" style="display:inline-flex; gap:4px;">' +
-                            actionBtn +
-                            '<button class="btn btn-outline btn-sm" onclick="openEditProfileModal(' + p.id + ')" title="编辑环境指纹">✏️ 编辑</button>' +
-                            '<button class="btn btn-outline btn-sm" onclick="cloneProfile(' + p.id + ')" title="克隆复制环境">📋 克隆</button>' +
-                            '<button class="btn btn-outline btn-danger btn-sm" onclick="deleteProfile(' + p.id + ', \'' + escapeQuotes(p.name) + '\')" title="彻底删除环境">🗑️</button>' +
-                        '</div>' +
-                    '</td>' +
+                return '<tr id="profileRow_' + p.id + '" class="' + (st === 'running' ? 'row-running' : '') + '">' +
+                    '<td class="col-check"><input type="checkbox" ' + (isChecked ? 'checked' : '') + ' onchange="toggleSelectProfile(' + p.id + ', this.checked)"></td>' +
+                    '<td class="col-id mono" style="color:var(--dim)">#' + p.id + '</td>' +
+                    '<td><div class="cell-name">' +
+                        '<span class="avatar avatar-sm" data-state="' + st + '" style="--h:' + profileHue(p.id) + '">' + escapeHTML(profileInitials(p, fp)) + '</span>' +
+                        '<div><b>' + escapeHTML(p.name) + '</b><em>' + (escapeHTML(p.notes) || '无备注') + '</em></div>' +
+                    '</div></td>' +
+                    '<td><span class="tag-badge ' + profileKernelTagClass(p) + '">' + escapeHTML(profileKernelLabel(p)) + '</span></td>' +
+                    '<td>' + escapeHTML(profileEgressLabel(p, fp)) + '</td>' +
+                    '<td><div class="fp-cell"><span class="mono">' + escapeHTML(sum.tz) + ' · ' + sum.res + ' · ' + sum.hw + '</span></div></td>' +
+                    '<td id="statusCell_' + p.id + '">' + getStatusBadgeHtml(st) + '</td>' +
+                    '<td class="col-act"><div id="actionCell_' + p.id + '" class="row-actions">' +
+                        getActionBtnHtml(p.id, st, false) + profileActionIcons(p.id, p.name) +
+                    '</div></td>' +
                 '</tr>';
             }).join('');
         }
@@ -1128,94 +1119,33 @@ function escapeHtml(str) {
         function renderCardView() {
             const container = document.getElementById('cardViewContainer');
             if (!filteredProfiles || filteredProfiles.length === 0) {
-                container.innerHTML = '<div style="color:var(--text-muted); padding:30px; grid-column:1/-1;">暂无符合条件的环境</div>';
+                container.innerHTML = '<div class="empty-state">暂无符合条件的环境，点击右上角“新建环境”添加</div>';
                 return;
             }
 
             container.innerHTML = filteredProfiles.map(p => {
-                const isRunning = p.status === 'running';
-                const isStarting = p.status === 'starting';
-                const isStopping = p.status === 'stopping';
+                const st = p.status || 'stopped';
+                const fp = parseFP(p);
+                const sum = profileFpSummary(fp);
                 const isChecked = selectedProfileIds.has(p.id);
-
-                let statusBadge = isRunning ? 
-                    '<span style="color:#6ee7b7; font-weight:600;"><span class="pulse-dot"></span> 运行中</span>' : 
-                    (isStarting ? '<span style="color:#fcd34d; font-weight:600;">⏳ 启动中...</span>' :
-                    (isStopping ? '<span style="color:#fcd34d; font-weight:600;">⏳ 正在停止...</span>' :
-                    '<span style="color:#94a3b8;">⚪ 已停止</span>'));
-
-                let kernelTag = p.kernel_type === 'firefox' ? 
-                    '<span class="tag-badge tag-firefox">🦊 Firefox</span>' : 
-                    (p.kernel_type === 'safari' ?
-                    '<span class="tag-badge tag-safari">🧭 Safari</span>' :
-                    '<span class="tag-badge tag-chrome">🌐 Chromium</span>');
-
-                let tz = '-', lang = '-', res = '-', hw = '';
-                try {
-                    if (p.fingerprint_config) {
-                        const fp = JSON.parse(p.fingerprint_config);
-                        if (fp.timezone) tz = fp.timezone;
-                        if (fp.languages) lang = fp.languages.join(',');
-                        if (fp.screen_width) res = fp.screen_width + 'x' + fp.screen_height;
-                        if (fp.hardware_concurrency) hw = fp.hardware_concurrency + '核/' + fp.device_memory + 'G';
-                    }
-                } catch(e) {}
-
-                let currentLang = lang || 'system';
-                let isSystem = currentLang === 'system';
-                let isZh = currentLang.startsWith('zh-CN') || currentLang === 'zh';
-                let isEn = currentLang.startsWith('en-US') || currentLang === 'en';
-                let isJa = currentLang.startsWith('ja');
-                let isTw = currentLang.startsWith('zh-TW');
-                let isHk = currentLang.startsWith('zh-HK');
-                let isDe = currentLang.startsWith('de');
-                let isFr = currentLang.startsWith('fr');
-
-                let langSelectHtml = '<select class="form-select" style="padding:1px 4px; font-size:10.5px; height:22px; width:120px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.16); border-radius:4px;" onchange="quickUpdateLanguage(' + p.id + ', this.value)" title="点击立即修改并永久保存该环境的启动语言">' +
-                    '<option value="system"' + (isSystem ? ' selected' : '') + '>🖥️ 跟随系统</option>' +
-                    '<option value="zh-CN,zh"' + (isZh && !isSystem ? ' selected' : '') + '>🇨🇳 中文(简体)</option>' +
-                    '<option value="en-US,en"' + (isEn ? ' selected' : '') + '>🇺🇸 英语(美国)</option>' +
-                    '<option value="ja-JP,ja"' + (isJa ? ' selected' : '') + '>🇯🇵 日语(日本)</option>' +
-                    '<option value="zh-TW,zh"' + (isTw ? ' selected' : '') + '>🇹🇼 中文(繁体)</option>' +
-                    '<option value="zh-HK,zh"' + (isHk ? ' selected' : '') + '>🇭🇰 中文(香港)</option>' +
-                    '<option value="de-DE,de"' + (isDe ? ' selected' : '') + '>🇩🇪 德语(德国)</option>' +
-                    '<option value="fr-FR,fr"' + (isFr ? ' selected' : '') + '>🇫🇷 法语(法国)</option>' +
-                    '<option value="custom"' + (!isSystem && !isZh && !isEn && !isJa && !isTw && !isHk && !isDe && !isFr ? ' selected' : '') + '>✏️ 自定义</option>' +
-                '</select>';
-
-                let actionBtn = '';
-                if (isStarting) {
-                    actionBtn = '<button class="btn btn-outline btn-sm" disabled style="opacity:0.75; cursor:not-allowed;">⏳ 启动中...</button>';
-                } else if (isStopping) {
-                    actionBtn = '<button class="btn btn-outline btn-sm" disabled style="opacity:0.75; cursor:not-allowed;">⏳ 正在停止...</button>';
-                } else if (isRunning) {
-                    actionBtn = '<button class="btn btn-warning btn-sm" onclick="stopProfile(' + p.id + ')">⏹ 停止</button>';
-                } else {
-                    actionBtn = '<button class="btn btn-success btn-sm" id="btnStartCard_' + p.id + '" onclick="startProfile(' + p.id + ')">▶ 启动</button>';
-                }
-
-                return '<div id="profileCard_' + p.id + '" class="profile-card">' +
-                    '<div class="profile-header">' +
-                        '<div class="profile-title">' +
-                            '<input type="checkbox" ' + (isChecked ? 'checked' : '') + ' onchange="toggleSelectProfile(' + p.id + ', this.checked)">' +
-                            '<span style="font-weight:600; color:#fff;">#' + p.id + ' ' + escapeHTML(p.name) + '</span>' +
-                        '</div>' +
-                        kernelTag +
+                return '<div id="profileCard_' + p.id + '" class="profile-card' + profileCardClass(st) + (isChecked ? ' is-selected' : '') + '">' +
+                    '<input type="checkbox" class="pc-check" ' + (isChecked ? 'checked' : '') + ' onchange="toggleSelectProfile(' + p.id + ', this.checked)" title="选择">' +
+                    '<div class="pc-top">' +
+                        '<span class="avatar" data-state="' + st + '" style="--h:' + profileHue(p.id) + '">' + escapeHTML(profileInitials(p, fp)) + '</span>' +
+                        '<div class="pc-id"><div class="pc-name" title="#' + p.id + ' ' + escapeHTML(p.name) + '">' + escapeHTML(p.name) + '</div>' +
+                        '<div class="pc-note">' + (escapeHTML(p.notes) || '无备注') + '</div></div>' +
+                        '<span id="cardStatus_' + p.id + '">' + getStatusBadgeHtml(st) + '</span>' +
                     '</div>' +
-                    '<div style="font-size:11px; color:var(--text-muted); display:flex; flex-direction:column; gap:4px;">' +
-                        '<div>状态: <span id="cardStatus_' + p.id + '">' + statusBadge + '</span></div>' +
-                        '<div style="display:flex; align-items:center; gap:5px;">' +
-                            '<span>启动语言:</span>' +
-                            langSelectHtml +
-                        '</div>' +
-                        '<div>备注: ' + (escapeHTML(p.notes) || '无') + '</div>' +
-                        '<div>出站: ' + (p.proxy_id > 0 ? '🛒 购买代理' : '🚀 Aero / 系统') + '</div>' +
+                    '<div class="pc-meta">' +
+                        '<div class="kv"><i>出站</i><b>' + escapeHTML(profileEgressLabel(p, fp)) + '</b></div>' +
+                        '<div class="kv"><i>内核</i><b>' + escapeHTML(profileKernelLabel(p)) + '</b></div>' +
+                        '<div class="kv"><i>时区</i><b class="mono">' + escapeHTML(sum.tz) + '</b></div>' +
+                        '<div class="kv"><i>启动语言</i>' + langSelectHtml(p, fp) + '</div>' +
+                        '<div class="kv"><i>屏幕</i><b class="mono">' + sum.res + '</b></div>' +
+                        '<div class="kv"><i>硬件</i><b class="mono">' + sum.hw + '</b></div>' +
                     '</div>' +
                     '<div id="cardAction_' + p.id + '" class="profile-card-actions">' +
-                        actionBtn +
-                        '<button class="btn btn-outline btn-sm" onclick="openEditProfileModal(' + p.id + ')">✏️ 编辑</button>' +
-                        '<button class="btn btn-outline btn-sm" onclick="cloneProfile(' + p.id + ')">📋 克隆</button>' +
-                        '<button class="btn btn-outline btn-danger btn-sm" onclick="deleteProfile(' + p.id + ', \'' + escapeQuotes(p.name) + '\')">🗑️</button>' +
+                        getActionBtnHtml(p.id, st, true) + profileActionIcons(p.id, p.name) +
                     '</div>' +
                 '</div>';
             }).join('');
@@ -1238,6 +1168,8 @@ function escapeHtml(str) {
             } else {
                 selectedProfileIds.delete(id);
             }
+            const card = document.getElementById('profileCard_' + id);
+            if (card) card.classList.toggle('is-selected', !!checked);
             updateSelectionUI();
         }
 
@@ -1366,9 +1298,10 @@ function escapeHtml(str) {
 
         async function openNewProfileModal() {
             document.getElementById('modalProfileId').value = "0";
-            document.getElementById('modalTitleIcon').innerText = "🚀";
+            document.getElementById('modalTitleIcon').innerText = "";
             document.getElementById('modalTitleText').innerText = "新建指纹环境";
-            document.getElementById('modalSubmitBtn').innerText = "🚀 立即创建环境";
+            document.getElementById('modalSubmitBtn').innerText = "创建环境";
+            modalTab('basic');
 
             if (!availableKernels || availableKernels.length === 0) {
                 await loadKernelsList();
@@ -1403,9 +1336,10 @@ function escapeHtml(str) {
             if (!p) return;
 
             document.getElementById('modalProfileId').value = String(p.id);
-            document.getElementById('modalTitleIcon').innerText = "✏️";
+            document.getElementById('modalTitleIcon').innerText = "";
             document.getElementById('modalTitleText').innerText = "编辑指纹环境 (ID: #" + p.id + ")";
-            document.getElementById('modalSubmitBtn').innerText = "💾 保存修改";
+            document.getElementById('modalSubmitBtn').innerText = "保存修改";
+            modalTab('basic');
 
             if (!availableKernels || availableKernels.length === 0) {
                 await loadKernelsList();
@@ -1598,62 +1532,50 @@ function escapeHtml(str) {
 
         /* 状态与操作按钮渲染辅助 */
         function getStatusBadgeHtml(status) {
-            if (status === 'running') {
-                return '<span style="color:#6ee7b7; font-weight:600; display:inline-flex; align-items:center; gap:4px;"><span class="pulse-dot"></span> 运行中</span>';
-            } else if (status === 'starting') {
-                return '<span style="color:#fcd34d; font-weight:600;">⏳ 启动中...</span>';
-            } else if (status === 'stopping') {
-                return '<span style="color:#fcd34d; font-weight:600;">⏳ 正在停止...</span>';
-            } else if (status === 'error') {
-                return '<span style="color:#ef4444; font-weight:600;">🔴 异常</span>';
-            }
-            return '<span style="color:#94a3b8;">⚪ 已停止</span>';
+            const info = profileStatusInfo(status);
+            return '<span class="pc-state ' + info.cls + '">' + info.text + '</span>';
         }
 
-        function getActionBtnHtml(id, status) {
+        // big=true 为卡片上的主操作按钮；false 为列表里的小按钮。
+        function getActionBtnHtml(id, status, big) {
+            const sz = big ? ' btn-run' : ' btn-sm';
             if (status === 'starting') {
-                return '<button class="btn btn-outline btn-sm" disabled style="opacity:0.75; cursor:not-allowed;">⏳ 启动中...</button>';
+                return '<button class="btn btn-outline' + sz + '" disabled><span>启动中…</span></button>';
             } else if (status === 'stopping') {
-                return '<button class="btn btn-outline btn-sm" disabled style="opacity:0.75; cursor:not-allowed;">⏳ 正在停止...</button>';
+                return '<button class="btn btn-outline' + sz + '" disabled><span>正在停止…</span></button>';
             } else if (status === 'running') {
-                return '<button class="btn btn-warning btn-sm" onclick="stopProfile(' + id + ')">⏹ 停止</button>';
+                return '<button class="btn btn-warning btn-outline' + sz + '" onclick="stopProfile(' + id + ')">' + pfIcon('stop', 13) + '<span>停止</span></button>';
             }
-            return '<button class="btn btn-success btn-sm" id="btnStart_' + id + '" onclick="startProfile(' + id + ')">▶ 启动</button>';
+            return '<button class="btn btn-success' + sz + '" id="' + (big ? 'btnStartCard_' : 'btnStart_') + id + '" onclick="startProfile(' + id + ')">' + pfIcon('play', 13) + '<span>启动</span></button>';
         }
 
         /* 原地精确局部更新单个环境行/卡片状态 (零重绘、零闪烁、零事件丢失) */
         function updateSingleProfileRow(id, status) {
+            const p = profiles.find(item => item.id === id);
+            const pName = p ? p.name : '';
             const row = document.getElementById('profileRow_' + id);
             if (row) {
-                if (status === 'running') row.classList.add('row-running');
-                else row.classList.remove('row-running');
+                row.classList.toggle('row-running', status === 'running');
+                const av = row.querySelector('.avatar');
+                if (av) av.setAttribute('data-state', status);
             }
             const statusCell = document.getElementById('statusCell_' + id);
-            if (statusCell) {
-                statusCell.innerHTML = getStatusBadgeHtml(status);
-            }
+            if (statusCell) statusCell.innerHTML = getStatusBadgeHtml(status);
             const actionCell = document.getElementById('actionCell_' + id);
-            if (actionCell) {
-                const p = profiles.find(item => item.id === id);
-                const pName = p ? p.name : '';
-                actionCell.innerHTML = getActionBtnHtml(id, status) +
-                    '<button class="btn btn-outline btn-sm" onclick="openEditProfileModal(' + id + ')" title="编辑环境指纹">✏️ 编辑</button>' +
-                    '<button class="btn btn-outline btn-sm" onclick="cloneProfile(' + id + ')" title="克隆复制环境">📋 克隆</button>' +
-                    '<button class="btn btn-outline btn-danger btn-sm" onclick="deleteProfile(' + id + ', \'' + escapeQuotes(pName) + '\')" title="彻底删除环境">🗑️</button>';
+            if (actionCell) actionCell.innerHTML = getActionBtnHtml(id, status, false) + profileActionIcons(id, pName);
+
+            const card = document.getElementById('profileCard_' + id);
+            if (card) {
+                card.classList.remove('is-running', 'is-error', 'is-busy');
+                const extra = profileCardClass(status).trim();
+                if (extra) card.classList.add(extra);
+                const av = card.querySelector('.avatar');
+                if (av) av.setAttribute('data-state', status);
             }
             const cardStatus = document.getElementById('cardStatus_' + id);
-            if (cardStatus) {
-                cardStatus.innerHTML = getStatusBadgeHtml(status);
-            }
+            if (cardStatus) cardStatus.innerHTML = getStatusBadgeHtml(status);
             const cardAction = document.getElementById('cardAction_' + id);
-            if (cardAction) {
-                const p = profiles.find(item => item.id === id);
-                const pName = p ? p.name : '';
-                cardAction.innerHTML = getActionBtnHtml(id, status) +
-                    '<button class="btn btn-outline btn-sm" onclick="openEditProfileModal(' + id + ')">✏️ 编辑</button>' +
-                    '<button class="btn btn-outline btn-sm" onclick="cloneProfile(' + id + ')">📋 克隆</button>' +
-                    '<button class="btn btn-outline btn-danger btn-sm" onclick="deleteProfile(' + id + ', \'' + escapeQuotes(pName) + '\')">🗑️</button>';
-            }
+            if (cardAction) cardAction.innerHTML = getActionBtnHtml(id, status, true) + profileActionIcons(id, pName);
         }
 
         /* 环境状态同步：用户直接关掉浏览器窗口、或后台异常退出时，列表要跟着变（每 2 秒对一次后端状态，只局部更新） */
@@ -2137,14 +2059,34 @@ function escapeHtml(str) {
             }
         }
 
-        const activeKernelDownloads = {}; // key: type_milestone -> { timer, isError }
+        const activeKernelDownloads = {}; // key: type_milestone -> { timer, isError, t0, p0 }
+
+        // 进度条标记（样式在 style.css 的 .kern-progress）；后端只给百分比，剩余时间按百分比速度估算。
+        function kernelProgressHtml(p, etaText, errText) {
+            if (errText) return '<div class="bar"><i style="width:' + p + '%"></i></div><div class="meta err"><span>' + escapeHTML(errText) + '</span></div>';
+            return '<div class="bar"><i style="width:' + p + '%"></i></div><div class="meta"><span>' + p + '%' + (p > 70 ? ' · 校验与解压' : ' · 下载') + '</span><span>' + (etaText || '') + '</span></div>';
+        }
+        function kernelEtaText(rec, p) {
+            const el = (Date.now() - rec.t0) / 1000;
+            const rate = (p - rec.p0) / el; // 每秒百分比
+            if (el < 3 || !(rate > 0)) return '';
+            const left = Math.round((100 - p) / rate);
+            return '预计剩余 ' + (left >= 90 ? Math.round(left / 60) + ' 分钟' : left + ' 秒');
+        }
+        function setKernelState(key, cls, text) {
+            const el = document.getElementById('kstate_' + key);
+            if (!el) return;
+            el.className = 'kern-state ' + cls;
+            el.innerText = text;
+        }
 
         function ensureKernelDownloadWatcher(type, milestone) {
             const key = type + '_' + milestone;
             if (activeKernelDownloads[key] && activeKernelDownloads[key].timer) {
                 return;
             }
-            const timer = setInterval(async () => {
+            const rec = { timer: null, isError: false, t0: Date.now(), p0: -1 };
+            rec.timer = setInterval(async () => {
                 const btn = document.getElementById('dlBtn_' + key);
                 const prog = document.getElementById('prog_' + key);
                 let p = 0;
@@ -2152,61 +2094,52 @@ function escapeHtml(str) {
                     p = await window.goGetKernelProgress(type, milestone);
                 }
                 if (p > 0 && p < 100) {
+                    if (rec.p0 < 0) { rec.p0 = p; rec.t0 = Date.now(); }
                     if (btn) {
                         btn.disabled = true;
-                        btn.innerText = '⚡ 正在下载拉取中 (' + p + '%)';
+                        btn.innerText = '下载中…';
                     }
+                    setKernelState(key, 'warn', p > 70 ? '校验解压中 ' + p + '%' : '下载中 ' + p + '%');
                     if (prog) {
                         prog.style.display = 'block';
-                        prog.style.color = '#a5b4fc';
-                        prog.innerText = '⬇ 正在下载与安全校验解压中: ' + p + '%';
+                        prog.innerHTML = kernelProgressHtml(p, kernelEtaText(rec, p));
                     }
                 } else if (p >= 100) {
-                    clearInterval(timer);
+                    clearInterval(rec.timer);
                     delete activeKernelDownloads[key];
+                    setKernelState(key, 'ok', '下载完成');
                     if (prog) {
                         prog.style.display = 'block';
-                        prog.style.color = '#6ee7b7';
-                        prog.innerText = '✅ 下载校验解压完成！内核已纯便携就绪。';
+                        prog.innerHTML = kernelProgressHtml(100, '');
                     }
                     setTimeout(() => loadKernels(true), 500);
                 } else if (p === -1) {
-                    clearInterval(timer);
+                    clearInterval(rec.timer);
                     activeKernelDownloads[key] = { isError: true };
+                    setKernelState(key, 'bad', '下载失败');
                     if (prog) {
                         prog.style.display = 'block';
-                        prog.style.color = '#f87171';
-                        prog.innerText = '❌ 下载中断或校验失败：已自动回滚残留，可点击重试。';
+                        prog.innerHTML = kernelProgressHtml(0, '', '下载中断或校验失败，已自动回滚残留，可点击重试');
                     }
                     if (btn) {
                         btn.disabled = false;
-                        btn.innerText = '🔄 重新拉取下载';
+                        btn.innerText = '重试';
                     }
                 }
             }, 800);
-            activeKernelDownloads[key] = { timer, isError: false };
+            activeKernelDownloads[key] = rec;
         }
 
-        /* 便携内核管理：支持 表格 / 卡片 双视图无缝切换与全量状态检测 */
-        let currentKernelView = 'table';
-        function switchKernelView(mode) {
-            currentKernelView = mode;
-            const tableCont = document.getElementById('kernelTableViewContainer');
-            const cardCont = document.getElementById('kernelCardViewContainer');
-            const btnTable = document.getElementById('kernelViewBtnTable');
-            const btnCard = document.getElementById('kernelViewBtnCard');
-            if (tableCont) tableCont.style.display = mode === 'table' ? 'block' : 'none';
-            if (cardCont) cardCont.style.display = mode === 'card' ? 'grid' : 'none';
-            if (btnTable) btnTable.style.background = mode === 'table' ? 'rgba(99,102,241,0.3)' : 'transparent';
-            if (btnCard) btnCard.style.background = mode === 'card' ? 'rgba(99,102,241,0.3)' : 'transparent';
-            renderCurrentKernelView();
+        /* 便携内核管理：只有一种视图，分“已下载 / 可下载”两组 */
+        function renderCurrentKernelView() {
+            renderKernelTableView(sortKernels(availableKernels || []));
         }
 
         async function refreshKernelsAction() {
             const btn = document.getElementById('btnRefreshKernels');
             if (btn) {
                 btn.disabled = true;
-                btn.innerHTML = '<span>🔄</span> <span>正在全盘检测内核中...</span>';
+                const lb = btn.querySelector('span'); if (lb) lb.innerText = '检测中…';
             }
             try {
                 await loadKernels(true);
@@ -2216,7 +2149,7 @@ function escapeHtml(str) {
             } finally {
                 if (btn) {
                     btn.disabled = false;
-                    btn.innerHTML = '<span>🔄</span> <span>重新检查内核状态</span>';
+                    const lb = btn.querySelector('span'); if (lb) lb.innerText = '重新检查';
                 }
             }
         }
@@ -2244,155 +2177,70 @@ function escapeHtml(str) {
             return availableKernels;
         }
 
-        function renderCurrentKernelView() {
-            const data = availableKernels || [];
-            const sortedData = sortKernels(data);
+        function kernelIsDownloaded(k) {
+            const status = k.status || (k.is_installed ? 'ready' : 'not_downloaded');
+            return k.milestone === 'local' || k.milestone === 'emulated' || status === 'ready' || status === 'corrupted';
+        }
 
-            if (currentKernelView === 'table') {
-                renderKernelTableView(sortedData);
+        function kernelRowHtml(k) {
+            const key = k.type + '_' + k.milestone;
+            const status = k.status || (k.is_installed ? 'ready' : 'not_downloaded');
+            const btnId = 'dlBtn_' + key;
+            const progId = 'prog_' + key;
+            const typeName = k.type === 'firefox' ? 'Firefox' : (k.type === 'safari' ? 'Safari' : 'Chromium');
+            const tagCls = k.type === 'firefox' ? 'tag-firefox' : (k.type === 'safari' ? 'tag-safari' : 'tag-chrome');
+            const dlArgs = "'" + k.type + "', '" + k.milestone + "', '" + k.download_url + "'";
+            const delBtn = '<button class="icon-btn danger" title="清理内核，释放磁盘空间" onclick="deleteKernel(\'' + k.type + '\', \'' + k.milestone + '\')">' + pfIcon('del') + '</button>';
+            const size = (k.size_mb && k.size_mb > 0) ? ' · ' + k.size_mb.toFixed(0) + ' MB' : '';
+            const prog = '<div id="' + progId + '" class="kern-progress" style="display:none;"></div>';
+
+            let state = '', action = '';
+            if (k.milestone === 'local') {
+                state = '<span id="kstate_' + key + '" class="kern-state ok">本机安装版</span>';
+            } else if (k.milestone === 'emulated') {
+                state = '<span id="kstate_' + key + '" class="kern-state ok">WebKit 拟态</span>';
+            } else if (status === 'ready') {
+                state = '<span id="kstate_' + key + '" class="kern-state ok">已就绪' + size + '</span>' + prog;
+                action = (k.download_url ? '<button class="btn btn-outline btn-sm" id="' + btnId + '" onclick="downloadKernel(' + dlArgs + ')">重新下载</button>' : '') + delBtn;
+            } else if (status === 'corrupted') {
+                state = '<span id="kstate_' + key + '" class="kern-state bad">文件残缺' + (size ? '（残留' + size.slice(2) + '）' : '') + '</span>' + prog;
+                action = (k.download_url ? '<button class="btn btn-warning btn-sm" id="' + btnId + '" onclick="downloadKernel(' + dlArgs + ')">修复下载</button>' : '') + delBtn;
             } else {
-                renderKernelCardView(sortedData);
+                state = '<span id="kstate_' + key + '" class="kern-state idle">未下载</span>' + prog;
+                action = '<button class="btn btn-blue btn-sm" id="' + btnId + '" onclick="downloadKernel(' + dlArgs + ')">' + pfIcon('dl', 14) + '<span>下载</span></button>';
             }
+
+            const ms = /^\d+$/.test(String(k.milestone)) ? '<em>M' + k.milestone + '</em>' : '';
+            return '<tr>' +
+                '<td><span class="tag-badge ' + tagCls + '">' + typeName + '</span></td>' +
+                '<td><span class="kern-ver">' + escapeHTML(k.version) + ms + '</span></td>' +
+                '<td>' + state + '</td>' +
+                '<td class="kern-path">' + (k.local_path ? escapeHTML(k.local_path) : '—') + '</td>' +
+                '<td class="col-act"><div class="row-actions">' + action + '</div></td>' +
+            '</tr>';
         }
 
         function renderKernelTableView(sortedData) {
             const tbody = document.getElementById('kernelTableBody');
             if (!tbody) return;
             if (!sortedData || sortedData.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:30px; color:var(--text-muted);">暂无可用内核版本信息</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">暂无可用内核版本信息</td></tr>';
                 return;
             }
-
-            tbody.innerHTML = sortedData.map(k => {
-                const key = k.type + '_' + k.milestone;
-                const status = k.status || (k.is_installed ? 'ready' : 'not_downloaded');
-                const isLocal = k.milestone === 'local';
-                const btnId = 'dlBtn_' + key;
-                const progId = 'prog_' + key;
-
-                let badgeClass = k.type === 'firefox' ? 'tag-firefox' : (k.type === 'safari' ? 'tag-safari' : 'tag-chrome');
-                let typeName = k.type === 'firefox' ? '🦊 Firefox' : (k.type === 'safari' ? '🧭 Safari' : '🌐 Chromium');
-
-                let statusBadge = '';
-                let actionArea = '';
-
-                if (isLocal) {
-                    statusBadge = '<span style="color:#6ee7b7; font-weight:600;">🟢 宿主机系统安装版</span>';
-                    actionArea = '<button class="btn btn-outline btn-sm" style="color:#6ee7b7; border-color:rgba(16,185,129,0.4);" disabled>本机原生已就绪</button>';
-                } else if (k.milestone === 'emulated') {
-                    statusBadge = '<span style="color:#38bdf8; font-weight:600;">🧭 WebKit 拟态就绪</span>';
-                    actionArea = '<button class="btn btn-outline btn-sm" style="color:#38bdf8; border-color:rgba(14,165,233,0.4);" disabled>Apple WebKit 拟态</button>';
-                } else if (status === 'ready') {
-                    const sizeTxt = (k.size_mb && k.size_mb > 0) ? ' (' + k.size_mb.toFixed(1) + ' MB)' : '';
-                    statusBadge = '<span style="color:#6ee7b7; font-weight:600;">🟢 已就绪 (纯便携)' + sizeTxt + '</span>';
-                    actionArea = '<div style="display:inline-flex; gap:6px; align-items:center;">' +
-                        '<button class="btn btn-outline btn-sm" style="color:#6ee7b7; border-color:rgba(16,185,129,0.4);" disabled>✅ 核心就绪</button>' +
-                        (k.download_url ? '<button class="btn btn-secondary btn-sm" style="font-size:11px;" onclick="downloadKernel(\'' + k.type + '\', \'' + k.milestone + '\', \'' + k.download_url + '\')">🔄 重新拉取</button>' : '') +
-                        '<button class="btn btn-danger btn-sm" style="font-size:11px; padding:3px 8px;" onclick="deleteKernel(\'' + k.type + '\', \'' + k.milestone + '\')">🗑 清理</button>' +
-                    '</div>' +
-                    '<div id="' + progId + '" style="display:none; font-size:10.5px; color:#a5b4fc; margin-top:4px;"></div>';
-                } else if (status === 'corrupted') {
-                    const sizeTxt = (k.size_mb && k.size_mb > 0) ? ' (残留 ' + k.size_mb.toFixed(1) + ' MB)' : '';
-                    statusBadge = '<span style="color:#f87171; font-weight:600;">🔴 文件残缺' + sizeTxt + '</span>';
-                    actionArea = '<div style="display:inline-flex; gap:6px; align-items:center;">' +
-                        (k.download_url ? '<button class="btn btn-sm" id="' + btnId + '" style="background:linear-gradient(135deg, #f59e0b, #d97706); color:#fff;" onclick="downloadKernel(\'' + k.type + '\', \'' + k.milestone + '\', \'' + k.download_url + '\')">🧹 修复拉取</button>' : '') +
-                        '<button class="btn btn-danger btn-sm" style="font-size:11px; padding:3px 8px;" onclick="deleteKernel(\'' + k.type + '\', \'' + k.milestone + '\')">🗑 彻底删除</button>' +
-                    '</div>' +
-                    '<div id="' + progId + '" style="display:none; font-size:10.5px; color:#a5b4fc; margin-top:4px;"></div>';
-                } else {
-                    statusBadge = '<span style="color:#fcd34d; font-weight:600;">🟡 未下载</span>';
-                    actionArea = '<button class="btn btn-sm" id="' + btnId + '" onclick="downloadKernel(\'' + k.type + '\', \'' + k.milestone + '\', \'' + k.download_url + '\')">⬇ 立即下载便携版</button>' +
-                        '<div id="' + progId + '" style="display:none; font-size:10.5px; color:#a5b4fc; margin-top:4px;">正在拉取并解压...</div>';
-                }
-
-                return '<tr>' +
-                    '<td><span class="tag-badge ' + badgeClass + '">' + typeName + '</span></td>' +
-                    '<td style="font-weight:600; color:#fff;">' + escapeHTML(k.version) + (k.milestone ? ' <span style="font-size:10.5px; color:var(--text-muted);">(M' + k.milestone + ')</span>' : '') + '</td>' +
-                    '<td>' + statusBadge + '</td>' +
-                    '<td style="font-size:11px; color:var(--text-dim); word-break:break-all;">' + (k.local_path ? escapeHTML(k.local_path) : '未部署') + '</td>' +
-                    '<td style="text-align:right;">' + actionArea + '</td>' +
-                '</tr>';
-            }).join('');
-        }
-
-        function renderKernelCardView(sortedData) {
-            const cardGrid = document.getElementById('kernelCardViewContainer');
-            if (!cardGrid) return;
-            if (!sortedData || sortedData.length === 0) {
-                cardGrid.innerHTML = '<div style="color:var(--text-muted); padding:30px; grid-column:1/-1;">暂无可用内核版本信息</div>';
-                return;
-            }
-
-            cardGrid.innerHTML = sortedData.map(k => {
-                const key = k.type + '_' + k.milestone;
-                const status = k.status || (k.is_installed ? 'ready' : 'not_downloaded');
-                const isLocal = k.milestone === 'local';
-                const btnId = 'dlBtnCard_' + key;
-                const progId = 'progCard_' + key;
-
-                let badgeClass = k.type === 'firefox' ? 'tag-firefox' : (k.type === 'safari' ? 'tag-safari' : 'tag-chrome');
-                let badgeLabel = k.type === 'safari' ? '🧭 Safari' : (k.type === 'firefox' ? '🦊 v' + k.milestone : '🌐 M' + k.milestone);
-
-                let statusBadge = '';
-                let actionArea = '';
-
-                if (isLocal) {
-                    statusBadge = '<span style="color:#6ee7b7; font-weight:600;">🟢 宿主机系统安装版</span>';
-                    actionArea = '<button class="btn btn-outline btn-sm" style="color:#6ee7b7; border-color:rgba(16,185,129,0.4);" disabled>本机原生已就绪</button>';
-                } else if (k.milestone === 'emulated') {
-                    statusBadge = '<span style="color:#38bdf8; font-weight:600;">🧭 WebKit 深度拟态就绪</span>';
-                    actionArea = '<button class="btn btn-outline btn-sm" style="color:#38bdf8; border-color:rgba(14,165,233,0.4);" disabled>Apple WebKit 拟态</button>';
-                } else if (status === 'ready') {
-                    const sizeTxt = (k.size_mb && k.size_mb > 0) ? ' (' + k.size_mb.toFixed(1) + ' MB)' : '';
-                    statusBadge = '<span style="color:#6ee7b7; font-weight:600;">🟢 已就绪 (纯便携)' + sizeTxt + '</span>';
-                    actionArea = '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">' +
-                        '<button class="btn btn-outline btn-sm" style="color:#6ee7b7; border-color:rgba(16,185,129,0.4);" disabled>✅ 核心就绪</button>' +
-                        (k.download_url ? '<button class="btn btn-secondary btn-sm" style="font-size:11px;" onclick="downloadKernel(\'' + k.type + '\', \'' + k.milestone + '\', \'' + k.download_url + '\')">🔄 重新拉取</button>' : '') +
-                        '<button class="btn btn-danger btn-sm" style="font-size:11px; padding:4px 8px;" onclick="deleteKernel(\'' + k.type + '\', \'' + k.milestone + '\')">🗑 清理内核</button>' +
-                    '</div>' +
-                    '<div id="' + progId + '" style="display:none; font-size:11px; color:#a5b4fc; margin-top:6px;"></div>';
-                } else if (status === 'corrupted') {
-                    const sizeTxt = (k.size_mb && k.size_mb > 0) ? ' (残留 ' + k.size_mb.toFixed(1) + ' MB)' : '';
-                    statusBadge = '<span style="color:#f87171; font-weight:600;">🔴 文件残缺或解压损坏' + sizeTxt + '</span>';
-                    actionArea = '<div style="margin-bottom:6px; font-size:11px; color:#fca5a5;">检测到解压中断或核心依赖缺失，支持一键安全清理重建</div>' +
-                        '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">' +
-                            (k.download_url ? '<button class="btn btn-sm" id="' + btnId + '" style="background:linear-gradient(135deg, #f59e0b, #d97706); color:#fff;" onclick="downloadKernel(\'' + k.type + '\', \'' + k.milestone + '\', \'' + k.download_url + '\')">🧹 一键清理并重新拉取</button>' : '') +
-                            '<button class="btn btn-danger btn-sm" style="font-size:11px; padding:4px 8px;" onclick="deleteKernel(\'' + k.type + '\', \'' + k.milestone + '\')">🗑 彻底删除</button>' +
-                        '</div>' +
-                        '<div id="' + progId + '" style="display:none; font-size:11px; color:#a5b4fc; margin-top:6px;"></div>';
-                } else {
-                    statusBadge = '<span style="color:#fcd34d; font-weight:600;">🟡 未下载</span>';
-                    actionArea = '<button class="btn btn-sm" id="' + btnId + '" onclick="downloadKernel(\'' + k.type + '\', \'' + k.milestone + '\', \'' + k.download_url + '\')">⬇ 立即下载便携版</button>' +
-                        '<div id="' + progId + '" style="display:none; font-size:11px; color:#a5b4fc; margin-top:6px;">正在拉取并解压...</div>';
-                }
-
-                return '<div class="profile-card">' +
-                    '<div class="profile-header">' +
-                        '<div class="profile-title">' + k.type.toUpperCase() + ' ' + k.version + '</div>' +
-                        '<span class="tag-badge ' + badgeClass + '">' + badgeLabel + '</span>' +
-                    '</div>' +
-                    '<div style="font-size:11px; color:var(--text-muted); display:flex; flex-direction:column; gap:4px;">' +
-                        '<div>状态: ' + statusBadge + '</div>' +
-                        (k.local_path ? '<div style="word-break:break-all; font-size:10.5px;">路径: ' + escapeHTML(k.local_path) + '</div>' : '') +
-                    '</div>' +
-                    '<div style="margin-top:8px;">' + actionArea + '</div>' +
-                '</div>';
-            }).join('');
+            const have = sortedData.filter(kernelIsDownloaded);
+            const todo = sortedData.filter(k => !kernelIsDownloaded(k));
+            const group = (title, list) => list.length ? '<tr class="kern-group-row"><td colspan="5">' + title + ' · ' + list.length + '</td></tr>' + list.map(kernelRowHtml).join('') : '';
+            tbody.innerHTML = group('已下载', have) + group('可下载', todo);
         }
 
         async function downloadKernel(type, milestone, url) {
             const key = type + '_' + milestone;
             const btn = document.getElementById('dlBtn_' + key);
             const prog = document.getElementById('prog_' + key);
-            const btnCard = document.getElementById('dlBtnCard_' + key);
-            const progCard = document.getElementById('progCard_' + key);
 
-            [btn, btnCard].forEach(b => {
-                if (b) { b.disabled = true; b.innerText = '⚡ 正在启动下载任务...'; }
-            });
-            [prog, progCard].forEach(p => {
-                if (p) { p.style.display = 'block'; p.style.color = '#a5b4fc'; p.innerText = '⚡ 已启动沙箱下载任务，正在安全拉取与校验...'; }
-            });
+            if (btn) { btn.disabled = true; btn.innerText = '准备中…'; }
+            setKernelState(key, 'warn', '准备下载…');
+            if (prog) { prog.style.display = 'block'; prog.innerHTML = kernelProgressHtml(0, ''); }
 
             if (activeKernelDownloads[key]) {
                 activeKernelDownloads[key].isError = false;
