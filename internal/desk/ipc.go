@@ -349,6 +349,9 @@ func RegisterSharedIPCHandlers(w IPCBinder, appService *AppService, dataDir stri
 		return appService.ListEgressChoices(ctx)
 	})
 
+	// 平台信息（很快，不执行外部命令）：界面据此屏蔽不支持的入口，如 Windows 上的 Safari。
+	w.Bind("goGetPlatform", func() string { return runtime.GOOS })
+
 	w.Bind("goGetProfileProxyInfo", func(id int64) *ProxyInfo {
 		return appService.GetProfileProxyInfo(id)
 	})

@@ -168,6 +168,9 @@ func (s *AppService) StartProfile(id int64) error {
 		return fmt.Errorf("未找到环境 %d: %w", id, err)
 	}
 
+	if kernelType == "safari" && !safariSupported() {
+		return errSafariUnsupported
+	}
 	var fp FingerprintConfig
 	_ = json.Unmarshal([]byte(fpJSON), &fp)
 	var profName string
@@ -391,6 +394,9 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	if req.KernelType == "" {
 		req.KernelType = "chrome"
 	}
+	if req.KernelType == "safari" && !safariSupported() {
+		return nil, errSafariUnsupported
+	}
 	if req.Country == "" {
 		req.Country = "US"
 	}
@@ -519,6 +525,9 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 		return nil, errors.New("环境名称不能为空")
 	}
 
+	if req.KernelType == "safari" && !safariSupported() {
+		return nil, errSafariUnsupported
+	}
 	var oldKernel, oldVer, oldFP, oldNotes string
 	var oldProxyID int64
 	err := s.DB.QueryRow(`SELECT kernel_type, kernel_version, notes, proxy_id, fingerprint_config FROM profiles WHERE id = ?`, req.ID).Scan(&oldKernel, &oldVer, &oldNotes, &oldProxyID, &oldFP)

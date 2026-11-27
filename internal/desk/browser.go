@@ -1184,8 +1184,17 @@ func SanitizeFirefoxKernel(kernelDir string) {
 	_ = EnsureFirefoxPolicies(root)
 }
 
+// safariSupported 报告当前系统是否提供 Safari（WebKit 拟态）环境：只有 macOS。Windows 上不出现 Safari 的任何入口。
+func safariSupported() bool { return runtime.GOOS == "darwin" }
+
+// errSafariUnsupported 表示在不支持的系统上创建或启动了 Safari 环境。
+var errSafariUnsupported = errors.New("Safari 环境仅在 macOS 上可用")
+
 // LaunchSafari 跨平台启动 Safari 内核沙箱实例
 func LaunchSafari(safariPath, dataDir string, profileID int64, proxyCfg *ProxyConfig, fpCfg *FingerprintConfig, startupURL string) (*SafariInstance, error) {
+	if !safariSupported() {
+		return nil, errSafariUnsupported
+	}
 	activeSafariMu.Lock()
 	if inst, exists := activeSafari[profileID]; exists && inst.IsRunning() {
 		activeSafariMu.Unlock()
@@ -1204,66 +1213,8 @@ func LaunchSafari(safariPath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		fpCfg.WebGLRenderer = "ANGLE (Apple, Apple M2, OpenGL 4.1)"
 	}
 
-	// 模式 1: macOS 原生 Safari 沙箱启动
-	if runtime.GOOS == "darwin" && (proxyCfg == nil || !proxyCfg.Enabled || proxyCfg.Host == "") {
-		realPath := safariPath
-		if realPath == "" {
-			cand := "/Applications/Safari.app/Contents/MacOS/Safari"
-			if _, err := os.Stat(cand); err == nil {
-				realPath = cand
-			}
-		}
-
-		if realPath != "" {
-			profileDir := filepath.Join(dataDir, "profiles", strconv.FormatInt(profileID, 10), "safari_data")
-			_ = os.MkdirAll(profileDir, 0755)
-
-			reqLang := GetHostSystemLocale()
-			if len(fpCfg.Languages) > 0 && fpCfg.Languages[0] != "" && !strings.EqualFold(fpCfg.Languages[0], "system") {
-				reqLang = NormalizeLocale(fpCfg.Languages[0])
-			}
-
-			var args []string
-			args = append(args, "-AppleLanguages", fmt.Sprintf("('%s')", reqLang))
-			args = append(args, "-AppleLocale", strings.ReplaceAll(reqLang, "-", "_"))
-
-			if startupURL != "" {
-				args = append(args, startupURL)
-			}
-
-			cmd := exec.Command(realPath, args...)
-			cmd.Env = append(os.Environ(), "HOME="+profileDir)
-			if fpCfg.Timezone != "" {
-				cmd.Env = append(cmd.Env, "TZ="+fpCfg.Timezone)
-			}
-
-			if err := cmd.Start(); err == nil && cmd.Process != nil {
-				inst := &SafariInstance{
-					ProfileID:  profileID,
-					PID:        cmd.Process.Pid,
-					Mode:       "webkit_sandbox",
-					ProfileDir: profileDir,
-					Cmd:        cmd,
-					ExitChan:   make(chan struct{}),
-				}
-				activeSafariMu.Lock()
-				activeSafari[profileID] = inst
-				activeSafariMu.Unlock()
-
-				go func() {
-					_ = cmd.Wait()
-					close(inst.ExitChan)
-					activeSafariMu.Lock()
-					delete(activeSafari, profileID)
-					activeSafariMu.Unlock()
-				}()
-
-				return inst, nil
-			}
-		}
-	}
-
-	// 模式 2: WebKit 深度拟态伪装模式
+	// Safari 环境不再直接调用系统 Safari：系统 Safari 无法做独立的 profile 隔离，也无法注入指纹与走环境自己的出口。
+	// Safari 环境 = WebKit 拟态环境：用已下载的 Chromium 内核、独立的数据目录与同样的指纹注入、出口中继来运行。
 	cInst, err := LaunchChrome("", dataDir, profileID, proxyCfg, fpCfg, startupURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("启动 Safari 拟态内核失败: %w", err)
@@ -1436,14 +1387,7 @@ func ValidateKernelDir(targetDir, kernelType string) (status string, execPath st
 
 // LocateDownloadedKernel 查找解压后的内核可执行文件真实路径
 func LocateDownloadedKernel(targetDir, kernelType string) string {
-	if kernelType == "safari" {
-		if runtime.GOOS == "darwin" {
-			cand := "/Applications/Safari.app/Contents/MacOS/Safari"
-			if _, err := os.Stat(cand); err == nil {
-				return cand
-			}
-			return "/Applications/Safari.app"
-		}
+	if kernelType == "safari" { // Safari 环境由 Chromium 内核拟态运行，不使用系统 Safari
 		return LocateDownloadedKernel(targetDir, "chrome")
 	}
 
@@ -1517,32 +1461,26 @@ func LocateDownloadedKernel(targetDir, kernelType string) string {
 func GetAvailableKernelsWithStatus(ctx context.Context, dataDir string) []KernelVersionInfo {
 	var list []KernelVersionInfo
 
-	// 不再列出本机安装的 Chrome / Firefox（指纹环境只用下载的官方内核）；macOS 自带的 Safari 属于系统组件，保留。
-	for _, b := range DetectLocalBrowsers() {
-		if b.Type != "safari" {
-			continue
+	// 不列出本机安装的任何浏览器（含系统 Safari）：环境只用本程序下载的内核。
+	// macOS 上提供一个 Safari（WebKit 拟态）环境类型：基于已下载的 Chromium 内核，独立数据目录与指纹注入；Windows 上完全不出现。
+	if safariSupported() {
+		hasChrome := false
+		if entries, err := os.ReadDir(filepath.Join(dataDir, "kernels")); err == nil {
+			for _, e := range entries {
+				if e.IsDir() && strings.HasPrefix(e.Name(), "chrome_") {
+					if st, _, _ := ValidateKernelDir(filepath.Join(dataDir, "kernels", e.Name()), "chrome"); st == "ready" {
+						hasChrome = true
+						break
+					}
+				}
+			}
 		}
-		list = append(list, KernelVersionInfo{
-			Type:        b.Type,
-			Version:     "本机安装版",
-			Milestone:   "local",
-			IsInstalled: true,
-			Status:      "ready",
-			StatusMsg:   "本机系统浏览器",
-			LocalPath:   b.Path,
-		})
-	}
-
-	if runtime.GOOS == "windows" {
-		list = append(list, KernelVersionInfo{
-			Type:        "safari",
-			Version:     "WebKit 拟态",
-			Milestone:   "emulated",
-			IsInstalled: true,
-			Status:      "ready",
-			StatusMsg:   "WebKit 拟态伪装 (基于 Chrome 内核)",
-			LocalPath:   "emulated",
-		})
+		k := KernelVersionInfo{Type: "safari", Version: "WebKit 拟态", Milestone: "emulated", LocalPath: "emulated",
+			IsInstalled: hasChrome, Status: "ready", StatusMsg: "Safari 环境（WebKit 拟态，基于 Chromium 内核，不调用系统 Safari）"}
+		if !hasChrome {
+			k.Status, k.StatusMsg = "not_downloaded", "需先下载一个 Chrome 内核"
+		}
+		list = append(list, k)
 	}
 
 	officials := GetFastOfficialKernels()

@@ -405,12 +405,6 @@ func DetectLocalBrowsers() []LocalBrowserPath {
 		if _, err := os.Stat(firefoxPath); err == nil {
 			results = append(results, LocalBrowserPath{Type: "firefox", Path: firefoxPath})
 		}
-		safariPath := "/Applications/Safari.app/Contents/MacOS/Safari"
-		if _, err := os.Stat(safariPath); err == nil {
-			results = append(results, LocalBrowserPath{Type: "safari", Path: safariPath})
-		} else if _, err := os.Stat("/Applications/Safari.app"); err == nil {
-			results = append(results, LocalBrowserPath{Type: "safari", Path: "/Applications/Safari.app"})
-		}
 	}
 
 	return results

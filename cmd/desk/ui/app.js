@@ -696,6 +696,7 @@ function escapeHtml(str) {
             if (isInitializing) return;
             isInitializing = true;
             restoreSidebarState();
+            await initPlatform();
             if (window.goLog) window.goLog('[JS] >>> init() 流程开始启动');
             try {
                 // 启动优先进行用户认证自检
@@ -1067,6 +1068,20 @@ function escapeHtml(str) {
             return await loadKernels(forceRefresh);
         }
 
+        /* 平台：Safari 环境只在 macOS 提供；Windows 等系统上不出现任何 Safari 入口（筛选项、内核、环境都屏蔽） */
+        let hostOS = '';
+        async function initPlatform() {
+            try { hostOS = window.goGetPlatform ? await window.goGetPlatform() : ''; } catch (e) { hostOS = ''; }
+            const kf = document.getElementById('kernelFilter');
+            if (kf && hostOS === 'darwin' && ![...kf.options].some(o => o.value === 'safari')) {
+                const o = document.createElement('option');
+                o.value = 'safari';
+                o.textContent = 'Safari（WebKit 拟态）';
+                kf.appendChild(o);
+            }
+        }
+        const safariAllowed = () => hostOS === 'darwin' || hostOS === ''; // 未知平台（浏览器预览）不屏蔽
+
         async function loadProfiles() {
             try {
                 if (window.goGetProfiles) {
@@ -1075,6 +1090,7 @@ function escapeHtml(str) {
                     const res = await fetch('/api/profiles');
                     profiles = await res.json() || [];
                 }
+                if (!safariAllowed()) profiles = profiles.filter(p => p.kernel_type !== 'safari');
                 updateStats();
                 applyFilters();
             } catch (err) {
@@ -1171,7 +1187,7 @@ function escapeHtml(str) {
             return { aero: 'Aero 代理', direct: '直连（暴露本机 IP）' }[m] || 'Aero 代理';
         }
         function profileKernelLabel(p) {
-            const name = p.kernel_type === 'firefox' ? 'Firefox' : (p.kernel_type === 'safari' ? 'Safari' : 'Chromium');
+            const name = p.kernel_type === 'firefox' ? 'Firefox' : (p.kernel_type === 'safari' ? 'Safari 拟态' : 'Chromium');
             return name + (p.kernel_version ? ' ' + p.kernel_version : '');
         }
         function profileKernelTagClass(p) {
@@ -2420,7 +2436,7 @@ function escapeHtml(str) {
             const status = k.status || (k.is_installed ? 'ready' : 'not_downloaded');
             const btnId = 'dlBtn_' + key;
             const progId = 'prog_' + key;
-            const typeName = k.type === 'firefox' ? 'Firefox' : (k.type === 'safari' ? 'Safari' : 'Chromium');
+            const typeName = k.type === 'firefox' ? 'Firefox' : (k.type === 'safari' ? 'Safari 拟态' : 'Chromium');
             const tagCls = k.type === 'firefox' ? 'tag-firefox' : (k.type === 'safari' ? 'tag-safari' : 'tag-chrome');
             const dlArgs = "'" + k.type + "', '" + k.milestone + "', '" + k.download_url + "'";
             const delBtn = '<button class="icon-btn danger" title="清理内核，释放磁盘空间" onclick="deleteKernel(\'' + k.type + '\', \'' + k.milestone + '\')">' + pfIcon('del') + '</button>';
@@ -2431,7 +2447,7 @@ function escapeHtml(str) {
             if (k.milestone === 'local') {
                 state = '<span id="kstate_' + key + '" class="kern-state ok">本机安装版</span>';
             } else if (k.milestone === 'emulated') {
-                state = '<span id="kstate_' + key + '" class="kern-state ok">WebKit 拟态</span>';
+                state = '<span id="kstate_' + key + '" class="kern-state ' + (k.is_installed ? 'ok' : 'warn') + '">' + escapeHTML(k.status_msg || 'WebKit 拟态') + '</span>';
             } else if (status === 'ready') {
                 state = '<span id="kstate_' + key + '" class="kern-state ok">已就绪' + size + '</span>' + prog;
                 action = (k.download_url ? '<button class="btn btn-outline btn-sm" id="' + btnId + '" onclick="downloadKernel(' + dlArgs + ')">重新下载</button>' : '') + delBtn;
