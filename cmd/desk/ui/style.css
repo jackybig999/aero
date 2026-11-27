@@ -564,3 +564,17 @@ button:focus-visible, .nav-item:focus-visible, summary:focus-visible { outline: 
 
 .choice-box { padding: 12px 14px; border: 1px solid var(--mint-line); border-radius: var(--radius-md); background: var(--mint-soft); }
 .choice-box .form-label { color: var(--mint); }
+
+/* 出口分类：Aero / 本地代理 / 住宅 IP / 直连 */
+.kind-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.kind-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.kind-tab { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--bg-2); color: var(--muted); cursor: pointer; text-align: left; transition: all 0.15s; }
+.kind-tab b { font-size: 13px; color: var(--text); }
+.kind-tab em { font-style: normal; font-size: 10.5px; color: var(--dim); }
+.kind-tab:hover { border-color: var(--line-strong); }
+.kind-tab.active { border-color: var(--mint); background: var(--mint-soft); box-shadow: 0 0 0 1px var(--mint) inset; }
+.kind-tab.active b { color: var(--mint); }
+.kind-tab.kind-warn.active { border-color: var(--amber); background: var(--amber-soft); box-shadow: 0 0 0 1px var(--amber) inset; }
+.kind-tab.kind-warn.active b { color: var(--amber); }
+.mode-warn { border-color: var(--amber-line); background: var(--amber-soft); }
+.net-pop { width: 360px; }

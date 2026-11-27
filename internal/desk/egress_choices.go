@@ -14,7 +14,8 @@ import (
 )
 
 // “常用出口”：把可选的出口自动汇总成一张清单，使用方（环境弹窗等）选一下就把设置复制过去，不必手填。
-// 来源全部自动：Aero 常驻端口、本机代理工具（见 localproxy.go）、以及用户用过的住宅 IP（连同当时的链式上一跳）。
+// 来源全部自动，且三类分开：Aero 常驻端口（group=aero）、本机代理工具（group=tools，含系统代理设置里的本地代理，见 localproxy.go）、
+// 用户用过的住宅 IP（group=residential，连同当时的链式上一跳）；另有直连（group=host）。界面按 group 分别渲染，互不混在一起。
 // 这是“复制”而不是“引用”：选中后各使用方的设置彼此独立，改一处不影响别处。
 
 // EgressChoice 是清单里的一项。ID 稳定（同一出口多次查询 ID 不变），便于界面回显当前选择。
@@ -54,10 +55,7 @@ func (s *AppService) ListEgressChoices(ctx context.Context) []EgressChoice {
 
 	out = append(out, s.residentialChoices()...)
 
-	out = append(out,
-		EgressChoice{ID: "system", Group: "host", Label: "系统代理 / VPN（自动）", Detail: "用系统代理设置，没有则沿用宿主网络", Mode: BrowserEgressSystem, Available: true},
-		EgressChoice{ID: "direct", Group: "host", Label: "直连", Detail: "不经代理，暴露本机出口 IP", Mode: BrowserEgressDirect, Available: true},
-	)
+	out = append(out, EgressChoice{ID: "direct", Group: "host", Label: "直连", Detail: "不经代理，暴露本机出口 IP", Mode: BrowserEgressDirect, Available: true})
 	return out
 }
 

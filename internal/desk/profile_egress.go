@@ -364,9 +364,9 @@ func (s *AppService) describeEgressBrief(fp *FingerprintConfig, proxyID int64) s
 		return "直连"
 	case BrowserEgressSystem:
 		if fp.SystemProxy != "" {
-			return "系统代理 · " + fp.SystemProxy[strings.Index(fp.SystemProxy+"://", "://")+3:]
+			return "本地代理 · " + fp.SystemProxy[strings.Index(fp.SystemProxy+"://", "://")+3:]
 		}
-		return "系统代理 / VPN"
+		return "本地代理（系统设置）"
 	}
 	info := s.GetProfileProxyInfoByProxyID(proxyID)
 	label := "住宅 IP"
@@ -377,7 +377,7 @@ func (s *AppService) describeEgressBrief(fp *FingerprintConfig, proxyID int64) s
 	case chain == BrowserChainAero:
 		label += " · 经 Aero"
 	case chain == BrowserChainSystem:
-		label += " · 经系统代理"
+		label += " · 经本地代理"
 	case strings.HasPrefix(chain, chainLocalPrefix):
 		label += " · 经 " + strings.TrimPrefix(chain, chainLocalPrefix)
 	}

@@ -212,7 +212,7 @@ func TestEgressChoicesAndProxyIDReuse(t *testing.T) {
 			res = &got[i]
 		}
 	}
-	for _, want := range []string{"aero", "system", "direct"} {
+	for _, want := range []string{"aero", "direct"} {
 		if !ids[want] {
 			t.Errorf("清单应包含 %s: %+v", want, got)
 		}

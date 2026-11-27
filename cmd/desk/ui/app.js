@@ -712,7 +712,7 @@ function escapeHtml(str) {
 
                 // 2. 后台异步并行更新系统信息与内核列表，绝不阻塞首屏交互
                 refreshSysInfo().catch(() => {});
-                loadLocalProxies().catch(() => {});
+                loadEgressChoices().catch(() => {});
                 loadKernels().catch(() => {});
                 startProfileStatusSync();
             } catch(e) {
@@ -905,64 +905,89 @@ function escapeHtml(str) {
             }
         }
 
-        /* 系统信息与网络状态 */
-        /* 系统出口徽章：系统代理 / VPN 检测与 Aero 分开；withProbe 时再真实探测一次系统出口 IP */
+        /* 系统信息 */
+        /* ── 出口：Aero 常驻端口、本地代理工具、住宅 IP 三类彻底分开 ──
+           后端 goGetEgressChoices 自动汇总（Aero 端口、按监听进程识别的本机代理工具、用过的住宅 IP 含链式）。
+           这里把它们分别渲染到：①右上角“出口”徽章弹窗（只有 Aero 与本地代理工具）②“本地代理”面板的下拉
+           ③“住宅 IP”面板的常用下拉 ④住宅 IP 链式上一跳的下拉。 */
         function setNetBadge(state, label) {
             const b = document.getElementById('netBadge');
             if (b) b.setAttribute('data-state', state);
             const l = document.getElementById('netBadgeLabel');
             if (l) l.textContent = label;
         }
-        /* 本机代理工具（Clash、v2rayN、sing-box……）常驻端口：后端按监听进程与常见端口发现，这里渲染成
-           ①系统出口徽章弹窗里的列表（可逐个测速）②“系统代理”方式的下拉 ③住宅 IP 链式上一跳的下拉 */
-        let localProxies = [];
-        let localProxyScanning = false;
-        async function loadLocalProxies(showBusy) {
-            if (!window.goGetLocalProxies || localProxyScanning) return;
-            localProxyScanning = true;
+
+        let egressChoices = [];
+        let egressLoading = false;
+        let applyingChoice = false;
+        const choicesOf = (group) => egressChoices.filter(c => c.group === group);
+
+        async function loadEgressChoices(showBusy) {
+            if (!window.goGetEgressChoices) return egressChoices;
+            if (egressLoading) return egressChoices;
+            egressLoading = true;
             const btn = document.getElementById('btnScanLocalProxies');
-            const box = document.getElementById('localProxyList');
             if (showBusy && btn) btn.disabled = true;
-            if (box && !localProxies.length) box.innerHTML = '<span class="mode-note">扫描中…</span>';
             try {
-                localProxies = (await window.goGetLocalProxies()) || [];
+                egressChoices = (await window.goGetEgressChoices()) || [];
             } catch (e) {
-                console.warn('扫描本机代理失败', e);
-                localProxies = [];
+                console.warn('汇总出口失败', e);
+                egressChoices = [];
             } finally {
-                localProxyScanning = false;
+                egressLoading = false;
                 if (btn) btn.disabled = false;
             }
-            renderLocalProxies();
+            renderEgressUI();
+            return egressChoices;
         }
+        // 旧名（多处调用）
+        function loadLocalProxies(showBusy) { return loadEgressChoices(showBusy); }
 
-        function renderLocalProxies() {
+        function renderEgressUI() {
+            const aero = choicesOf('aero')[0];
+            const tools = choicesOf('tools');
+
+            // 徽章弹窗：Aero 常驻端口
+            const aeroEl = document.getElementById('aeroPortStatus');
+            if (aeroEl && aero) aeroEl.textContent = 'Aero ' + (aero.detail || '');
+            // 徽章弹窗：本地代理工具
             const box = document.getElementById('localProxyList');
             if (box) {
-                if (!localProxies.length) {
-                    box.innerHTML = '<span class="mode-note">没有发现本机代理工具。常见工具（Clash、v2rayN、sing-box 等）运行后点“重新检测”。</span>';
-                } else {
-                    box.innerHTML = localProxies.map((p, i) =>
-                        '<div class="lp-row"><span class="lp-name">' + escapeHTML(p.label) + '<em>' + escapeHTML(p.scheme.toUpperCase()) +
-                        (p.source === 'process' ? ' · 按进程识别' : (p.source === 'system' ? ' · 系统设置' : '')) + '</em></span>' +
+                box.innerHTML = tools.length
+                    ? tools.map((p, i) => '<div class="lp-row"><span class="lp-name">' + escapeHTML(p.label) + '<em>' + escapeHTML(p.detail || '') + '</em></span>' +
                         '<span class="lp-result" id="lpRes_' + i + '"></span>' +
-                        '<button type="button" class="btn btn-outline btn-sm" onclick="testLocalProxy(' + i + ')">测速</button></div>').join('');
-                }
+                        '<button type="button" class="btn btn-outline btn-sm" onclick="testLocalProxy(' + i + ')">测速</button></div>').join('')
+                    : '<span class="mode-note">没有发现本机代理工具。Clash、v2rayN、sing-box 等运行后点“重新扫描”。</span>';
             }
-            // 系统代理方式的下拉：保留当前选择（含已保存但此刻未检测到的）
-            const sel = document.getElementById('modalProfSystemProxy');
-            if (sel) {
-                const cur = sel.value;
-                sel.innerHTML = '<option value="">自动：系统代理设置（没有则沿用宿主网络）</option>' +
-                    localProxies.map(p => '<option value="' + escapeHTML(p.url) + '">' + escapeHTML(p.label) + '（' + p.scheme.toUpperCase() + '）</option>').join('');
-                setSelectValueKeeping(sel, cur, '指定的本机代理');
+            const ok = !!(aero && aero.available);
+            setNetBadge(ok || tools.length ? 'ok' : 'none', 'Aero ' + (ok ? '在线' : '未监听') + ' · 本地代理 ' + tools.length);
+
+            // “本地代理”面板的下拉（保留当前选择，含已保存但此刻没检测到的）
+            const lsel = document.getElementById('modalProfSystemProxy');
+            if (lsel) {
+                const cur = lsel.value;
+                lsel.innerHTML = '<option value="">不指定（沿用系统代理设置）</option>' +
+                    tools.map(p => '<option value="' + escapeHTML(p.system_proxy) + '">' + escapeHTML(p.label) + '（' + escapeHTML(p.detail || '') + '）</option>').join('');
+                setSelectValueKeeping(lsel, cur, '指定的本机代理');
             }
-            // 住宅 IP 链式上一跳的下拉：Aero / 系统代理（自动）/ 各个本机代理
+            const hint = document.getElementById('localProxyHint');
+            if (hint && !tools.length) hint.textContent = '没有发现本机代理工具：请先运行 Clash、v2rayN、sing-box 等，再点“重新扫描”。';
+
+            // “住宅 IP”面板的常用下拉（只放住宅 IP）
+            const rsel = document.getElementById('modalResidentialChoice');
+            if (rsel) {
+                const cur = rsel.value;
+                rsel.innerHTML = '<option value="">＋ 新的住宅 IP（在下面填写）</option>' +
+                    choicesOf('residential').map(c => '<option value="' + escapeHTML(c.id) + '">' + escapeHTML(c.label) + '  ·  ' + escapeHTML(c.detail || '') +
+                        (c.uses ? '  ·  ' + c.uses + ' 个环境在用' : '') + '</option>').join('');
+                rsel.value = [...rsel.options].some(o => o.value === cur) ? cur : '';
+            }
+            // 住宅 IP 链式上一跳：Aero 或某个本地代理
             const chain = document.getElementById('modalProfChainVia');
             if (chain) {
                 const cur = chain.value;
-                chain.innerHTML = '<option value="aero">上一跳：Aero 代理</option><option value="system">上一跳：系统代理（自动检测）</option>' +
-                    localProxies.filter(p => p.source !== 'system').map(p => '<option value="local:' + escapeHTML(p.url) + '">上一跳：' + escapeHTML(p.label) + '</option>').join('');
+                chain.innerHTML = '<option value="aero">上一跳：Aero 代理</option>' +
+                    tools.filter(p => p.system_proxy).map(p => '<option value="local:' + escapeHTML(p.system_proxy) + '">上一跳：本地代理 ' + escapeHTML(p.label) + '</option>').join('');
                 setSelectValueKeeping(chain, cur, '指定的本机代理');
             }
         }
@@ -979,14 +1004,11 @@ function escapeHtml(str) {
             sel.value = value;
         }
 
-        async function testLocalProxy(i) {
-            const p = localProxies[i];
-            const el = document.getElementById('lpRes_' + i);
-            if (!p || !el || !window.goTestEgress) return;
+        async function runEgressTest(req, el, withCountry) {
+            if (!window.goTestEgress || !el) return;
             el.className = 'lp-result';
             el.textContent = '测速中…';
             try {
-                const req = p.source === 'system' ? { proxy_mode: 'vpn' } : { proxy_mode: 'vpn', system_proxy: p.url };
                 const res = await window.goTestEgress(JSON.stringify(req));
                 if (res && res.outbound_ip) {
                     el.className = 'lp-result ok';
@@ -1001,24 +1023,24 @@ function escapeHtml(str) {
                 el.textContent = '出错';
             }
         }
+        function testLocalProxy(i) {
+            const p = choicesOf('tools')[i];
+            if (p) runEgressTest({ proxy_mode: 'vpn', system_proxy: p.system_proxy }, document.getElementById('lpRes_' + i));
+        }
+        function testAeroPort() {
+            runEgressTest({ proxy_mode: 'aero' }, document.getElementById('aeroPortResult'));
+        }
 
-        // 第一次展开时才探测系统出口 IP（会请求第三方 IP 查询站，不在程序启动时自动做）
-        let sysEgressProbed = false;
+        // 展开徽章时刷新一次（扫描很快，不请求任何第三方站点）
         function toggleNetBadge() {
             const b = document.getElementById('netBadge');
             if (!b) return;
             b.classList.toggle('open');
-            if (b.classList.contains('open')) {
-                loadLocalProxies();
-                if (!sysEgressProbed) {
-                    sysEgressProbed = true;
-                    probeSysEgress();
-                }
-            }
+            if (b.classList.contains('open')) loadEgressChoices();
         }
 
-        let sysEgressBase = { state: 'none', label: '系统出口' };
-        async function refreshSysInfo(withProbe) {
+        /* 系统语言（用于“跟随系统语言”选项文案与默认启动页） */
+        async function refreshSysInfo() {
             try {
                 let data = null;
                 if (window.goGetSysInfo) {
@@ -1036,65 +1058,8 @@ function escapeHtml(str) {
                         sysOpt.textContent = '跟随系统语言（当前宿主: ' + data.system_locale + '）';
                     }
                 }
-
-                const vpnEl = document.getElementById('vpnStatus');
-                if (data && data.vpn_detected) {
-                    vpnEl.innerHTML = '<span class="badge-dot badge-green"></span><span>已开启: <b>' + escapeHTML(data.vpn_name) + '</b> (' + escapeHTML(data.vpn_type) + (data.vpn_ip ? ', ' + escapeHTML(data.vpn_ip) : '') + ')</span>';
-                } else {
-                    vpnEl.innerHTML = '<span class="badge-dot badge-yellow"></span><span>未检测到系统虚拟网卡 VPN</span>';
-                }
-
-                const proxyEl = document.getElementById('sysProxyStatus');
-                if (data && data.proxy_enabled) {
-                    proxyEl.innerHTML = '<b>' + escapeHTML(data.proxy_host) + ':' + escapeHTML(data.proxy_port) + '</b> (' + escapeHTML((data.proxy_proto || '').toUpperCase()) + ')';
-                } else {
-                    proxyEl.innerHTML = '未配置（PAC 脚本无法解析）';
-                }
-
-                const aeroEl = document.getElementById('aeroTunStatus');
-                if (aeroEl) {
-                    aeroEl.textContent = (data && data.aero_tun)
-                        ? '已开启：宿主网络的流量会被 Aero 按分流规则接管，系统出口 / 直连不独立于 Aero'
-                        : '未开启';
-                }
-
-                if (data && data.proxy_enabled) {
-                    sysEgressBase = { state: 'ok', label: '系统代理 ' + data.proxy_host + ':' + data.proxy_port };
-                } else if (data && data.vpn_detected) {
-                    sysEgressBase = { state: 'ok', label: 'VPN ' + data.vpn_name };
-                } else {
-                    sysEgressBase = { state: 'none', label: '系统出口：未检测到代理/VPN' };
-                }
-                setNetBadge(sysEgressBase.state, sysEgressBase.label);
             } catch (err) {
                 console.error(err);
-            }
-            if (withProbe) { loadLocalProxies(); await probeSysEgress(); }
-        }
-
-        async function probeSysEgress() {
-            sysEgressProbed = true;
-            const el = document.getElementById('sysEgressStatus');
-            const btn = document.getElementById('btnProbeSysEgress');
-            if (!window.goTestEgress) return;
-            if (el) el.textContent = '探测中…';
-            if (btn) btn.disabled = true;
-            try {
-                const res = await window.goTestEgress(JSON.stringify({ proxy_mode: 'system' }));
-                if (res && res.outbound_ip) {
-                    const where = [res.country_code || res.country, res.city].filter(Boolean).join(' ');
-                    if (el) el.innerHTML = '<b class="mono">' + escapeHTML(res.outbound_ip) + '</b>' + (where ? ' · ' + escapeHTML(where) : '') + (res.latency_ms ? ' · ' + res.latency_ms + ' ms' : '') +
-                        (res.source ? '<br><span class="mode-note">' + escapeHTML(res.source) + '</span>' : '');
-                    setNetBadge('ok', '系统出口 · ' + res.outbound_ip + (res.country_code ? ' (' + res.country_code + ')' : ''));
-                } else {
-                    if (el) el.textContent = (res && res.message) || '探测失败';
-                    setNetBadge(sysEgressBase.state === 'ok' ? 'warn' : 'bad', sysEgressBase.label + '（出口探测失败）');
-                }
-            } catch (e) {
-                if (el) el.textContent = '探测异常: ' + e;
-                setNetBadge('bad', sysEgressBase.label + '（出口探测失败）');
-            } finally {
-                if (btn) btn.disabled = false;
             }
         }
 
@@ -1198,12 +1163,12 @@ function escapeHtml(str) {
                 const chain = fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : '');
                 let via = '';
                 if (chain === 'aero') via = ' · 经 Aero';
-                else if (chain === 'system') via = ' · 经系统代理';
+                else if (chain === 'system') via = ' · 经本地代理';
                 else if (chain.indexOf('local:') === 0) via = ' · 经 ' + hostPort(chain.slice(6));
                 return '住宅 IP' + via;
             }
-            if ((m === 'vpn' || m === 'system') && fp.system_proxy) return '系统代理 · ' + hostPort(fp.system_proxy);
-            return { aero: 'Aero 代理', vpn: '系统代理 / VPN', system: '系统代理 / VPN', direct: '直连（暴露本机 IP）' }[m] || 'Aero 代理';
+            if (m === 'vpn' || m === 'system') return fp.system_proxy ? '本地代理 · ' + hostPort(fp.system_proxy) : '本地代理（系统设置）';
+            return { aero: 'Aero 代理', direct: '直连（暴露本机 IP）' }[m] || 'Aero 代理';
         }
         function profileKernelLabel(p) {
             const name = p.kernel_type === 'firefox' ? 'Firefox' : (p.kernel_type === 'safari' ? 'Safari' : 'Chromium');
@@ -2005,22 +1970,33 @@ function escapeHtml(str) {
             document.getElementById('modalProfChainVia').disabled = !on;
         }
 
+        // 四类出口各有各的面板；分段按钮只负责切换，真正的取值仍在隐藏的 modalProfProxyMode 里
+        function setEgressKind(kind) {
+            document.getElementById('modalProfProxyMode').value = kind;
+            toggleProxyInput();
+        }
+
         function toggleProxyInput() {
             const mode = document.getElementById('modalProfProxyMode').value;
-            const aeroGroup = document.getElementById('modalAeroProxyGroup');
-            const vpnGroup = document.getElementById('modalSysVPNProxyGroup');
-            const customGroup = document.getElementById('modalCustomProxyGroup');
+            const show = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? 'block' : 'none'; };
             const fb = document.getElementById('modalProxyFeedback');
             if (fb) fb.style.display = 'none';
-
-            if (aeroGroup) aeroGroup.style.display = mode === 'aero' ? 'block' : 'none';
-            if (vpnGroup) vpnGroup.style.display = mode === 'vpn' ? 'block' : 'none';
-            if (customGroup) customGroup.style.display = mode === 'custom' ? 'block' : 'none';
+            show('modalAeroProxyGroup', mode === 'aero');
+            show('modalSysVPNProxyGroup', mode === 'vpn');
+            show('modalCustomProxyGroup', mode === 'custom');
+            show('modalDirectGroup', mode === 'direct');
+            document.querySelectorAll('#egressKindTabs .kind-tab').forEach(b => b.classList.toggle('active', b.getAttribute('data-kind') === mode));
             onChainToggle();
-            // 选到系统代理 / Aero 时自动检测一次，不必再手点按钮
-            if (mode === 'vpn') {
-                loadLocalProxies();
-                if (typeof checkSystemProxyAction === 'function') checkSystemProxyAction();
+            if (mode === 'vpn' || mode === 'custom') {
+                loadEgressChoices().then(() => {
+                    // 新建环境选了“本地代理”：默认选中检测到的第一个工具，少点一次
+                    const sel = document.getElementById('modalProfSystemProxy');
+                    const tools = choicesOf('tools');
+                    if (mode === 'vpn' && sel && !sel.value && tools.length && document.getElementById('modalProfileId').value === '0' &&
+                        document.getElementById('modalProfProxyMode').value === 'vpn') {
+                        sel.value = tools[0].system_proxy;
+                    }
+                });
             }
             if (mode === 'aero' && typeof checkAeroProxyAction === 'function') checkAeroProxyAction();
         }
@@ -2064,54 +2040,6 @@ function escapeHtml(str) {
         }
 
         // 检测到的本机代理端口：点一下即切到“购买代理”模式并填好地址（Aero 自己的端口不列，Aero 有专门的模式）
-        function renderDetectedPorts(res) {
-            // 端口列表改由 loadLocalProxies 渲染（按监听进程识别，且可选用）；这里不再单独列
-            const box = document.getElementById('sysVPNProxyPorts');
-            if (box) box.innerHTML = '';
-        }
-
-        async function checkSystemProxyAction() {
-            const btn = document.getElementById('btnCheckSysVPN');
-            const statusEl = document.getElementById('sysVPNProxyStatus');
-            if (btn) {
-                btn.disabled = true;
-                btn.innerText = '⏳ 检查中...';
-            }
-            if (statusEl) {
-                statusEl.style.color = '#94a3b8';
-                statusEl.innerText = '正在检测系统代理与 VPN 状态...';
-            }
-            try {
-                let res = null;
-                if (window.goCheckSystemNetworkStatus) {
-                    res = await window.goCheckSystemNetworkStatus();
-                } else {
-                    res = { status: 'vpn_ready', message: '已接通 VPN 虚拟网卡 (singbox_tun)' };
-                }
-                renderDetectedPorts(res);
-                if (res && res.status === 'vpn_ready') {
-                    statusEl.style.color = '#6ee7b7';
-                    statusEl.innerText = '🟢 ' + res.message;
-                } else if (res && res.status === 'proxy_ready') {
-                    statusEl.style.color = '#38bdf8';
-                    statusEl.innerText = '🔵 ' + res.message;
-                } else {
-                    statusEl.style.color = '#fcd34d';
-                    statusEl.innerText = '🟡 ' + (res ? res.message : '未检测到系统代理或 VPN');
-                }
-            } catch(e) {
-                if (statusEl) {
-                    statusEl.style.color = '#f87171';
-                    statusEl.innerText = '❌ 检测异常: ' + e;
-                }
-            } finally {
-                if (btn) {
-                    btn.disabled = false;
-                    btn.innerText = '🔍 检查状态';
-                }
-            }
-        }
-
         const countryMap = {
             'US': {tz: 'America/New_York', lang: 'en-US,en'},
             'JP': {tz: 'Asia/Tokyo', lang: 'ja-JP,ja'},
@@ -2215,84 +2143,77 @@ function escapeHtml(str) {
             onCountryChange();
         }
 
-        /* 常用出口：后端自动汇总（Aero、本机代理工具、用过的住宅 IP 含链式），选一下就把设置复制到下面的表单 */
-        let egressChoices = [];
-        let applyingChoice = false;
-        const EGRESS_GROUPS = [['aero', 'Aero'], ['tools', '本机代理工具'], ['residential', '住宅 IP（用过的）'], ['host', '宿主网络']];
-
-        function choiceId(c) { return c.id; }
-        function renderEgressChoices(selectedId) {
-            const sel = document.getElementById('modalEgressChoice');
-            if (!sel) return;
-            let html = '<option value="">— 选择一个常用出口 —</option>';
-            EGRESS_GROUPS.forEach(([g, title]) => {
-                const items = egressChoices.filter(c => c.group === g);
-                if (!items.length) return;
-                html += '<optgroup label="' + escapeHTML(title) + '">' + items.map(c =>
-                    '<option value="' + escapeHTML(choiceId(c)) + '">' + escapeHTML(c.label) + (c.detail ? '  ·  ' + escapeHTML(c.detail) : '') +
-                    (c.uses ? '  ·  ' + c.uses + ' 个环境在用' : '') + (c.available ? '' : '  ·  不可用') + '</option>').join('') + '</optgroup>';
-            });
-            sel.innerHTML = html;
-            sel.value = selectedId || '';
-        }
-
-        async function loadEgressChoices() {
-            if (!window.goGetEgressChoices) return egressChoices;
-            try { egressChoices = (await window.goGetEgressChoices()) || []; } catch (e) { console.warn('汇总常用出口失败', e); egressChoices = []; }
-            return egressChoices;
-        }
-
-        // 把一个常用出口复制到表单（不写库，保存环境时才落盘）
+        /* 各面板的“常用”选择：选一下就复制设置并自动测试 */
         function fillFromChoice(c) {
             applyingChoice = true;
             try {
-                document.getElementById('modalProfProxyMode').value = c.mode === 'system' ? 'vpn' : c.mode;
+                const mode = c.mode === 'system' ? 'vpn' : c.mode;
+                document.getElementById('modalProfProxyMode').value = mode;
                 document.getElementById('modalProfProxyId').value = String(c.proxy_id || 0);
                 document.getElementById('modalProfProxy').value = '';
                 document.getElementById('modalProfViaAero').checked = !!c.chain;
                 setSelectValueKeeping(document.getElementById('modalProfChainVia'), c.chain || 'aero', '指定的本机代理');
                 setSelectValueKeeping(document.getElementById('modalProfSystemProxy'), c.system_proxy || '', '指定的本机代理');
                 document.getElementById('modalProfProxyProtocol').value = c.protocol || 'auto';
-                document.getElementById('modalProfProxy').placeholder = c.mode === 'custom' ? '已选常用出口，无需再填（要换代理可直接输入新地址）' : 'host:port:user:pass 或 socks5://user:pass@host:port';
+                const rsel = document.getElementById('modalResidentialChoice');
+                rsel.value = (mode === 'custom' && [...rsel.options].some(o => o.value === c.id)) ? c.id : '';
+                document.getElementById('modalProfProxy').placeholder = mode === 'custom' && c.proxy_id ? '已选常用住宅 IP，无需再填（要换代理可直接输入新地址）' : 'host:port:user:pass 或 socks5://user:pass@host:port';
                 toggleProxyInput();
             } finally {
                 applyingChoice = false;
             }
         }
 
-        async function applyEgressChoice() {
-            const id = document.getElementById('modalEgressChoice').value;
-            const c = egressChoices.find(x => choiceId(x) === id);
+        // “住宅 IP”面板：选常用住宅 IP；选“新的住宅 IP”则清空，等待手动填写
+        function applyResidentialChoice() {
+            const id = document.getElementById('modalResidentialChoice').value;
+            if (!id) {
+                applyingChoice = true;
+                document.getElementById('modalProfProxyId').value = '0';
+                document.getElementById('modalProfProxy').value = '';
+                document.getElementById('modalProfProxyProtocol').value = 'auto';
+                document.getElementById('modalProfViaAero').checked = false;
+                document.getElementById('modalProfProxy').placeholder = 'host:port:user:pass 或 socks5://user:pass@host:port';
+                applyingChoice = false;
+                onChainToggle();
+                return;
+            }
+            const c = choicesOf('residential').find(x => x.id === id);
             if (!c) return;
             fillFromChoice(c);
-            testModalProxy(); // 选完自动测一次：马上知道通不通、出口 IP 是什么
+            testModalProxy();
         }
 
-        // 手动改了地址：它不再是那个常用出口
+        // “本地代理”面板：选了某个工具就自动测一次
+        function applyLocalChoice() {
+            if (applyingChoice) return;
+            testModalProxy();
+        }
+
+        // 手动改了住宅代理地址：它不再是那个常用住宅 IP
         function onEgressManualEdit() {
             if (applyingChoice) return;
             document.getElementById('modalProfProxyId').value = '0';
-            document.getElementById('modalEgressChoice').value = '';
+            document.getElementById('modalResidentialChoice').value = '';
         }
 
-        // 新建环境：默认预选最近一次用的出口（没有就 Aero），只填表单、不弹测试，省去手动选择
+        // 新建环境：默认预选最近一次用的出口（没有就 Aero），只填表单、不弹测试
         async function initEgressChoicesForNew() {
             await loadEgressChoices();
             const pick = egressChoices.find(c => c.recent) || egressChoices.find(c => c.id === 'aero');
-            renderEgressChoices(pick ? choiceId(pick) : '');
             if (pick) fillFromChoice(pick);
         }
 
-        // 编辑环境：在清单里标出当前环境用的是哪一项
+        // 编辑环境：在对应面板里标出当前用的是哪一项
         async function initEgressChoicesForEdit(p, fp, savedMode) {
             await loadEgressChoices();
-            let id = '';
-            if (savedMode === 'aero') id = 'aero';
-            else if (savedMode === 'direct') id = 'direct';
-            else if (savedMode === 'vpn' || savedMode === 'system') id = fp.system_proxy ? 'tool:' + fp.system_proxy : 'system';
-            else if (savedMode === 'custom') id = 'res:' + p.proxy_id + '|' + (fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : ''));
-            if (!egressChoices.some(c => choiceId(c) === id)) id = '';
-            renderEgressChoices(id);
+            if (savedMode === 'vpn' || savedMode === 'system') {
+                setSelectValueKeeping(document.getElementById('modalProfSystemProxy'), fp.system_proxy || '', '指定的本机代理');
+            } else if (savedMode === 'custom') {
+                const id = 'res:' + p.proxy_id + '|' + (fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : ''));
+                const rsel = document.getElementById('modalResidentialChoice');
+                rsel.value = [...rsel.options].some(o => o.value === id) ? id : '';
+            }
         }
 
         // 界面当前的出站设置（测试与保存共用）
