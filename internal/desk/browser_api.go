@@ -370,6 +370,7 @@ type BrowserBrand struct {
 	Platform  string
 	Hardware  string
 	CheckURL  string // 本地指纹自检页地址（回环）；空则不显示入口
+	Theme     string // 浏览器外观：light | dark | system（system 不加载 Aero 主题，新标签页跟随系统）；空按 light
 }
 
 // BrowserSetBrand 登记环境的外观信息；之后启动该环境的浏览器时会套上 Aero 主题、新标签页与窗口标识。
@@ -384,7 +385,7 @@ func BrowserBrandWindows(rootPID int, b BrowserBrand, done <-chan struct{}) {
 }
 
 // BrowserFirefoxBrandPrefs 返回配合 Aero 样式的 Firefox 偏好片段（追加到 user.js）。
-func BrowserFirefoxBrandPrefs() string { return browserFirefoxBrandPrefs }
+func BrowserFirefoxBrandPrefs(theme string) string { return browserFirefoxBrandPrefs(theme) }
 
 // BrowserWriteFirefoxBrand 写 Firefox 的 Aero 样式：profile 里的 userChrome，appDir 非空时再写内核目录里的 autoconfig。
 func BrowserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
@@ -405,11 +406,13 @@ func BrowserExtensionFlags(userDataDir, script string, profileID int64) (string,
 		if err := browserWriteBrandIntoExtension(dir, b); err != nil {
 			return "", fmt.Errorf("写 Aero 新标签页失败: %w", err)
 		}
-		theme, err := browserWriteThemeExtension(userDataDir, b.Accent)
-		if err != nil {
-			return "", fmt.Errorf("写 Aero 主题失败: %w", err)
+		if browserBrandTheme(b.Theme) != "system" { // system：不加载主题扩展，浏览器自己跟随系统明暗
+			theme, err := browserWriteThemeExtension(userDataDir, b.Accent, b.Theme)
+			if err != nil {
+				return "", fmt.Errorf("写 Aero 主题失败: %w", err)
+			}
+			flag += "," + theme
 		}
-		flag += "," + theme
 	}
 	return flag, nil
 }

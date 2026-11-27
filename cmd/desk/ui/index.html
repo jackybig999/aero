@@ -1,9 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AERO OS</title>
+  <script>try { var t = localStorage.getItem('aero_theme'); if (t) document.documentElement.setAttribute('data-theme', t); } catch (e) {}</script>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -52,7 +53,7 @@
 
       <div class="sidebar-footer">
         <span class="port-badge">PORT <span id="sideListen">127.0.0.1:55555</span></span>
-        <button class="icon-btn" title="关于" onclick="alert('AERO OS: 全平台桌面工作台已激活')"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></svg></button>
+        <button class="icon-btn" title="设置" onclick="openSettings()"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></svg></button>
       </div>
     </aside>
 
@@ -73,9 +74,9 @@
           </div>
 
           <!-- 降级提示：虚拟网卡不可用时，只有本地代理端口可用，必须明确告知 -->
-          <div id="degradedNotice" hidden style="border:1px solid #b45309;background:#1f1708;color:#fbbf24;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12px;line-height:1.5">
+          <div id="degradedNotice" hidden style="border:1px solid var(--amber-line);background:var(--amber-soft);color:var(--amber);border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12px;line-height:1.5">
             <b>虚拟网卡不可用，已降级为仅本地代理</b>
-            <div id="degradedDesc" style="color:#d6b66a;font-size:11px;margin-top:4px"></div>
+            <div id="degradedDesc" style="color:var(--muted);font-size:11px;margin-top:4px"></div>
           </div>
 
           <!-- 常驻端口徽章：专供指纹浏览器/应用一键复制使用 -->
@@ -620,6 +621,61 @@
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:20px">
         <button class="btn btn-outline" id="btnModalCancel">取消</button>
         <button class="btn btn-blue" id="btnModalSave">创建沙箱</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设置：外观（应用主题、浏览器外观）、存储（占用与一键清理）、语言 -->
+  <div class="modal-overlay" id="settingsOverlay" onclick="if(event.target===this)closeSettings()">
+    <div class="modal settings" id="settingsModal">
+      <div class="modal-header">
+        <div class="modal-title"><span>设置</span></div>
+        <button class="icon-btn" onclick="closeSettings()" title="关闭"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="modal-body">
+        <div class="set-sec">
+          <h3>外观</h3>
+          <div class="set-row">
+            <div><b>应用主题</b><em>暗色、亮色，或跟随系统明暗</em></div>
+            <div class="seg3" id="themeSeg">
+              <button type="button" data-v="dark" onclick="setUIPref('theme','dark')">暗色</button>
+              <button type="button" data-v="light" onclick="setUIPref('theme','light')">亮色</button>
+              <button type="button" data-v="system" onclick="setUIPref('theme','system')">跟随系统</button>
+            </div>
+          </div>
+          <div class="set-row">
+            <div><b>浏览器外观</b><em>环境里 Chrome / Firefox 的 Aero 主题与新标签页；对之后启动的环境生效。“跟随系统”即不加载 Aero 主题</em></div>
+            <div class="seg3" id="browserThemeSeg">
+              <button type="button" data-v="light" onclick="setUIPref('browser_theme','light')">浅色</button>
+              <button type="button" data-v="dark" onclick="setUIPref('browser_theme','dark')">深色</button>
+              <button type="button" data-v="system" onclick="setUIPref('browser_theme','system')">跟随系统</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-sec">
+          <h3>存储</h3>
+          <div class="store-grid" id="storeGrid">
+            <span>已下载的浏览器内核</span><b id="stKernels">—</b>
+            <span>环境数据（含缓存）</span><b id="stProfiles">—</b>
+            <span>　其中可清理的浏览器缓存</span><b id="stReclaim">—</b>
+            <span>下载暂存（中间文件）</span><b id="stStaging">—</b>
+            <span>过期临时目录</span><b id="stTmp">—</b>
+            <span class="sum">应用目录合计</span><b class="sum" id="stTotal">—</b>
+          </div>
+          <div class="set-row">
+            <div><b>清理垃圾</b><em id="stHint">只清可重新生成的内容：下载暂存、未运行环境的浏览器缓存、过期临时目录；不动 Cookie、登录状态与内核</em></div>
+            <button type="button" class="btn btn-blue" id="btnCleanStorage" onclick="cleanStorageAction()"><span>清理</span></button>
+          </div>
+        </div>
+
+        <div class="set-sec">
+          <h3>语言</h3>
+          <div class="set-row">
+            <div><b>应用语言</b><em>目前为简体中文；多语言会在界面定型后统一加入</em></div>
+            <select class="form-select" disabled><option>简体中文</option></select>
+          </div>
+        </div>
       </div>
     </div>
   </div>

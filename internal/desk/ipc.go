@@ -352,6 +352,20 @@ func RegisterSharedIPCHandlers(w IPCBinder, appService *AppService, dataDir stri
 	// 平台信息（很快，不执行外部命令）：界面据此屏蔽不支持的入口，如 Windows 上的 Safari。
 	w.Bind("goGetPlatform", func() string { return runtime.GOOS })
 
+	// 界面偏好：应用主题与浏览器外观。
+	w.Bind("goGetUIPrefs", func() UIPrefs { return LoadUIPrefs(dataDir) })
+	w.Bind("goSetUIPrefs", func(reqJSON string) (UIPrefs, error) {
+		var p UIPrefs
+		if err := json.Unmarshal([]byte(reqJSON), &p); err != nil {
+			return UIPrefs{}, err
+		}
+		return SaveUIPrefs(dataDir, p)
+	})
+
+	// 存储：占用统计（后台线程里算，目录大时较慢）与一键清理（下载暂存、未运行环境的缓存、过期临时目录）。
+	w.Bind("goGetStorageReport", func() StorageReport { return GetStorageReport(dataDir) })
+	w.Bind("goCleanStorage", func() CleanStorageResult { return CleanStorage(dataDir) })
+
 	w.Bind("goGetProfileProxyInfo", func(id int64) *ProxyInfo {
 		return appService.GetProfileProxyInfo(id)
 	})

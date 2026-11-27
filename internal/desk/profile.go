@@ -224,7 +224,7 @@ func (s *AppService) StartProfile(id int64) error {
 		ProfileID: id, Name: profName, Accent: BrowserAccentHue(id), Egress: s.describeEgressBrief(&fp, proxyID),
 		Country: fp.Country, Timezone: fp.Timezone, Language: strings.Join(fp.Languages, ", "), Platform: fp.Platform,
 		Hardware: fmt.Sprintf("%d 核 / %d GB · %d×%d", fp.HardwareConcurrency, fp.DeviceMemory, fp.ScreenWidth, fp.ScreenHeight),
-		CheckURL: checkURL,
+		CheckURL: checkURL, Theme: LoadUIPrefs(s.DataDir).BrowserTheme,
 	})
 
 	// 自检页只在首次启动时打开（此前每次启动都开，用户反感）；之后恢复上次会话 / 空白页。

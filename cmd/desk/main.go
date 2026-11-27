@@ -20,6 +20,9 @@ import (
 var uiFS embed.FS
 
 // getHTMLUI returns the bundled HTML page with inlined CSS and JS for webview
+// appDataDir 是应用数据目录，供 getHTMLUI 读取界面偏好。
+var appDataDir string
+
 func getHTMLUI() string {
 	indexHTML, err := uiFS.ReadFile("ui/index.html")
 	if err != nil {
@@ -30,6 +33,9 @@ func getHTMLUI() string {
 	appJS, _ := uiFS.ReadFile("ui/app.js")
 
 	html := string(indexHTML)
+	if appDataDir != "" { // 首屏直接用保存的主题，避免先暗后亮的闪烁
+		html = strings.Replace(html, `<html lang="zh-CN" data-theme="dark">`, `<html lang="zh-CN" data-theme="`+desk.LoadUIPrefs(appDataDir).Theme+`">`, 1)
+	}
 
 	cssTag := fmt.Sprintf("<style>\n%s\n</style>", string(styleCSS))
 	html = strings.Replace(html, `<link rel="stylesheet" href="style.css" />`, cssTag, 1)
@@ -56,7 +62,9 @@ func main() {
 	}
 	dataDir := filepath.Join(baseDir, "data")
 	_ = os.MkdirAll(dataDir, 0755)
-	usePortableDirs(dataDir) // 临时文件与客户端数据都放进应用目录，见 portable.go
+	appDataDir = dataDir
+	usePortableDirs(dataDir)          // 临时文件与客户端数据都放进应用目录，见 portable.go
+	desk.SweepStaleDownloads(dataDir) // 清掉上次被中断的下载留下的暂存目录（此刻不会有下载在进行）
 
 	// 2. Setup persistent file logging
 	logFile, err := os.OpenFile(filepath.Join(baseDir, "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)

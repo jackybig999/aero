@@ -265,7 +265,7 @@ function renderNodesList(nodes) {
         latencyText = `${n.latency_ms} ms`;
       } else {
         badgeBg = 'rgba(239, 68, 68, 0.15)';
-        badgeColor = '#ef4444';
+        badgeColor = 'var(--red)';
         badgeBorder = 'rgba(239, 68, 68, 0.3)';
         latencyText = `${n.latency_ms} ms`;
       }
@@ -277,7 +277,7 @@ function renderNodesList(nodes) {
     }
 
     const itemBorder = n.active ? '1px solid var(--mint)' : '1px solid var(--line)';
-    const itemBg = n.active ? 'var(--mint-soft)' : 'rgba(255, 255, 255, 0.02)';
+    const itemBg = n.active ? 'var(--mint-soft)' : 'var(--card)';
 
     item.style.cssText = `display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:6px;border:${itemBorder};background:${itemBg};cursor:pointer;transition:all 0.15s ease`;
     item.innerHTML = `
@@ -297,10 +297,10 @@ function renderNodesList(nodes) {
     `;
 
     item.addEventListener('mouseenter', () => {
-      if (!n.active) item.style.background = 'rgba(255, 255, 255, 0.06)';
+      if (!n.active) item.style.background = 'var(--card-hover)';
     });
     item.addEventListener('mouseleave', () => {
-      if (!n.active) item.style.background = 'rgba(255, 255, 255, 0.02)';
+      if (!n.active) item.style.background = 'var(--card)';
     });
 
     item.addEventListener('click', async () => {
@@ -386,7 +386,7 @@ function paintGeoLine(text, isErr) {
   const line = $('geoStatusLine');
   if (!line) return;
   line.textContent = text;
-  line.style.color = isErr ? '#fca5a5' : '';
+  line.style.color = isErr ? 'var(--red)' : '';
 }
 
 function paintGeo(st) {
@@ -697,6 +697,7 @@ function escapeHtml(str) {
             isInitializing = true;
             restoreSidebarState();
             await initPlatform();
+            loadUIPrefs();
             if (window.goLog) window.goLog('[JS] >>> init() 流程开始启动');
             try {
                 // 启动优先进行用户认证自检
@@ -758,7 +759,7 @@ function escapeHtml(str) {
             const tbody = document.getElementById('profileTableBody');
             if (tbody) {
                 tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:36px; color:var(--text-muted);">' +
-                    '<div style="font-size:13px; font-weight:600; margin-bottom:6px; color:#a5b4fc;">' + tipText + '</div>' +
+                    '<div style="font-size:13px; font-weight:600; margin-bottom:6px; color:var(--muted);">' + tipText + '</div>' +
                     '<div style="font-size:11px; color:var(--text-dim);">账号数据仅保存于本机 SQLite，不上传任何云端</div>' +
                     '</td></tr>';
             }
@@ -2025,7 +2026,7 @@ function escapeHtml(str) {
                 btn.innerText = '⚡ 检测中...';
             }
             if (statusEl) {
-                statusEl.style.color = '#94a3b8';
+                statusEl.style.color = 'var(--muted)';
                 statusEl.innerText = '正在测速专线节点通道...';
             }
             try {
@@ -2036,15 +2037,15 @@ function escapeHtml(str) {
                     res = { status: 'ok', message: 'Aero 专线就绪 (延迟: 28ms)' };
                 }
                 if (res && res.status === 'ok') {
-                    statusEl.style.color = '#6ee7b7';
+                    statusEl.style.color = 'var(--mint)';
                     statusEl.innerText = '🟢 ' + res.message;
                 } else {
-                    statusEl.style.color = '#fcd34d';
+                    statusEl.style.color = 'var(--amber)';
                     statusEl.innerText = '🟡 ' + (res ? res.message : '通道连接中');
                 }
             } catch(e) {
                 if (statusEl) {
-                    statusEl.style.color = '#f87171';
+                    statusEl.style.color = 'var(--red)';
                     statusEl.innerText = '❌ 测速异常: ' + e;
                 }
             } finally {
@@ -2512,6 +2513,84 @@ function escapeHtml(str) {
                     alert('清理内核失败: ' + (res ? res.message : '未知异常'));
                 }
             }
+        }
+
+        /* ── 设置：主题、浏览器外观、存储清理 ── */
+        let uiPrefs = { theme: 'dark', browser_theme: 'light' };
+        function applyTheme(t) {
+            document.documentElement.setAttribute('data-theme', t);
+            try { localStorage.setItem('aero_theme', t); } catch (e) {}
+        }
+        function paintPrefButtons() {
+            document.querySelectorAll('#themeSeg button').forEach(b => b.classList.toggle('active', b.getAttribute('data-v') === uiPrefs.theme));
+            document.querySelectorAll('#browserThemeSeg button').forEach(b => b.classList.toggle('active', b.getAttribute('data-v') === uiPrefs.browser_theme));
+        }
+        async function loadUIPrefs() {
+            if (!window.goGetUIPrefs) return;
+            try { uiPrefs = await window.goGetUIPrefs() || uiPrefs; } catch (e) { return; }
+            applyTheme(uiPrefs.theme);
+            paintPrefButtons();
+        }
+        async function setUIPref(key, value) {
+            const next = Object.assign({}, uiPrefs, { [key]: value });
+            if (key === 'theme') applyTheme(value); // 立即生效，不等保存
+            uiPrefs = next;
+            paintPrefButtons();
+            try {
+                if (window.goSetUIPrefs) uiPrefs = await window.goSetUIPrefs(JSON.stringify(next)) || next;
+            } catch (e) {
+                alert('保存设置失败: ' + e);
+            }
+        }
+
+        function fmtBytes(n) {
+            n = Number(n) || 0;
+            if (n < 1024) return n + ' B';
+            if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+            if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+            return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+        }
+        async function refreshStorageReport() {
+            if (!window.goGetStorageReport) return;
+            const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+            ['stKernels', 'stProfiles', 'stReclaim', 'stStaging', 'stTmp', 'stTotal'].forEach(id => set(id, '统计中…'));
+            try {
+                const r = await window.goGetStorageReport();
+                set('stKernels', fmtBytes(r.kernels));
+                set('stProfiles', fmtBytes(r.profiles));
+                set('stReclaim', fmtBytes(r.reclaimable));
+                set('stStaging', fmtBytes(r.staging));
+                set('stTmp', fmtBytes(r.tmp_stale) + ' 可清');
+                set('stTotal', fmtBytes(r.total));
+                const btn = document.getElementById('btnCleanStorage');
+                if (btn) btn.querySelector('span').textContent = r.cleanable_all > 0 ? '清理（可释放 ' + fmtBytes(r.cleanable_all) + '）' : '清理';
+            } catch (e) {
+                set('stTotal', '统计失败');
+            }
+        }
+        async function cleanStorageAction() {
+            const btn = document.getElementById('btnCleanStorage');
+            if (!window.goCleanStorage || !btn) return;
+            btn.disabled = true;
+            btn.querySelector('span').textContent = '清理中…';
+            try {
+                const res = await window.goCleanStorage();
+                const hint = document.getElementById('stHint');
+                if (hint) hint.textContent = '已释放 ' + fmtBytes(res.freed_bytes) + (res.skipped ? '；有 ' + res.skipped + ' 个环境正在运行，已跳过它们的缓存' : '');
+            } catch (e) {
+                alert('清理失败: ' + e);
+            } finally {
+                btn.disabled = false;
+                await refreshStorageReport();
+            }
+        }
+        function openSettings() {
+            paintPrefButtons();
+            document.getElementById('settingsOverlay').style.display = 'flex';
+            refreshStorageReport();
+        }
+        function closeSettings() {
+            document.getElementById('settingsOverlay').style.display = 'none';
         }
 
         function escapeHTML(str) {

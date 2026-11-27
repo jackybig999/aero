@@ -6,6 +6,7 @@ package desk
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -51,7 +52,7 @@ func TestBrandNewTabEscapesAndOmitsEmpty(t *testing.T) {
 func TestBrandExtensionFilesAndFlags(t *testing.T) {
 	dir := t.TempDir()
 	BrowserSetBrand(BrowserBrand{ProfileID: 424242, Name: "店铺 A", Accent: 200, Egress: "Aero 代理"})
-	flag, err := BrowserExtensionFlags(dir, "/*script*/", 424242)
+	flag, err := BrowserExtensionFlags(dir, "/*script*/", 424242) // 未指定外观：默认浅色
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +89,8 @@ func TestBrandFirefoxFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	css, _ := os.ReadFile(filepath.Join(profile, "chrome", "userChrome.css"))
-	if !strings.Contains(string(css), browserAccentHex(120)) {
+	ar, ag, ab := browserAccentFor(120, "")
+	if !strings.Contains(string(css), fmt.Sprintf("#%02x%02x%02x", ar, ag, ab)) {
 		t.Error("userChrome 应带环境强调色")
 	}
 	cfg, _ := os.ReadFile(filepath.Join(app, "aero.cfg"))
@@ -108,7 +110,51 @@ func TestBrandFirefoxFiles(t *testing.T) {
 		t.Error("profile 样式应写入")
 	}
 	// Firefox 偏好里启用 userChrome。
-	if !strings.Contains(browserFirefoxBrandPrefs, "legacyUserProfileCustomizations.stylesheets") {
+	if !strings.Contains(browserFirefoxBrandPrefs("light"), "legacyUserProfileCustomizations.stylesheets") {
 		t.Error("需要启用 userChrome")
+	}
+}
+
+// 浏览器外观：默认浅色（深色太黑）；可选深色；system 不加载主题扩展、新标签页与 Firefox 跟随系统。
+func TestBrandThemesLightDarkSystem(t *testing.T) {
+	var light, dark map[string]any
+	if err := json.Unmarshal([]byte(browserThemeManifest(150, "")), &light); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(browserThemeManifest(150, "dark")), &dark); err != nil {
+		t.Fatal(err)
+	}
+	tb := func(m map[string]any) []any {
+		return m["theme"].(map[string]any)["colors"].(map[string]any)["toolbar"].([]any)
+	}
+	if tb(light)[0].(float64) < 200 || tb(dark)[0].(float64) > 60 {
+		t.Errorf("默认应是浅色工具栏、dark 是深色: light=%v dark=%v", tb(light), tb(dark))
+	}
+	if browserBrandTheme("") != "light" || browserBrandTheme("bogus") != "light" || browserBrandTheme("system") != "system" {
+		t.Error("外观取值归一化")
+	}
+	lightPage := browserNewTabHTML(BrowserBrand{Name: "x", Accent: 150})
+	if !strings.Contains(lightPage, "--bg:#f6f9f8") || strings.Contains(lightPage, "prefers-color-scheme") {
+		t.Error("默认新标签页应是浅色且不随系统")
+	}
+	if !strings.Contains(browserNewTabHTML(BrowserBrand{Name: "x", Theme: "system"}), "prefers-color-scheme: dark") {
+		t.Error("system 新标签页应随系统明暗")
+	}
+	if !strings.Contains(browserNewTabHTML(BrowserBrand{Name: "x", Theme: "dark"}), "--bg:#090d0e") {
+		t.Error("dark 新标签页应是深色")
+	}
+	if !strings.Contains(browserFirefoxBrandPrefs("light"), "firefox-compact-light@mozilla.org") ||
+		!strings.Contains(browserFirefoxBrandPrefs("dark"), "firefox-compact-dark@mozilla.org") ||
+		!strings.Contains(browserFirefoxBrandPrefs("system"), "default-theme@mozilla.org") {
+		t.Error("Firefox 内置主题随外观选择")
+	}
+	if !strings.Contains(browserFirefoxUserChrome(BrowserBrand{Accent: 100}), "--aero-bg: #e2ebe9") || strings.Contains(browserFirefoxUserChrome(BrowserBrand{Accent: 100, Theme: "system"}), "--aero-bg") {
+		t.Error("userChrome：默认浅色底；system 不覆盖底色")
+	}
+	// system：只加载注入扩展，不加载主题扩展。
+	BrowserSetBrand(BrowserBrand{ProfileID: 515151, Name: "s", Accent: 10, Theme: "system"})
+	flag, err := BrowserExtensionFlags(t.TempDir(), "/*s*/", 515151)
+	if err != nil || strings.Contains(flag, ",") {
+		t.Errorf("system 不应加载主题扩展: %s %v", flag, err)
 	}
 }

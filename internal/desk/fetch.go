@@ -828,6 +828,9 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		}
 	}
 
+	// 解压完就不再需要安装包（约 200 MB）：立刻删掉，别让它和解压结果一起占着磁盘直到流程结束。
+	_ = os.Remove(tmpPackage)
+
 	if progressFn != nil {
 		progressFn(90)
 	}

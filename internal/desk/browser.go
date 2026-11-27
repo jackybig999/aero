@@ -487,6 +487,8 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		"--no-pings",
 		"--renderer-process-limit=3",
 		"--disable-features=AudioServiceOutOfProcess,OptimizationHints,MediaRouter",
+		"--disk-cache-size=33554432", // 缓存各限 32 MB / 16 MB，避免每个环境的数据目录越长越大
+		"--media-cache-size=16777216",
 	}
 
 	args = append(args, BrowserCDPFlags(cdpPort)...)
@@ -599,6 +601,7 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		activeInstancesMu.Lock()
 		delete(activeInstances, profileID)
 		activeInstancesMu.Unlock()
+		TrimProfileCaches(dataDir, profileID) // 退出后清缓存（不碰 Cookie 与本地存储），不留垃圾
 	}()
 
 	return inst, nil
@@ -863,7 +866,7 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	prefsContent := GenerateFirefoxPrefs(proxyCfg, fpCfg, mPort)
 	brand, hasBrand := BrowserBrandFor(profileID)
 	if hasBrand {
-		prefsContent += BrowserFirefoxBrandPrefs()
+		prefsContent += BrowserFirefoxBrandPrefs(brand.Theme)
 		appDir := ""
 		if pathWithin(filepath.Join(dataDir, "kernels"), filepath.Dir(firefoxPath)) { // 只改本程序下载的内核，不动用户自己安装的 Firefox
 			appDir = filepath.Dir(firefoxPath)
@@ -952,6 +955,7 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 			activeFirefoxMu.Lock()
 			delete(activeFirefox, profileID)
 			activeFirefoxMu.Unlock()
+			TrimProfileCaches(dataDir, profileID)
 		}()
 		parentPID := cmd.Process.Pid
 		actualPID := parentPID
