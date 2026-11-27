@@ -164,3 +164,51 @@ func TestOfficialKernelListIsRecentTwoOfEach(t *testing.T) {
 		t.Error("登记的构建号应用于下载地址")
 	}
 }
+
+// 镜像线路用自己的地址；大小与官方不一致时该线路被丢弃，不参与下载。
+func TestDownloadParallelWithMirrorRoute(t *testing.T) {
+	blob := kdlTestBlob(t, 2*kdlChunk+7)
+	var officialHits, mirrorHits atomic.Int64
+	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		officialHits.Add(1)
+		http.ServeContent(w, r, "k.zip", time.Time{}, bytes.NewReader(blob))
+	}))
+	defer official.Close()
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mirrorHits.Add(1)
+		if r.URL.Path != "/mirror/k.zip" {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "k.zip", time.Time{}, bytes.NewReader(blob))
+	}))
+	defer mirror.Close()
+	withRoutes(t, &kdlRoute{label: "official", client: official.Client()})
+
+	// 大小不符：镜像不被使用。
+	bad := &kdlRoute{label: "mirror", client: mirror.Client(), url: mirror.URL + "/mirror/k.zip", wantSize: int64(len(blob)) + 1}
+	dest := filepath.Join(t.TempDir(), "a.zip")
+	if err := downloadParallelWith(context.Background(), official.URL+"/k.zip", dest, nil, []*kdlRoute{bad}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, blob) {
+		t.Fatal("内容不一致")
+	}
+	if n := mirrorHits.Load(); n != 1 { // 只有一次试读，没有取块
+		t.Errorf("大小不符的镜像只应被试读一次，实际请求 %d 次", n)
+	}
+
+	// 大小相符：镜像参与取块，用的是自己的路径（官方路径在镜像上是 404）。
+	mirrorHits.Store(0)
+	good := &kdlRoute{label: "mirror", client: mirror.Client(), url: mirror.URL + "/mirror/k.zip", wantSize: int64(len(blob))}
+	dest2 := filepath.Join(t.TempDir(), "b.zip")
+	if err := downloadParallelWith(context.Background(), official.URL+"/k.zip", dest2, nil, []*kdlRoute{good}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest2); !bytes.Equal(got, blob) {
+		t.Fatal("内容不一致")
+	}
+	if mirrorHits.Load() < 2 {
+		t.Errorf("大小相符的镜像应参与取块，实际请求 %d 次", mirrorHits.Load())
+	}
+}

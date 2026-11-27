@@ -603,8 +603,36 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 	// 先走多线路并行下载（测速选线、分块并行、慢线路自动让位）；成功则跳过下面的单流循环，
 	// 服务器不支持 Range 或所有线路试读失败时才退回单流。
+	// Chrome：先向 Google 取官方 MD5；取到才把镜像（cdn.npmmirror.com）加为备用线路，下载完成后一律核对 MD5。
+	var wantMD5 []byte
+	var extra []*kdlRoute
+	if kernelType == "chrome" && !isExe && !isDmg {
+		var clients []*http.Client
+		for _, r := range kdlRoutesFn() {
+			clients = append(clients, r.client)
+		}
+		info, ierr := officialKernelInfo(ctx, dlURL, clients)
+		for _, c := range clients {
+			c.CloseIdleConnections() // 这些客户端只用于取 MD5，用完释放连接
+		}
+		if ierr == nil {
+			wantMD5 = info.MD5
+			if mu := mirrorURLFor(dlURL); mu != "" {
+				mc := createKernelHTTPClient(false)
+				mc.CheckRedirect = checkMirrorRedirect // 镜像的重定向只能留在镜像白名单内
+				extra = append(extra, &kdlRoute{label: "镜像 " + kernelMirrorHost, client: mc, url: mu, wantSize: info.Size})
+			}
+		} else if ctx.Err() == nil {
+			log.Printf("[KERNEL-FETCH] 未取到官方 MD5，不使用镜像、也不校验: %v", ierr)
+		}
+	}
+
 	if !isExe && !isDmg {
-		if perr := downloadParallel(ctx, dlURL, tmpPackage, progressFn); perr == nil {
+		perr := downloadParallelWith(ctx, dlURL, tmpPackage, progressFn, extra)
+		if perr == nil && wantMD5 != nil {
+			perr = verifyFileMD5(tmpPackage, wantMD5) // 混用镜像线路时尤其需要：不符则丢弃，退回官方单流
+		}
+		if perr == nil {
 			maxRetries = 0
 		} else if ctx.Err() != nil {
 			return ctx.Err()
@@ -743,6 +771,11 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 	if lastErr != nil {
 		return lastErr
+	}
+	if wantMD5 != nil && maxRetries > 0 { // 并行下载路径已在上面核对过
+		if err := verifyFileMD5(tmpPackage, wantMD5); err != nil {
+			return fmt.Errorf("内核包校验失败，已丢弃: %w", err)
+		}
 	}
 
 	if progressFn != nil {

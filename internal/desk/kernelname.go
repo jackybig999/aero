@@ -32,6 +32,13 @@ var kernelDownloadSources = map[string][]string{
 	"playwright.download.prss.microsoft.com": {"/dbazure/download/playwright/builds/firefox/"},
 }
 
+// kernelMirrorSources 是 Chrome 备用镜像（用户 2026-11-27 同意，npmmirror）。它不在 kernelDownloadSources 里：
+// 前端传入的下载地址与官方源的重定向都不能指向镜像，只有 mirrorURLFor 在取到 Google 官方 MD5 后才会生成镜像线路，
+// 并且下载完必须核对 MD5（见 kernel_mirror.go）。
+var kernelMirrorSources = map[string][]string{
+	"cdn.npmmirror.com": {"/binaries/chrome-for-testing/"},
+}
+
 // kernelDirFor 校验内核类型与里程碑，返回目录键与目录，并确认目录位于 dataDir/kernels 之内。
 func kernelDirFor(dataDir, kernelType, milestone string) (key, dir string, err error) {
 	if !kernelTypes[kernelType] {
@@ -50,19 +57,24 @@ func kernelDirFor(dataDir, kernelType, milestone string) (key, dir string, err e
 }
 
 // validateKernelURL 只接受 https、官方下载主机与该主机下的官方路径前缀；不接受带用户信息、非 443 端口或含 .. 的地址。
-func validateKernelURL(raw string) error {
+func validateKernelURL(raw string) error { return validateSourceURL(raw, kernelDownloadSources) }
+
+// validateMirrorURL 只接受 kernelMirrorSources 里的镜像地址，规则同 validateKernelURL。
+func validateMirrorURL(raw string) error { return validateSourceURL(raw, kernelMirrorSources) }
+
+func validateSourceURL(raw string, sources map[string][]string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("下载链接无效: %w", err)
 	}
-	if err := validateKernelHost(u); err != nil {
+	if err := validateSourceHost(u, sources); err != nil {
 		return err
 	}
 	// 官方地址不含百分号编码与反斜杠；编码（%2f、%2e%2e）或反斜杠可能被中间的 CDN 规范化成别的路径。
 	if u.RawPath != "" || strings.ContainsRune(u.Path, '\\') || path.Clean(u.Path) != u.Path { // 含 ..、//、. 等不规范写法
 		return fmt.Errorf("下载链接路径不规范: %s", u.EscapedPath())
 	}
-	for _, prefix := range kernelDownloadSources[strings.ToLower(u.Hostname())] {
+	for _, prefix := range sources[strings.ToLower(u.Hostname())] {
 		if strings.HasPrefix(u.Path, prefix) {
 			return nil
 		}
@@ -71,7 +83,7 @@ func validateKernelURL(raw string) error {
 }
 
 // validateKernelHost 检查 https、官方主机、无用户信息、默认端口。
-func validateKernelHost(u *url.URL) error {
+func validateSourceHost(u *url.URL, sources map[string][]string) error {
 	if u.Scheme != "https" || u.User != nil {
 		return fmt.Errorf("下载链接必须是不带用户信息的 https 地址")
 	}
@@ -83,7 +95,7 @@ func validateKernelHost(u *url.URL) error {
 			return errors.New("下载链接主机名含非 ASCII 字符")
 		}
 	}
-	if _, ok := kernelDownloadSources[strings.ToLower(host)]; !ok {
+	if _, ok := sources[strings.ToLower(host)]; !ok {
 		return fmt.Errorf("下载链接不在允许的官方来源内: %s", host)
 	}
 	if port := u.Port(); port != "" && port != "443" {
@@ -99,4 +111,12 @@ func checkKernelRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("重定向次数过多")
 	}
 	return validateKernelURL(req.URL.String())
+}
+
+// checkMirrorRedirect 用于镜像线路的下载客户端：重定向目标只能是镜像白名单内的地址。
+func checkMirrorRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("重定向次数过多")
+	}
+	return validateMirrorURL(req.URL.String())
 }

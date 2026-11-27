@@ -25,7 +25,7 @@ import (
 // 单连接下载一个 150 MB 的内核包，在被限速或高延迟的链路上会长时间停在个位数百分比，而且“慢但没断”不会触发代理回退。
 // 这里改为：先对每条线路（直连、经本机 Aero 代理）各试读 1 MiB 测速，按速度排序；
 // 再把文件切成 4 MiB 的块，多个工作线程并行用 Range 取块，每个块在 20 秒没有数据或失败时换下一条线路重试。
-// 只用已有的下载来源白名单（checkKernelRedirect 仍然生效），不引入新的镜像主机。
+// 只用下载来源白名单里的主机（checkKernelRedirect 仍然生效）；备用镜像线路见 kernel_mirror.go，只在取到官方 MD5 时加入。
 
 const (
 	kdlChunk        = 4 << 20
@@ -45,6 +45,17 @@ type kdlRoute struct {
 	label  string
 	client *http.Client
 	speed  float64 // 试读测得的字节/秒
+	// url 非空时该线路用它代替下载地址（镜像线路）；wantSize>0 时试读得到的文件总长必须与之相等，否则丢弃该线路。
+	url      string
+	wantSize int64
+}
+
+// urlOr 返回该线路实际使用的地址。
+func (r *kdlRoute) urlOr(def string) string {
+	if r.url != "" {
+		return r.url
+	}
+	return def
 }
 
 // kdlRoutes 返回可用的线路：直连一定有；本机 Aero 代理可连时再加一条。
@@ -112,7 +123,12 @@ func kdlProbe(ctx context.Context, r *kdlRoute, url string) (total int64, err er
 // downloadParallel 并行多线路下载到 dest。progress 收到 0–70 的百分比（与单流下载一致）。
 // 任一前置条件不满足（不支持 Range、所有线路试读失败）时返回错误，由调用方退回单流下载。
 func downloadParallel(ctx context.Context, url, dest string, progress func(pct int)) error {
-	routes := kdlRoutesFn()
+	return downloadParallelWith(ctx, url, dest, progress, nil)
+}
+
+// downloadParallelWith 同 downloadParallel，额外加入 extra 线路（镜像）。
+func downloadParallelWith(ctx context.Context, url, dest string, progress func(pct int), extra []*kdlRoute) error {
+	routes := append(append([]*kdlRoute(nil), kdlRoutesFn()...), extra...) // 拷贝，避免写进 kdlRoutesFn 返回切片的底层数组
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -123,7 +139,10 @@ func downloadParallel(ctx context.Context, url, dest string, progress func(pct i
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			t, err := kdlProbe(ctx, r, url)
+			t, err := kdlProbe(ctx, r, r.urlOr(url))
+			if err == nil && r.wantSize > 0 && t != r.wantSize {
+				err = fmt.Errorf("文件大小 %d 与官方 %d 不一致", t, r.wantSize)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -192,7 +211,7 @@ func downloadParallel(ctx context.Context, url, dest string, progress func(pct i
 				for try := 0; try < kdlChunkTries; try++ {
 					// 同一个块失败后换下一条线路，实现“慢线路自动让位”。
 					r := ok[(w+try)%len(ok)]
-					if err = kdlFetchChunk(ctx, r, url, f, start, end, &done, report); err == nil {
+					if err = kdlFetchChunk(ctx, r, r.urlOr(url), f, start, end, &done, report); err == nil {
 						break
 					}
 					if ctx.Err() != nil {
