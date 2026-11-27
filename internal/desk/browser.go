@@ -429,21 +429,11 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 			}
 		}
 
-		if chromePath == "" && !fingerprinted {
-			detected := DetectLocalBrowsers()
-			for _, b := range detected {
-				if b.Type == "chrome" {
-					chromePath = b.Path
-					break
-				}
-			}
-		}
-
 		if chromePath == "" {
 			if fingerprinted {
 				return nil, fmt.Errorf("DESK_KERNEL_UNSUPPORTED: 指纹环境需要下载的官方 Chrome 内核，本机安装的 Chrome 不支持指纹环境；请在 [内核管理] 中下载官方内核")
 			}
-			return nil, fmt.Errorf("未找到可用 Chrome 内核，请在 [内核管理] 中点击下载官方内核或安装 Chrome")
+			return nil, fmt.Errorf("未找到可用 Chrome 内核，请在 [内核管理] 中下载官方内核")
 		}
 
 		if !fingerprinted {
@@ -819,17 +809,7 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 		}
 
 		if firefoxPath == "" {
-			detected := DetectLocalBrowsers()
-			for _, b := range detected {
-				if b.Type == "firefox" {
-					firefoxPath = b.Path
-					break
-				}
-			}
-		}
-
-		if firefoxPath == "" {
-			return nil, fmt.Errorf("未找到可用 Firefox 内核，请在 [内核管理] 中点击下载官方内核或安装 Firefox")
+			return nil, fmt.Errorf("未找到可用 Firefox 内核，请在 [内核管理] 中下载官方内核")
 		}
 	}
 
@@ -1467,8 +1447,11 @@ func LocateDownloadedKernel(targetDir, kernelType string) string {
 func GetAvailableKernelsWithStatus(ctx context.Context, dataDir string) []KernelVersionInfo {
 	var list []KernelVersionInfo
 
-	locals := DetectLocalBrowsers()
-	for _, b := range locals {
+	// 不再列出本机安装的 Chrome / Firefox（指纹环境只用下载的官方内核）；macOS 自带的 Safari 属于系统组件，保留。
+	for _, b := range DetectLocalBrowsers() {
+		if b.Type != "safari" {
+			continue
+		}
 		list = append(list, KernelVersionInfo{
 			Type:        b.Type,
 			Version:     "本机安装版",
