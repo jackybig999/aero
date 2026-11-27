@@ -342,6 +342,13 @@ func RegisterSharedIPCHandlers(w IPCBinder, appService *AppService, dataDir stri
 		return appService.TestEgress(&req)
 	})
 
+	// “常用出口”清单：Aero、本机代理工具、用过的住宅 IP（含链式），选一下即可复制设置。
+	w.Bind("goGetEgressChoices", func() []EgressChoice {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		return appService.ListEgressChoices(ctx)
+	})
+
 	w.Bind("goGetProfileProxyInfo", func(id int64) *ProxyInfo {
 		return appService.GetProfileProxyInfo(id)
 	})

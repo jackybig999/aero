@@ -322,8 +322,15 @@
 
               <!-- 代理：Aero、系统代理、住宅 IP、直连四种方式各自独立；只有住宅 IP 可以链式（经 Aero 或系统代理） -->
               <div class="tab-pane" data-pane="proxy">
+                <div class="form-group choice-box">
+                  <label class="form-label">常用出口：选一下，自动填好下面的设置并测试</label>
+                  <select id="modalEgressChoice" class="form-select" onchange="applyEgressChoice()">
+                    <option value="">正在汇总常用出口…</option>
+                  </select>
+                  <input type="hidden" id="modalProfProxyId" value="0">
+                </div>
                 <div class="form-group">
-                  <label class="form-label">出站方式</label>
+                  <label class="form-label">出站方式（也可在这里手动设置）</label>
                   <select id="modalProfProxyMode" class="form-select" onchange="toggleProxyInput()">
                     <option value="aero">Aero 代理（推荐）</option>
                     <option value="vpn">系统代理 / VPN（自动检测）</option>
@@ -366,7 +373,7 @@
                       <option value="https">HTTPS（代理自身走 TLS，少见）</option>
                       <option value="socks5">SOCKS5</option>
                     </select>
-                    <input type="text" id="modalProfProxy" class="form-input mono" placeholder="host:port:user:pass 或 socks5://user:pass@host:port">
+                    <input type="text" id="modalProfProxy" class="form-input mono" placeholder="host:port:user:pass 或 socks5://user:pass@host:port" oninput="onEgressManualEdit()">
                   </div>
                   <div class="chain-box">
                     <label class="check-row">

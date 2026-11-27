@@ -90,15 +90,22 @@ func (s *AppService) TestEgress(req *CreateProfileRequest) *EgressTestResult {
 	var info *OutboundInfo
 	if mode == BrowserEgressCustom {
 		raw := strings.TrimSpace(req.ProxyRaw)
-		if raw == "" {
-			return fail(fmt.Errorf("请先填写住宅代理地址"))
-		}
-		cfg, err := ParseProxyString(raw)
-		if err != nil {
-			return fail(err)
+		var cfg *ProxyConfig
+		hasScheme := strings.Contains(raw, "://")
+		switch {
+		case raw != "":
+			if cfg, err = ParseProxyString(raw); err != nil {
+				return fail(err)
+			}
+		case s.proxyExists(req.ProxyID): // 常用出口 / 已保存的代理：不必重填账密
+			if cfg, err = s.loadProxyConfig(req.ProxyID); err != nil {
+				return fail(err)
+			}
+			hasScheme = true // 协议已确定，不做自动识别
+		default:
+			return fail(fmt.Errorf("请先填写住宅代理地址，或选择一个常用出口"))
 		}
 		auto := strings.TrimSpace(req.ProxyProtocol) == "" || strings.EqualFold(req.ProxyProtocol, "auto")
-		hasScheme := strings.Contains(raw, "://")
 		if cfg, err = ApplyProxyProtocol(cfg, req.ProxyProtocol); err != nil {
 			return fail(err)
 		}

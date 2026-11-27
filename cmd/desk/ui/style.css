@@ -561,3 +561,6 @@ button:focus-visible, .nav-item:focus-visible, summary:focus-visible { outline: 
 .stage-list .st-bad::before { content: "✗ "; }
 .stage-list .st-bad { opacity: 1; }
 .stage-list .st-detail { display: block; opacity: 0.85; margin-left: 14px; word-break: break-all; }
+
+.choice-box { padding: 12px 14px; border: 1px solid var(--mint-line); border-radius: var(--radius-md); background: var(--mint-soft); }
+.choice-box .form-label { color: var(--mint); }

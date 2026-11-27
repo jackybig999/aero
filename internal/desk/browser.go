@@ -512,7 +512,7 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 			return nil, fmt.Errorf("生成注入脚本失败，拒绝在没有指纹保护的状态下启动")
 		}
 		// 扩展负责每个页面文档（含新标签页的首个文档），CDP 负责 Worker 与引擎层覆写，见 browser_ext.go。
-		flag, err := BrowserExtensionFlag(profileUserData, fpScript)
+		flag, err := BrowserExtensionFlags(profileUserData, fpScript, profileID)
 		if err != nil {
 			return nil, fmt.Errorf("生成注入扩展失败: %w", err)
 		}
@@ -562,6 +562,10 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	activeInstancesMu.Lock()
 	activeInstances[profileID] = inst
 	activeInstancesMu.Unlock()
+
+	if b, ok := BrowserBrandFor(profileID); ok {
+		go BrowserBrandWindows(inst.PID, b, inst.ExitChan) // Windows：窗口标题前缀与图标；其他平台为空操作
+	}
 
 	// 常驻 CDP 会话：同步等待它就绪；失败就终止浏览器，不让它在没有指纹保护的状态下运行。
 	if fpScript != "" {
@@ -707,6 +711,14 @@ func GenerateFirefoxPrefs(proxyCfg *ProxyConfig, fpCfg *FingerprintConfig, mario
 		`"network.http.speculative-parallel-limit", 0`, `"browser.urlbar.speculativeConnect.enabled", false`,
 		`"browser.urlbar.suggest.quicksuggest.sponsored", false`, `"browser.search.suggest.enabled", false`,
 		`"security.OCSP.enabled", 0`, `"services.sync.engine.addons", false`, `"identity.fxaccounts.enabled", false`,
+		// 快速失败：这些服务在受限网络或代理后面连不上时会各自等很久；指到不可达的本机端口让它们立刻放弃，不拖慢启动与首次访问。
+		`"services.settings.server", "http://127.0.0.1:9/v1"`, `"app.normandy.api_url", ""`,
+		`"browser.safebrowsing.provider.google.updateURL", ""`, `"browser.safebrowsing.provider.google4.updateURL", ""`, `"browser.safebrowsing.provider.mozilla.updateURL", ""`,
+		`"extensions.blocklist.enabled", false`, `"extensions.systemAddon.update.enabled", false`, `"extensions.systemAddon.update.url", ""`,
+		`"browser.search.geoip.url", ""`, `"browser.search.geoSpecificDefaults", false`, `"browser.region.network.url", ""`,
+		`"toolkit.telemetry.server", ""`, `"toolkit.telemetry.unified", false`, `"toolkit.telemetry.archive.enabled", false`,
+		`"network.trr.mode", 5`, `"security.remote_settings.crlite_filters.enabled", false`, `"security.pki.crlite_mode", 0`,
+		`"startup.homepage_welcome_url", ""`, `"startup.homepage_welcome_url.additional", ""`,
 	} {
 		sb.WriteString("user_pref(" + p + ");\n")
 	}
@@ -849,6 +861,17 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	_ = os.Remove(filepath.Join(profileDir, ".parentlock"))
 
 	prefsContent := GenerateFirefoxPrefs(proxyCfg, fpCfg, mPort)
+	brand, hasBrand := BrowserBrandFor(profileID)
+	if hasBrand {
+		prefsContent += BrowserFirefoxBrandPrefs()
+		appDir := ""
+		if pathWithin(filepath.Join(dataDir, "kernels"), filepath.Dir(firefoxPath)) { // 只改本程序下载的内核，不动用户自己安装的 Firefox
+			appDir = filepath.Dir(firefoxPath)
+		}
+		if err := BrowserWriteFirefoxBrand(profileDir, appDir, brand); err != nil {
+			log.Printf("[BROWSER] 写 Firefox Aero 样式失败（不影响启动）: %v", err)
+		}
+	}
 	userJsPath := filepath.Join(profileDir, "user.js")
 	if err := os.WriteFile(userJsPath, []byte(prefsContent), 0644); err != nil {
 		return nil, fmt.Errorf("写入 user.js 失败: %w", err)
@@ -881,8 +904,12 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	}
 
 	cmd := exec.Command(firefoxPath, args...)
+	cmd.Env = os.Environ()
 	if fpCfg != nil && fpCfg.Timezone != "" {
-		cmd.Env = append(os.Environ(), "TZ="+fpCfg.Timezone)
+		cmd.Env = append(cmd.Env, "TZ="+fpCfg.Timezone)
+	}
+	if hasBrand {
+		cmd.Env = append(cmd.Env, "AERO_ENV_NAME="+brand.Name) // autoconfig 读它来改窗口标题
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -901,6 +928,10 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	activeFirefoxMu.Lock()
 	activeFirefox[profileID] = inst
 	activeFirefoxMu.Unlock()
+
+	if hasBrand {
+		go BrowserBrandWindows(inst.PID, brand, inst.ExitChan)
+	}
 
 	// 记录 Firefox 真正就绪（Marionette 端口可连）的耗时，慢的话能区分“Firefox 自己启动慢”与“网络慢”。
 	go func(t0 time.Time) {
@@ -1052,8 +1083,19 @@ func EnsureFirefoxPolicies(firefoxDir string) error {
 			"DontCheckDefaultBrowser":    true,
 			"DisableFeedbackCommands":    true,
 			"DisablePocket":              true,
-			"OverrideFirstRunPage":       "",
-			"OverridePostUpdatePage":     "",
+			"DisableFirefoxStudies":      true,
+			"DisableSystemAddonUpdate":   true,
+			"DNSOverHTTPS":               map[string]interface{}{"Enabled": false, "Locked": true},
+			"NetworkPrediction":          false,
+			"OfferToSaveLogins":          false,
+			"NoDefaultBookmarks":         true,
+			"DisableProfileImport":       true,
+			"UserMessaging": map[string]interface{}{"WhatsNew": false, "ExtensionRecommendations": false, "FeatureRecommendations": false,
+				"UrlbarInterventions": false, "SkipOnboarding": true, "MoreFromMozilla": false},
+			"FirefoxHome": map[string]interface{}{"Search": true, "TopSites": false, "SponsoredTopSites": false, "Highlights": false,
+				"Pocket": false, "SponsoredPocket": false, "Snippets": false},
+			"OverrideFirstRunPage":   "",
+			"OverridePostUpdatePage": "",
 			"Preferences": map[string]interface{}{
 				"browser.startup.page":                     map[string]interface{}{"Value": 3, "Status": "locked"},
 				"browser.sessionstore.resume_from_crash":   map[string]interface{}{"Value": true, "Status": "locked"},

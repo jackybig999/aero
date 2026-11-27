@@ -350,3 +350,49 @@ func (s *AppService) GetProfileProxyInfo(id int64) *ProxyInfo {
 	}
 	return &ProxyInfo{Has: true, Protocol: proto, Address: BrowserMaskedProxyAddr(proto, user, host, port)}
 }
+
+// describeEgressBrief 给新标签页等展示用的出口简述（不含账密）。
+func (s *AppService) describeEgressBrief(fp *FingerprintConfig, proxyID int64) string {
+	mode, err := effectiveEgressMode(fp, proxyID)
+	if err != nil {
+		return ""
+	}
+	switch mode {
+	case BrowserEgressAero:
+		return "Aero 代理"
+	case BrowserEgressDirect:
+		return "直连"
+	case BrowserEgressSystem:
+		if fp.SystemProxy != "" {
+			return "系统代理 · " + fp.SystemProxy[strings.Index(fp.SystemProxy+"://", "://")+3:]
+		}
+		return "系统代理 / VPN"
+	}
+	info := s.GetProfileProxyInfoByProxyID(proxyID)
+	label := "住宅 IP"
+	if info != nil && info.Address != "" {
+		label += " " + info.Address[strings.Index(info.Address, "://")+3:]
+	}
+	switch chain := fp.EffectiveChain(); {
+	case chain == BrowserChainAero:
+		label += " · 经 Aero"
+	case chain == BrowserChainSystem:
+		label += " · 经系统代理"
+	case strings.HasPrefix(chain, chainLocalPrefix):
+		label += " · 经 " + strings.TrimPrefix(chain, chainLocalPrefix)
+	}
+	return label
+}
+
+// GetProfileProxyInfoByProxyID 按代理行 id 返回展示信息（不含密码）。
+func (s *AppService) GetProfileProxyInfoByProxyID(proxyID int64) *ProxyInfo {
+	if proxyID <= 0 {
+		return &ProxyInfo{}
+	}
+	var proto, host, user string
+	var port int
+	if err := s.DB.QueryRow(`SELECT protocol, host, port, COALESCE(username,'') FROM proxies WHERE id = ?`, proxyID).Scan(&proto, &host, &port, &user); err != nil {
+		return &ProxyInfo{}
+	}
+	return &ProxyInfo{Has: true, Protocol: proto, Address: BrowserMaskedProxyAddr(proto, user, host, port)}
+}

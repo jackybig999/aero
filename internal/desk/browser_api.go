@@ -358,6 +358,62 @@ func BrowserExtensionFlag(userDataDir, script string) (string, error) {
 	return "--load-extension=" + dir, nil
 }
 
+// BrowserBrand 是一个环境的 Aero 外观信息（环境名、强调色、出口与指纹摘要等），用法见 browser_brand.go。
+type BrowserBrand struct {
+	ProfileID int64
+	Name      string
+	Accent    int    // 色相 0~359，同一环境在头像、主题、窗口图标里用同一种颜色
+	Egress    string // 展示用，如“住宅 IP · 经 Aero”
+	Country   string
+	Timezone  string
+	Language  string
+	Platform  string
+	Hardware  string
+	CheckURL  string // 本地指纹自检页地址（回环）；空则不显示入口
+}
+
+// BrowserSetBrand 登记环境的外观信息；之后启动该环境的浏览器时会套上 Aero 主题、新标签页与窗口标识。
+func BrowserSetBrand(b BrowserBrand) { browserSetBrand(b) }
+
+// BrowserBrandFor 返回环境登记过的外观信息。
+func BrowserBrandFor(profileID int64) (BrowserBrand, bool) { return browserBrandFor(profileID) }
+
+// BrowserBrandWindows 在 done 关闭前给 rootPID 进程树里的浏览器窗口加标题前缀与图标（仅 Windows，其他平台空操作）。
+func BrowserBrandWindows(rootPID int, b BrowserBrand, done <-chan struct{}) {
+	browserBrandWindows(rootPID, b, done)
+}
+
+// BrowserFirefoxBrandPrefs 返回配合 Aero 样式的 Firefox 偏好片段（追加到 user.js）。
+func BrowserFirefoxBrandPrefs() string { return browserFirefoxBrandPrefs }
+
+// BrowserWriteFirefoxBrand 写 Firefox 的 Aero 样式：profile 里的 userChrome，appDir 非空时再写内核目录里的 autoconfig。
+func BrowserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
+	return browserWriteFirefoxBrand(profileDir, appDir, b)
+}
+
+// BrowserAccentHue 返回环境的强调色色相；与界面里头像光环用同一公式，颜色处处一致。
+func BrowserAccentHue(profileID int64) int { return int((profileID*47 + 150) % 360) }
+
+// BrowserExtensionFlags 同 BrowserExtensionFlag；环境登记过外观信息时再加载 Aero 主题扩展，并让注入扩展提供 Aero 新标签页。
+func BrowserExtensionFlags(userDataDir, script string, profileID int64) (string, error) {
+	dir, err := browserWriteInjectionExtension(userDataDir, script)
+	if err != nil {
+		return "", err
+	}
+	flag := "--load-extension=" + dir
+	if b, ok := browserBrandFor(profileID); ok {
+		if err := browserWriteBrandIntoExtension(dir, b); err != nil {
+			return "", fmt.Errorf("写 Aero 新标签页失败: %w", err)
+		}
+		theme, err := browserWriteThemeExtension(userDataDir, b.Accent)
+		if err != nil {
+			return "", fmt.Errorf("写 Aero 主题失败: %w", err)
+		}
+		flag += "," + theme
+	}
+	return flag, nil
+}
+
 // BrowserKernelVersion 返回 chromePath 对应内核的完整版本号；取不到返回空串。
 func BrowserKernelVersion(chromePath string) string { return browserKernelVersion(chromePath) }
 

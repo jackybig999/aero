@@ -170,6 +170,8 @@ func (s *AppService) StartProfile(id int64) error {
 
 	var fp FingerprintConfig
 	_ = json.Unmarshal([]byte(fpJSON), &fp)
+	var profName string
+	_ = s.DB.QueryRow(`SELECT name FROM profiles WHERE id = ?`, id).Scan(&profName)
 
 	t0 := time.Now()
 	egress, proxyCfg, extraFlags, err := s.openProfileEgress(&fp, proxyID)
@@ -210,6 +212,18 @@ func (s *AppService) StartProfile(id int64) error {
 	}
 
 	// 没有自定义启动页时，每次启动都先打开本环境的“基本信息 / 指纹自检”页（此前只有首次启动才开，之后是空白页）。
+	// Aero 外观：主题、新标签页（含自检入口）、窗口标题与图标；Firefox 没有注入，也就没有本地自检页。
+	checkURL := ""
+	if kernelType != "firefox" {
+		checkURL = s.localCheckURL(&fp)
+	}
+	BrowserSetBrand(BrowserBrand{
+		ProfileID: id, Name: profName, Accent: BrowserAccentHue(id), Egress: s.describeEgressBrief(&fp, proxyID),
+		Country: fp.Country, Timezone: fp.Timezone, Language: strings.Join(fp.Languages, ", "), Platform: fp.Platform,
+		Hardware: fmt.Sprintf("%d 核 / %d GB · %d×%d", fp.HardwareConcurrency, fp.DeviceMemory, fp.ScreenWidth, fp.ScreenHeight),
+		CheckURL: checkURL,
+	})
+
 	// 自检页只在首次启动时打开（此前每次启动都开，用户反感）；之后恢复上次会话 / 空白页。
 	if !hasCustomURL && !lastLaunchedAt.Valid {
 		checkLocale := GetHostSystemLocale()
@@ -217,10 +231,8 @@ func (s *AppService) StartProfile(id int64) error {
 			checkLocale = fp.Languages[0]
 		}
 		startupURL = GetDefaultFingerprintCheckURL(checkLocale)
-		if kernelType != "firefox" { // Firefox 没有注入，自检页必然不一致
-			if u := s.localCheckURL(&fp); u != "" {
-				startupURL = u
-			}
+		if checkURL != "" {
+			startupURL = checkURL
 		}
 	}
 
@@ -357,6 +369,7 @@ type CreateProfileRequest struct {
 	ProxyChain    string `json:"proxy_chain"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | ""
 	ProxyProtocol string `json:"proxy_protocol"` // 住宅代理协议：http | https | socks5；空或 auto 按代理串（没有则 http）
 	SystemProxy   string `json:"system_proxy"`   // 系统代理方式下指定的本机代理 scheme://host:port；空为自动
+	ProxyID       int64  `json:"proxy_id"`       // 住宅 IP：复用已保存的代理行（来自“常用出口”），不必重填地址与账密
 	StartupURL    string `json:"startup_url"`
 }
 
@@ -443,12 +456,16 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	}
 	var proxyID int64
 	if mode == BrowserEgressCustom {
-		if strings.TrimSpace(req.ProxyRaw) == "" {
-			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为购买代理，请填写代理地址")
-		}
-		proxyID, err = s.saveCustomProxyProto(userID, req.ProxyRaw, req.ProxyProtocol)
-		if err != nil {
-			return nil, fmt.Errorf("保存代理失败: %w", err)
+		switch {
+		case strings.TrimSpace(req.ProxyRaw) != "":
+			proxyID, err = s.saveCustomProxyProto(userID, req.ProxyRaw, req.ProxyProtocol)
+			if err != nil {
+				return nil, fmt.Errorf("保存代理失败: %w", err)
+			}
+		case s.proxyExists(req.ProxyID):
+			proxyID = req.ProxyID // 复用已保存的代理（常用出口）
+		default:
+			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为住宅 IP，请填写代理地址或选择一个常用出口")
 		}
 	}
 	fp.ProxyMode = mode
@@ -581,8 +598,10 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 			if err != nil {
 				return nil, fmt.Errorf("保存代理失败: %w", err)
 			}
+		} else if s.proxyExists(req.ProxyID) {
+			proxyID = req.ProxyID // 改选了另一个已保存的代理（常用出口）
 		} else if proxyID <= 0 {
-			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为住宅 IP，请填写代理地址")
+			return nil, errors.New("DESK_EGRESS_CUSTOM_MISSING: 出站模式为住宅 IP，请填写代理地址或选择一个常用出口")
 		} else if p := strings.ToLower(strings.TrimSpace(req.ProxyProtocol)); p != "" && p != "auto" {
 			// 没重填地址只改了协议：取出已保存的代理（含解密后的密码），换协议后另存/复用一条。
 			cfg, lerr := s.loadProxyConfig(proxyID)

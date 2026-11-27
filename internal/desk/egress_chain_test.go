@@ -4,6 +4,8 @@
 package desk
 
 import (
+	"context"
+	"encoding/json"
 	"net"
 	"strconv"
 	"strings"
@@ -176,5 +178,68 @@ func TestUpdateKeepsSavedProxyUnlessProtocolChanges(t *testing.T) {
 	}
 	if cfg, err := s.loadProxyConfig(p.ProxyID); err != nil || cfg.Protocol != "http" {
 		t.Fatalf("共享的原行不能被改: %+v %v", cfg, err)
+	}
+}
+
+// 常用出口：自动汇总 Aero、用过的住宅 IP（含链式），标出最近使用的；选一个就能不重填账密地新建/测试环境。
+func TestEgressChoicesAndProxyIDReuse(t *testing.T) {
+	s := newEgressTestService(t)
+	oldList := listLoopbackListeners
+	listLoopbackListeners = func(context.Context) []loopbackListener { return nil }
+	defer func() { listLoopbackListeners = oldList }()
+
+	a, err := s.CreateProfileAdvanced(&CreateProfileRequest{Name: "a", KernelType: "chrome", ProxyMode: "custom", ProxyRaw: "1.2.3.4:1080:u:pw", ProxyProtocol: "socks5", ProxyChain: "aero"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 只给 proxy_id，不重填地址与账密。
+	b, err := s.CreateProfileAdvanced(&CreateProfileRequest{Name: "b", KernelType: "chrome", ProxyMode: "custom", ProxyID: a.ProxyID, ProxyChain: "aero"})
+	if err != nil || b.ProxyID != a.ProxyID {
+		t.Fatalf("应复用已保存的代理: %+v %v", b, err)
+	}
+	if _, err := s.CreateProfileAdvanced(&CreateProfileRequest{Name: "c", KernelType: "chrome", ProxyMode: "custom", ProxyID: 9999}); err == nil {
+		t.Error("不存在的 proxy_id 必须被拒绝")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got := s.ListEgressChoices(ctx)
+	var res *EgressChoice
+	ids := map[string]bool{}
+	for i, c := range got {
+		ids[c.ID] = true
+		if c.Group == "residential" {
+			res = &got[i]
+		}
+	}
+	for _, want := range []string{"aero", "system", "direct"} {
+		if !ids[want] {
+			t.Errorf("清单应包含 %s: %+v", want, got)
+		}
+	}
+	if res == nil || res.Uses != 2 || !res.Recent || res.Chain != "aero" || res.Protocol != "socks5" || res.ProxyID != a.ProxyID {
+		t.Fatalf("应自动列出被两个环境使用、带链式 aero 的住宅 IP，并标为最近: %+v", res)
+	}
+	if strings.Contains(res.Label+res.Detail, "pw") {
+		t.Error("清单不能含密码")
+	}
+	// 测试出站：raw 为空时按 proxy_id 取已保存的账密（协议已确定，不做自动识别）。
+	r := s.TestEgress(&CreateProfileRequest{ProxyMode: "custom", ProxyID: a.ProxyID, ProxyChain: "aero"})
+	if r.Status != "failed" || strings.Contains(r.Message, "请先填写") {
+		t.Errorf("proxy_id 应被接受（Aero 不可用时失败属正常）: %+v", r)
+	}
+}
+
+func TestDescribeEgressBriefHasNoCredentials(t *testing.T) {
+	s := newEgressTestService(t)
+	p, err := s.CreateProfileAdvanced(&CreateProfileRequest{Name: "r", KernelType: "chrome", ProxyMode: "custom", ProxyRaw: "1.2.3.4:1080:user:TOPSECRET", ProxyProtocol: "socks5", ProxyChain: "aero"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fp FingerprintConfig
+	_ = json.Unmarshal([]byte(p.FingerprintConfig), &fp)
+	got := s.describeEgressBrief(&fp, p.ProxyID)
+	if strings.Contains(got, "TOPSECRET") || !strings.Contains(got, "1.2.3.4:1080") || !strings.Contains(got, "经 Aero") {
+		t.Errorf("出口简述: %q", got)
 	}
 }

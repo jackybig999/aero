@@ -1485,7 +1485,9 @@ function escapeHtml(str) {
             document.getElementById('modalProfProxyProtocol').value = 'auto';
             document.getElementById('modalProfProxy').placeholder = 'host:port:user:pass 或 socks5://user:pass@host:port';
             document.getElementById('modalProxyFeedback').style.display = "none";
+            document.getElementById('modalProfProxyId').value = '0';
             toggleProxyInput();
+            initEgressChoicesForNew(); // 后台汇总常用出口并预选最近一次用的
 
             generateRandomFingerprintUI();
             // 新环境默认：平台自动（按本机系统成套生成），语言跟随国家（不取宿主系统语言，会与出口地区矛盾），启动时跟随出口 IP
@@ -1538,6 +1540,7 @@ function escapeHtml(str) {
             document.getElementById('modalProfProxy').value = '';
             document.getElementById('modalProfProxyProtocol').value = 'auto';
             document.getElementById('modalProxyFeedback').style.display = 'none';
+            document.getElementById('modalProfProxyId').value = savedMode === 'custom' ? String(p.proxy_id || 0) : '0';
             if (savedMode === 'custom' && window.goGetProfileProxyInfo) {
                 try {
                     const info = await window.goGetProfileProxyInfo(p.id);
@@ -1578,6 +1581,9 @@ function escapeHtml(str) {
 
             syncAutoPresetUI();
             document.getElementById('profileModalOverlay').style.display = 'flex';
+            let fpForChoice = {};
+            try { fpForChoice = JSON.parse(p.fingerprint_config || '{}'); } catch (e) {}
+            initEgressChoicesForEdit(p, fpForChoice, modeSel.value);
         }
 
         function closeProfileModal() {
@@ -1654,6 +1660,7 @@ function escapeHtml(str) {
                 proxy_protocol: collectEgressReq().proxy_protocol,
                 proxy_chain: collectEgressReq().proxy_chain,
                 system_proxy: collectEgressReq().system_proxy,
+                proxy_id: collectEgressReq().proxy_id,
                 timezone: timezone,
                 languages: languages,
                 platform: platform,
@@ -2208,6 +2215,86 @@ function escapeHtml(str) {
             onCountryChange();
         }
 
+        /* 常用出口：后端自动汇总（Aero、本机代理工具、用过的住宅 IP 含链式），选一下就把设置复制到下面的表单 */
+        let egressChoices = [];
+        let applyingChoice = false;
+        const EGRESS_GROUPS = [['aero', 'Aero'], ['tools', '本机代理工具'], ['residential', '住宅 IP（用过的）'], ['host', '宿主网络']];
+
+        function choiceId(c) { return c.id; }
+        function renderEgressChoices(selectedId) {
+            const sel = document.getElementById('modalEgressChoice');
+            if (!sel) return;
+            let html = '<option value="">— 选择一个常用出口 —</option>';
+            EGRESS_GROUPS.forEach(([g, title]) => {
+                const items = egressChoices.filter(c => c.group === g);
+                if (!items.length) return;
+                html += '<optgroup label="' + escapeHTML(title) + '">' + items.map(c =>
+                    '<option value="' + escapeHTML(choiceId(c)) + '">' + escapeHTML(c.label) + (c.detail ? '  ·  ' + escapeHTML(c.detail) : '') +
+                    (c.uses ? '  ·  ' + c.uses + ' 个环境在用' : '') + (c.available ? '' : '  ·  不可用') + '</option>').join('') + '</optgroup>';
+            });
+            sel.innerHTML = html;
+            sel.value = selectedId || '';
+        }
+
+        async function loadEgressChoices() {
+            if (!window.goGetEgressChoices) return egressChoices;
+            try { egressChoices = (await window.goGetEgressChoices()) || []; } catch (e) { console.warn('汇总常用出口失败', e); egressChoices = []; }
+            return egressChoices;
+        }
+
+        // 把一个常用出口复制到表单（不写库，保存环境时才落盘）
+        function fillFromChoice(c) {
+            applyingChoice = true;
+            try {
+                document.getElementById('modalProfProxyMode').value = c.mode === 'system' ? 'vpn' : c.mode;
+                document.getElementById('modalProfProxyId').value = String(c.proxy_id || 0);
+                document.getElementById('modalProfProxy').value = '';
+                document.getElementById('modalProfViaAero').checked = !!c.chain;
+                setSelectValueKeeping(document.getElementById('modalProfChainVia'), c.chain || 'aero', '指定的本机代理');
+                setSelectValueKeeping(document.getElementById('modalProfSystemProxy'), c.system_proxy || '', '指定的本机代理');
+                document.getElementById('modalProfProxyProtocol').value = c.protocol || 'auto';
+                document.getElementById('modalProfProxy').placeholder = c.mode === 'custom' ? '已选常用出口，无需再填（要换代理可直接输入新地址）' : 'host:port:user:pass 或 socks5://user:pass@host:port';
+                toggleProxyInput();
+            } finally {
+                applyingChoice = false;
+            }
+        }
+
+        async function applyEgressChoice() {
+            const id = document.getElementById('modalEgressChoice').value;
+            const c = egressChoices.find(x => choiceId(x) === id);
+            if (!c) return;
+            fillFromChoice(c);
+            testModalProxy(); // 选完自动测一次：马上知道通不通、出口 IP 是什么
+        }
+
+        // 手动改了地址：它不再是那个常用出口
+        function onEgressManualEdit() {
+            if (applyingChoice) return;
+            document.getElementById('modalProfProxyId').value = '0';
+            document.getElementById('modalEgressChoice').value = '';
+        }
+
+        // 新建环境：默认预选最近一次用的出口（没有就 Aero），只填表单、不弹测试，省去手动选择
+        async function initEgressChoicesForNew() {
+            await loadEgressChoices();
+            const pick = egressChoices.find(c => c.recent) || egressChoices.find(c => c.id === 'aero');
+            renderEgressChoices(pick ? choiceId(pick) : '');
+            if (pick) fillFromChoice(pick);
+        }
+
+        // 编辑环境：在清单里标出当前环境用的是哪一项
+        async function initEgressChoicesForEdit(p, fp, savedMode) {
+            await loadEgressChoices();
+            let id = '';
+            if (savedMode === 'aero') id = 'aero';
+            else if (savedMode === 'direct') id = 'direct';
+            else if (savedMode === 'vpn' || savedMode === 'system') id = fp.system_proxy ? 'tool:' + fp.system_proxy : 'system';
+            else if (savedMode === 'custom') id = 'res:' + p.proxy_id + '|' + (fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : ''));
+            if (!egressChoices.some(c => choiceId(c) === id)) id = '';
+            renderEgressChoices(id);
+        }
+
         // 界面当前的出站设置（测试与保存共用）
         function collectEgressReq() {
             const mode = document.getElementById('modalProfProxyMode').value;
@@ -2218,7 +2305,8 @@ function escapeHtml(str) {
                 proxy_raw: document.getElementById('modalProfProxy').value.trim(),
                 proxy_protocol: proto === 'auto' ? '' : proto,
                 proxy_chain: chainOn ? document.getElementById('modalProfChainVia').value : '',
-                system_proxy: mode === 'vpn' ? document.getElementById('modalProfSystemProxy').value : ''
+                system_proxy: mode === 'vpn' ? document.getElementById('modalProfSystemProxy').value : '',
+                proxy_id: mode === 'custom' ? (parseInt(document.getElementById('modalProfProxyId').value) || 0) : 0
             };
         }
 
@@ -2226,10 +2314,8 @@ function escapeHtml(str) {
             const req = collectEgressReq();
             const fb = document.getElementById('modalProxyFeedback');
             const btn = document.getElementById('btnTestEgress');
-            if (req.proxy_mode === 'custom' && !req.proxy_raw) {
-                alert(document.getElementById('modalProfileId').value !== '0'
-                    ? '已保存的代理含密码，不会回显；要测试请重新填写完整的代理地址。'
-                    : '请先填写住宅代理地址');
+            if (req.proxy_mode === 'custom' && !req.proxy_raw && !req.proxy_id) {
+                alert('请先填写住宅代理地址，或在上面选一个常用出口');
                 return;
             }
             fb.style.display = 'block';

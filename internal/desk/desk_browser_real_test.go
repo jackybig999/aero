@@ -5,6 +5,8 @@ package desk
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -315,4 +317,41 @@ func TestRealBrowserStopAllProfiles(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("StopAllProfiles 后浏览器进程没有退出")
 	}
+}
+
+// Aero 外观：新标签页换成 Aero 页；浏览器带着主题扩展照常启动（真实 Chromium）。
+func TestRealBrowserAeroNewTabAndTheme(t *testing.T) {
+	id := realProfileSeq.Load() + 1 // realLaunch 会用 +1 后的值
+	BrowserSetBrand(BrowserBrand{ProfileID: id, Name: "东京店铺", Accent: 180, Egress: "Aero 代理", Country: "JP"})
+	inst := realLaunch(t, realFingerprint(), "")
+	ws, err := browserFetchWSURL(inst.CDPPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := realCDPCall(ws, "Target.createTarget", map[string]any{"url": "chrome://newtab/"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", inst.CDPPort))
+		if err == nil {
+			var list []struct{ URL, Title string }
+			_ = json.NewDecoder(resp.Body).Decode(&list)
+			_ = resp.Body.Close()
+			for _, tg := range list {
+				// 扩展接管的新标签页，地址栏仍显示 chrome://newtab/，标题是 Aero 页的标题。
+				if tg.URL == "chrome://newtab/" && strings.Contains(tg.Title, "AERO · 东京店铺") {
+					return
+				}
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	resp, _ := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", inst.CDPPort))
+	if resp != nil {
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Logf("当前目标: %s", b)
+	}
+	t.Fatal("chrome://newtab 没有被 Aero 新标签页接管（找不到标题含环境名的新标签页）")
 }
