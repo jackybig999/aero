@@ -464,10 +464,12 @@ func (r *browserRelay) dialUpstream(ctx context.Context, host string, port int) 
 // browserDialVia 经代理 u（http / https / socks5）建立到 host:port 的隧道；dial 用来连 u 本身。
 // 中继的上游拨号与“链式”的上一跳共用这一份握手代码。
 func browserDialVia(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), u browserRelayUpstream, tlsConfig *tls.Config, host string, port int) (net.Conn, error) {
+	t0 := time.Now()
 	raw, err := dial(ctx, "tcp", u.addr())
 	if err != nil {
-		return nil, fmt.Errorf("连接代理 %s 失败: %w", u, err)
+		return nil, fmt.Errorf("连接代理 %s 失败（TCP 连接等待了 %dms）: %w", u, time.Since(t0).Milliseconds(), err)
 	}
+	tConn := time.Since(t0)
 	// ctx 结束（超时或中继关闭）时关闭连接，打断下面的握手读写。
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() }) // 关闭失败无可补救，资源随进程回收
 	fail := func(err error) (net.Conn, error) {
@@ -507,7 +509,8 @@ func browserDialVia(ctx context.Context, dial func(ctx context.Context, network,
 		err = browserRelaySocksConnect(c, host, port, u.Username, u.Password)
 	}
 	if err != nil {
-		return fail(err)
+		// 把“TCP 连上用了多久、握手又等了多久”带进错误：区分“路由到不了网关”与“网关收了连接却不回应”。
+		return fail(fmt.Errorf("%w（TCP 连接 %dms，之后握手等待 %dms）", err, tConn.Milliseconds(), (time.Since(t0) - tConn).Milliseconds()))
 	}
 	if !stop() { // ctx 已结束，连接可能已被关闭
 		_ = raw.Close() // 关闭失败无可补救，资源随进程回收
