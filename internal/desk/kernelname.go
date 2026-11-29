@@ -32,11 +32,11 @@ var kernelDownloadSources = map[string][]string{
 	"playwright.download.prss.microsoft.com": {"/dbazure/download/playwright/builds/firefox/"},
 }
 
-// kernelMirrorSources 是 Chrome 备用镜像（用户 2026-11-27 同意，npmmirror）。它不在 kernelDownloadSources 里：
+// kernelMirrorSources 是 Chrome 与 Firefox 的备用镜像（用户 2026-11-27 同意，npmmirror）。它不在 kernelDownloadSources 里：
 // 前端传入的下载地址与官方源的重定向都不能指向镜像，只有 mirrorURLFor 在取到 Google 官方 MD5 后才会生成镜像线路，
 // 并且下载完必须核对 MD5（见 kernel_mirror.go）。
 var kernelMirrorSources = map[string][]string{
-	"cdn.npmmirror.com": {"/binaries/chrome-for-testing/"},
+	"cdn.npmmirror.com": {"/binaries/chrome-for-testing/", "/binaries/playwright/builds/firefox/"}, // Chrome；Firefox（Playwright 构建，镜像同步有滞后，缺的版本探测 404 时自动弃用该线路）
 }
 
 // kernelDirFor 校验内核类型与里程碑，返回目录键与目录，并确认目录位于 dataDir/kernels 之内。

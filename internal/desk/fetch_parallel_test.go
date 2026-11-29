@@ -184,6 +184,9 @@ func TestDownloadParallelWithMirrorRoute(t *testing.T) {
 	}))
 	defer mirror.Close()
 	withRoutes(t, &kdlRoute{label: "official", client: official.Client()})
+	oldRatio := kdlSlowRatio
+	kdlSlowRatio = 1e12 // 回环上的试读速度噪声很大：让两条线路都算“够快”，只验证镜像确实参与取块
+	t.Cleanup(func() { kdlSlowRatio = oldRatio })
 
 	// 大小不符：镜像不被使用。
 	bad := &kdlRoute{label: "mirror", client: mirror.Client(), url: mirror.URL + "/mirror/k.zip", wantSize: int64(len(blob)) + 1}
@@ -210,5 +213,54 @@ func TestDownloadParallelWithMirrorRoute(t *testing.T) {
 	}
 	if mirrorHits.Load() < 2 {
 		t.Errorf("大小相符的镜像应参与取块，实际请求 %d 次", mirrorHits.Load())
+	}
+}
+
+func TestFastRoutesAndPickRoute(t *testing.T) {
+	a, b, c := &kdlRoute{label: "a", speed: 900}, &kdlRoute{label: "b", speed: 400}, &kdlRoute{label: "c", speed: 100}
+	ok := []*kdlRoute{a, b, c}
+	fast := fastRoutes(ok)
+	if len(fast) != 2 || fast[0] != a || fast[1] != b { // c 低于 900/3
+		t.Fatalf("fastRoutes = %v", fast)
+	}
+	for w := 0; w < 12; w++ {
+		if r := pickRoute(ok, fast, w, 0); r == c {
+			t.Fatalf("第一次尝试不应走慢线路（worker %d）", w)
+		}
+	}
+	seen := map[*kdlRoute]bool{}
+	for try := 0; try < kdlChunkTries; try++ {
+		seen[pickRoute(ok, fast, 0, try)] = true
+	}
+	if len(seen) != 3 {
+		t.Errorf("反复重试应轮到全部线路，实际 %d 条", len(seen))
+	}
+	if got := fastRoutes([]*kdlRoute{{speed: 0}}); len(got) != 1 {
+		t.Errorf("只有一条线路（速度为 0）也要可用: %v", got)
+	}
+}
+
+// 额外线路由后台协程提供且可以阻塞：直连线路的试读与它同时进行，两者都完成后才开始取块。
+func TestDownloadParallelLazyExtraRunsConcurrently(t *testing.T) {
+	blob := kdlTestBlob(t, kdlChunk+9)
+	srv := rangeServer(t, blob)
+	withRoutes(t, &kdlRoute{label: "official", client: srv.Client()})
+	called := make(chan struct{})
+	dest := filepath.Join(t.TempDir(), "k.zip")
+	err := downloadParallelLazy(context.Background(), srv.URL+"/k.zip", dest, nil, func() []*kdlRoute {
+		close(called)
+		time.Sleep(50 * time.Millisecond) // 模拟取官方 MD5 的耗时
+		return []*kdlRoute{{label: "extra", client: srv.Client(), url: srv.URL + "/k.zip", wantSize: int64(len(blob))}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-called:
+	default:
+		t.Fatal("extraFn 应被调用")
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, blob) {
+		t.Fatal("内容不一致")
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -68,47 +69,102 @@ func copyFile(src, dst string) error {
 	return err
 }
 
-func unzipArchive(src, dest string) error {
+// unzipWorkers 是解压并行度：Windows 上每个新写入的文件都要过一次实时扫描，多个文件同时写能把等待重叠起来。
+const unzipWorkers = 4
+
+func unzipArchive(src, dest string) error { return unzipArchiveProgress(src, dest, nil) }
+
+// unzipArchiveProgress 并行解压 zip 到 dest；progress 收到已解压的文件数与总数（可为 nil，可能被多个协程并发调用，须自行加锁）。
+// 先顺序建好目录并检查所有路径（防 zip slip），再用工作协程写文件。任一文件失败即中止并返回第一个错误。
+func unzipArchiveProgress(src, dest string, progress func(done, total int)) error {
 	r, err := zip.OpenReader(src)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
 
+	cleanDest := filepath.Clean(dest)
+	var files []*zip.File
+	seen := map[string]bool{}
 	for _, f := range r.File {
 		fpath := filepath.Join(dest, f.Name)
-		if !strings.HasPrefix(fpath, filepath.Clean(dest)+string(os.PathSeparator)) {
+		if !strings.HasPrefix(fpath, cleanDest+string(os.PathSeparator)) {
 			return fmt.Errorf("非法路径: %s", fpath)
 		}
-
 		if f.FileInfo().IsDir() {
-			_ = os.MkdirAll(fpath, os.ModePerm)
+			if err := os.MkdirAll(fpath, os.ModePerm); err != nil {
+				return err
+			}
 			continue
 		}
-
 		if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
 			return err
 		}
-
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
-		if err != nil {
-			return err
+		if seen[fpath] { // 重名条目会让两个工作协程同时截断写同一个文件，直接拒绝
+			return fmt.Errorf("压缩包里有重名条目: %s", f.Name)
 		}
+		seen[fpath] = true
+		files = append(files, f)
+	}
 
-		rc, err := f.Open()
-		if err != nil {
-			outFile.Close()
-			return err
-		}
-
-		_, err = io.Copy(outFile, rc)
-		outFile.Close()
-		rc.Close()
-		if err != nil {
-			return err
+	jobs := make(chan *zip.File)
+	var wg sync.WaitGroup
+	var once sync.Once
+	var firstErr error
+	var done atomic.Int64
+	stop := make(chan struct{})
+	fail := func(err error) {
+		once.Do(func() {
+			firstErr = err
+			close(stop)
+		})
+	}
+	for i := 0; i < min(unzipWorkers, max(len(files), 1)); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range jobs {
+				if err := extractZipFile(f, filepath.Join(dest, f.Name)); err != nil {
+					fail(err)
+					return
+				}
+				n := int(done.Add(1))
+				if progress != nil {
+					progress(n, len(files))
+				}
+			}
+		}()
+	}
+feed:
+	for _, f := range files {
+		select {
+		case jobs <- f:
+		case <-stop:
+			break feed
 		}
 	}
-	return nil
+	close(jobs)
+	wg.Wait()
+	return firstErr
+}
+
+// extractZipFile 把一个 zip 条目写到 fpath（目录已存在）。
+func extractZipFile(f *zip.File, fpath string) error {
+	outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+	if err != nil {
+		return err
+	}
+	rc, err := f.Open()
+	if err != nil {
+		outFile.Close()
+		return err
+	}
+	_, err = io.Copy(outFile, rc)
+	rc.Close()
+	if cerr := outFile.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 func getCfTPlatform() string {
@@ -597,10 +653,10 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 	// 先走多线路并行下载（测速选线、分块并行、慢线路自动让位）；成功则跳过下面的单流循环，
 	// 服务器不支持 Range 或所有线路试读失败时才退回单流。
-	// Chrome：先向 Google 取官方 MD5；取到才把镜像（cdn.npmmirror.com）加为备用线路，下载完成后一律核对 MD5。
+	// Chrome 与 Firefox：先向官方取 MD5；取到才把镜像（cdn.npmmirror.com）加为备用线路，下载完成后一律核对 MD5。
+	// 取 MD5 与直连、本机代理线路的试读同时进行（extraFn 在后台协程里阻塞），不拖慢开始时间。
 	var wantMD5 []byte
-	var extra []*kdlRoute
-	if kernelType == "chrome" && !isExe && !isDmg {
+	extraFn := func() []*kdlRoute {
 		var clients []*http.Client
 		for _, r := range kdlRoutesFn() {
 			clients = append(clients, r.client)
@@ -609,20 +665,24 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		for _, c := range clients {
 			c.CloseIdleConnections() // 这些客户端只用于取 MD5，用完释放连接
 		}
-		if ierr == nil {
-			wantMD5 = info.MD5
-			if mu := mirrorURLFor(dlURL); mu != "" {
-				mc := createKernelHTTPClient(false)
-				mc.CheckRedirect = checkMirrorRedirect // 镜像的重定向只能留在镜像白名单内
-				extra = append(extra, &kdlRoute{label: "镜像 " + kernelMirrorHost, client: mc, url: mu, wantSize: info.Size})
+		if ierr != nil {
+			if ctx.Err() == nil {
+				log.Printf("[KERNEL-FETCH] 未取到官方 MD5，不使用镜像、也不校验: %v", ierr)
 			}
-		} else if ctx.Err() == nil {
-			log.Printf("[KERNEL-FETCH] 未取到官方 MD5，不使用镜像、也不校验: %v", ierr)
+			return nil
 		}
+		wantMD5 = info.MD5 // downloadParallelLazy 返回前会等本函数结束，之后读它是安全的
+		mu := mirrorURLFor(dlURL)
+		if mu == "" {
+			return nil
+		}
+		mc := createKernelHTTPClient(false)
+		mc.CheckRedirect = checkMirrorRedirect // 镜像的重定向只能留在镜像白名单内
+		return []*kdlRoute{{label: "镜像 " + kernelMirrorHost, client: mc, url: mu, wantSize: info.Size}}
 	}
 
 	if !isExe && !isDmg {
-		perr := downloadParallelWith(ctx, dlURL, tmpPackage, progressFn, extra)
+		perr := downloadParallelLazy(ctx, dlURL, tmpPackage, progressFn, extraFn)
 		if perr == nil && wantMD5 != nil {
 			perr = verifyFileMD5(tmpPackage, wantMD5) // 混用镜像线路时尤其需要：不符则丢弃，退回官方单流
 		}
@@ -823,7 +883,22 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 			}
 		}
 	} else {
-		if err := unzipArchive(tmpPackage, extractedDir); err != nil {
+		// 解压占 75→90：每解完一部分文件汇报一次（多个工作协程并发回调，这里加锁并只在百分比前进时才通知）。
+		var pmu sync.Mutex
+		lastPct := 75
+		err := unzipArchiveProgress(tmpPackage, extractedDir, func(done, total int) {
+			if progressFn == nil || total == 0 {
+				return
+			}
+			pct := 75 + done*15/total
+			pmu.Lock()
+			defer pmu.Unlock()
+			if pct > lastPct {
+				lastPct = pct
+				progressFn(pct)
+			}
+		})
+		if err != nil {
 			return fmt.Errorf("解压 zip 压缩包失败: %w", err)
 		}
 	}
@@ -878,5 +953,6 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 	if progressFn != nil {
 		progressFn(100)
 	}
+	go warmKernelDir(targetDir) // 趁刚写入、杀毒扫描尚未做完时在后台读一遍，第一次启动环境时就不用再等
 	return nil
 }

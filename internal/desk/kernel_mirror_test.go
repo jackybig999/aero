@@ -25,8 +25,10 @@ func TestMirrorURLFor(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"", "https://evil.example.com/chrome-for-testing-public/1/a.zip",
-		"https://cdn.npmmirror.com/binaries/chrome-for-testing/1/a.zip", // 已经是镜像
-		"https://cdn.playwright.dev/builds/firefox/1549/firefox-win64.zip",
+		"https://cdn.npmmirror.com/binaries/chrome-for-testing/1/a.zip",          // 已经是镜像
+		"https://cdn.playwright.dev/builds/chromium/1549/chromium-win64.zip",     // 官方主机但不是 Firefox 路径
+		"https://playwright.azureedge.net/builds/firefox/1549/firefox-win64.zip", // 已退役的旧主机不映射
+		"https://cdn.playwright.dev/builds/firefox/1549/firefox-win64.zip?x=1",
 		"http://storage.googleapis.com/chrome-for-testing-public/1/a.zip",
 		official + "?x=1", official + "#f",
 		"https://storage.googleapis.com/chrome-for-testing-public/../evil/a.zip",
@@ -34,6 +36,14 @@ func TestMirrorURLFor(t *testing.T) {
 		if got := mirrorURLFor(bad); got != "" {
 			t.Errorf("mirrorURLFor(%q) = %q, 应为空", bad, got)
 		}
+	}
+	ffOfficial := "https://cdn.playwright.dev/builds/firefox/1549/firefox-win64.zip"
+	ffWant := "https://cdn.npmmirror.com/binaries/playwright/builds/firefox/1549/firefox-win64.zip"
+	if got := mirrorURLFor(ffOfficial); got != ffWant {
+		t.Errorf("Firefox mirrorURLFor = %q, 期望 %q", got, ffWant)
+	}
+	if err := validateMirrorURL(ffWant); err != nil || validateKernelURL(ffWant) == nil {
+		t.Errorf("Firefox 镜像地址应只通过镜像白名单: %v", err)
 	}
 	if err := validateMirrorURL(want); err != nil {
 		t.Errorf("镜像地址应通过镜像白名单: %v", err)
@@ -146,5 +156,18 @@ func TestVerifyFileMD5(t *testing.T) {
 	}
 	if err := verifyFileMD5(p+".none", sum[:]); err == nil {
 		t.Error("文件不存在应报错")
+	}
+}
+
+func TestParseContentMD5(t *testing.T) {
+	// Playwright CDN 实测响应头：Content-MD5: NiJVPPvr7As5C0Yz1esCLQ==
+	sum, err := parseContentMD5("NiJVPPvr7As5C0Yz1esCLQ==")
+	if err != nil || len(sum) != 16 {
+		t.Fatalf("解析失败: %v %x", err, sum)
+	}
+	for _, bad := range []string{"", "!!!", "AAAA"} {
+		if _, err := parseContentMD5(bad); err == nil {
+			t.Errorf("%q 应报错", bad)
+		}
 	}
 }

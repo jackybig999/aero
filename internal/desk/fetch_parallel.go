@@ -23,17 +23,21 @@ import (
 // 内核包的多线路并行下载。
 //
 // 单连接下载一个 150 MB 的内核包，在被限速或高延迟的链路上会长时间停在个位数百分比，而且“慢但没断”不会触发代理回退。
-// 这里改为：先对每条线路（直连、经本机 Aero 代理）各试读 1 MiB 测速，按速度排序；
-// 再把文件切成 4 MiB 的块，多个工作线程并行用 Range 取块，每个块在 20 秒没有数据或失败时换下一条线路重试。
+// 这里改为：先对每条线路（直连、经本机 Aero 代理、镜像）各试读 512 KiB 测速，按速度排序；
+// 再把文件切成 2 MiB 的块，12 个工作线程并行用 Range 取块（头一次优先走够快的线路），每个块在 20 秒没有数据或失败时换下一条线路重试。
+// 镜像线路需要先取到官方 MD5，这一步与其他线路的试读同时进行，不拖慢开始时间。
 // 只用下载来源白名单里的主机（checkKernelRedirect 仍然生效）；备用镜像线路见 kernel_mirror.go，只在取到官方 MD5 时加入。
 
 const (
-	kdlChunk        = 4 << 20
-	kdlWorkers      = 6
-	kdlProbeBytes   = 1 << 20
-	kdlProbeTimeout = 8 * time.Second
+	kdlChunk        = 2 << 20
+	kdlWorkers      = 12
+	kdlProbeBytes   = 512 << 10
+	kdlProbeTimeout = 6 * time.Second
 	kdlChunkTries   = 6
 )
+
+// kdlSlowRatio：速度低于最快线路 1/kdlSlowRatio 的线路，头一次取块时不用（失败重试才会轮到）；测试里调大以便全部线路都参与。
+var kdlSlowRatio = 3.0
 
 // kdlIdleTimeout 是块内无数据的容忍时间；测试里缩短。
 var kdlIdleTimeout = 20 * time.Second
@@ -128,31 +132,46 @@ func downloadParallel(ctx context.Context, url, dest string, progress func(pct i
 
 // downloadParallelWith 同 downloadParallel，额外加入 extra 线路（镜像）。
 func downloadParallelWith(ctx context.Context, url, dest string, progress func(pct int), extra []*kdlRoute) error {
-	routes := append(append([]*kdlRoute(nil), kdlRoutesFn()...), extra...) // 拷贝，避免写进 kdlRoutesFn 返回切片的底层数组
+	return downloadParallelLazy(ctx, url, dest, progress, func() []*kdlRoute { return extra })
+}
 
+// downloadParallelLazy 同 downloadParallelWith，额外线路由 extraFn 提供：它在后台协程里调用，可以阻塞（例如先去取官方 MD5），
+// 期间直连与本机代理线路已经在试读，两者并行。extraFn 为 nil 表示没有额外线路。
+func downloadParallelLazy(ctx context.Context, url, dest string, progress func(pct int), extraFn func() []*kdlRoute) error {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var ok []*kdlRoute
 	var total int64
 	var lastErr error
-	for _, r := range routes {
+	probe := func(r *kdlRoute) {
+		defer wg.Done()
+		t, err := kdlProbe(ctx, r, r.urlOr(url))
+		if err == nil && r.wantSize > 0 && t != r.wantSize {
+			err = fmt.Errorf("文件大小 %d 与官方 %d 不一致", t, r.wantSize)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", r.label, err)
+			log.Printf("[KERNEL-FETCH] 线路 %s 试读失败: %v", r.label, err)
+			return
+		}
+		log.Printf("[KERNEL-FETCH] 线路 %s 试读速度 %.0f KB/s", r.label, r.speed/1024)
+		ok = append(ok, r)
+		total = t
+	}
+	for _, r := range kdlRoutesFn() {
+		wg.Add(1)
+		go probe(r)
+	}
+	if extraFn != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			t, err := kdlProbe(ctx, r, r.urlOr(url))
-			if err == nil && r.wantSize > 0 && t != r.wantSize {
-				err = fmt.Errorf("文件大小 %d 与官方 %d 不一致", t, r.wantSize)
+			for _, r := range extraFn() {
+				wg.Add(1) // 此时 wg 计数还含着本协程，Wait 不会提前返回
+				go probe(r)
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				lastErr = fmt.Errorf("%s: %w", r.label, err)
-				log.Printf("[KERNEL-FETCH] 线路 %s 试读失败: %v", r.label, err)
-				return
-			}
-			log.Printf("[KERNEL-FETCH] 线路 %s 试读速度 %.0f KB/s", r.label, r.speed/1024)
-			ok = append(ok, r)
-			total = t
 		}()
 	}
 	wg.Wait()
@@ -195,6 +214,7 @@ func downloadParallelWith(ctx context.Context, url, dest string, progress func(p
 		pmu.Unlock()
 	}
 
+	fast := fastRoutes(ok)
 	var wwg sync.WaitGroup
 	workers := min(kdlWorkers, nChunks)
 	for w := 0; w < workers; w++ {
@@ -209,8 +229,8 @@ func downloadParallelWith(ctx context.Context, url, dest string, progress func(p
 				end := min(start+kdlChunk, total) - 1
 				var err error
 				for try := 0; try < kdlChunkTries; try++ {
-					// 同一个块失败后换下一条线路，实现“慢线路自动让位”。
-					r := ok[(w+try)%len(ok)]
+					// 头一次只用够快的线路（速度不低于最快的 1/3，见 kdlSlowRatio），失败后依次换下一条，实现“慢线路自动让位”。
+					r := pickRoute(ok, fast, w, try)
 					if err = kdlFetchChunk(ctx, r, r.urlOr(url), f, start, end, &done, report); err == nil {
 						break
 					}
@@ -241,6 +261,24 @@ func downloadParallelWith(ctx context.Context, url, dest string, progress func(p
 		return err
 	}
 	return nil
+}
+
+// fastRoutes 返回速度不低于最快线路 1/kdlSlowRatio 的线路（ok 已按速度从快到慢排序，且非空）。
+func fastRoutes(ok []*kdlRoute) []*kdlRoute {
+	cut := ok[0].speed / kdlSlowRatio
+	n := 1
+	for n < len(ok) && ok[n].speed >= cut {
+		n++
+	}
+	return ok[:n]
+}
+
+// pickRoute 为第 w 号工作线程的第 try 次尝试选线路：第一次在够快的线路里轮流，之后依次轮换到全部线路。
+func pickRoute(ok, fast []*kdlRoute, w, try int) *kdlRoute {
+	if try == 0 {
+		return fast[w%len(fast)]
+	}
+	return ok[(w+try)%len(ok)]
 }
 
 // kdlFetchChunk 取一个块并写到文件对应位置；20 秒没有新数据就放弃本次（由调用方换线路重试）。
