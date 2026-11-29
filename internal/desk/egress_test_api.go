@@ -68,7 +68,7 @@ func (s *AppService) TestEgress(req *CreateProfileRequest) *EgressTestResult {
 			return nil, err
 		}
 		defer h.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 		defer cancel()
 		res.Stages = res.Stages[:0]
 		for _, st := range h.Diagnose(ctx) {

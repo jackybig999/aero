@@ -287,7 +287,7 @@ func (s *AppService) localCheckURL(profileID int64, exp BrowserCheckExpect) stri
 var egressLinkCheck = func(ctx context.Context, h *BrowserEgressHandle) error { return h.Check(ctx) }
 
 // egressCheckTimeout 是启动前出站连通检查的总时限。
-const egressCheckTimeout = 25 * time.Second // 住宅网关握手常要 5~10 秒；中继每次尝试最多 10 秒并重试一次
+const egressCheckTimeout = 50 * time.Second // 住宅网关 SOCKS5 握手实测要 5~12 秒；检查里每次尝试最多 25 秒并可重试
 
 // infoIP 取探测结果里的出口 IP；info 为 nil 返回空串。
 func infoIP(info *OutboundInfo) string {

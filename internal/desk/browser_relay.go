@@ -31,7 +31,7 @@ import (
 
 const (
 	browserRelayDefaultMaxConns    = 256
-	browserRelayDefaultDial        = 20 * time.Second // 含一次重试：每次尝试最多一半
+	browserRelayDefaultDial        = 50 * time.Second // 含一次重试：每次尝试最多一半。住宅网关的 SOCKS5 端口实测 TCP 连接 5 秒 + 问候 7 秒才回应
 	browserRelayUpstreamDials      = 12               // 同时向上游建隧道（握手中）的上限：住宅网关常对突发连接限流或静默丢弃
 	browserRelayDefaultHandshake   = 10 * time.Second
 	browserRelayHalfCloseGrace     = 30 * time.Second // 一个方向结束后，等另一个方向的最长时间
