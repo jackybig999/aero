@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# 提交前门禁（可在任意 git worktree 里运行）：任一步失败即非零退出，全部通过输出 GATE PASS。
+# 与 CI（.github/workflows/ci.yml）对齐：gofmt、组件隔离、版本一致、依赖许可证、两个 fork 的 vet 与测试、
+# 四平台 vet、全量 go test -race。注意：根目录由 git 决定（不再写死路径），所以在 worktree 里跑的是 worktree 的代码。
+# 离线：默认 GOPROXY=off；新依赖需先由调度联网预拉（见 tmp/team-protocol.md）。
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+export GOPROXY="${GOPROXY:-off}"
+mkdir -p tmp
+echo "[gate] root=$root head=$(git rev-parse --short HEAD)"
+
+fmt=$(gofmt -l cmd internal tools 2>/dev/null || true)
+if [ -n "$fmt" ]; then echo "gofmt: $fmt"; exit 1; fi
+bash tools/check-imports.sh >/dev/null
+bash tools/check-version.sh >/dev/null
+bash tools/check-licenses.sh >/dev/null
+for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh; do bash -n "$f"; done
+
+# 两个 fork 有独立的 go.mod，主模块的 ./... 不包含它们（CI 同款）
+(cd third_party/connect-ip-go && go vet ./... && go test -count=1 -race -shuffle=on ./... >/dev/null) \
+  || { echo "third_party/connect-ip-go: vet/test FAILED"; exit 1; }
+(cd third_party/quic-go && go vet ./... && go test -count=1 -race -shuffle=on ./internal/congestion/... ./internal/ackhandler/... >/dev/null) \
+  || { echo "third_party/quic-go: vet/test FAILED"; exit 1; }
+
+for t in linux/amd64 windows/amd64 darwin/arm64 android/arm64; do
+  GOOS=${t%/*} GOARCH=${t#*/} go vet ./... >/dev/null
+done
+go test -count=1 -race -shuffle=on ./... > tmp/gate-test.log 2>&1 || {
+  echo "tests FAILED (tmp/gate-test.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-test.log | head -20; exit 1; }
+echo "GATE PASS"

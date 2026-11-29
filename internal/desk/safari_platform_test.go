@@ -8,11 +8,17 @@ import (
 	"errors"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // Safari 环境只在 macOS 提供；其他系统（尤其 Windows）上不出现任何 Safari 入口，也不能创建、启动。
 func TestSafariOnlyOnMac(t *testing.T) {
 	dir := t.TempDir()
+	// 单元测试不联网：把“最近一次在线查询”设为现在，GetFastOfficialKernels 就不会起后台刷新协程
+	// （它会读 MixedProxyAddr 并访问外网，与别的测试替换 MixedProxyAddr 形成数据竞争，-race -shuffle 下偶发失败）。
+	cachedOfficialKernelsMu.Lock()
+	officialLastAttempt = time.Now()
+	cachedOfficialKernelsMu.Unlock()
 	list := GetAvailableKernelsWithStatus(context.Background(), dir)
 	var safari []KernelVersionInfo
 	for _, k := range list {
