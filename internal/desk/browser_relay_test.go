@@ -4,9 +4,11 @@
 package desk
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -764,4 +767,178 @@ func relayTestNoAuth(next http.Handler) http.Handler {
 		r.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(":")))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// relayTestTimeoutErr 是一个“暂时性”的网络错误（超时）。
+type relayTestTimeoutErr struct{}
+
+func (relayTestTimeoutErr) Error() string   { return "i/o timeout" }
+func (relayTestTimeoutErr) Timeout() bool   { return true }
+func (relayTestTimeoutErr) Temporary() bool { return true }
+
+// 上游第一次握手超时、第二次正常：中继自动重试一次，浏览器不会看到失败。
+func TestRelayRetriesTransientUpstreamFailure(t *testing.T) {
+	echo, _ := relayTestEcho(t)
+	host, port, _ := relayTestSocksUpstream(t, "u1", relayTestPass, echo)
+	var dials atomic.Int32
+	r := relayTestStart(t, browserRelayConfig{
+		Upstream: browserRelayUpstream{Scheme: "socks5", Host: host, Port: port, Username: "u1", Password: relayTestPass},
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				return nil, relayTestTimeoutErr{}
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	})
+	c, rep := relayTestSocksClient(t, r.Addr(), "example.com", 80)
+	if rep != 0 {
+		t.Fatalf("重试后应成功，回复码 = %d", rep)
+	}
+	relayTestExpectEcho(t, c)
+	if n := dials.Load(); n != 2 {
+		t.Errorf("应拨号 2 次，实际 %d", n)
+	}
+	if st := r.Stats(); st.Failed != 0 {
+		t.Errorf("重试成功不应计为失败: %+v", st)
+	}
+}
+
+// 认证失败是确定性失败，不重试（重试只会白白触发代理商的封禁策略）。
+func TestRelayDoesNotRetryAuthFailure(t *testing.T) {
+	echo, _ := relayTestEcho(t)
+	host, port, _ := relayTestSocksUpstream(t, "u1", relayTestPass, echo)
+	var dials atomic.Int32
+	r := relayTestStart(t, browserRelayConfig{
+		Upstream: browserRelayUpstream{Scheme: "socks5", Host: host, Port: port, Username: "u1", Password: "wrong"},
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dials.Add(1)
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	})
+	if _, rep := relayTestSocksClient(t, r.Addr(), "example.com", 80); rep == 0 {
+		t.Fatal("认证失败时应拒绝")
+	}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("认证失败不应重试，拨号次数 = %d", n)
+	}
+}
+
+// 同时向上游建隧道的数量有上限：浏览器启动时的突发连接不会一股脑压给住宅网关。
+func TestRelayUpstreamDialConcurrencyCap(t *testing.T) {
+	var cur, peak atomic.Int32
+	release := make(chan struct{})
+	r := relayTestStart(t, browserRelayConfig{
+		Upstream: browserRelayUpstream{Scheme: "socks5", Host: "127.0.0.1", Port: 9},
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			n := cur.Add(1)
+			for {
+				p := peak.Load()
+				if n <= p || peak.CompareAndSwap(p, n) {
+					break
+				}
+			}
+			defer cur.Add(-1)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("上游不可用") // 非暂时性：不重试，保持拨号次数可预期
+		},
+	})
+	const clients = browserRelayUpstreamDials * 3
+	var wg sync.WaitGroup
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := net.DialTimeout("tcp", r.Addr(), 3*time.Second)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+			_, _ = c.Write([]byte{5, 1, 0})
+			var sel [2]byte
+			if _, err := io.ReadFull(c, sel[:]); err != nil {
+				return
+			}
+			req := append([]byte{5, 1, 0, 3, 4}, "a.te"...)
+			_, _ = c.Write(append(req, 0x01, 0xbb))
+			var rep [10]byte
+			_, _ = io.ReadFull(c, rep[:])
+		}()
+	}
+	time.Sleep(300 * time.Millisecond) // 让能进入拨号的都进入
+	if p := peak.Load(); p > browserRelayUpstreamDials {
+		t.Errorf("同时上游拨号峰值 %d 超过上限 %d", p, browserRelayUpstreamDials)
+	}
+	close(release)
+	wg.Wait()
+	if p := peak.Load(); p > browserRelayUpstreamDials || p == 0 {
+		t.Errorf("峰值 = %d", p)
+	}
+}
+
+// 凭据已发出后上游直接断开：可能已被记作认证失败，不能再发一遍账密（住宅代理商常按来源 IP 封禁）。
+func TestRelayDoesNotRetryAfterCredentialsSent(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepted atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 16)
+				_, _ = io.ReadFull(c, buf[:4]) // 问候：05 02 00 02
+				_, _ = c.Write([]byte{5, 2})   // 选用户名密码
+				_, _ = c.Read(buf)             // 收到认证报文后直接断开
+			}()
+		}
+	}()
+	host, ps, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(ps)
+	r := relayTestStart(t, browserRelayConfig{Upstream: browserRelayUpstream{Scheme: "socks5", Host: host, Port: port, Username: "u", Password: "p"}})
+	if _, rep := relayTestSocksClient(t, r.Addr(), "example.com", 80); rep == 0 {
+		t.Fatal("上游断开时应拒绝")
+	}
+	if n := accepted.Load(); n != 1 {
+		t.Errorf("凭据发出后不应重试，上游收到 %d 次连接", n)
+	}
+}
+
+// 排队等上游拨号名额也受总时限约束：名额被占满时，后来的连接不会无限排队。
+func TestRelayDialQueueRespectsTimeout(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	r := relayTestStart(t, browserRelayConfig{
+		Upstream:    browserRelayUpstream{Scheme: "socks5", Host: "127.0.0.1", Port: 9},
+		DialTimeout: 300 * time.Millisecond,
+		dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("上游不可用")
+		},
+	})
+	for i := 0; i < browserRelayUpstreamDials; i++ { // 先占满名额
+		r.dialSem <- struct{}{}
+	}
+	start := time.Now()
+	if _, err := r.dialUpstreamRetry("a.test", 443); err == nil {
+		t.Fatal("名额被占满时应超时失败")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("排队等待应受 DialTimeout 约束，实际 %v", d)
+	}
 }

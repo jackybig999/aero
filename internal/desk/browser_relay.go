@@ -31,7 +31,8 @@ import (
 
 const (
 	browserRelayDefaultMaxConns    = 256
-	browserRelayDefaultDial        = 15 * time.Second
+	browserRelayDefaultDial        = 20 * time.Second // 含一次重试：每次尝试最多一半
+	browserRelayUpstreamDials      = 12               // 同时向上游建隧道（握手中）的上限：住宅网关常对突发连接限流或静默丢弃
 	browserRelayDefaultHandshake   = 10 * time.Second
 	browserRelayHalfCloseGrace     = 30 * time.Second // 一个方向结束后，等另一个方向的最长时间
 	browserRelayLogInterval        = 30 * time.Second // 同类失败日志的最小间隔
@@ -128,12 +129,13 @@ type browserRelayStats struct {
 
 // browserRelay 是一个运行中的本地中继。
 type browserRelay struct {
-	cfg    browserRelayConfig
-	ln     net.Listener
-	ctx    context.Context
-	cancel context.CancelFunc
-	sem    chan struct{}
-	wg     sync.WaitGroup
+	cfg     browserRelayConfig
+	ln      net.Listener
+	ctx     context.Context
+	cancel  context.CancelFunc
+	sem     chan struct{}
+	dialSem chan struct{} // 上游握手并发上限
+	wg      sync.WaitGroup
 
 	closeOnce sync.Once
 
@@ -171,12 +173,13 @@ func startBrowserRelay(cfg browserRelayConfig) (*browserRelay, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &browserRelay{
-		cfg:    cfg,
-		ln:     ln,
-		ctx:    ctx,
-		cancel: cancel,
-		sem:    make(chan struct{}, cfg.MaxConns),
-		conns:  make(map[net.Conn]struct{}),
+		cfg:     cfg,
+		ln:      ln,
+		ctx:     ctx,
+		cancel:  cancel,
+		sem:     make(chan struct{}, cfg.MaxConns),
+		dialSem: make(chan struct{}, browserRelayUpstreamDials),
+		conns:   make(map[net.Conn]struct{}),
 	}
 	r.wg.Add(1)
 	go r.acceptLoop()
@@ -324,9 +327,7 @@ func (r *browserRelay) handle(c net.Conn) {
 		return // 握手错误已在 browserRelaySocksAccept 里回复；不记录目标
 	}
 
-	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.DialTimeout)
-	up, err := r.dialUpstream(ctx, host, port)
-	cancel()
+	up, err := r.dialUpstreamRetry(host, port)
 	// 拨号可能已用掉握手截止时间，回复前重设，保证回复能写出去。
 	_ = c.SetDeadline(time.Now().Add(r.cfg.HandshakeTimeout)) // 连接已坏时下面的写会报错
 	if err != nil {
@@ -344,6 +345,57 @@ func (r *browserRelay) handle(c net.Conn) {
 	}
 	_ = c.SetDeadline(time.Time{}) // 清除失败也只会让后续读写更早报错
 	r.pipe(c, up)
+}
+
+// dialUpstreamRetry 经上游拨目标：受上游并发上限约束，失败且像是暂时性问题（超时、被重置、对端关闭）时再试一次。
+// 总时限是 DialTimeout，每次尝试最多一半。认证失败、上游明确拒绝等确定性失败不重试。
+func (r *browserRelay) dialUpstreamRetry(host string, port int) (net.Conn, error) {
+	total, cancelTotal := context.WithTimeout(r.ctx, r.cfg.DialTimeout)
+	defer cancelTotal()
+	select { // 排队也计入总时限：浏览器早已放弃的连接不再替它去拨上游
+	case r.dialSem <- struct{}{}:
+		defer func() { <-r.dialSem }()
+	case <-total.Done():
+		return nil, fmt.Errorf("等待上游拨号名额超时: %w", total.Err())
+	}
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx, cancel := context.WithTimeout(total, r.cfg.DialTimeout/2)
+		var c net.Conn
+		c, err = r.dialUpstream(ctx, host, port)
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		if total.Err() != nil || r.ctx.Err() != nil || !browserRelayTransient(err) {
+			break
+		}
+	}
+	return nil, err
+}
+
+// browserRelayNoRetry 标记“凭据已经发给上游之后”的失败：上游可能已把它记作一次认证失败，
+// 很多住宅代理商对连续认证失败按来源 IP 封禁，所以这类失败不重试。
+type browserRelayNoRetry struct{ err error }
+
+func (e *browserRelayNoRetry) Error() string { return e.err.Error() }
+func (e *browserRelayNoRetry) Unwrap() error { return e.err }
+
+// browserRelayTransient 判断一次上游失败是否像暂时性问题（值得立刻重试）。
+func browserRelayTransient(err error) bool {
+	var nr *browserRelayNoRetry
+	if err == nil || errors.Is(err, errBrowserRelayAuth) || errors.As(err, &nr) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	m := err.Error()
+	return strings.Contains(m, "connection reset") || strings.Contains(m, "broken pipe") || strings.Contains(m, "forcibly closed")
 }
 
 // checkUpstream 经完整链路（含链式上一跳）向 host:port 建一次隧道再立即关闭，用于启动前与“测速”的连通检查。
@@ -551,7 +603,11 @@ func browserRelayHTTPConnect(c net.Conn, host string, port int, user, pass strin
 	br := bufio.NewReader(lr)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		return nil, fmt.Errorf("读取上游 CONNECT 响应失败: %w", err)
+		rerr := fmt.Errorf("读取上游 CONNECT 响应失败: %w", err)
+		if user != "" || pass != "" {
+			return nil, &browserRelayNoRetry{rerr} // 凭据已发出，不重试
+		}
+		return nil, rerr
 	}
 	_ = resp.Body.Close() // CONNECT 响应无正文
 	switch {
@@ -580,6 +636,9 @@ func browserRelaySocksConnect(c net.Conn, host string, port int, user, pass stri
 	}
 	var sel [2]byte
 	if _, err := io.ReadFull(c, sel[:]); err != nil {
+		if browserRelayTransient(err) {
+			return fmt.Errorf("读取 SOCKS5 方法选择失败（上游已接受连接但没有回应问候：网关繁忙或限流、本机 IP 未在代理商白名单、该端口并非 SOCKS5，或从内网访问自己的公网 IP 被路由器丢弃）: %w", err)
+		}
 		return fmt.Errorf("读取 SOCKS5 方法选择失败: %w", err)
 	}
 	if sel[0] != browserRelaySocksVersion {
@@ -601,7 +660,7 @@ func browserRelaySocksConnect(c net.Conn, host string, port int, user, pass stri
 		}
 		var st [2]byte
 		if _, err := io.ReadFull(c, st[:]); err != nil {
-			return fmt.Errorf("读取 SOCKS5 认证结果失败: %w", err)
+			return &browserRelayNoRetry{fmt.Errorf("读取 SOCKS5 认证结果失败: %w", err)} // 凭据已发出，不重试
 		}
 		if st[1] != 0x00 {
 			return errBrowserRelayAuth
