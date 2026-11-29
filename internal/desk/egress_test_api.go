@@ -68,14 +68,14 @@ func (s *AppService) TestEgress(req *CreateProfileRequest) *EgressTestResult {
 			return nil, err
 		}
 		defer h.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		res.Stages = res.Stages[:0]
 		for _, st := range h.Diagnose(ctx) {
 			res.Stages = append(res.Stages, EgressStage{Name: st.Name, OK: st.OK, Detail: st.Detail})
 		}
 		if len(res.Stages) > 0 && !res.Stages[0].OK { // 隧道都建不起来，没必要再探测出口
-			return nil, fmt.Errorf("DESK_EGRESS_PROBE_FAILED: 出站链路不通：%s%s", res.Stages[0].Detail, proxyProtocolHint(e.Protocol))
+			return nil, fmt.Errorf("DESK_EGRESS_PROBE_FAILED: 出站链路不通：%s%s%s", res.Stages[0].Detail, proxyProtocolHint(e.Protocol), egressHairpinHint(e))
 		}
 		var local *ProxyConfig
 		if host, port, ok := h.LocalProxy(); ok {

@@ -9,7 +9,6 @@ package desk
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -151,6 +150,24 @@ func (h *BrowserEgressHandle) Diagnose(ctx context.Context) []BrowserStage {
 		run("域名目标（域名交给代理解析）", func() error { return h.relay.checkRoundTrip(ctx, browserCheckDomain, 80) }),
 		run("HTTPS（TLS 握手与证书）", func() error { return h.relay.checkTLS(ctx, browserCheckDomain) }),
 	}
+}
+
+// BrowserEgressStats 是出站中继的运行计数（不含凭据与目标），供起始页展示链路是否通畅。
+type BrowserEgressStats struct {
+	Via       string `json:"via"` // 上游地址（协议://主机:端口），没有中继时为空
+	Active    int    `json:"active"`
+	Accepted  uint64 `json:"accepted"`
+	Failed    uint64 `json:"failed"`
+	LastError string `json:"last_error,omitempty"`
+}
+
+// Stats 返回中继的当前计数；direct / system 模式没有中继，返回零值。
+func (h *BrowserEgressHandle) Stats() BrowserEgressStats {
+	if h == nil || h.relay == nil {
+		return BrowserEgressStats{}
+	}
+	st := h.relay.Stats()
+	return BrowserEgressStats{Via: h.relay.cfg.Upstream.String(), Active: st.Active, Accepted: st.Accepted, Failed: st.Failed, LastError: st.LastError}
 }
 
 // Close 关闭本地中继；可重复调用，nil 安全。
@@ -376,6 +393,9 @@ type BrowserBrand struct {
 	Language  string
 	Platform  string
 	Hardware  string
+	ExitIP    string // 启动时探测到的出口 IP / 位置 / 运营商（新标签页展示）；没探测则为空
+	ExitWhere string
+	ExitISP   string
 	CheckURL  string // 本地指纹自检页地址（回环）；空则不显示入口
 	Theme     string // 浏览器外观：light | dark | system（system 不加载 Aero 主题，新标签页跟随系统）；空按 light
 }
@@ -393,6 +413,11 @@ func BrowserBrandWindows(rootPID int, b BrowserBrand, done <-chan struct{}) {
 
 // BrowserFirefoxBrandPrefs 返回配合 Aero 样式的 Firefox 偏好片段（追加到 user.js）。
 func BrowserFirefoxBrandPrefs(theme string) string { return browserFirefoxBrandPrefs(theme) }
+
+// BrowserWriteFirefoxInject 为一个 Firefox 环境写指纹注入模块并保证内核 autoconfig 就绪；appDir 只能是本程序下载的内核目录。
+func BrowserWriteFirefoxInject(appDir string, profileID int64, script string) error {
+	return browserWriteFirefoxInject(appDir, profileID, script)
+}
 
 // BrowserWriteFirefoxBrand 写 Firefox 的 Aero 样式：profile 里的 userChrome，appDir 非空时再写内核目录里的 autoconfig。
 func BrowserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
@@ -444,6 +469,24 @@ type BrowserCheckExpect struct {
 	GLRenderer     string `json:"gl_renderer,omitempty"`
 	CheckCanvas    bool   `json:"check_canvas,omitempty"`
 	CheckNativeSrc bool   `json:"check_native,omitempty"`
+
+	// 以下供起始页展示“连接信息”，不参与指纹比对。
+	Env    string           `json:"env,omitempty"`    // 环境名
+	Kernel string           `json:"kernel,omitempty"` // 如 Chrome 158
+	Egress string           `json:"egress,omitempty"` // 出站方式，如“住宅 IP 1.2.3.4:5678 · 经本地代理”
+	Exit   *BrowserExitInfo `json:"exit,omitempty"`   // 启动时探测到的出口信息；没探测（不跟随出口）时为空
+	Geo    string           `json:"geo,omitempty"`    // 时区/语言是否已按出口调整的说明
+}
+
+// BrowserExitInfo 是启动时经本环境出站探测到的出口信息。
+type BrowserExitInfo struct {
+	IP          string `json:"ip"`
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	City        string `json:"city,omitempty"`
+	ISP         string `json:"isp,omitempty"`
+	Timezone    string `json:"timezone,omitempty"`
+	LatencyMs   int64  `json:"latency_ms,omitempty"`
 }
 
 // BrowserCheckService 是内嵌的本地检测页服务（回环、令牌隔离）。
@@ -511,18 +554,13 @@ func (s *BrowserCheckService) RegisterStable(dataDir string, profileID int64, ex
 	return s.c.RegisterToken(tok, exp)
 }
 
-// RegisterHomeStable 登记环境的静态起始页（Aero 信息卡），令牌固定，返回地址。
-func (s *BrowserCheckService) RegisterHomeStable(dataDir string, b BrowserBrand) string {
-	tok, err := browserStableToken(dataDir, b.ProfileID, "home", s.c.ln.Addr().String())
+// SetStableStatus 给某环境的检测页挂一个状态来源（出站中继计数等）：页面轮询 /status/<令牌> 展示。fn 为 nil 表示撤掉。
+func (s *BrowserCheckService) SetStableStatus(dataDir string, profileID int64, fn func() any) {
+	tok, err := browserStableToken(dataDir, profileID, "check", s.c.ln.Addr().String())
 	if err != nil {
-		log.Printf("[BROWSER] 取起始页固定令牌失败，改用随机令牌: %v", err)
-		raw := make([]byte, 16)
-		if _, rerr := rand.Read(raw); rerr != nil {
-			return ""
-		}
-		tok = hex.EncodeToString(raw)
+		return // 取不到固定令牌时检测页用的是随机令牌，没法对上；状态展示只是辅助，忽略
 	}
-	return s.c.RegisterHome(tok, browserNewTabHTML(b))
+	s.c.SetStatus(tok, fn)
 }
 
 // Register 登记一个环境的期望值，返回该环境的检测页地址与令牌。

@@ -26,7 +26,7 @@ type browserCheckServer struct {
 	mu      sync.Mutex
 	expect  map[string]BrowserCheckExpect
 	reports map[string]json.RawMessage
-	homes   map[string]string // 令牌 -> 起始页 HTML（Firefox 没有扩展新标签页，用它当首次启动页）
+	status  map[string]func() any // 令牌 -> 状态来源（出站中继计数），页面轮询 /status/<令牌>
 	changed chan struct{}
 	order   []string // 登记顺序，用于限制保留数量
 }
@@ -50,10 +50,10 @@ func startBrowserCheckAt(preferred string) (*browserCheckServer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("监听检测页端口失败: %w", err)
 	}
-	c := &browserCheckServer{ln: ln, expect: map[string]BrowserCheckExpect{}, reports: map[string]json.RawMessage{}, homes: map[string]string{}, changed: make(chan struct{})}
+	c := &browserCheckServer{ln: ln, expect: map[string]BrowserCheckExpect{}, reports: map[string]json.RawMessage{}, status: map[string]func() any{}, changed: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/check/", c.handlePage)
-	mux.HandleFunc("/home/", c.handleHome)
+	mux.HandleFunc("/status/", c.handleStatus)
 	mux.HandleFunc("/expected/", c.handleExpected)
 	mux.HandleFunc("/report/", c.handleReport)
 	c.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 16 << 10}
@@ -87,18 +87,15 @@ func (c *browserCheckServer) RegisterToken(token string, exp BrowserCheckExpect)
 	return fmt.Sprintf("http://%s/check/%s", c.ln.Addr().String(), token)
 }
 
-// RegisterHome 登记一个静态起始页（令牌同上），返回地址。
-func (c *browserCheckServer) RegisterHome(token, html string) string {
+// SetStatus 给令牌挂一个状态来源；fn 为 nil 表示撤掉。
+func (c *browserCheckServer) SetStatus(token string, fn func() any) {
 	c.mu.Lock()
-	if _, seen := c.homes[token]; !seen {
-		if _, inExpect := c.expect[token]; !inExpect {
-			c.order = append(c.order, token)
-		}
+	defer c.mu.Unlock()
+	if _, ok := c.expect[token]; !ok || fn == nil { // 只给已登记（受数量上限管理）的令牌挂状态
+		delete(c.status, token)
+		return
 	}
-	c.homes[token] = html
-	c.trimLocked()
-	c.mu.Unlock()
-	return fmt.Sprintf("http://%s/home/%s", c.ln.Addr().String(), token)
+	c.status[token] = fn
 }
 
 // trimLocked 只保留最近的若干环境，旧的期望值、报告与起始页丢弃。调用方须持有 c.mu。
@@ -108,7 +105,7 @@ func (c *browserCheckServer) trimLocked() {
 		c.order = c.order[1:]
 		delete(c.expect, old)
 		delete(c.reports, old)
-		delete(c.homes, old)
+		delete(c.status, old)
 	}
 }
 
@@ -164,18 +161,22 @@ func (c *browserCheckServer) handlePage(w http.ResponseWriter, r *http.Request) 
 	_, _ = w.Write([]byte(browserCheckPage)) // 写失败说明客户端已断开
 }
 
-func (c *browserCheckServer) handleHome(w http.ResponseWriter, r *http.Request) {
-	c.mu.Lock()
-	page, ok := c.homes[tokenOf(r.URL.Path, "/home/")]
-	c.mu.Unlock()
-	if !ok {
+func (c *browserCheckServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	token := tokenOf(r.URL.Path, "/status/")
+	if _, ok := c.known(token); !ok {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	c.mu.Lock()
+	fn := c.status[token]
+	c.mu.Unlock()
+	var v any = struct{}{}
+	if fn != nil {
+		v = fn() // 不持锁调用：状态来源自己有锁
+	}
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_, _ = w.Write([]byte(page)) // 写失败说明客户端已断开
+	_ = json.NewEncoder(w).Encode(v) // 写失败说明客户端已断开
 }
 
 func (c *browserCheckServer) handleExpected(w http.ResponseWriter, r *http.Request) {
@@ -211,13 +212,53 @@ func (c *browserCheckServer) handleReport(w http.ResponseWriter, r *http.Request
 
 const browserCheckPage = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Aero 环境自检</title>
 <style>body{font:14px/1.5 system-ui,sans-serif;margin:24px;max-width:960px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:4px 8px;text-align:left}
-.ok{color:#0a7d2c}.bad{color:#c0392b;font-weight:600}pre{background:#f5f5f5;padding:8px;overflow:auto;max-height:320px}</style>
-<h2>Aero 环境自检</h2><p id="sum">检测中…</p><table id="t"><tr><th>项目</th><th>实际</th><th>期望</th><th>结果</th></tr></table>
+.ok{color:#0a7d2c}.bad{color:#c0392b;font-weight:600}.warn{color:#b35c00;font-weight:600}#info td:first-child{width:9em;color:#555;white-space:nowrap}pre{background:#f5f5f5;padding:8px;overflow:auto;max-height:320px}</style>
+<h2 id="title">Aero 环境</h2>
+<table id="info"></table>
+<h3>指纹自检</h3><p id="sum">检测中…</p><table id="t"><tr><th>项目</th><th>实际</th><th>期望</th><th>结果</th></tr></table>
 <h3>原始数据</h3><pre id="raw"></pre>
 <script>
 (async () => {
 const token = location.pathname.split('/').pop();
 const exp = await (await fetch('/expected/' + token)).json();
+// ---- 连接信息：程序启动时探测的出口、浏览器里实测的出口、出站中继状态 ----
+const infoT = document.getElementById('info'), cells = {};
+function kv(key, val) { const tr = infoT.insertRow(); tr.insertCell().textContent = key; const c = tr.insertCell(); c.textContent = val; cells[key] = c; return c; }
+document.getElementById('title').textContent = 'Aero · ' + (exp.env || '环境');
+if (exp.kernel) kv('内核', exp.kernel);
+kv('出站方式', exp.egress || '（未知）');
+const ex = exp.exit;
+kv('程序探测的出口', ex ? [ex.ip, [ex.country, ex.city].filter(Boolean).join(' '), ex.isp].filter(Boolean).join(' · ') : '（未探测）');
+if (exp.geo) kv('时区 / 语言', exp.geo);
+const live = kv('浏览器实测出口', '检测中…（经本环境的出站访问公网）');
+const relay = kv('出站链路', '…');
+async function liveIP() {
+  let last = '';
+  for (const u of ['https://api.ipify.org?format=json', 'https://api64.ipify.org?format=json', 'https://ipinfo.io/json']) {
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 12000);
+    try { const r = await fetch(u, { signal: ac.signal, cache: 'no-store' }); const j = await r.json(); clearTimeout(t); if (j && j.ip) return { ip: j.ip }; last = '返回内容无法识别'; }
+    catch (e) { clearTimeout(t); last = e && e.name === 'AbortError' ? '超时' : String(e); }
+  }
+  return { error: last };
+}
+async function showLive() {
+  const r = await liveIP();
+  if (r.error) { live.className = 'bad'; live.textContent = '失败：浏览器无法访问公网（' + r.error + '）。出站链路不通，请看下面“出站链路”。'; return; }
+  if (!ex) { live.className = 'ok'; live.textContent = r.ip + '（该环境没有开启“跟随出口位置”，没有程序探测值可对比）'; return; }
+  if (r.ip === ex.ip) { live.className = 'ok'; live.textContent = r.ip + '  ✓ 与程序探测的出口一致'; }
+  else { live.className = 'warn'; live.textContent = r.ip + '  ≠ 程序探测的 ' + ex.ip + '（住宅 IP 轮换属正常；若是直连或本机代理，说明出口在变化）'; }
+}
+async function pollStatus() {
+  try {
+    const s = await (await fetch('/status/' + token, { cache: 'no-store' })).json();
+    if (s.via) {
+      relay.className = s.failed > 0 && s.accepted > 0 && s.failed * 2 > s.accepted ? 'warn' : '';
+      relay.textContent = '上游 ' + s.via + ' · 已接受 ' + s.accepted + ' 个连接 · 上游失败 ' + s.failed + ' 次' + (s.last_error ? ' · 最近错误：' + s.last_error : '');
+    } else relay.textContent = '没有本地中继（直连，或使用本机代理设置）';
+  } catch (e) { relay.textContent = '读取失败'; }
+}
+pollStatus(); setInterval(pollStatus, 3000);
+showLive();
 async function snap(g) {
   const n = g.navigator, o = { ua: n.userAgent, platform: n.platform, language: n.language, languages: Array.from(n.languages || []),
     tz: g.Intl.DateTimeFormat().resolvedOptions().timeZone, hc: n.hardwareConcurrency, mem: n.deviceMemory };

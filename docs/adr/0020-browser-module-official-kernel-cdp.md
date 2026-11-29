@@ -79,6 +79,13 @@
 - 偏离：`FingerprintConfig` 及其生成/归一化仍在 `fingerprint.go`（它是 desk 各处共享的数据模型，整体迁入 `browser_*` 会让边界规则无法成立）；模块只通过 `browser_api.go` 的 `BrowserScriptParams`、`BrowserCheckExpect` 等基本类型结构体取值。
 - 未做：界面“注入健康”展示（`BrowserInjectionHandle.Health` 已有数据）；重连持续失败时的告警或终止浏览器；Firefox/Safari 的 system、direct 模式细节（二者属实验，P2）；CI 里装 Chrome for Testing 并设 `AERO_REQUIRE_BROWSER=1`（真实浏览器测试只认 Chromium/CfT，没有时跳过）。
 
+## 补充（2026-11-29）：Firefox 注入改为 autoconfig + 窗口 Actor
+- 事实（真实 Firefox 160 / Playwright 构建实测）：该内核 `AppConstants` 为 `REQUIRE_SIGNING: true`、`MOZ_ALLOW_ADDON_SIDELOAD: false`。未签名扩展无论放 `profile/extensions`、走策略还是改 `xpinstall.signatures.required` 都不会加载（`extensions.json` 里没有登记）。此前的“Firefox 指纹扩展”从未生效，Firefox 环境实际只有偏好级覆盖（UA、平台、核数、语言）与 `TZ` 环境变量。该内核也没有 Marionette，旧的“Marionette 端口就绪”探测永远失败（已删）。
+- 新做法：内核目录里的 autoconfig（Playwright 内核固定读 `playwright.cfg`，我们把标记包围的 Aero 代码块写进它；其它内核用 `aero.cfg`）在主进程注册窗口 Actor；每个环境一个内核目录下的模块 `aero-fp/env-<ID>.sys.mjs`（内容进程沙箱读不到 profile，也拿不到用户态字符串偏好，所以放内核目录）。Actor 在 `DOMWindowCreated` 用 Debugger 在页面全局对象里执行与 Chrome 相同的注入脚本（`bypassCSP`，与 Playwright 的 Juggler 同一手法）。脚本只补 CDP 管不到的项；时区靠 `TZ`、语言与 UA 靠偏好。
+- 已验证（Linux，真实 Firefox 160，两个环境同时运行）：本地自检页全部项目一致，两个环境互不串；WebGL 因无 GPU 未验证。**未在 Windows/macOS 上验证**：`TZ` 环境变量在 Windows 上对 Firefox 是否生效、autoconfig 的 `GreD` 路径，需要真机确认（起始页的自检表会直接显示）。
+- 边界：Worker 里没有脚本级注入；Firefox 核数不能高于本机核数（偏好只能调低），所以 Firefox 环境的核数限制到本机核数；`deviceMemory` 与 Client Hints 在 Firefox 上不存在，不伪造。
+- 不再删除 `playwright.cfg` 与 `00-playwright-prefs.js`：删掉前者而保留后者会让 Firefox 启动时因读不到配置文件而卡住。旧版本已删过的内核，注入时会重建 `playwright.cfg`。
+
 ## 后果
 - 好处：时区、UA 与 Client Hints、脚本在所有标签页与 Worker 上一致生效；带认证的购买代理可用；代理密码不再明文；换引擎只加实现。
 - 代价：桌面端多了常驻 CDP 连接与每环境一个代理中继；退出桌面端要先关闭环境。

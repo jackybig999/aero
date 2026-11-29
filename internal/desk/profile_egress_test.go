@@ -4,9 +4,11 @@
 package desk
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEffectiveEgressModeLegacy(t *testing.T) {
@@ -141,5 +143,34 @@ func TestProxyParseErrorsDoNotEchoCredentials(t *testing.T) {
 		if strings.Contains(err.Error(), "TOPSECRET") {
 			t.Errorf("错误信息泄漏密码: %v", err)
 		}
+	}
+}
+
+// 代理地址就是本机公网出口 IP 时（内网访问自己的公网 IP，路由器多不支持回环）要给出说明；其余情况不打扰。
+func TestEgressHairpinHint(t *testing.T) {
+	old := probeOutbound
+	t.Cleanup(func() { probeOutbound = old })
+	calls := 0
+	probeOutbound = func(context.Context, *ProxyConfig, time.Duration) (*OutboundInfo, error) {
+		calls++
+		return &OutboundInfo{Status: "ok", OutboundIP: "203.0.113.9"}, nil
+	}
+	if h := egressHairpinHint(BrowserEgress{Host: "203.0.113.9", Port: 12324}); !strings.Contains(h, "NAT 回环") || !strings.Contains(h, "203.0.113.9") {
+		t.Errorf("应提示 NAT 回环: %q", h)
+	}
+	if h := egressHairpinHint(BrowserEgress{Host: "198.51.100.7"}); h != "" {
+		t.Errorf("别的公网地址不应提示: %q", h)
+	}
+	before := calls
+	for _, host := range []string{"192.168.1.20", "127.0.0.1", "10.0.0.5", "proxy.example.com", ""} {
+		if h := egressHairpinHint(BrowserEgress{Host: host}); h != "" {
+			t.Errorf("%q 不应提示: %q", host, h)
+		}
+	}
+	if calls != before {
+		t.Error("内网地址与域名不需要做出口探测")
+	}
+	if h := egressHairpinHint(BrowserEgress{Host: "203.0.113.9", Chain: BrowserChainSystem}); h != "" {
+		t.Errorf("有链式上一跳时流量不是本机直发，不应提示: %q", h)
 	}
 }

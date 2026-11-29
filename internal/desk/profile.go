@@ -193,8 +193,12 @@ func (s *AppService) StartProfile(id int64) error {
 		s.SetProfileStatusCache(id, "stopped")
 		return errStartCancelled
 	}
+	var exit *OutboundInfo
 	if fp.GeoFollow {
-		s.followExitGeo(&fp, proxyCfg) // 出口所在地决定时区与语言；探测失败时沿用已存值
+		exit = s.followExitGeo(&fp, proxyCfg) // 出口所在地决定时区与语言；探测失败时沿用已存值
+	}
+	if kernelType == "firefox" {
+		fp.limitHardwareToHost() // 见 limitHardwareToHost：不然 Worker 与页面的核数对不上
 	}
 	tGeo := time.Since(t0) - tEgress
 	if s.stopWasRequested(id) {
@@ -218,17 +222,32 @@ func (s *AppService) StartProfile(id int64) error {
 		}
 	}
 
-	// Aero 外观：主题、新标签页（含自检入口）、窗口标题与图标。Firefox 没有注入，也就没有本地自检页，
-	// 它的首次启动页是同一张信息卡（localHomeURL）。
-	checkURL := ""
-	if kernelType != "firefox" {
-		checkURL = s.localCheckURL(id, &fp)
+	// Aero 外观：主题、新标签页（含自检入口）、窗口标题与图标。
+	// 起始页（首次启动打开）与自检入口是同一个本地页：连接信息（出口 IP、位置、出站方式，并在浏览器里实测出口）+ 指纹自检；
+	// Chrome 与 Firefox 都用它。
+	exp := fp.checkExpectFor(kernelType)
+	exp.Env, exp.Egress = profName, s.describeEgressBrief(&fp, proxyID)
+	exp.Kernel = kernelLabel(kernelType, kernelVersion)
+	exp.Exit = exitInfoFrom(exit)
+	if exp.Exit != nil {
+		exp.Geo = fmt.Sprintf("时区与语言已按出口位置（%s）设置为 %s / %s", fp.Country, fp.Timezone, strings.Join(fp.Languages, ", "))
+	} else if fp.GeoFollow {
+		exp.Geo = "出口探测失败，沿用已保存的时区与语言"
+	} else {
+		exp.Geo = "未开启“跟随出口位置”，使用环境里保存的时区与语言"
+	}
+	checkURL := s.localCheckURL(id, exp)
+	if svc := s.checkService(); svc != nil {
+		svc.SetStableStatus(s.DataDir, id, func() any { return egress.Stats() })
 	}
 	brand := BrowserBrand{
-		ProfileID: id, Name: profName, Accent: BrowserAccentHue(id), Egress: s.describeEgressBrief(&fp, proxyID),
+		ProfileID: id, Name: profName, Accent: BrowserAccentHue(id), Egress: exp.Egress,
 		Country: fp.Country, Timezone: fp.Timezone, Language: strings.Join(fp.Languages, ", "), Platform: fp.Platform,
 		Hardware: fmt.Sprintf("%d 核 / %d GB · %d×%d", fp.HardwareConcurrency, fp.DeviceMemory, fp.ScreenWidth, fp.ScreenHeight),
 		CheckURL: checkURL, Theme: LoadUIPrefs(s.DataDir).BrowserTheme,
+	}
+	if x := exp.Exit; x != nil {
+		brand.ExitIP, brand.ExitWhere, brand.ExitISP = x.IP, strings.TrimSpace(x.Country+" "+x.City), x.ISP
 	}
 	BrowserSetBrand(brand)
 
@@ -245,10 +264,6 @@ func (s *AppService) StartProfile(id int64) error {
 		startupURL = GetDefaultFingerprintCheckURL(checkLocale) // 本地页起不来时的兜底（外部检测站）
 		if checkURL != "" {
 			startupURL = checkURL
-		} else if kernelType == "firefox" {
-			if home := s.localHomeURL(brand); home != "" {
-				startupURL = home
-			}
 		}
 	}
 
@@ -302,12 +317,23 @@ func (s *AppService) StartProfile(id int64) error {
 			<-sf.ExitChan
 		}
 		egress.Close() // 环境退出后释放本地代理中继
+		if svc := s.checkService(); svc != nil {
+			svc.SetStableStatus(s.DataDir, profID, nil) // 撤掉状态来源，不再持有已关闭的出站句柄
+		}
 		s.SetProfileStatusCache(profID, "stopped")
 		_, _ = s.DB.Exec(`UPDATE profiles SET status = 'stopped' WHERE id = ?`, profID)
 		log.Printf("[INFO] 环境 #%d 浏览器已关闭，状态已自动变更为 [stopped]\n", profID)
 	}(id, cInst, fInst, sInst)
 
 	return nil
+}
+
+// kernelLabel 生成展示用的内核名，如 "Chrome 158"。
+func kernelLabel(kernelType, version string) string {
+	if kernelType == "" {
+		return ""
+	}
+	return strings.TrimSpace(strings.ToUpper(kernelType[:1]) + kernelType[1:] + " " + version)
 }
 
 // kernelRootForWarm 返回要预热的内核目录：环境指定了版本就用它，否则取第一个同类型的已下载内核；找不到返回空串。

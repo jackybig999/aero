@@ -60,7 +60,7 @@ func TestChromeStopDoesNotBlockStatusPolling(t *testing.T) {
 }
 
 func TestFirefoxPrefsKeepSessionAndNoExtraStartPage(t *testing.T) {
-	p := GenerateFirefoxPrefs(nil, nil, 2828)
+	p := GenerateFirefoxPrefs(nil, nil)
 	for _, want := range []string{
 		`"browser.startup.page", 3`,                 // 恢复上次会话
 		`"browser.sessionstore.interval", 3000`,     // 缩短落盘间隔，被强杀也少丢

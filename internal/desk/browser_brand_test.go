@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -156,5 +157,88 @@ func TestBrandThemesLightDarkSystem(t *testing.T) {
 	flag, err := BrowserExtensionFlags(t.TempDir(), "/*s*/", 515151)
 	if err != nil || strings.Contains(flag, ",") {
 		t.Errorf("system 不应加载主题扩展: %s %v", flag, err)
+	}
+}
+
+// Playwright 内核固定使用 playwright.cfg：Aero 代码块必须写进它（旧版另写 aero.cfg 从不被读取），且幂等、保留原内容。
+func TestFirefoxAutoconfigBlockInPlaywrightCfg(t *testing.T) {
+	app := t.TempDir()
+	orig := "// Any comment.\npref(\"dom.permissions.testing.enabled\", true);\n"
+	cfg := filepath.Join(app, "playwright.cfg")
+	if err := os.WriteFile(cfg, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ { // 重复调用不能叠加
+		if err := browserEnsureFirefoxAutoconfig(app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := os.ReadFile(cfg)
+	s := string(got)
+	if !strings.HasPrefix(s, orig) {
+		t.Errorf("应保留 playwright.cfg 原内容: %q", s[:min(len(s), 80)])
+	}
+	if strings.Count(s, browserFFBeginMark) != 1 || strings.Count(s, browserFFEndMark) != 1 {
+		t.Errorf("Aero 代码块应恰好出现一次")
+	}
+	if _, err := os.Stat(filepath.Join(app, "aero.cfg")); err == nil {
+		t.Error("有 playwright.cfg 时不应另写 aero.cfg")
+	}
+	// 去掉代码块后恢复原样。
+	if stripFirefoxAeroBlock(s) != orig {
+		t.Errorf("去掉代码块应还原: %q", stripFirefoxAeroBlock(s))
+	}
+}
+
+// 注入模块按环境分文件，内嵌脚本；目录与文件名只由数字环境 ID 决定。
+func TestFirefoxInjectWritesPerEnvModule(t *testing.T) {
+	app := t.TempDir()
+	if err := browserWriteFirefoxInject(app, 7, "/*s7*/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := browserWriteFirefoxInject(app, 8, "/*s8*/"); err != nil {
+		t.Fatal(err)
+	}
+	m7, _ := os.ReadFile(filepath.Join(app, browserFFModuleDir, "env-7.sys.mjs"))
+	m8, _ := os.ReadFile(filepath.Join(app, browserFFModuleDir, "env-8.sys.mjs"))
+	if !strings.Contains(string(m7), "/*s7*/") || strings.Contains(string(m7), "/*s8*/") {
+		t.Error("环境 7 的模块应只含自己的脚本")
+	}
+	if !strings.Contains(string(m8), "/*s8*/") {
+		t.Error("环境 8 的模块应含自己的脚本")
+	}
+	if err := browserWriteFirefoxInject("", 1, "x"); err == nil {
+		t.Error("非本程序下载的内核（appDir 为空）必须拒绝注入")
+	}
+	if err := browserWriteFirefoxInject(app, 1, ""); err == nil {
+		t.Error("空脚本必须拒绝")
+	}
+}
+
+// 多个环境同时启动同一个内核：并发写 autoconfig 不能互相踩（临时文件重名会让其中一个启动失败）。
+func TestFirefoxAutoconfigConcurrentEnsure(t *testing.T) {
+	app := t.TempDir()
+	if err := os.WriteFile(filepath.Join(app, "playwright.cfg"), []byte("// c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs <- browserWriteFirefoxInject(app, int64(i+1), "/*s*/")
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	b, _ := os.ReadFile(filepath.Join(app, "playwright.cfg"))
+	if strings.Count(string(b), browserFFBeginMark) != 1 {
+		t.Errorf("并发后 Aero 代码块应恰好一份")
 	}
 }

@@ -165,6 +165,9 @@ func browserNewTabHTML(b BrowserBrand) string {
 		}
 	}
 	add("出口", b.Egress)
+	add("出口 IP", b.ExitIP)
+	add("出口位置", b.ExitWhere)
+	add("运营商", b.ExitISP)
 	add("国家 / 地区", b.Country)
 	add("时区", b.Timezone)
 	add("语言", b.Language)
@@ -292,40 +295,7 @@ const browserFirefoxUserContent = `/* Aero 生成 */
 @-moz-document url-prefix("about:") { :root { color-scheme: dark; } }
 `
 
-// browserFirefoxAutoconfig 是内核目录里的 autoconfig 脚本：窗口标题改成“AERO · 环境名”。
-// 环境名经环境变量 AERO_ENV_NAME 传入；任何失败都静默，不影响浏览器启动。第一行必须是注释。
-const browserFirefoxAutoconfig = `// Aero autoconfig（自动生成）
-try {
-  var S = (typeof Services !== "undefined") ? Services : Components.utils.import("resource://gre/modules/Services.jsm").Services;
-  var name = S.env.exists("AERO_ENV_NAME") ? S.env.get("AERO_ENV_NAME") : "";
-  if (name) {
-    var prefix = "AERO · " + name;
-    S.obs.addObserver(function (win) {
-      try {
-        win.addEventListener("load", function () {
-          try {
-            var de = win.document.documentElement;
-            if (de.getAttribute("windowtype") !== "navigator:browser") return;
-            de.setAttribute("data-title-default", prefix);
-            de.setAttribute("data-title-private", prefix + " (隐私)");
-            de.setAttribute("data-content-title-default", "CONTENT_TITLE — " + prefix);
-            de.setAttribute("data-content-title-private", "CONTENT_TITLE — " + prefix + " (隐私)");
-            if (win.gBrowser && win.gBrowser.updateTitlebar) win.gBrowser.updateTitlebar();
-          } catch (e) {}
-        }, { once: true });
-      } catch (e) {}
-    }, "domwindowopened");
-  }
-} catch (e) {}
-`
-
-const browserFirefoxAutoconfigPref = `// Aero：启用 autoconfig
-pref("general.config.filename", "aero.cfg");
-pref("general.config.obscure_value", 0);
-pref("general.config.sandbox_enabled", false);
-`
-
-// browserWriteFirefoxBrand 写 profile 里的 userChrome/userContent；appDir 非空时（只限本程序下载的内核目录）再写 autoconfig。
+// browserWriteFirefoxBrand 写 profile 里的 userChrome/userContent；appDir 非空时（只限本程序下载的内核目录）再保证 autoconfig（窗口标题）就绪。
 func browserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
 	cd := filepath.Join(profileDir, "chrome")
 	if err := os.MkdirAll(cd, 0o755); err != nil {
@@ -337,17 +307,7 @@ func browserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
 	if err := os.WriteFile(filepath.Join(cd, "userContent.css"), []byte(browserFirefoxUserContent), 0o644); err != nil {
 		return err
 	}
-	if appDir == "" {
-		return nil
-	}
-	pd := filepath.Join(appDir, "defaults", "pref")
-	if err := os.MkdirAll(pd, 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(pd, "aero-autoconfig.js"), []byte(browserFirefoxAutoconfigPref), 0o644); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(appDir, "aero.cfg"), []byte(browserFirefoxAutoconfig), 0o644)
+	return browserEnsureFirefoxAutoconfig(appDir) // appDir 为空（不是本程序下载的内核）时什么也不做
 }
 
 // browserFirefoxBrandPrefs 是配合上面样式的偏好：启用 userChrome、按外观选内置主题、不弹欢迎页、新标签页留空（快）。

@@ -6,7 +6,6 @@ package desk
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
@@ -332,139 +331,6 @@ func (c *FingerprintConfig) applyOutbound(info *OutboundInfo) bool {
 	return true
 }
 
-// BuildFingerprintScript 生成旧版注入脚本，目前只有 Firefox（实验性）还在用；Chrome 已改用 browser_script.go 的新脚本（ADR-0020 决定 5）。
-func BuildFingerprintScript(cfg *FingerprintConfig) string {
-	langJSON, _ := json.Marshal(cfg.Languages)
-	platformJSON, _ := json.Marshal(cfg.Platform)
-	tzJSON, _ := json.Marshal(cfg.Timezone)
-	vendorJSON, _ := json.Marshal(cfg.WebGLVendor)
-	rendererJSON, _ := json.Marshal(cfg.WebGLRenderer)
-
-	return fmt.Sprintf(`(function() {
-    'use strict';
-
-    try {
-        Object.defineProperty(navigator, 'webdriver', {
-            get: () => undefined,
-            configurable: true
-        });
-        delete Object.getPrototypeOf(navigator).webdriver;
-    } catch (e) {}
-
-    try {
-        Object.defineProperty(navigator, 'platform', { get: () => %s });
-        Object.defineProperty(navigator, 'languages', { get: () => %s });
-        Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => %d });
-        Object.defineProperty(navigator, 'deviceMemory', { get: () => %d });
-        if (navigator.platform === 'MacIntel' && typeof window !== 'undefined') {
-            delete window.chrome;
-        }
-    } catch (e) {}
-
-    try {
-        Object.defineProperty(screen, 'width', { get: () => %d });
-        Object.defineProperty(screen, 'height', { get: () => %d });
-        Object.defineProperty(screen, 'availWidth', { get: () => %d });
-        Object.defineProperty(screen, 'availHeight', { get: () => %d - 40 });
-        Object.defineProperty(screen, 'colorDepth', { get: () => %d });
-        Object.defineProperty(screen, 'pixelDepth', { get: () => %d });
-        Object.defineProperty(window, 'devicePixelRatio', { get: () => %f });
-    } catch (e) {}
-
-    try {
-        const targetTz = %s;
-        if (targetTz) {
-            const origDateTimeFormat = Intl.DateTimeFormat;
-            const origResolvedOptions = origDateTimeFormat.prototype.resolvedOptions;
-            origDateTimeFormat.prototype.resolvedOptions = function() {
-                const res = origResolvedOptions.apply(this, arguments);
-                res.timeZone = targetTz;
-                return res;
-            };
-            Date.prototype.getTimezoneOffset = function() {
-                try {
-                    const now = this || new Date();
-                    const utcDate = new Date(now.toLocaleString('en-US', { timeZone: 'UTC' }));
-                    const tzDate = new Date(now.toLocaleString('en-US', { timeZone: targetTz }));
-                    return Math.round((utcDate.getTime() - tzDate.getTime()) / 60000);
-                } catch (err) {
-                    return 0;
-                }
-            };
-        }
-    } catch (e) {}
-
-    try {
-        const getParameterOrig = WebGLRenderingContext.prototype.getParameter;
-        WebGLRenderingContext.prototype.getParameter = function(param) {
-            if (param === 37445) { // UNMASKED_VENDOR_WEBGL
-                return %s;
-            }
-            if (param === 37446) { // UNMASKED_RENDERER_WEBGL
-                return %s;
-            }
-            return getParameterOrig.apply(this, arguments);
-        };
-        if (typeof WebGL2RenderingContext !== 'undefined') {
-            const getParameter2 = WebGL2RenderingContext.prototype.getParameter;
-            WebGL2RenderingContext.prototype.getParameter = function(param) {
-                if (param === 37445) return %s;
-                if (param === 37446) return %s;
-                return getParameter2.apply(this, arguments);
-            };
-        }
-    } catch (e) {}
-
-    try {
-        const toDataURLOrig = HTMLCanvasElement.prototype.toDataURL;
-        HTMLCanvasElement.prototype.toDataURL = function(type) {
-            const ctx = this.getContext('2d');
-            if (ctx && this.width > 0 && this.height > 0) {
-                try {
-                    const imgData = ctx.getImageData(0, 0, Math.min(this.width, 16), Math.min(this.height, 16));
-                    for (let i = 0; i < imgData.data.length; i += 8) {
-                        imgData.data[i] = (imgData.data[i] + Math.round(%f * 1000)) %% 256;
-                    }
-                    ctx.putImageData(imgData, 0, 0);
-                } catch (err) {}
-            }
-            return toDataURLOrig.apply(this, arguments);
-        };
-    } catch (e) {}
-
-    try {
-        const origGetChannelData = AudioBuffer.prototype.getChannelData;
-        AudioBuffer.prototype.getChannelData = function() {
-            const data = origGetChannelData.apply(this, arguments);
-            for (let i = 0; i < data.length; i += 100) {
-                data[i] += %f;
-            }
-            return data;
-        };
-    } catch (e) {}
-
-})();`,
-		string(platformJSON),
-		string(langJSON),
-		cfg.HardwareConcurrency,
-		cfg.DeviceMemory,
-		cfg.ScreenWidth,
-		cfg.ScreenHeight,
-		cfg.ScreenWidth,
-		cfg.ScreenHeight,
-		cfg.ColorDepth,
-		cfg.ColorDepth,
-		cfg.DevicePixelRatio,
-		string(tzJSON),
-		string(vendorJSON),
-		string(rendererJSON),
-		string(vendorJSON),
-		string(rendererJSON),
-		cfg.CanvasNoise,
-		cfg.AudioNoise,
-	)
-}
-
 // browserScriptParams 把指纹配置转成注入脚本参数（Chrome 常驻 CDP 注入用）。
 func (c *FingerprintConfig) browserScriptParams() BrowserScriptParams {
 	p := BrowserScriptParams{
@@ -493,6 +359,23 @@ func (c *FingerprintConfig) browserScriptParams() BrowserScriptParams {
 		p.UAArch = "arm"
 	}
 	return p
+}
+
+// limitHardwareToHost 把核数限制到本机核数以内。Firefox 的核数偏好 dom.maxHardwareConcurrency 只能调低不能调高，
+// 比本机核数大的值在页面里能靠脚本改，Worker 里却仍是本机核数，页面与 Worker 对不上；所以 Firefox 环境统一限制到本机核数。
+func (c *FingerprintConfig) limitHardwareToHost() {
+	if n := runtime.NumCPU(); c.HardwareConcurrency > n && n > 0 {
+		c.HardwareConcurrency = n
+	}
+}
+
+// checkExpectFor 生成指定内核的期望值：Firefox 没有 deviceMemory 与 Client Hints，这两项不检查（补上反而露馅）。
+func (c *FingerprintConfig) checkExpectFor(kernelType string) BrowserCheckExpect {
+	e := c.checkExpect()
+	if kernelType == "firefox" {
+		e.DeviceMemory, e.UADPlatform = 0, ""
+	}
+	return e
 }
 
 // checkExpect 生成本地检测页用的期望值：检测页读到的实际值必须与之一致。

@@ -186,18 +186,26 @@ func TestFollowExitGeoUsesProbe(t *testing.T) {
 	var gotVia *ProxyConfig
 	probeOutbound = func(ctx context.Context, cfg *ProxyConfig, timeout time.Duration) (*OutboundInfo, error) {
 		gotVia = cfg
-		return &OutboundInfo{Status: "ok", CountryCode: "DE", Timezone: "Europe/Berlin"}, nil
+		return &OutboundInfo{Status: "ok", CountryCode: "DE", Timezone: "Europe/Berlin", OutboundIP: "203.0.113.9"}, nil
 	}
 	fp := GenerateFingerprintForPreset("f", "US", "chrome", "", PresetWin)
 	via := &ProxyConfig{Enabled: true, Protocol: "socks5", Host: "127.0.0.1", Port: 1}
-	s.followExitGeo(fp, via)
+	info := s.followExitGeo(fp, via)
+	if info == nil || info.OutboundIP != "203.0.113.9" {
+		t.Errorf("应返回探测到的出口信息: %+v", info)
+	}
+	if x := exitInfoFrom(info); x == nil || x.IP != "203.0.113.9" {
+		t.Errorf("exitInfoFrom = %+v", x)
+	}
 	if gotVia != via || fp.Country != "DE" || fp.Timezone != "Europe/Berlin" || fp.Languages[0] != "de-DE" {
 		t.Errorf("fp = %+v, via=%v", fp, gotVia)
 	}
 	probeOutbound = func(context.Context, *ProxyConfig, time.Duration) (*OutboundInfo, error) {
 		return &OutboundInfo{Status: "timeout"}, nil
 	}
-	s.followExitGeo(fp, via)
+	if got := s.followExitGeo(fp, via); got != nil {
+		t.Errorf("探测失败应返回 nil: %+v", got)
+	}
 	if fp.Country != "DE" {
 		t.Error("探测失败应沿用原值")
 	}

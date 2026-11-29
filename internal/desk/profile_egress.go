@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"strings"
 	"time"
 )
@@ -184,7 +185,7 @@ func (s *AppService) openEgress(e BrowserEgress, checkLink bool) (*BrowserEgress
 		if cerr != nil {
 			h.Close()
 			log.Printf("[BROWSER] 住宅 IP 出站链路检查失败（%dms）: %v", time.Since(t0).Milliseconds(), cerr)
-			return nil, nil, nil, fmt.Errorf("DESK_EGRESS_PROBE_FAILED: 住宅 IP 出站链路不通：%w%s", cerr, proxyProtocolHint(e.Protocol))
+			return nil, nil, nil, fmt.Errorf("DESK_EGRESS_PROBE_FAILED: 住宅 IP 出站链路不通：%w%s%s", cerr, proxyProtocolHint(e.Protocol), egressHairpinHint(e))
 		}
 		log.Printf("[BROWSER] 住宅 IP 出站链路已连通（%dms）", time.Since(t0).Milliseconds())
 	}
@@ -232,15 +233,29 @@ var probeOutbound = TestOutbound
 
 // followExitGeo 经本次启动的出站（本地中继，或 direct/system 时的宿主网络）探测出口 IP，
 // 按其所在地更新本次启动用的国家、时区与语言（不写回数据库：换代理后下次启动自动跟随）。
-func (s *AppService) followExitGeo(fp *FingerprintConfig, via *ProxyConfig) {
+// 返回探测到的出口信息（探测失败返回 nil），供起始页展示。
+func (s *AppService) followExitGeo(fp *FingerprintConfig, via *ProxyConfig) *OutboundInfo {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	info, _ := probeOutbound(ctx, via, 5*time.Second)
 	if fp.applyOutbound(info) {
-		log.Printf("[BROWSER] 已按出口位置 %s 设置时区 %s、语言 %v", fp.Country, fp.Timezone, fp.Languages)
-		return
+		log.Printf("[BROWSER] 已按出口位置 %s 设置时区 %s、语言 %v（出口 %s）", fp.Country, fp.Timezone, fp.Languages, info.OutboundIP)
+		return info
 	}
-	log.Printf("[BROWSER] 出口探测未得到可用位置，沿用已保存的时区与语言")
+	if info != nil && info.Status != "ok" {
+		log.Printf("[BROWSER] 出口探测失败（%s）：%s；沿用已保存的时区与语言", info.Status, info.ErrorMsg)
+	} else {
+		log.Printf("[BROWSER] 出口探测未得到可用位置，沿用已保存的时区与语言")
+	}
+	return nil
+}
+
+// exitInfoFrom 把出口探测结果转成起始页展示用的结构；info 为 nil 或没有 IP 时返回 nil。
+func exitInfoFrom(info *OutboundInfo) *BrowserExitInfo {
+	if info == nil || info.OutboundIP == "" {
+		return nil
+	}
+	return &BrowserExitInfo{IP: info.OutboundIP, Country: info.Country, CountryCode: info.CountryCode, City: info.City, ISP: info.ISP, Timezone: info.Timezone, LatencyMs: info.LatencyMs}
 }
 
 // checkService 返回本地页面服务（自检页与 Firefox 起始页），首次需要时启动；起不来时返回 nil。
@@ -259,29 +274,49 @@ func (s *AppService) checkService() *BrowserCheckService {
 	return s.checkSvc
 }
 
-// localCheckURL 返回该环境的本地自检页地址（回环，不依赖外部站点）；服务起不来时返回空串。
-func (s *AppService) localCheckURL(profileID int64, fp *FingerprintConfig) string {
+// localCheckURL 返回该环境的本地自检页（同时是起始页：连接信息 + 指纹自检）地址（回环，不依赖外部站点）；服务起不来时返回空串。
+func (s *AppService) localCheckURL(profileID int64, exp BrowserCheckExpect) string {
 	svc := s.checkService()
 	if svc == nil {
 		return ""
 	}
-	return svc.RegisterStable(s.DataDir, profileID, fp.checkExpect())
-}
-
-// localHomeURL 返回该环境的本地起始页（Aero 信息卡）地址；服务起不来时返回空串。
-func (s *AppService) localHomeURL(b BrowserBrand) string {
-	svc := s.checkService()
-	if svc == nil {
-		return ""
-	}
-	return svc.RegisterHomeStable(s.DataDir, b)
+	return svc.RegisterStable(s.DataDir, profileID, exp)
 }
 
 // egressLinkCheck 是启动前的链路连通检查；测试里替换（离线环境到不了公网检查目标）。
 var egressLinkCheck = func(ctx context.Context, h *BrowserEgressHandle) error { return h.Check(ctx) }
 
 // egressCheckTimeout 是启动前出站连通检查的总时限。
-const egressCheckTimeout = 10 * time.Second
+const egressCheckTimeout = 25 * time.Second // 住宅网关握手常要 5~10 秒；中继每次尝试最多 10 秒并重试一次
+
+// infoIP 取探测结果里的出口 IP；info 为 nil 返回空串。
+func infoIP(info *OutboundInfo) string {
+	if info == nil {
+		return ""
+	}
+	return info.OutboundIP
+}
+
+// egressHairpinHint 在“直连的上游代理，其地址正是本机当前的公网出口 IP”时给出说明。
+// 从内网访问自己的公网 IP 需要路由器支持 NAT 回环（hairpin），多数家用路由器不支持：连接超时或被丢弃，表现为握手没有回应。
+// 只在失败路径调用（要多做一次出口探测）；有链式上一跳时流量不是从本机直接发出，不适用。
+func egressHairpinHint(e BrowserEgress) string {
+	if e.Chain != "" {
+		return ""
+	}
+	ip := net.ParseIP(e.Host)
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	info, _ := probeOutbound(ctx, nil, 4*time.Second)
+	if out := net.ParseIP(infoIP(info)); info == nil || out == nil || !out.Equal(ip) { // 按 IP 比较，IPv6 的不同写法也认
+		return ""
+	}
+	return fmt.Sprintf("。注意：代理地址 %s 就是本机当前的公网出口 IP。从内网访问自己的公网 IP 需要路由器支持“NAT 回环”，多数家用路由器不支持，所以连接超时。"+
+		"请改用代理所在设备的内网地址（如 192.168.x.x，代理就在本机则用 127.0.0.1）；如果这是别处的住宅代理，请确认地址没有填成自己的 IP", e.Host)
+}
 
 // proxyProtocolHint 在代理协议是 http 时提示可能选错协议（socks5 代理按 http 握手必然失败）。
 func proxyProtocolHint(protocol string) string {

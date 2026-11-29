@@ -27,17 +27,6 @@ func TestFingerprintGeneration(t *testing.T) {
 	if fp1.UserAgent != fp2.UserAgent || fp1.ScreenWidth != fp2.ScreenWidth {
 		t.Errorf("fingerprint generation is not deterministic with same seed")
 	}
-
-	script := BuildFingerprintScript(fp1)
-	if !strings.Contains(script, "webdriver") {
-		t.Errorf("expected script to contain webdriver protection")
-	}
-	if !strings.Contains(script, "America/New_York") {
-		t.Errorf("expected script to contain target timezone America/New_York")
-	}
-	if !strings.Contains(script, "getTimezoneOffset") {
-		t.Errorf("expected script to contain getTimezoneOffset hook")
-	}
 }
 
 func TestProxyParsing(t *testing.T) {
@@ -539,23 +528,6 @@ func TestProfileMultiUserIsolationAndExportImport(t *testing.T) {
 	}
 	if imported.Name != p1.Name || imported.KernelType != p1.KernelType {
 		t.Errorf("imported profile mismatch: got %+v, want %+v", imported, p1)
-	}
-}
-
-func TestFirefoxEmbeddedExtensionCreation(t *testing.T) {
-	tempDir := t.TempDir()
-
-	dummyScript := "console.log('fp injected');"
-	// Chrome 不再用扩展注入（ADR-0020 决定 4），由常驻 CDP 会话负责；这里只验证 Firefox 扩展。
-
-	// 2. Firefox extension
-	ffExtDir := filepath.Join(tempDir, "ff_ext")
-	xpiPath, err := BuildFirefoxFingerprintExtension(ffExtDir, dummyScript)
-	if err != nil {
-		t.Fatalf("BuildFirefoxFingerprintExtension failed: %v", err)
-	}
-	if fi, err := os.Stat(xpiPath); err != nil || fi.Size() == 0 {
-		t.Errorf("expected non-empty xpi file at %s", xpiPath)
 	}
 }
 

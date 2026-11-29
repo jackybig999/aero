@@ -4,7 +4,6 @@
 package desk
 
 import (
-	"archive/zip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,13 +57,12 @@ type ChromeInstance struct {
 
 // FirefoxInstance 活跃的 Firefox 实例
 type FirefoxInstance struct {
-	ProfileID      int64         `json:"profile_id"`
-	PID            int           `json:"pid"`
-	MarionettePort int           `json:"marionette_port"`
-	ProfileDir     string        `json:"profile_dir"`
-	Cmd            *exec.Cmd     `json:"-"`
-	ExitChan       chan struct{} `json:"-"`
-	mu             sync.Mutex    `json:"-"`
+	ProfileID  int64         `json:"profile_id"`
+	PID        int           `json:"pid"`
+	ProfileDir string        `json:"profile_dir"`
+	Cmd        *exec.Cmd     `json:"-"`
+	ExitChan   chan struct{} `json:"-"`
+	mu         sync.Mutex    `json:"-"`
 }
 
 // SafariInstance 活跃的 Safari / WebKit 实例
@@ -708,7 +706,7 @@ func (c *ChromeInstance) GetWebSocketDebuggerURL() (string, error) {
 }
 
 // GenerateFirefoxPrefs 生成隔离环境专用的 prefs.js
-func GenerateFirefoxPrefs(proxyCfg *ProxyConfig, fpCfg *FingerprintConfig, marionettePort int) string {
+func GenerateFirefoxPrefs(proxyCfg *ProxyConfig, fpCfg *FingerprintConfig) string {
 	var sb strings.Builder
 	sb.WriteString("// Fingerprint Browser Generated Prefs\n")
 	sb.WriteString("user_pref(\"browser.shell.checkDefaultBrowser\", false);\n")
@@ -794,6 +792,11 @@ func GenerateFirefoxPrefs(proxyCfg *ProxyConfig, fpCfg *FingerprintConfig, mario
 		sb.WriteString(fmt.Sprintf("user_pref(\"general.useragent.override\", \"%s\");\n", fpCfg.UserAgent))
 	}
 
+	// 首次启动的弹窗会挡住鼠标输入（Playwright 内核靠 playwright.cfg 关掉它们，这里再在 profile 里关一次，不依赖 cfg）
+	sb.WriteString("user_pref(\"browser.preonboarding.enabled\", false);\n")
+	sb.WriteString("user_pref(\"termsofuse.bypassNotification\", true);\n")
+	sb.WriteString("user_pref(\"datareporting.policy.dataSubmissionPolicyBypassNotification\", true);\n")
+	sb.WriteString("user_pref(\"pdfjs.disabled\", false);\n") // playwright.cfg 把 PDF 强制改成下载，这里恢复内置查看器
 	sb.WriteString("user_pref(\"browser.startup.page\", 3);\n")
 	sb.WriteString("user_pref(\"browser.sessionstore.resume_from_crash\", true);\n")
 	sb.WriteString("user_pref(\"browser.sessionstore.max_resumed_crashes\", -1);\n")
@@ -813,8 +816,6 @@ func GenerateFirefoxPrefs(proxyCfg *ProxyConfig, fpCfg *FingerprintConfig, mario
 	sb.WriteString("user_pref(\"privacy.sanitize.pending\", \"[]\");\n")
 	sb.WriteString("user_pref(\"network.cookie.lifetimePolicy\", 0);\n")
 
-	sb.WriteString("user_pref(\"marionette.enabled\", true);\n")
-	sb.WriteString(fmt.Sprintf("user_pref(\"marionette.port\", %d);\n", marionettePort))
 	sb.WriteString("user_pref(\"xpinstall.signatures.required\", false);\n")
 	sb.WriteString("user_pref(\"extensions.autoDisableScopes\", 0);\n")
 	sb.WriteString("user_pref(\"extensions.enabledScopes\", 15);\n")
@@ -883,11 +884,6 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 		SanitizeFirefoxKernel(filepath.Dir(firefoxPath))
 	}
 
-	mPort, err := FindFreePort(2828)
-	if err != nil {
-		return nil, fmt.Errorf("分配 Marionette 端口失败: %w", err)
-	}
-
 	profileDir := filepath.Join(dataDir, "profiles", strconv.FormatInt(profileID, 10), "firefox_profile")
 	if err := os.MkdirAll(profileDir, 0755); err != nil {
 		return nil, fmt.Errorf("创建 Firefox profile 目录失败: %w", err)
@@ -897,10 +893,13 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	_ = os.Remove(filepath.Join(profileDir, "lock"))
 	_ = os.Remove(filepath.Join(profileDir, ".parentlock"))
 
-	prefsContent := GenerateFirefoxPrefs(proxyCfg, fpCfg, mPort)
+	prefsContent := GenerateFirefoxPrefs(proxyCfg, fpCfg)
 	brand, hasBrand := BrowserBrandFor(profileID)
 	if hasBrand {
 		prefsContent += BrowserFirefoxBrandPrefs(brand.Theme)
+		if brand.CheckURL != "" { // 主页按钮打开本环境的连接信息页（URL 只含十六进制、数字与 :/.，可直接放进字符串）
+			prefsContent += "user_pref(\"browser.startup.homepage\", \"" + brand.CheckURL + "\");\n"
+		}
 		appDir := ""
 		if pathWithin(filepath.Join(dataDir, "kernels"), filepath.Dir(firefoxPath)) { // 只改本程序下载的内核，不动用户自己安装的 Firefox
 			appDir = filepath.Dir(firefoxPath)
@@ -919,12 +918,28 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 		return nil, fmt.Errorf("挂载 prefs.js 失败: %w", err)
 	}
 
-	// 动态注入 Firefox 指纹对抗扩展
+	// 旧版指纹扩展从没生效过（内核强制签名，未签名扩展不会加载），清掉它留下的文件。
+	_ = os.RemoveAll(filepath.Join(profileDir, "extensions", "fingerprint_hook.xpi"))
+	_ = os.RemoveAll(filepath.Join(profileDir, "extensions", "fingerprint_hook@aero.local"))
+
+	// 指纹注入：与 Chrome 共用同一份注入脚本，由内核 autoconfig 注册的窗口 Actor 在页面脚本之前执行（见 browser_ffinject.go）。
+	// Firefox 没有 deviceMemory（真 Firefox 上不存在这个属性，补上反而露馅）所以不设；时区靠 TZ 环境变量，语言与 UA 靠偏好。
+	injected := false
 	if fpCfg != nil {
-		extDir := filepath.Join(profileDir, "extensions")
-		_ = os.MkdirAll(extDir, 0755)
-		fpScript := BuildFingerprintScript(fpCfg)
-		_, _ = BuildFirefoxFingerprintExtension(extDir, fpScript)
+		appDir := ""
+		if pathWithin(filepath.Join(dataDir, "kernels"), filepath.Dir(firefoxPath)) { // 只改本程序下载的内核，不动用户自己安装的 Firefox
+			appDir = filepath.Dir(firefoxPath)
+		}
+		sp := fpCfg.browserScriptParams()
+		sp.DeviceMemory = 0
+		fpScript := BrowserBuildScript(sp)
+		if fpScript == "" {
+			return nil, fmt.Errorf("生成注入脚本失败，拒绝在没有指纹保护的状态下启动")
+		}
+		if err := BrowserWriteFirefoxInject(appDir, profileID, fpScript); err != nil {
+			return nil, fmt.Errorf("Firefox 指纹注入准备失败，拒绝在没有指纹保护的状态下启动: %w", err)
+		}
+		injected = true
 	}
 
 	args := []string{
@@ -948,18 +963,20 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	if hasBrand {
 		cmd.Env = append(cmd.Env, "AERO_ENV_NAME="+brand.Name) // autoconfig 读它来改窗口标题
 	}
+	if injected {
+		cmd.Env = append(cmd.Env, "AERO_FP_ID="+strconv.FormatInt(profileID, 10)) // autoconfig 据此选中本环境的注入模块
+	}
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 Firefox 进程失败: %w", err)
 	}
 
 	inst := &FirefoxInstance{
-		ProfileID:      profileID,
-		PID:            cmd.Process.Pid,
-		MarionettePort: mPort,
-		ProfileDir:     profileDir,
-		Cmd:            cmd,
-		ExitChan:       make(chan struct{}),
+		ProfileID:  profileID,
+		PID:        cmd.Process.Pid,
+		ProfileDir: profileDir,
+		Cmd:        cmd,
+		ExitChan:   make(chan struct{}),
 	}
 
 	activeFirefoxMu.Lock()
@@ -969,19 +986,6 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	if hasBrand {
 		go BrowserBrandWindows(inst.PID, brand, inst.ExitChan)
 	}
-
-	// 记录 Firefox 真正就绪（Marionette 端口可连）的耗时，慢的话能区分“Firefox 自己启动慢”与“网络慢”。
-	go func(t0 time.Time) {
-		for time.Since(t0) < 90*time.Second && inst.IsRunning() {
-			if c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(mPort)), 300*time.Millisecond); err == nil {
-				_ = c.Close() // 只探测端口
-				log.Printf("[BROWSER] Firefox 环境 #%d 就绪耗时 %dms", profileID, time.Since(t0).Milliseconds())
-				return
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		log.Printf("[BROWSER] Firefox 环境 #%d 在 90 秒内未就绪（Marionette 端口不可连）", profileID)
-	}(time.Now())
 
 	go func() {
 		defer func() {
@@ -1047,64 +1051,6 @@ func (f *FirefoxInstance) Stop() error {
 	_ = os.Remove(filepath.Join(f.ProfileDir, "lock"))
 	_ = os.Remove(filepath.Join(f.ProfileDir, ".parentlock"))
 	return nil
-}
-
-// BuildFirefoxFingerprintExtension 动态生成 Firefox 注入扩展 (.xpi 及解压扩展目录)
-func BuildFirefoxFingerprintExtension(targetDir string, jsCode string) (string, error) {
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		return "", err
-	}
-	xpiPath := filepath.Join(targetDir, "fingerprint_hook.xpi")
-
-	manifest := `{
-  "manifest_version": 2,
-  "name": "AERO Fingerprint Shield",
-  "version": "1.0",
-  "applications": {
-    "gecko": {
-      "id": "fingerprint_hook@aero.local"
-    }
-  },
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_start",
-      "all_frames": true,
-      "match_about_blank": true
-    }
-  ]
-}`
-
-	// 1. 生成解压形式的扩展目录 (Firefox 支持直接读取扩展文件夹)
-	unpackedDir := filepath.Join(targetDir, "fingerprint_hook@aero.local")
-	_ = os.MkdirAll(unpackedDir, 0755)
-	_ = os.WriteFile(filepath.Join(unpackedDir, "manifest.json"), []byte(manifest), 0644)
-	_ = os.WriteFile(filepath.Join(unpackedDir, "content.js"), []byte(jsCode), 0644)
-
-	// 2. 打包为 .xpi 标准 Zip 包
-	out, err := os.Create(xpiPath)
-	if err != nil {
-		return "", err
-	}
-	defer out.Close()
-
-	w := zip.NewWriter(out)
-	defer w.Close()
-
-	f, err := w.Create("manifest.json")
-	if err != nil {
-		return "", err
-	}
-	_, _ = f.Write([]byte(manifest))
-
-	f2, err := w.Create("content.js")
-	if err != nil {
-		return "", err
-	}
-	_, _ = f2.Write([]byte(jsCode))
-
-	return xpiPath, nil
 }
 
 // EnsureFirefoxPolicies 在内核目录下配置 distribution/policies.json
@@ -1192,9 +1138,9 @@ func PurgeFirefoxInvasiveBinaries(firefoxDir string) {
 		"maintenanceservice.exe",
 		"maintenanceservice_installer.exe",
 		"uninstall",
-		"playwright.cfg",
-		filepath.Join("defaults", "pref", "00-playwright-prefs.js"),
 	}
+	// 注意：不要删 playwright.cfg 与 browser/defaults/preferences/00-playwright-prefs.js。前者是 Playwright 内核的 autoconfig
+	// （关闭首次启动弹窗等，也是 Aero 注入代码块的载体），后者让内核去读它；只删前者会让 Firefox 启动时报“读取配置文件失败”并卡住。
 
 	for _, baseDir := range checkDirs {
 		if fi, err := os.Stat(baseDir); err != nil || !fi.IsDir() {
