@@ -86,3 +86,56 @@ func TestBrowserCheckKeepsOnlyRecentEnvironments(t *testing.T) {
 		t.Errorf("登记数量应有上限且最旧的被丢弃: %d", got)
 	}
 }
+
+func TestBrowserCheckStablePortTokenAndHome(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := StartBrowserCheckIn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	url1 := svc.RegisterStable(dir, 5, BrowserCheckExpect{Timezone: "Asia/Tokyo"})
+	home1 := svc.RegisterHomeStable(dir, BrowserBrand{ProfileID: 5, Name: "环境<甲>", Egress: "直连"})
+	// 同一环境再次登记：令牌不变（浏览器恢复出来的旧标签仍然有效），期望值被更新。
+	url1b := svc.RegisterStable(dir, 5, BrowserCheckExpect{Timezone: "Europe/Paris"})
+	if url1 != url1b {
+		t.Errorf("同一环境两次登记的地址应相同: %s %s", url1, url1b)
+	}
+	if other := svc.RegisterStable(dir, 6, BrowserCheckExpect{}); other == url1 {
+		t.Error("不同环境的令牌不应相同")
+	}
+	body := func(u string) (int, string) {
+		resp, err := http.Get(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, b := body(strings.Replace(url1, "/check/", "/expected/", 1)); code != 200 || !strings.Contains(b, "Europe/Paris") || strings.Contains(b, "Tokyo") {
+		t.Errorf("期望值应被更新: %d %s", code, b)
+	}
+	if code, b := body(home1); code != 200 || !strings.Contains(b, "环境&lt;甲&gt;") || strings.Contains(b, "<甲>") {
+		t.Errorf("起始页应渲染且转义环境名: %d", code)
+	}
+	if code, _ := body(home1[:strings.Index(home1, "/home/")] + "/home/deadbeef"); code != 404 {
+		t.Errorf("未知起始页令牌应 404，得到 %d", code)
+	}
+	if home1 == url1 {
+		t.Error("起始页与自检页路径应不同")
+	}
+
+	// 重启后沿用同一端口与同一令牌：恢复会话时还原出来的起始页标签仍能打开。
+	svc.Close()
+	svc2, err := StartBrowserCheckIn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc2.Close()
+	if again := svc2.RegisterStable(dir, 5, BrowserCheckExpect{}); again != url1 {
+		t.Errorf("重启后地址应不变: %s -> %s", url1, again)
+	}
+	if home2 := svc2.RegisterHomeStable(dir, BrowserBrand{ProfileID: 5, Name: "x"}); home2 != home1 {
+		t.Errorf("重启后起始页地址应不变: %s -> %s", home1, home2)
+	}
+}

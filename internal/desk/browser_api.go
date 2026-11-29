@@ -8,10 +8,17 @@ package desk
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -449,6 +456,73 @@ func StartBrowserCheck() (*BrowserCheckService, error) {
 		return nil, err
 	}
 	return &BrowserCheckService{c: c}, nil
+}
+
+// BrowserHasSession 判断环境的数据目录里是否已有可恢复的浏览器会话（有则启动时只恢复它，不再开起始页）。
+func BrowserHasSession(dataDir string, profileID int64, kernelType string) bool {
+	return browserHasSession(dataDir, profileID, kernelType)
+}
+
+// browserCheckPortFile 记着检测页服务上次用的端口。端口稳定，浏览器还原会话时恢复出来的起始页标签才连得上。
+const browserCheckPortFile = "browser_check.port"
+
+// StartBrowserCheckIn 同 StartBrowserCheck，但优先沿用 dataDir 里记录的上次端口（被占用时换一个并记下）。
+func StartBrowserCheckIn(dataDir string) (*BrowserCheckService, error) {
+	prefer := ""
+	if b, err := os.ReadFile(filepath.Join(dataDir, browserCheckPortFile)); err == nil {
+		prefer = strings.TrimSpace(string(b))
+	}
+	c, err := startBrowserCheckAt(prefer)
+	if err != nil {
+		return nil, err
+	}
+	if addr := c.ln.Addr().String(); addr != prefer {
+		if werr := os.WriteFile(filepath.Join(dataDir, browserCheckPortFile), []byte(addr), 0o600); werr != nil {
+			log.Printf("[BROWSER] 记录检测页端口失败（不影响使用，只是下次端口可能变化）: %v", werr)
+		}
+	}
+	return &BrowserCheckService{c: c}, nil
+}
+
+// browserStableToken 派生某环境某用途的令牌：同一环境、同一端口下每次启动相同（浏览器恢复出来的旧标签仍然有效），
+// 别的本机进程猜不到。令牌绑定监听端口：端口被别的进程占用而换了端口时令牌随之改变，
+// 恢复会话时发往旧端口的旧令牌（可能落到占用者手里）在新服务上无效。
+// 不直接用加密主密钥做 HMAC：先派生一把专用子密钥，两种用途的密钥互相独立。
+func browserStableToken(dataDir string, profileID int64, purpose, addr string) (string, error) {
+	key, err := browserLoadKey(dataDir)
+	if err != nil {
+		return "", err
+	}
+	sub := hmac.New(sha256.New, key)
+	sub.Write([]byte("aero-check-token-subkey/v1"))
+	m := hmac.New(sha256.New, sub.Sum(nil))
+	fmt.Fprintf(m, "aero-%s/%d/%s", purpose, profileID, addr)
+	return hex.EncodeToString(m.Sum(nil)[:16]), nil
+}
+
+// RegisterStable 登记环境的期望值，令牌固定（见 browserStableToken）；取不到密钥时退回随机令牌。
+func (s *BrowserCheckService) RegisterStable(dataDir string, profileID int64, exp BrowserCheckExpect) string {
+	tok, err := browserStableToken(dataDir, profileID, "check", s.c.ln.Addr().String())
+	if err != nil {
+		log.Printf("[BROWSER] 取检测页固定令牌失败，改用随机令牌: %v", err)
+		url, _ := s.c.Register(exp)
+		return url
+	}
+	return s.c.RegisterToken(tok, exp)
+}
+
+// RegisterHomeStable 登记环境的静态起始页（Aero 信息卡），令牌固定，返回地址。
+func (s *BrowserCheckService) RegisterHomeStable(dataDir string, b BrowserBrand) string {
+	tok, err := browserStableToken(dataDir, b.ProfileID, "home", s.c.ln.Addr().String())
+	if err != nil {
+		log.Printf("[BROWSER] 取起始页固定令牌失败，改用随机令牌: %v", err)
+		raw := make([]byte, 16)
+		if _, rerr := rand.Read(raw); rerr != nil {
+			return ""
+		}
+		tok = hex.EncodeToString(raw)
+	}
+	return s.c.RegisterHome(tok, browserNewTabHTML(b))
 }
 
 // Register 登记一个环境的期望值，返回该环境的检测页地址与令牌。

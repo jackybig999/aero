@@ -65,8 +65,8 @@ func GracefulStopPID(pid int, timeout time.Duration) error {
 		return nil
 	}
 
-	if timeout > 1200*time.Millisecond {
-		timeout = 1200 * time.Millisecond
+	if timeout > 20*time.Second { // 给浏览器足够时间落盘会话；超过这个上限才强杀
+		timeout = 20 * time.Second
 	}
 
 	softCmd := exec.Command("taskkill", "/pid", strconv.Itoa(pid))

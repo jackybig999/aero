@@ -160,6 +160,9 @@ func (s *AppService) StartProfile(id int64) error {
 		return errStartBusy
 	}
 	defer s.endStart(id)
+	if IsProfileRunning(id) { // 还在运行，或刚点了停止、浏览器正在落盘会话：不能在同一数据目录上再起一个
+		return errStartRunning
+	}
 	var kernelType, kernelVersion, fpJSON, notes string
 	var proxyID int64
 	var lastLaunchedAt sql.NullTime
@@ -177,6 +180,7 @@ func (s *AppService) StartProfile(id int64) error {
 	_ = s.DB.QueryRow(`SELECT name FROM profiles WHERE id = ?`, id).Scan(&profName)
 
 	t0 := time.Now()
+	go warmKernelDir(s.kernelRootForWarm(kernelType, kernelVersion)) // 把冷读内核大文件的时间与下面的出站准备、出口探测重叠
 	egress, proxyCfg, extraFlags, err := s.openProfileEgress(&fp, proxyID)
 	if err != nil {
 		s.SetProfileStatusCache(id, "error")
@@ -214,28 +218,37 @@ func (s *AppService) StartProfile(id int64) error {
 		}
 	}
 
-	// 没有自定义启动页时，每次启动都先打开本环境的“基本信息 / 指纹自检”页（此前只有首次启动才开，之后是空白页）。
-	// Aero 外观：主题、新标签页（含自检入口）、窗口标题与图标；Firefox 没有注入，也就没有本地自检页。
+	// Aero 外观：主题、新标签页（含自检入口）、窗口标题与图标。Firefox 没有注入，也就没有本地自检页，
+	// 它的首次启动页是同一张信息卡（localHomeURL）。
 	checkURL := ""
 	if kernelType != "firefox" {
-		checkURL = s.localCheckURL(&fp)
+		checkURL = s.localCheckURL(id, &fp)
 	}
-	BrowserSetBrand(BrowserBrand{
+	brand := BrowserBrand{
 		ProfileID: id, Name: profName, Accent: BrowserAccentHue(id), Egress: s.describeEgressBrief(&fp, proxyID),
 		Country: fp.Country, Timezone: fp.Timezone, Language: strings.Join(fp.Languages, ", "), Platform: fp.Platform,
 		Hardware: fmt.Sprintf("%d 核 / %d GB · %d×%d", fp.HardwareConcurrency, fp.DeviceMemory, fp.ScreenWidth, fp.ScreenHeight),
 		CheckURL: checkURL, Theme: LoadUIPrefs(s.DataDir).BrowserTheme,
-	})
+	}
+	BrowserSetBrand(brand)
 
-	// 自检页只在首次启动时打开（此前每次启动都开，用户反感）；之后恢复上次会话 / 空白页。
-	if !hasCustomURL && !lastLaunchedAt.Valid {
+	// 启动页只在“没有可恢复的会话”时才打开：已有会话就只恢复它（标签页与历史原样回来），不再多开任何页
+	//（Firefox 的“恢复会话 + 命令行网址”会各开一份；Chrome 的自定义启动页会顶掉上次的标签页）。
+	// 没有会话时：有自定义启动页用它；否则只有首次启动打开本环境的信息页。
+	if BrowserHasSession(s.DataDir, id, kernelType) {
+		startupURL = ""
+	} else if !hasCustomURL && !lastLaunchedAt.Valid {
 		checkLocale := GetHostSystemLocale()
 		if len(fp.Languages) > 0 && fp.Languages[0] != "" && !strings.EqualFold(fp.Languages[0], "system") {
 			checkLocale = fp.Languages[0]
 		}
-		startupURL = GetDefaultFingerprintCheckURL(checkLocale)
+		startupURL = GetDefaultFingerprintCheckURL(checkLocale) // 本地页起不来时的兜底（外部检测站）
 		if checkURL != "" {
 			startupURL = checkURL
+		} else if kernelType == "firefox" {
+			if home := s.localHomeURL(brand); home != "" {
+				startupURL = home
+			}
 		}
 	}
 
@@ -297,13 +310,41 @@ func (s *AppService) StartProfile(id int64) error {
 	return nil
 }
 
+// kernelRootForWarm 返回要预热的内核目录：环境指定了版本就用它，否则取第一个同类型的已下载内核；找不到返回空串。
+func (s *AppService) kernelRootForWarm(kernelType, kernelVersion string) string {
+	if kernelType == "safari" {
+		return ""
+	}
+	if kernelVersion != "" {
+		if _, dir, err := kernelDirFor(s.DataDir, kernelType, kernelVersion); err == nil {
+			if LocateDownloadedKernel(dir, kernelType) != "" {
+				return dir
+			}
+		}
+		return ""
+	}
+	entries, err := os.ReadDir(filepath.Join(s.DataDir, "kernels"))
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), kernelType) {
+			return filepath.Join(s.DataDir, "kernels", e.Name())
+		}
+	}
+	return ""
+}
+
 // errStartCancelled 表示启动期间用户点了停止，启动已撤销。
 var errStartCancelled = errors.New("启动已被用户停止")
 
 // errStartBusy 表示该环境已经在启动中，本次重复请求被忽略。
 var errStartBusy = errors.New("该环境正在启动中，请稍候")
 
-// StopProfile 停止运行中的环境
+// errStartRunning 表示该环境的浏览器还在运行（或正在关闭），本次启动被拒绝。
+var errStartRunning = errors.New("该环境仍在运行或正在关闭（浏览器在保存会话），请稍后再启动")
+
+// StopProfile 停止运行中的环境。关闭浏览器最多要等十几秒让它落盘会话，批量停止请并行调用。
 func (s *AppService) StopProfile(id int64) error {
 	s.requestStopDuringStart(id) // 正在启动的环境：让启动流程在下一个检查点撤销
 	s.SetProfileStatusCache(id, "stopped")
@@ -332,7 +373,7 @@ func (s *AppService) StopAllProfiles() {
 	}
 	activeSafariMu.RUnlock()
 	var wg sync.WaitGroup
-	for id := range ids { // 并行：每个环境的优雅关闭最多要等 1.2 秒
+	for id := range ids { // 并行：每个环境的优雅关闭最多要等十几秒
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -954,12 +995,16 @@ func (s *AppService) BatchStartProfiles(ids []int64) map[string]interface{} {
 
 // BatchStopProfiles 批量停止环境
 func (s *AppService) BatchStopProfiles(ids []int64) map[string]interface{} {
-	stopped := 0
-	for _, id := range ids {
-		_ = s.StopProfile(id)
-		stopped++
+	var wg sync.WaitGroup
+	for _, id := range ids { // 并行：每个环境的关闭最多要等十几秒
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = s.StopProfile(id)
+		}()
 	}
-	return map[string]interface{}{"stopped_count": stopped}
+	wg.Wait()
+	return map[string]interface{}{"stopped_count": len(ids)}
 }
 
 // BatchDeleteProfiles 批量删除环境

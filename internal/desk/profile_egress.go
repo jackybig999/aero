@@ -243,20 +243,38 @@ func (s *AppService) followExitGeo(fp *FingerprintConfig, via *ProxyConfig) {
 	log.Printf("[BROWSER] 出口探测未得到可用位置，沿用已保存的时区与语言")
 }
 
-// localCheckURL 返回该环境的本地自检页地址（回环，不依赖外部站点）；服务起不来时返回空串。
-func (s *AppService) localCheckURL(fp *FingerprintConfig) string {
+// checkService 返回本地页面服务（自检页与 Firefox 起始页），首次需要时启动；起不来时返回 nil。
+// 端口与令牌都跨启动固定：浏览器恢复会话时还原出来的起始页标签仍然打得开。
+func (s *AppService) checkService() *BrowserCheckService {
 	s.checkMu.Lock()
 	defer s.checkMu.Unlock()
 	if s.checkSvc == nil {
-		svc, err := StartBrowserCheck()
+		svc, err := StartBrowserCheckIn(s.DataDir)
 		if err != nil {
-			log.Printf("[BROWSER] 本地自检页启动失败，改用外部检测站: %v", err)
-			return ""
+			log.Printf("[BROWSER] 本地页面服务启动失败，改用外部检测站: %v", err)
+			return nil
 		}
 		s.checkSvc = svc
 	}
-	url, _ := s.checkSvc.Register(fp.checkExpect())
-	return url
+	return s.checkSvc
+}
+
+// localCheckURL 返回该环境的本地自检页地址（回环，不依赖外部站点）；服务起不来时返回空串。
+func (s *AppService) localCheckURL(profileID int64, fp *FingerprintConfig) string {
+	svc := s.checkService()
+	if svc == nil {
+		return ""
+	}
+	return svc.RegisterStable(s.DataDir, profileID, fp.checkExpect())
+}
+
+// localHomeURL 返回该环境的本地起始页（Aero 信息卡）地址；服务起不来时返回空串。
+func (s *AppService) localHomeURL(b BrowserBrand) string {
+	svc := s.checkService()
+	if svc == nil {
+		return ""
+	}
+	return svc.RegisterHomeStable(s.DataDir, b)
 }
 
 // egressLinkCheck 是启动前的链路连通检查；测试里替换（离线环境到不了公网检查目标）。

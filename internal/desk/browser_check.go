@@ -26,6 +26,7 @@ type browserCheckServer struct {
 	mu      sync.Mutex
 	expect  map[string]BrowserCheckExpect
 	reports map[string]json.RawMessage
+	homes   map[string]string // 令牌 -> 起始页 HTML（Firefox 没有扩展新标签页，用它当首次启动页）
 	changed chan struct{}
 	order   []string // 登记顺序，用于限制保留数量
 }
@@ -33,14 +34,26 @@ type browserCheckServer struct {
 const browserCheckMaxEnvs = 64
 
 // startBrowserCheck 在 127.0.0.1 随机端口启动检测页服务；调用方负责 Close。
-func startBrowserCheck() (*browserCheckServer, error) {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+func startBrowserCheck() (*browserCheckServer, error) { return startBrowserCheckAt("") }
+
+// startBrowserCheckAt 优先监听 preferred（形如 127.0.0.1:端口，只接受回环地址），被占用或为空时换随机端口。
+// 端口稳定，浏览器恢复会话时还原出来的起始页标签才连得上本服务。
+func startBrowserCheckAt(preferred string) (*browserCheckServer, error) {
+	var ln net.Listener
+	var err error
+	if host, _, serr := net.SplitHostPort(preferred); serr == nil && host == "127.0.0.1" {
+		ln, err = net.Listen("tcp4", preferred)
+	}
+	if ln == nil || err != nil {
+		ln, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("监听检测页端口失败: %w", err)
 	}
-	c := &browserCheckServer{ln: ln, expect: map[string]BrowserCheckExpect{}, reports: map[string]json.RawMessage{}, changed: make(chan struct{})}
+	c := &browserCheckServer{ln: ln, expect: map[string]BrowserCheckExpect{}, reports: map[string]json.RawMessage{}, homes: map[string]string{}, changed: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/check/", c.handlePage)
+	mux.HandleFunc("/home/", c.handleHome)
 	mux.HandleFunc("/expected/", c.handleExpected)
 	mux.HandleFunc("/report/", c.handleReport)
 	c.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 16 << 10}
@@ -58,17 +71,45 @@ func (c *browserCheckServer) Register(exp BrowserCheckExpect) (url, token string
 		panic("crypto/rand 不可用: " + err.Error())
 	}
 	token = hex.EncodeToString(b)
+	return c.RegisterToken(token, exp), token
+}
+
+// RegisterToken 用调用方给定的令牌登记期望值（令牌须不可猜，且同一环境每次相同）；再次登记同一令牌会更新期望并清掉旧报告。
+func (c *browserCheckServer) RegisterToken(token string, exp BrowserCheckExpect) string {
 	c.mu.Lock()
+	if _, seen := c.expect[token]; !seen {
+		c.order = append(c.order, token)
+	}
 	c.expect[token] = exp
-	c.order = append(c.order, token)
-	for len(c.order) > browserCheckMaxEnvs { // 只保留最近的若干环境，旧的期望值与报告丢弃
+	delete(c.reports, token)
+	c.trimLocked()
+	c.mu.Unlock()
+	return fmt.Sprintf("http://%s/check/%s", c.ln.Addr().String(), token)
+}
+
+// RegisterHome 登记一个静态起始页（令牌同上），返回地址。
+func (c *browserCheckServer) RegisterHome(token, html string) string {
+	c.mu.Lock()
+	if _, seen := c.homes[token]; !seen {
+		if _, inExpect := c.expect[token]; !inExpect {
+			c.order = append(c.order, token)
+		}
+	}
+	c.homes[token] = html
+	c.trimLocked()
+	c.mu.Unlock()
+	return fmt.Sprintf("http://%s/home/%s", c.ln.Addr().String(), token)
+}
+
+// trimLocked 只保留最近的若干环境，旧的期望值、报告与起始页丢弃。调用方须持有 c.mu。
+func (c *browserCheckServer) trimLocked() {
+	for len(c.order) > browserCheckMaxEnvs {
 		old := c.order[0]
 		c.order = c.order[1:]
 		delete(c.expect, old)
 		delete(c.reports, old)
+		delete(c.homes, old)
 	}
-	c.mu.Unlock()
-	return fmt.Sprintf("http://%s/check/%s", c.ln.Addr().String(), token), token
 }
 
 // Report 返回某令牌的最新报告（页面 POST 的 JSON）；还没有时 ok 为 false。
@@ -121,6 +162,20 @@ func (c *browserCheckServer) handlePage(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write([]byte(browserCheckPage)) // 写失败说明客户端已断开
+}
+
+func (c *browserCheckServer) handleHome(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	page, ok := c.homes[tokenOf(r.URL.Path, "/home/")]
+	c.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write([]byte(page)) // 写失败说明客户端已断开
 }
 
 func (c *browserCheckServer) handleExpected(w http.ResponseWriter, r *http.Request) {

@@ -258,28 +258,45 @@ func IsProfileRunning(profileID int64) bool {
 	return false
 }
 
-// StopProfileInstance 停止运行中的指定 Profile 浏览器实例
+// StopProfileInstance 停止运行中的指定 Profile 浏览器实例。
+// 关闭要等浏览器落盘会话（可能几秒），所以先在锁内取出实例、锁外停止、停完再从登记表删除：
+// 停止期间状态轮询仍能读到“运行中”；StartProfile 见到仍登记着的实例会拒绝启动，不会在旧进程没退出时在同一数据目录上再起一个。
 func StopProfileInstance(profileID int64) error {
-	activeInstancesMu.Lock()
-	if inst, ok := activeInstances[profileID]; ok {
+	activeInstancesMu.RLock()
+	inst := activeInstances[profileID]
+	activeInstancesMu.RUnlock()
+	if inst != nil {
 		_ = inst.Stop()
-		delete(activeInstances, profileID)
+		activeInstancesMu.Lock()
+		if activeInstances[profileID] == inst {
+			delete(activeInstances, profileID)
+		}
+		activeInstancesMu.Unlock()
 	}
-	activeInstancesMu.Unlock()
 
-	activeFirefoxMu.Lock()
-	if ff, ok := activeFirefox[profileID]; ok {
+	activeFirefoxMu.RLock()
+	ff := activeFirefox[profileID]
+	activeFirefoxMu.RUnlock()
+	if ff != nil {
 		_ = ff.Stop()
-		delete(activeFirefox, profileID)
+		activeFirefoxMu.Lock()
+		if activeFirefox[profileID] == ff {
+			delete(activeFirefox, profileID)
+		}
+		activeFirefoxMu.Unlock()
 	}
-	activeFirefoxMu.Unlock()
 
-	activeSafariMu.Lock()
-	if sf, ok := activeSafari[profileID]; ok {
+	activeSafariMu.RLock()
+	sf := activeSafari[profileID]
+	activeSafariMu.RUnlock()
+	if sf != nil {
 		_ = sf.Stop()
-		delete(activeSafari, profileID)
+		activeSafariMu.Lock()
+		if activeSafari[profileID] == sf {
+			delete(activeSafari, profileID)
+		}
+		activeSafariMu.Unlock()
 	}
-	activeSafariMu.Unlock()
 
 	return nil
 }
@@ -543,6 +560,7 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		cmd.Env = append(os.Environ(), "TZ="+fpCfg.Timezone)
 	}
 
+	tStart := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 Chrome 进程失败: %w", err)
 	}
@@ -587,11 +605,14 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 			_ = cmd.Process.Kill() // 浏览器没有注入保护，不保留；Wait 的 goroutine 会清理登记
 			go func() { _ = cmd.Wait() }()
 			activeInstancesMu.Lock()
-			delete(activeInstances, profileID)
+			if activeInstances[profileID] == inst {
+				delete(activeInstances, profileID)
+			}
 			activeInstancesMu.Unlock()
 			return nil, fmt.Errorf("指纹注入未能建立，已终止浏览器: %w", err)
 		}
 		inst.Injection = h
+		log.Printf("[BROWSER] Chrome 环境 #%d 进程启动到指纹注入就绪 %dms", profileID, time.Since(tStart).Milliseconds()) // 首次启动慢时看这行：慢在浏览器本身还是网络
 	}
 
 	go func() {
@@ -599,7 +620,9 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		inst.Injection.Close() // 浏览器已退出，结束常驻会话
 		close(inst.ExitChan)
 		activeInstancesMu.Lock()
-		delete(activeInstances, profileID)
+		if activeInstances[profileID] == inst { // 只删自己：登记表里可能已经是同一环境重新启动的新实例
+			delete(activeInstances, profileID)
+		}
 		activeInstancesMu.Unlock()
 		TrimProfileCaches(dataDir, profileID) // 退出后清缓存（不碰 Cookie 与本地存储），不留垃圾
 	}()
@@ -617,18 +640,25 @@ func (c *ChromeInstance) IsRunning() bool {
 	return isProcessAlive(c.PID)
 }
 
-// Stop 停止 Chrome 实例
+// 关闭浏览器时给它落盘会话的时间：正常退出通常 1–3 秒；超过上限才强杀（强杀会丢最近一次落盘之后的标签页与历史）。
+var (
+	chromeStopWait  = 8 * time.Second
+	firefoxStopWait = 12 * time.Second
+)
+
+// Stop 停止 Chrome 实例。等待期间不持锁，状态轮询（IsRunning）不会被卡住。
 func (c *ChromeInstance) Stop() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.Cmd != nil && c.Cmd.Process != nil {
-		err := GracefulStopPID(c.PID, 1200*time.Millisecond)
-		_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonLock"))
-		_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonCookie"))
-		_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonSocket"))
-		return err
+	pid, has := c.PID, c.Cmd != nil && c.Cmd.Process != nil
+	c.mu.Unlock()
+	if !has {
+		return nil
 	}
-	return nil
+	err := GracefulStopPID(pid, chromeStopWait)
+	_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonLock"))
+	_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonCookie"))
+	_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonSocket"))
+	return err
 }
 
 // CheckCDPReady 轮询 CDP 调试端点是否就绪
@@ -768,7 +798,11 @@ func GenerateFirefoxPrefs(proxyCfg *ProxyConfig, fpCfg *FingerprintConfig, mario
 	sb.WriteString("user_pref(\"browser.sessionstore.resume_from_crash\", true);\n")
 	sb.WriteString("user_pref(\"browser.sessionstore.max_resumed_crashes\", -1);\n")
 	sb.WriteString("user_pref(\"browser.sessionstore.restore_on_demand\", false);\n")
-	sb.WriteString("user_pref(\"browser.sessionstore.interval\", 10000);\n")
+	sb.WriteString("user_pref(\"browser.sessionstore.interval\", 3000);\n") // 默认 15 秒才写一次，被强制结束时会丢最近的标签页与历史
+	sb.WriteString("user_pref(\"browser.sessionstore.resume_session_once\", false);\n")
+	sb.WriteString("user_pref(\"browser.sessionstore.privacy_level\", 0);\n") // 会话里保留全部站点的表单与状态
+	sb.WriteString("user_pref(\"places.history.enabled\", true);\n")
+	sb.WriteString("user_pref(\"browser.startup.homepage\", \"about:blank\");\n") // 没有会话也没有启动页时只开一个空白页，不开 about:home
 
 	sb.WriteString("user_pref(\"privacy.clearOnShutdown.cookies\", false);\n")
 	sb.WriteString("user_pref(\"privacy.clearOnShutdown.history\", false);\n")
@@ -953,7 +987,9 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 		defer func() {
 			close(inst.ExitChan)
 			activeFirefoxMu.Lock()
-			delete(activeFirefox, profileID)
+			if activeFirefox[profileID] == inst {
+				delete(activeFirefox, profileID)
+			}
 			activeFirefoxMu.Unlock()
 			TrimProfileCaches(dataDir, profileID)
 		}()
@@ -994,13 +1030,18 @@ func (f *FirefoxInstance) IsRunning() bool {
 	return isProcessAlive(f.PID)
 }
 
-// Stop 停止 Firefox 实例
+// Stop 停止 Firefox 实例。等待期间不持锁；Firefox 要把会话写盘，给足时间再强杀。
 func (f *FirefoxInstance) Stop() error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	_ = GracefulStopPID(f.PID, 1200*time.Millisecond)
-	if f.Cmd != nil && f.Cmd.Process != nil && f.Cmd.Process.Pid != f.PID {
-		_ = GracefulStopPID(f.Cmd.Process.Pid, 800*time.Millisecond)
+	pid := f.PID
+	launcher := 0
+	if f.Cmd != nil && f.Cmd.Process != nil {
+		launcher = f.Cmd.Process.Pid
+	}
+	f.mu.Unlock()
+	_ = GracefulStopPID(pid, firefoxStopWait)
+	if launcher != 0 && launcher != pid {
+		_ = GracefulStopPID(launcher, 800*time.Millisecond) // 启动器进程，正常早已随真正的浏览器进程退出
 	}
 	_ = os.Remove(filepath.Join(f.ProfileDir, "parent.lock"))
 	_ = os.Remove(filepath.Join(f.ProfileDir, "lock"))
