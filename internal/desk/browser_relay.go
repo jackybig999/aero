@@ -32,7 +32,7 @@ import (
 const (
 	browserRelayDefaultMaxConns    = 256
 	browserRelayDefaultDial        = 50 * time.Second // 含一次重试：每次尝试最多一半。住宅网关的 SOCKS5 端口实测 TCP 连接 5 秒 + 问候 7 秒才回应
-	browserRelayUpstreamDials      = 12               // 同时向上游建隧道（握手中）的上限：住宅网关常对突发连接限流或静默丢弃
+	browserRelayUpstreamDials      = 32               // 同时向上游建隧道（握手中）的上限：握手慢的网关靠并行摊薄等待，又不至于一次压几百个
 	browserRelayDefaultHandshake   = 10 * time.Second
 	browserRelayHalfCloseGrace     = 30 * time.Second // 一个方向结束后，等另一个方向的最长时间
 	browserRelayLogInterval        = 30 * time.Second // 同类失败日志的最小间隔
@@ -125,6 +125,11 @@ type browserRelayStats struct {
 	Accepted  uint64 // 已接受的浏览器连接数
 	Failed    uint64 // 上游连接失败数
 	LastError string // 最近一次上游失败原因（不含凭据与目标）
+
+	HandshakeAvg     time.Duration // 完整上游握手（TCP+问候+认证+CONNECT）的指数平均
+	HandshakeSlowest time.Duration
+	PoolHits         uint64 // 浏览器连接直接用上待命连接的次数
+	PoolIdle         int    // 当前待命连接数
 }
 
 // browserRelay 是一个运行中的本地中继。
@@ -135,6 +140,7 @@ type browserRelay struct {
 	cancel  context.CancelFunc
 	sem     chan struct{}
 	dialSem chan struct{} // 上游握手并发上限
+	pool    browserRelayPool
 	wg      sync.WaitGroup
 
 	closeOnce sync.Once
@@ -183,6 +189,10 @@ func startBrowserRelay(cfg browserRelayConfig) (*browserRelay, error) {
 	}
 	r.wg.Add(1)
 	go r.acceptLoop()
+	if cfg.Upstream.Scheme == "socks5" {
+		r.wg.Add(1)
+		go r.poolJanitor()
+	}
 	return r, nil
 }
 
@@ -201,13 +211,16 @@ func (r *browserRelay) Addr() string { return r.ln.Addr().String() }
 func (r *browserRelay) Stats() browserRelayStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return browserRelayStats{Active: r.active, Accepted: r.accepted, Failed: r.failed, LastError: r.lastErr}
+	st := browserRelayStats{Active: r.active, Accepted: r.accepted, Failed: r.failed, LastError: r.lastErr}
+	st.HandshakeAvg, st.HandshakeSlowest, st.PoolHits, st.PoolIdle = r.poolStats() // 锁序：r.mu → pool.mu；池的代码从不在持有 pool.mu 时去拿 r.mu
+	return st
 }
 
 // Close 停止监听、关闭所有连接并等待内部 goroutine 退出。可重复调用。
 func (r *browserRelay) Close() error {
 	r.closeOnce.Do(func() {
 		r.cancel()
+		r.closePool()
 		_ = r.ln.Close() // 关闭失败无可补救，资源随进程回收
 		r.mu.Lock()
 		r.closed = true
@@ -352,19 +365,44 @@ func (r *browserRelay) handle(c net.Conn) {
 func (r *browserRelay) dialUpstreamRetry(host string, port int) (net.Conn, error) {
 	total, cancelTotal := context.WithTimeout(r.ctx, r.cfg.DialTimeout)
 	defer cancelTotal()
+	// 先试待命池：握手最慢的那一步已经做完，只需再发 CONNECT。待命连接已被对端关掉（含被静默丢弃而读不到回应）则改走新建。
+	// 待命 CONNECT 单独限时（总时限的 1/4），给新建留足余量。
+	if c := r.takeIdle(); c != nil {
+		ictx, icancel := context.WithTimeout(total, r.cfg.DialTimeout/4)
+		stale, err := r.requestOnIdle(ictx, c, host, port)
+		icancel()
+		switch {
+		case err == nil:
+			r.pool.mu.Lock()
+			r.pool.hits++
+			r.pool.mu.Unlock()
+			r.kickWarm()
+			return c, nil
+		case !stale:
+			return nil, err
+		}
+		if total.Err() != nil {
+			return nil, fmt.Errorf("待命连接失效且总时限已到: %w", total.Err())
+		}
+	}
 	select { // 排队也计入总时限：浏览器早已放弃的连接不再替它去拨上游
 	case r.dialSem <- struct{}{}:
 		defer func() { <-r.dialSem }()
 	case <-total.Done():
 		return nil, fmt.Errorf("等待上游拨号名额超时: %w", total.Err())
 	}
+	r.kickWarm() // 拿到名额之后再补待命：浏览器自己的连接优先
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
+		t1 := time.Now() // 按单次尝试计时：失败重试前的等待不算进网关的握手耗时
 		ctx, cancel := context.WithTimeout(total, r.cfg.DialTimeout/2)
 		var c net.Conn
 		c, err = r.dialUpstream(ctx, host, port)
 		cancel()
 		if err == nil {
+			r.noteHandshake(time.Since(t1))
+			r.poolRecovered()
+			r.kickWarm() // 刚得知握手偏慢：马上开始补待命连接
 			return c, nil
 		}
 		if total.Err() != nil || r.ctx.Err() != nil || !browserRelayTransient(err) {
@@ -629,6 +667,15 @@ func browserRelayHTTPConnect(c net.Conn, host string, port int, user, pass strin
 // ---- 上游：SOCKS5 客户端 ----
 
 func browserRelaySocksConnect(c net.Conn, host string, port int, user, pass string) error {
+	if err := browserRelaySocksNegotiate(c, user, pass); err != nil {
+		return err
+	}
+	return browserRelaySocksRequest(c, host, port)
+}
+
+// browserRelaySocksNegotiate 完成 SOCKS5 的问候与认证（还没有发 CONNECT）。住宅网关的慢主要慢在这一步，
+// 所以它可以提前做好放进待命池（见 browser_relay_pool.go）。
+func browserRelaySocksNegotiate(c net.Conn, user, pass string) error {
 	// 问候：有账密时同时提供“无认证”与“用户名密码”。
 	greet := []byte{browserRelaySocksVersion, 1, 0x00}
 	if user != "" || pass != "" {
@@ -671,7 +718,11 @@ func browserRelaySocksConnect(c net.Conn, host string, port int, user, pass stri
 	default:
 		return errBrowserRelayAuth // 0xFF：没有可接受的方法
 	}
+	return nil
+}
 
+// browserRelaySocksRequest 在已完成认证的连接上发 CONNECT 并读取回复。
+func browserRelaySocksRequest(c net.Conn, host string, port int) error {
 	req := []byte{browserRelaySocksVersion, browserRelaySocksCmdConnect, 0x00}
 	if ip := net.ParseIP(host); ip != nil {
 		if v4 := ip.To4(); v4 != nil {

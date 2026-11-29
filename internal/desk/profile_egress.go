@@ -6,6 +6,7 @@ package desk
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -235,9 +236,9 @@ var probeOutbound = TestOutbound
 // 按其所在地更新本次启动用的国家、时区与语言（不写回数据库：换代理后下次启动自动跟随）。
 // 返回探测到的出口信息（探测失败返回 nil），供起始页展示。
 func (s *AppService) followExitGeo(fp *FingerprintConfig, via *ProxyConfig) *OutboundInfo {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // 住宅网关握手慢（5~12 秒），8 秒会让探测在慢网关上必然失败
 	defer cancel()
-	info, _ := probeOutbound(ctx, via, 5*time.Second)
+	info, _ := probeOutbound(ctx, via, 15*time.Second)
 	if fp.applyOutbound(info) {
 		log.Printf("[BROWSER] 已按出口位置 %s 设置时区 %s、语言 %v（出口 %s）", fp.Country, fp.Timezone, fp.Languages, info.OutboundIP)
 		return info
@@ -281,6 +282,42 @@ func (s *AppService) localCheckURL(profileID int64, exp BrowserCheckExpect) stri
 		return ""
 	}
 	return svc.RegisterStable(s.DataDir, profileID, exp)
+}
+
+// logCheckReport 等起始页（本地自检页）回传报告，把结果写进日志：哪些项不一致一目了然（尤其是 Windows 上 Firefox 的时区）。
+// 最多等 90 秒，页面没打开（用户立刻关了、会话恢复没开起始页）就不记。
+func (s *AppService) logCheckReport(profileID int64, url string) {
+	svc := s.checkService()
+	if svc == nil || url == "" {
+		return
+	}
+	token := url[strings.LastIndex(url, "/")+1:]
+	raw, ok := svc.Wait(token, 90*time.Second)
+	if !ok {
+		return
+	}
+	var rep struct {
+		Failed int `json:"failed"`
+		Total  int `json:"total"`
+		Rows   []struct {
+			Name string `json:"name"`
+			Got  string `json:"got"`
+			Want string `json:"want"`
+			Ok   bool   `json:"ok"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		log.Printf("[BROWSER] 环境 #%d 自检报告无法解析: %v", profileID, err)
+		return
+	}
+	log.Printf("[BROWSER] 环境 #%d 指纹自检：%d/%d 项一致", profileID, rep.Total-rep.Failed, rep.Total)
+	n := 0
+	for _, r := range rep.Rows {
+		if !r.Ok && n < 8 {
+			n++
+			log.Printf("[BROWSER] 环境 #%d 不一致：%s 实际=%q 期望=%q", profileID, r.Name, r.Got, r.Want)
+		}
+	}
 }
 
 // egressLinkCheck 是启动前的链路连通检查；测试里替换（离线环境到不了公网检查目标）。

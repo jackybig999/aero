@@ -253,7 +253,7 @@ async function pollStatus() {
     const s = await (await fetch('/status/' + token, { cache: 'no-store' })).json();
     if (s.via) {
       relay.className = s.failed > 0 && s.accepted > 0 && s.failed * 2 > s.accepted ? 'warn' : '';
-      relay.textContent = '上游 ' + s.via + ' · 已接受 ' + s.accepted + ' 个连接 · 上游失败 ' + s.failed + ' 次' + (s.last_error ? ' · 最近错误：' + s.last_error : '');
+      relay.textContent = '上游 ' + s.via + ' · 已接受 ' + s.accepted + ' 个连接 · 上游失败 ' + s.failed + ' 次' + (s.handshake_avg_ms ? ' · 上游握手平均 ' + s.handshake_avg_ms + ' ms（最慢 ' + s.handshake_slowest_ms + ' ms）' + (s.pool_hits ? ' · 待命连接已命中 ' + s.pool_hits + ' 次' : '') : '') + (s.last_error ? ' · 最近错误：' + s.last_error : '');
     } else relay.textContent = '没有本地中继（直连，或使用本机代理设置）';
   } catch (e) { relay.textContent = '读取失败'; }
 }

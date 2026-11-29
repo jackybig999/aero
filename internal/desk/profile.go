@@ -302,6 +302,9 @@ func (s *AppService) StartProfile(id int64) error {
 		_, _ = s.DB.Exec(`UPDATE profiles SET status = 'stopped' WHERE id = ?`, id)
 		return errStartCancelled
 	}
+	if startupURL != "" && startupURL == checkURL {
+		go s.logCheckReport(id, checkURL) // 起始页是自检页：记录自检结果
+	}
 	log.Printf("[BROWSER] 环境 #%d 启动耗时：出站准备 %dms，出口位置跟随 %dms，浏览器就绪 %dms，合计 %dms",
 		id, tEgress.Milliseconds(), tGeo.Milliseconds(), (time.Since(t0) - tEgress - tGeo).Milliseconds(), time.Since(t0).Milliseconds())
 	s.SetProfileStatusCache(id, "running")

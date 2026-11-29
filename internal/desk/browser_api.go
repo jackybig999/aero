@@ -159,6 +159,11 @@ type BrowserEgressStats struct {
 	Accepted  uint64 `json:"accepted"`
 	Failed    uint64 `json:"failed"`
 	LastError string `json:"last_error,omitempty"`
+
+	HandshakeAvgMs     int64  `json:"handshake_avg_ms"`     // 完整上游握手（TCP+问候+认证+CONNECT）的平均耗时
+	HandshakeSlowestMs int64  `json:"handshake_slowest_ms"` // 最慢的一次
+	PoolHits           uint64 `json:"pool_hits"`            // 直接用上待命连接（免去慢握手）的次数
+	PoolIdle           int    `json:"pool_idle"`            // 当前待命连接数
 }
 
 // Stats 返回中继的当前计数；direct / system 模式没有中继，返回零值。
@@ -167,7 +172,8 @@ func (h *BrowserEgressHandle) Stats() BrowserEgressStats {
 		return BrowserEgressStats{}
 	}
 	st := h.relay.Stats()
-	return BrowserEgressStats{Via: h.relay.cfg.Upstream.String(), Active: st.Active, Accepted: st.Accepted, Failed: st.Failed, LastError: st.LastError}
+	return BrowserEgressStats{Via: h.relay.cfg.Upstream.String(), Active: st.Active, Accepted: st.Accepted, Failed: st.Failed, LastError: st.LastError,
+		HandshakeAvgMs: st.HandshakeAvg.Milliseconds(), HandshakeSlowestMs: st.HandshakeSlowest.Milliseconds(), PoolHits: st.PoolHits, PoolIdle: st.PoolIdle}
 }
 
 // Close 关闭本地中继；可重复调用，nil 安全。
