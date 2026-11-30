@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -135,6 +136,7 @@ type Engine struct {
 	mode          string
 	listenAddr    string
 	mixedListener net.Listener
+	mixedListen   func(network, address string) (net.Listener, error) // nil 时用 net.Listen；仅测试注入
 	// mixedHandshakeTimeout 为 0 时用默认 10 秒；仅测试注入更短的值（须在连接建立前设置）
 	mixedHandshakeTimeout time.Duration
 	// startTr 是最近一次启动的阶段耗时记录（只写日志）。启动由 lifecycleMu 串行，其他协程只读指针。
@@ -1995,7 +1997,11 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 		return err
 	}
 
-	ln, err := net.Listen("tcp", targetAddr)
+	listenFn := net.Listen
+	if e.mixedListen != nil {
+		listenFn = e.mixedListen
+	}
+	ln, err := listenFn("tcp", targetAddr)
 	moved := false
 	if err != nil && targetAddr == defaultMixedListen {
 		firstErr := err
@@ -2038,11 +2044,44 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 	e.mu.Unlock()
 
 	go func() {
-		for {
+		ctx := e.daemonCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		for backoff := 5 * time.Millisecond; ; {
 			conn, err := ln.Accept()
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if isTemporaryAcceptErr(err) {
+					log.Printf("[PROXY] resident mixed proxy temp accept error: %v; retry in %v", err, backoff)
+					t := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return
+					case <-t.C:
+					}
+					backoff = min(backoff*2, time.Second)
+					e.mu.Lock()
+					same := e.mixedListener == ln
+					e.mu.Unlock()
+					if same {
+						continue
+					}
+					return
+				}
+				e.mu.Lock()
+				if e.mixedListener == ln {
+					e.mixedListener = nil
+				}
+				e.mu.Unlock()
+				_ = ln.Close()
+				log.Printf("[PROXY] resident mixed proxy accept failed permanently: %v", err)
 				return
 			}
+			backoff = 5 * time.Millisecond
 			// NEW-08: 本地绑定加固，非回环地址一律拒绝
 			rHost, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 			if rHost != "127.0.0.1" && rHost != "::1" && !strings.HasPrefix(rHost, "127.") {
@@ -2062,6 +2101,12 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 	}()
 	log.Printf("[PROXY] resident mixed proxy listening on %s (permanent daemon)", actualAddr)
 	return nil
+}
+
+func isTemporaryAcceptErr(err error) bool {
+	var ne net.Error
+	var te interface{ Temporary() bool }
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || (errors.As(err, &ne) && ne.Timeout()) || (errors.As(err, &te) && te.Temporary())
 }
 
 // startMixedProxy 启动 SOCKS5 + HTTP CONNECT 混合端口监听 (兼容旧接口)

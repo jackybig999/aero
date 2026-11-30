@@ -3545,3 +3545,66 @@ func routesFromText(ifaces []ifaceSummary, text string) ([]ifaceSummary, []ipv4R
 	}
 	return out, routes
 }
+
+type loopbackPipeConn struct{ net.Conn }
+
+func (loopbackPipeConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40001}
+}
+
+type mockAcceptLn struct {
+	steps      []error
+	conn       net.Conn
+	step       atomic.Int32
+	closeCount atomic.Int32
+	closed     chan struct{}
+}
+
+func (l *mockAcceptLn) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 55555} }
+func (l *mockAcceptLn) Close() error {
+	if l.closeCount.Add(1) == 1 {
+		close(l.closed)
+	}
+	return nil
+}
+func (l *mockAcceptLn) Accept() (net.Conn, error) {
+	if i := int(l.step.Add(1)) - 1; i < len(l.steps) {
+		if l.steps[i] != nil {
+			return nil, l.steps[i]
+		}
+		return l.conn, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func TestResidentMixedProxyAcceptErrors(t *testing.T) {
+	eng := NewEngine()
+	defer eng.Close()
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	ln1 := &mockAcceptLn{steps: []error{os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, nil, errors.New("perm")}, conn: loopbackPipeConn{c1}, closed: make(chan struct{})}
+	ln2 := &mockAcceptLn{closed: make(chan struct{})}
+	var listens atomic.Int32
+	lns := []*mockAcceptLn{ln1, ln2}
+	eng.mixedListen = func(string, string) (net.Listener, error) { return lns[listens.Add(1)-1], nil }
+	if err := eng.StartResidentMixedProxy("127.0.0.1:55555"); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	for d := time.Now().Add(2 * time.Second); time.Now().Before(d) && eng.GetState().ResidentListening; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if eng.GetState().ResidentListening || ln1.step.Load() != 4 || ln1.closeCount.Load() != 1 {
+		t.Fatalf("perm fail state: listening=%v step=%d close=%d", eng.GetState().ResidentListening, ln1.step.Load(), ln1.closeCount.Load())
+	}
+	if err := eng.StartResidentMixedProxy("127.0.0.1:55555"); err != nil || !eng.GetState().ResidentListening {
+		t.Fatalf("restart failed: err=%v listening=%v", err, eng.GetState().ResidentListening)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if ln2.closeCount.Load() != 1 {
+		t.Fatalf("active close double-closed ln2: count=%d", ln2.closeCount.Load())
+	}
+}
