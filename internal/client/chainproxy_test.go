@@ -240,3 +240,67 @@ func TestChainProxyConfigAPI_PasswordRedactedAndAtomic(t *testing.T) {
 		t.Fatalf("invalid load: enabled=%v log=%q", eng2.GetChainProxyConfig().Enabled, logBuf.String())
 	}
 }
+
+func TestResidentDialTimeout_ChainProxy(t *testing.T) {
+	t.Setenv("AERO_DATA_DIR", t.TempDir())
+	oldBase, oldChain := residentBaseDialTimeout, chainHandshakeTimeout
+	residentBaseDialTimeout, chainHandshakeTimeout = 120*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { residentBaseDialTimeout, chainHandshakeTimeout = oldBase, oldChain })
+
+	eng := NewEngine()
+	defer eng.Close()
+	if eng.residentDialTimeout() != residentBaseDialTimeout {
+		t.Fatalf("disabled timeout = %v", eng.residentDialTimeout())
+	}
+	eng.ensureChain().dialUpstream = func(ctx context.Context, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	eng.vpsDial = func(ctx context.Context, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
+			go func(conn net.Conn) {
+				defer conn.Close()
+				time.Sleep(200 * time.Millisecond) // 介于基础超时与基础+链式超时之间
+				var b [256]byte
+				_, _ = conn.Read(b[:])
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				_, _ = conn.Read(b[:])
+				_, _ = conn.Write([]byte("\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50SLOW_GW_OK"))
+			}(c)
+		}
+	}()
+	gh, gpStr, _ := net.SplitHostPort(ln.Addr().String())
+	gp, _ := strconv.Atoi(gpStr)
+	_ = eng.StartResidentMixedProxy("127.0.0.1:0")
+	dialProxy := func(socks bool) bool {
+		c, err := net.DialTimeout("tcp", eng.GetState().Listen, time.Second)
+		if err != nil {
+			return false
+		}
+		defer c.Close()
+		if socks {
+			_, _ = c.Write([]byte("\x05\x01\x00\x05\x01\x00\x03\x0bexample.com\x01\xbb"))
+			var resp [12]byte
+			if _, err := io.ReadFull(c, resp[:]); err != nil || resp[3] != 0x00 {
+				return false
+			}
+		} else {
+			_, _ = c.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+			if line, err := bufio.NewReader(c).ReadString('\n'); err != nil || !strings.Contains(line, "200") {
+				return false
+			}
+		}
+		all, _ := io.ReadAll(c)
+		return string(all) == "SLOW_GW_OK"
+	}
+	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "socks5", Host: gh, Port: gp})
+	if eng.residentDialTimeout() != residentBaseDialTimeout+chainHandshakeTimeout || !dialProxy(true) || !dialProxy(false) {
+		t.Fatal("enabled chain proxy failed timeout check")
+	}
+	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: false, Protocol: "socks5", Host: gh, Port: gp})
+	if dialProxy(true) || dialProxy(false) {
+		t.Fatal("disabled chain proxy unexpectedly succeeded")
+	}
+}

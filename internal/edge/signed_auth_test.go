@@ -204,9 +204,11 @@ func TestSignedTokenLeaseFollowsUID(t *testing.T) {
 	if got, _ := f.qs.connTracker.Limits(c1); got != "user_grace01" {
 		t.Fatalf("UID = %q", got)
 	}
-	uid2, _ := f.qs.connTracker.Limits(c2)
-	if ok, _ := f.auth("tok_opaque", c2, "203.0.113.41"); !ok || uid2 != "" {
-		t.Fatal("opaque token connection must have no uid")
+	if ok, _ := f.auth("tok_opaque", c2, "203.0.113.41"); !ok {
+		t.Fatal("opaque token rejected")
+	}
+	if uid2, _ := f.qs.connTracker.Limits(c2); uid2 != "" {
+		t.Fatalf("opaque token connection must have no uid, got %q", uid2)
 	}
 
 	pool, err := NewIPPool("10.88.0.0/16")

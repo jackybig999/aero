@@ -47,10 +47,12 @@ var (
 	ErrEngineClosed = errors.New("engine closed")
 	// ErrTunUnavailable 表示虚拟网卡无法创建/配置（缺驱动或 DLL、没有管理员权限、驱动启动失败等）。
 	// 这类失败不是网络问题，引擎据此降级为“仅本地代理”而不是让整个连接失败。
-	ErrTunUnavailable   = errors.New("virtual network adapter unavailable")
-	subSingleFlight     singleflight.Group
-	detectThirdPartyTUN = DetectThirdPartyTUN
-	dialIPFn            = func(ctx context.Context, m *SessionManager) (IPPacketConn, string, error) {
+	ErrTunUnavailable = errors.New("virtual network adapter unavailable")
+	// residentBaseDialTimeout 是常驻代理端口单次拨号的基础超时（不含链式代理握手时间），测试可缩短。
+	residentBaseDialTimeout = 10 * time.Second
+	subSingleFlight         singleflight.Group
+	detectThirdPartyTUN     = DetectThirdPartyTUN
+	dialIPFn                = func(ctx context.Context, m *SessionManager) (IPPacketConn, string, error) {
 		if m != nil {
 			conn, prefixes, err := m.DialIP(ctx)
 			if err != nil {
@@ -293,6 +295,17 @@ func (e *Engine) loadChainProxyConfig() {
 		}
 	}
 	e.ensureChain().Set(cfg)
+}
+
+// residentDialTimeout 返回常驻代理端口单次拨号超时：未开启链式时为 10 秒，开启后加上链式握手时限。
+func (e *Engine) residentDialTimeout() time.Duration {
+	e.chainMu.Lock()
+	c := e.chain
+	e.chainMu.Unlock()
+	if c != nil && c.Enabled() {
+		return residentBaseDialTimeout + chainHandshakeTimeout
+	}
+	return residentBaseDialTimeout
 }
 
 // GetChainProxyConfig 获取当前配置的链式代理参数
@@ -2200,7 +2213,7 @@ func (e *Engine) handleSocks5(conn net.Conn, br *bufio.Reader) {
 	target := fmt.Sprintf("%s:%d", host, port)
 
 	residentCtx := context.WithValue(e.daemonCtx, residentConnContextKey{}, true)
-	ctx, cancel := context.WithTimeout(residentCtx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(residentCtx, e.residentDialTimeout())
 	dialStart := time.Now()
 	remote, err := e.DialTCP(ctx, target)
 	dial := time.Since(dialStart)
@@ -2230,7 +2243,7 @@ func (e *Engine) handleHTTPConnect(conn net.Conn, br *bufio.Reader) {
 
 	target := req.RequestURI
 	residentCtx := context.WithValue(e.daemonCtx, residentConnContextKey{}, true)
-	ctx, cancel := context.WithTimeout(residentCtx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(residentCtx, e.residentDialTimeout())
 	dialStart := time.Now()
 	remote, err := e.DialTCP(ctx, target)
 	dial := time.Since(dialStart)

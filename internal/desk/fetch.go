@@ -691,7 +691,11 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 		buf := make([]byte, 64*1024)
 		var readErr error
-		idle := time.AfterFunc(kdlIdleTimeout, reqCancel)
+		var timedOut atomic.Bool
+		idle := time.AfterFunc(kdlIdleTimeout, func() {
+			timedOut.Store(true)
+			reqCancel()
+		})
 		closeAttempt := func() { idle.Stop(); reqCancel(); out.Close(); resp.Body.Close() }
 		for {
 			n, rErr := resp.Body.Read(buf)
@@ -727,7 +731,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 			lastErr = nil
 			break
 		}
-		if reqCtx.Err() != nil {
+		if timedOut.Load() {
 			readErr = fmt.Errorf("单流下载读空闲超时（超过 %v 无数据）", kdlIdleTimeout)
 		}
 		if !useProxy {

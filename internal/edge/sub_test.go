@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -64,5 +65,67 @@ func TestAtomicStoreWritesConcurrentAndFailurePreservesOld(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(sentinel); !bytes.Equal(got, oldData) {
 		t.Fatalf("sentinel modified: %q", got)
+	}
+}
+
+func TestWriteFileAtomicConcurrentAndFailure(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "direct.json")
+	payloads := make([][]byte, 16)
+	var wg sync.WaitGroup
+	for i := range payloads {
+		payloads[i] = []byte(fmt.Sprintf(`{"idx":%d,"pad":"%s"}`, i, strings.Repeat("x", 400)))
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := writeFileAtomic(target, payloads[i], 0o600); err != nil {
+				t.Errorf("writeFileAtomic(%d): %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := false
+	for _, p := range payloads {
+		ok = ok || bytes.Equal(got, p)
+	}
+	if !ok {
+		t.Fatalf("corrupted content (len=%d)", len(got))
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "direct.json" {
+		t.Fatalf("leftover tmp: %v", entries)
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("perm=%v err=%v", info, err)
+		}
+	}
+	targetDir := t.TempDir()
+	keep := filepath.Join(targetDir, "keep.txt")
+	_ = os.WriteFile(keep, []byte("old"), 0o600)
+	if writeFileAtomic(targetDir, []byte("new"), 0o600) == nil {
+		t.Fatal("expected error replacing non-empty dir")
+	}
+	if b, _ := os.ReadFile(keep); string(b) != "old" {
+		t.Fatalf("keep.txt altered: %q", b)
+	}
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Log("skipping 0o555 parent dir subtest under root/windows")
+		return
+	}
+	roDir := t.TempDir()
+	roTarget, oldData := filepath.Join(roDir, "t.json"), []byte(`{"keep":true}`)
+	_ = writeFileAtomic(roTarget, oldData, 0o600)
+	_ = os.Chmod(roDir, 0o555)
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+	if writeFileAtomic(roTarget, []byte("bad"), 0o600) == nil {
+		t.Fatal("expected failure on read-only dir")
+	}
+	if b, _ := os.ReadFile(roTarget); !bytes.Equal(b, oldData) {
+		t.Fatalf("target modified: %q", b)
 	}
 }
