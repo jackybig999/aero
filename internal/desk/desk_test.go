@@ -4,6 +4,7 @@
 package desk
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -58,55 +59,6 @@ func TestProxyParsing(t *testing.T) {
 	detected, err := detector.Detect()
 	if err != nil || detected.Enabled {
 		t.Errorf("NoopSysProxyDetector should return disabled proxy with no error, got: %+v, %v", detected, err)
-	}
-}
-
-func TestStoreAndUserLifecycle(t *testing.T) {
-	tempDir := t.TempDir()
-	dbPath := filepath.Join(tempDir, "test.db")
-
-	db, err := InitDB(dbPath)
-	if err != nil {
-		t.Fatalf("InitDB failed: %v", err)
-	}
-	defer CloseDB()
-
-	// 1. User registration & authentication
-	user, err := RegisterUserWithEmail(db, "alice", "alice@example.com", "password123")
-	if err != nil {
-		t.Fatalf("RegisterUserWithEmail failed: %v", err)
-	}
-	if user.Username != "alice" {
-		t.Errorf("expected username alice, got %s", user.Username)
-	}
-
-	count, err := CountUsers(db)
-	if err != nil || count != 1 {
-		t.Errorf("expected 1 user, got %d (err: %v)", count, err)
-	}
-
-	authUser, token, err := AuthenticateUser(db, "alice", "password123")
-	if err != nil {
-		t.Fatalf("AuthenticateUser failed: %v", err)
-	}
-	if authUser.ID != user.ID || token == "" {
-		t.Errorf("AuthenticateUser returned unexpected values: %+v, token: %s", authUser, token)
-	}
-
-	valUser, err := ValidateToken(token)
-	if err != nil || valUser.ID != user.ID {
-		t.Errorf("ValidateToken failed: %v", err)
-	}
-
-	// 2. Encryption and Decryption
-	plain := "my-secret-key-data"
-	cipher, err := EncryptField(plain, "custom-salt")
-	if err != nil {
-		t.Fatalf("EncryptField failed: %v", err)
-	}
-	decrypted, err := DecryptField(cipher, "custom-salt")
-	if err != nil || decrypted != plain {
-		t.Errorf("DecryptField failed: got %s, want %s (err: %v)", decrypted, plain, err)
 	}
 }
 
@@ -447,6 +399,13 @@ func TestClientBridgeNodesAndSelect(t *testing.T) {
 	}
 }
 
+func setCurrentUserForTest(t *testing.T, db *sql.DB, userID int64) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT OR REPLACE INTO app_session(key, val) VALUES('current_user_id', ?)`, fmt.Sprintf("%d", userID)); err != nil {
+		t.Fatalf("setCurrentUserForTest: %v", err)
+	}
+}
+
 func TestProfileMultiUserIsolationAndExportImport(t *testing.T) {
 	tempDir := t.TempDir()
 	dbPath := filepath.Join(tempDir, "multiuser_test.db")
@@ -461,7 +420,7 @@ func TestProfileMultiUserIsolationAndExportImport(t *testing.T) {
 	svc := InitAppService(db, detector, tempDir, 19889)
 
 	// User 1 session
-	_ = SaveSessionUser(db, 101)
+	setCurrentUserForTest(t, db, 101)
 	p1, err := svc.CreateProfileAdvanced(&CreateProfileRequest{
 		Name:          "User 101 Profile",
 		KernelType:    "chrome",
@@ -475,7 +434,7 @@ func TestProfileMultiUserIsolationAndExportImport(t *testing.T) {
 	}
 
 	// User 2 session
-	_ = SaveSessionUser(db, 202)
+	setCurrentUserForTest(t, db, 202)
 	p2, err := svc.CreateProfileAdvanced(&CreateProfileRequest{
 		Name:          "User 202 Profile",
 		KernelType:    "firefox",
@@ -498,7 +457,7 @@ func TestProfileMultiUserIsolationAndExportImport(t *testing.T) {
 	}
 
 	// Query under User 1 session: must only return User 101's profiles
-	_ = SaveSessionUser(db, 101)
+	setCurrentUserForTest(t, db, 101)
 	u1Profiles, err := svc.ListProfiles()
 	if err != nil {
 		t.Fatalf("ListProfiles for User 101 failed: %v", err)

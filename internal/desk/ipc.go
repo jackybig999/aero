@@ -373,56 +373,6 @@ func RegisterSharedIPCHandlers(w IPCBinder, appService *AppService, dataDir stri
 	w.Bind("goLog", func(msg string) {
 		log.Println("[FRONTEND]", msg)
 	})
-
-	// 5. 用户认证会话接口
-	w.Bind("goRegisterUser", func(username, email, password string) map[string]interface{} {
-		u, err := RegisterUserWithEmail(appDB, username, email, password)
-		if err != nil {
-			return map[string]interface{}{"status": "error", "message": err.Error()}
-		}
-		_, token, _ := AuthenticateUser(appDB, username, password)
-		_ = SaveSessionUser(appDB, u.ID)
-		log.Printf("[OK] 用户注册并建立活跃会话: %s (ID: %d)\n", u.Username, u.ID)
-		return map[string]interface{}{"status": "ok", "user": u, "token": token}
-	})
-
-	w.Bind("goLoginUser", func(usernameOrEmail, password string, remember bool) map[string]interface{} {
-		u, token, err := AuthenticateUser(appDB, usernameOrEmail, password)
-		if err != nil {
-			return map[string]interface{}{"status": "error", "message": err.Error()}
-		}
-		if remember {
-			_ = SaveSessionUser(appDB, u.ID)
-		}
-		log.Printf("[OK] 用户登录成功: %s (记住会话: %v)\n", u.Username, remember)
-		return map[string]interface{}{"status": "ok", "user": u, "token": token}
-	})
-
-	w.Bind("goGetCurrentUser", func(token string) map[string]interface{} {
-		if token != "" {
-			u, err := ValidateToken(token)
-			if err == nil && u != nil {
-				return map[string]interface{}{"status": "ok", "user": u}
-			}
-		}
-		savedUser, err := GetSavedSessionUser(appDB)
-		if err == nil && savedUser != nil {
-			log.Printf("[OK] 自动恢复持久化用户登录会话: %s (ID: %d)\n", savedUser.Username, savedUser.ID)
-			return map[string]interface{}{"status": "ok", "user": savedUser}
-		}
-		count, _ := CountUsers(appDB)
-		if count == 0 {
-			return map[string]interface{}{"status": "need_register"}
-		}
-		return map[string]interface{}{"status": "need_login"}
-	})
-
-	w.Bind("goLogoutUser", func(token string) map[string]interface{} {
-		Logout(token)
-		_ = ClearSessionUser(appDB)
-		log.Println("[OK] 用户已注销退出")
-		return map[string]interface{}{"status": "ok"}
-	})
 }
 
 func RegisterNetHandlers(w IPCBinder, bridge *ClientBridge, daemon *ClientDaemon) {

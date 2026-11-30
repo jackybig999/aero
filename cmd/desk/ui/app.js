@@ -651,8 +651,6 @@ function escapeHtml(str) {
             console.error('[JS PROMISE REJECTION]', reason);
         };
 
-        let currentUser = null;
-        let authToken = '';
         let profiles = [];
         let filteredProfiles = [];
         let availableKernels = [];
@@ -700,14 +698,6 @@ function escapeHtml(str) {
             loadUIPrefs();
             if (window.goLog) window.goLog('[JS] >>> init() 流程开始启动');
             try {
-                // 启动优先进行用户认证自检
-                const isAuthed = await checkUserAuth();
-                if (window.goLog) window.goLog('[JS] checkUserAuth 认证状态: ' + isAuthed);
-                if (!isAuthed) {
-                    isInitializing = false;
-                    return; // 未认证时停留在注册/登录弹窗，并已展示提示占位
-                }
-
                 // 1. 首屏最高优先级：即时绘制环境工作台 (毫秒级直出，杜绝卡顿)
                 await loadProfiles();
                 if (window.goLog) window.goLog('[JS] <<< init() 初始化完成');
@@ -721,189 +711,6 @@ function escapeHtml(str) {
                 if (window.goLog) window.goLog('[JS] init() 出现异常: ' + e);
             } finally {
                 isInitializing = false;
-            }
-        }
-
-        /* 用户认证与注册核心流程 (基于 Go SQLite 持久化会话，零依赖易崩溃的 localStorage) */
-        async function checkUserAuth() {
-            try {
-                if (window.goGetCurrentUser) {
-                    const res = await window.goGetCurrentUser(authToken);
-                    if (res && res.status === 'ok') {
-                        onAuthSuccess(res.user, authToken);
-                        document.getElementById('authModalOverlay').style.display = 'none';
-                        return true;
-                    } else if (res && res.status === 'need_register') {
-                        // 首次启动且无任何用户，直接居中展示注册窗口
-                        setTablePlaceholder('🔒 首次运行，请在弹窗中创建本地管理员账号以启用指纹沙箱');
-                        showAuthModal('register', '欢迎使用 Aero Browser 指纹浏览器！检测到首次运行，请先创建您的主账号。');
-                        return false;
-                    } else {
-                        // 存在用户但未登录
-                        setTablePlaceholder('🔒 当前未登录，请在弹窗中验证账号以解密本地指纹环境');
-                        showAuthModal('login');
-                        return false;
-                    }
-                } else {
-                    // 浏览器开发脱机调试环境
-                    onAuthSuccess({id: 1, username: 'admin'}, 'mock_tok');
-                    return true;
-                }
-            } catch(e) {
-                if (window.goLog) window.goLog('[JS] checkUserAuth 异常: ' + e);
-                return true;
-            }
-        }
-
-        function setTablePlaceholder(tipText) {
-            const tbody = document.getElementById('profileTableBody');
-            if (tbody) {
-                tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:36px; color:var(--text-muted);">' +
-                    '<div style="font-size:13px; font-weight:600; margin-bottom:6px; color:var(--muted);">' + tipText + '</div>' +
-                    '<div style="font-size:11px; color:var(--text-dim);">账号数据仅保存于本机 SQLite，不上传任何云端</div>' +
-                    '</td></tr>';
-            }
-        }
-
-        function showAuthModal(tab, customTip) {
-            const overlay = document.getElementById('authModalOverlay');
-            overlay.style.display = 'flex';
-            if (customTip) {
-                document.getElementById('regWelcomeTip').innerText = customTip;
-            }
-            switchAuthTab(tab);
-        }
-
-        function switchAuthTab(tab) {
-            const btnLogin = document.getElementById('tabBtnLogin');
-            const btnReg = document.getElementById('tabBtnRegister');
-            const formLogin = document.getElementById('authLoginForm');
-            const formReg = document.getElementById('authRegisterForm');
-
-            if (tab === 'register') {
-                btnLogin.classList.remove('active');
-                btnReg.classList.add('active');
-                formLogin.style.display = 'none';
-                formReg.style.display = 'flex';
-                setTimeout(() => {
-                    const el = document.getElementById('regUsername');
-                    if (el) el.focus();
-                }, 50);
-            } else {
-                btnReg.classList.remove('active');
-                btnLogin.classList.add('active');
-                formReg.style.display = 'none';
-                formLogin.style.display = 'flex';
-                setTimeout(() => {
-                    const el = document.getElementById('loginUsername');
-                    if (el) el.focus();
-                }, 50);
-            }
-        }
-
-        async function handleUserRegister() {
-            const username = document.getElementById('regUsername').value.trim();
-            const email = document.getElementById('regEmail').value.trim();
-            const pass = document.getElementById('regPassword').value;
-            const confirmPass = document.getElementById('regConfirmPassword').value;
-            const agree = document.getElementById('regAgreeTerms').checked;
-            const fb = document.getElementById('regFeedback');
-
-            fb.style.display = 'none';
-
-            if (!username) {
-                showFeedback(fb, '请输入用户名');
-                return;
-            }
-            if (username.length < 3) {
-                showFeedback(fb, '用户名至少需要 3 个字符');
-                return;
-            }
-            if (!pass || pass.length < 6) {
-                showFeedback(fb, '密码长度至少需要 6 个字符');
-                return;
-            }
-            if (pass !== confirmPass) {
-                showFeedback(fb, '两次输入的密码不一致，请核对后重试');
-                return;
-            }
-            if (!agree) {
-                showFeedback(fb, '请勾选同意软件使用许可与隐私说明');
-                return;
-            }
-
-            try {
-                if (window.goRegisterUser) {
-                    const res = await window.goRegisterUser(username, email, pass);
-                    if (res && res.status === 'ok') {
-                        onAuthSuccess(res.user, res.token || '');
-                        document.getElementById('authModalOverlay').style.display = 'none';
-                        await init();
-                    } else {
-                        showFeedback(fb, res ? res.message : '注册失败');
-                    }
-                }
-            } catch(e) {
-                showFeedback(fb, '注册异常: ' + e);
-            }
-        }
-
-        async function handleUserLogin() {
-            const usernameOrEmail = document.getElementById('loginUsername').value.trim();
-            const pass = document.getElementById('loginPassword').value;
-            const rememberMe = document.getElementById('loginRememberMe').checked;
-            const fb = document.getElementById('loginFeedback');
-
-            fb.style.display = 'none';
-
-            if (!usernameOrEmail) {
-                showFeedback(fb, '请输入用户名或注册邮箱');
-                return;
-            }
-            if (!pass) {
-                showFeedback(fb, '请输入登录密码');
-                return;
-            }
-
-            try {
-                if (window.goLoginUser) {
-                    const res = await window.goLoginUser(usernameOrEmail, pass, rememberMe);
-                    if (res && res.status === 'ok') {
-                        onAuthSuccess(res.user, res.token || '');
-                        document.getElementById('authModalOverlay').style.display = 'none';
-                        await init();
-                    } else {
-                        showFeedback(fb, res ? res.message : '用户名或密码错误');
-                    }
-                }
-            } catch(e) {
-                showFeedback(fb, '登录异常: ' + e);
-            }
-        }
-
-        function showFeedback(el, msg) {
-            el.style.display = 'block';
-            el.innerText = '⚠️ ' + msg;
-        }
-
-        function onAuthSuccess(user, token) {
-            currentUser = user;
-            authToken = token;
-            if (user && user.username) {
-                document.getElementById('sidebarUserName').innerText = user.username;
-            }
-        }
-
-        async function handleUserLogout() {
-            if (confirm('确定要注销并退出当前账号吗？')) {
-                authToken = '';
-                currentUser = null;
-                if (window.goLogoutUser) {
-                    await window.goLogoutUser(authToken);
-                }
-                document.getElementById('sidebarUserName').innerText = '访客';
-                setTablePlaceholder('🔒 账号已退出登录，请重新登录以载入环境');
-                showAuthModal('login');
             }
         }
 
@@ -1924,7 +1731,7 @@ function escapeHtml(str) {
             const delay = hasActive ? 1000 : 2500;
             syncTimer = setTimeout(async () => {
                 try {
-                    if (currentUser && document.getElementById('profilesSection').style.display !== 'none') {
+                    if (document.getElementById('profilesSection').style.display !== 'none') {
                         const modal = document.getElementById('profileModalOverlay');
                         const isModalOpen = modal && modal.style.display === 'flex';
                         if (!isModalOpen) {

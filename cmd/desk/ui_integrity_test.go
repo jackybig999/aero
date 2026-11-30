@@ -17,16 +17,10 @@ import (
 //  1. index.html 的标签配对（不允许多余或缺失的闭合）；
 //  2. app.js 里用 getElementById('…') 取的元素在 index.html 里都存在（动态创建或确属可选的除外）。
 
-// optionalIDs 是 app.js 里有意引用、但不在静态 HTML 里的元素：登录/注册弹窗（当前界面没有账号体系）、侧栏折叠与用户名，
-// 以及运行时动态创建的提示条。
+// optionalIDs 是 app.js 里有意引用、但不在静态 HTML 里的元素：侧栏折叠开关与运行时动态创建的提示条。
 var optionalIDs = map[string]bool{
-	"aeroToastNotice": true, // 运行时创建
-	"authLoginForm":   true, "authModalOverlay": true, "authRegisterForm": true,
-	"loginFeedback": true, "loginPassword": true, "loginRememberMe": true, "loginUsername": true,
-	"regAgreeTerms": true, "regConfirmPassword": true, "regEmail": true, "regFeedback": true,
-	"regPassword": true, "regUsername": true, "regWelcomeTip": true,
-	"tabBtnLogin": true, "tabBtnRegister": true,
-	"sidebarToggleBtn": true, "sidebarUserName": true,
+	"aeroToastNotice":  true, // 运行时创建
+	"sidebarToggleBtn": true,
 }
 
 func TestIndexHTMLTagsAreBalanced(t *testing.T) {
