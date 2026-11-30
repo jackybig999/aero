@@ -19,6 +19,19 @@ type fakeClock struct {
 	t  time.Time
 }
 
+func (c *flowClassifier) classify(pkt []byte) (class flowClass, newTCP bool) {
+	return c.classifyR(pkt, true)
+}
+
+func (c *flowClassifier) classifyR(pkt []byte, rUp bool) (class flowClass, newTCP bool) {
+	var gen uint64
+	if rUp {
+		gen = 1
+	}
+	class, newTCP, _ = c.classifyG(pkt, gen)
+	return class, newTCP
+}
+
 func (c *fakeClock) now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()

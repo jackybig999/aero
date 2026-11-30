@@ -24,12 +24,6 @@ import (
 )
 
 var (
-	// CurrentMaxDatagramSize 动态最大数据报载荷（初始 1336，对齐 Next-MTU 1360）
-	CurrentMaxDatagramSize atomic.Int32
-
-	mtuSetterMu     sync.RWMutex
-	globalMTUSetter func(mtu int) error
-
 	pinsMu  sync.RWMutex
 	pinsSet = make(map[string]struct{})
 
@@ -38,47 +32,6 @@ var (
 	factoryMu               sync.RWMutex
 	globalPacketConnFactory PacketConnFactory
 )
-
-func init() {
-	CurrentMaxDatagramSize.Store(1336)
-}
-
-// GetCurrentMaxDatagramSize 获取当前最大数据报有效载荷大小
-func GetCurrentMaxDatagramSize() int {
-	sz := int(CurrentMaxDatagramSize.Load())
-	if sz <= 0 {
-		return 1336
-	}
-	return sz
-}
-
-// SetCurrentMaxDatagramSize 更新当前最大数据报有效载荷大小
-func SetCurrentMaxDatagramSize(sz int) {
-	if sz > 0 {
-		CurrentMaxDatagramSize.Store(int32(sz))
-	}
-}
-
-// RegisterVirtualNICMTUSetter 注册虚拟网卡动态 MTU 设置回调
-func RegisterVirtualNICMTUSetter(setter func(mtu int) error) {
-	mtuSetterMu.Lock()
-	defer mtuSetterMu.Unlock()
-	globalMTUSetter = setter
-}
-
-// SetVirtualNICMTU 动态调用虚拟网卡 MTU 设置器
-func SetVirtualNICMTU(mtu int) {
-	mtuSetterMu.RLock()
-	setter := globalMTUSetter
-	mtuSetterMu.RUnlock()
-	if setter != nil {
-		if err := setter(mtu); err != nil {
-			log.Printf("[QUIC] dynamic update virtual NIC MTU=%d failed: %v", mtu, err)
-		} else {
-			log.Printf("[QUIC] dynamic updated virtual NIC MTU=%d", mtu)
-		}
-	}
-}
 
 // PacketConnFactory 物理底层 UDP Socket 工厂函数
 type PacketConnFactory func(ctx context.Context, network string) (net.PacketConn, error)
@@ -639,41 +592,6 @@ func (c *Client) OpenStream(ctx context.Context) (Stream, error) {
 		return nil, fmt.Errorf("open stream: %w", err)
 	}
 	return &quicStreamWrapper{stream: stream}, nil
-}
-
-// SendDatagram 发送数据报并捕获 DatagramTooLargeError
-func (c *Client) SendDatagram(payload []byte) error {
-	if c == nil || c.conn == nil {
-		return errors.New("client connection closed")
-	}
-	c.lastActive.Store(time.Now().UnixMilli())
-	maxSize := GetCurrentMaxDatagramSize()
-	if len(payload) > maxSize {
-		return fmt.Errorf("datagram size %d exceeds max %d", len(payload), maxSize)
-	}
-
-	err := c.conn.SendDatagram(payload)
-	if err != nil {
-		var dtle *quic.DatagramTooLargeError
-		if errors.As(err, &dtle) {
-			newSize := int(dtle.MaxDatagramPayloadSize)
-			if newSize > 0 && newSize < maxSize {
-				SetCurrentMaxDatagramSize(newSize)
-				SetVirtualNICMTU(newSize + 24)
-			}
-		}
-		return err
-	}
-	return nil
-}
-
-// ReceiveDatagram 接收数据报
-func (c *Client) ReceiveDatagram(ctx context.Context) ([]byte, error) {
-	if c == nil || c.conn == nil {
-		return nil, errors.New("client connection closed")
-	}
-	c.lastActive.Store(time.Now().UnixMilli())
-	return c.conn.ReceiveDatagram(ctx)
 }
 
 // Close 关闭 QUIC 连接，并释放 Dial 创建的 Transport 与 UDP socket（可重复调用）。

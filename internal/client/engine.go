@@ -223,11 +223,6 @@ func NewEngine() *Engine {
 		return sessMgr.DoHQuery(ctx, dnsReq)
 	})
 
-	// 将短流解析器连接至 DNS 处理器
-	dns.SetTunnelResolver(func(ctx context.Context, domain string) (net.IP, error) {
-		return tunnel.ResolveDNS(ctx, domain)
-	})
-
 	eng := &Engine{
 		splitEngine:       split,
 		dnsHandler:        dns,

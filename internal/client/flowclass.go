@@ -282,21 +282,6 @@ func newFlowClassifier() *flowClassifier {
 	return c
 }
 
-// classify 等价于 R 可用时的 classifyR。
-func (c *flowClassifier) classify(pkt []byte) (class flowClass, newTCP bool) {
-	return c.classifyR(pkt, true)
-}
-
-// classifyR 是 classifyG 的简写：rUp 为真表示 R 可用（代次固定为 1），丢弃流的代次。
-func (c *flowClassifier) classifyR(pkt []byte, rUp bool) (class flowClass, newTCP bool) {
-	var gen uint64
-	if rUp {
-		gen = 1
-	}
-	class, newTCP, _ = c.classifyG(pkt, gen)
-	return class, newTCP
-}
-
 // classifyG 返回 pkt 应走的会话；newTCP 表示这是一个纯 SYN（新连接的第一个包）；flowGen 是这条流固定到 R 时的链路代次。
 // gen 是 R 当前链路的代次，0 表示 R 不可用：此时普通 TCP 的新连接留在 default。
 // 复用层据 flowGen 与当前代次是否相等判断流是否还在原来的 R 链路上（R 重拨后地址变了，旧流不能再续传）。
@@ -365,12 +350,3 @@ func (c *flowClassifier) classifyG(pkt []byte, gen uint64) (class flowClass, new
 
 // reliableOn 报告普通 TCP 是否按设置走 R（通道开关与回退开关都开着）。
 func (c *flowClassifier) reliableOn() bool { return c.enabled.Load() && c.reliableTCP.Load() }
-
-// tcpKeyOf 返回 pkt 的流表键；pkt 不是带完整 TCP 头的 IPv4 包时 ok 为 false。
-func tcpKeyOf(pkt []byte) (k tcpFlowKey, ok bool) {
-	ihl := ipv4Header(pkt)
-	if ihl == 0 || pkt[9] != 6 || len(pkt) < ihl+4 {
-		return tcpFlowKey{}, false
-	}
-	return tcpFlowKey{dst: netip.AddrFrom4([4]byte(pkt[16:20])), sport: binary.BigEndian.Uint16(pkt[ihl : ihl+2]), dport: binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])}, true
-}

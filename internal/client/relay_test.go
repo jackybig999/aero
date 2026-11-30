@@ -233,26 +233,6 @@ func TestRelayTraffic_PrefixedUDPConn(t *testing.T) {
 	}
 }
 
-// TestStackEngine_NilDialerGracefulDrop 验证当 dialer 为 nil 时，出站 TCP/UDP 数据报被安全丢弃而绝不发生 panic
-func TestStackEngine_NilDialerGracefulDrop(t *testing.T) {
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	stackEng := NewStackEngine(mockDev, nil, nil)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start() failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	// 注入 UDP 数据包，断言在 dialer == nil 时安全退出绝不崩溃
-	srcIP := net.ParseIP("10.88.0.2")
-	dstIP := net.ParseIP("1.1.1.1")
-	udpPkt := buildIPv4UDPPacket(srcIP, dstIP, 45678, 12345, []byte("nil-dialer-udp-payload"))
-	mockDev.injectPacket(udpPkt)
-
-	time.Sleep(50 * time.Millisecond)
-}
-
 func TestEngine_DialUDP_DirectSplit(t *testing.T) {
 	eng := NewEngine()
 	defer eng.Close()

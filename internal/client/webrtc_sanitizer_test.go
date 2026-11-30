@@ -164,7 +164,7 @@ func TestBDPStackBuffers(t *testing.T) {
 	mockDev := newMockTunDevice()
 	defer mockDev.Close()
 
-	stackEng := NewStackEngine(mockDev, nil, nil)
+	stackEng := NewStackEngineWithConn(mockDev, newMockIPPacketConn(), nil)
 	if err := stackEng.Start(); err != nil {
 		t.Fatalf("Start() failed: %v", err)
 	}

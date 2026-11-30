@@ -46,9 +46,6 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
-// TunnelDNSResolver 隧道短流 DNS 解析函数类型
-type TunnelDNSResolver func(ctx context.Context, domain string) (net.IP, error)
-
 // DoHResolver DoH 解析函数类型 (POST /dns-query)
 type DoHResolver func(ctx context.Context, dnsReq []byte) ([]byte, error)
 
@@ -62,7 +59,6 @@ type DNSHandler struct {
 	cfgMu          sync.RWMutex
 	edgeHost       string
 	edgeIP         net.IP
-	tunnelResolver TunnelDNSResolver
 	dohResolver    DoHResolver
 	physicalDNS    string
 	physicalDialer func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -177,13 +173,6 @@ func (h *DNSHandler) SetEdge(host string, ip net.IP) {
 	h.cfgMu.Lock()
 	h.edgeHost = host
 	h.edgeIP = ipCopy
-	h.cfgMu.Unlock()
-}
-
-// SetTunnelResolver 绑定隧道内短流解析器
-func (h *DNSHandler) SetTunnelResolver(resolver TunnelDNSResolver) {
-	h.cfgMu.Lock()
-	h.tunnelResolver = resolver
 	h.cfgMu.Unlock()
 }
 
@@ -892,9 +881,4 @@ func encodeDNSName(domain string) []byte {
 	}
 	buf = append(buf, 0x00)
 	return buf
-}
-
-// extractFirstIPv4FromResponse 从 DNS wire 响应报文中解析第一条 A 记录的 IPv4 地址
-func extractFirstIPv4FromResponse(resp []byte) net.IP {
-	return parseFirstIPv4FromDNSResponse(resp)
 }
