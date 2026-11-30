@@ -213,18 +213,12 @@ func (h *GeoDataHandler) fetchAndUpdateWithContext(parentCtx context.Context) er
 			return err
 		}
 
-		// Atomic disk persistence: write to .tmp, then rename
+		// Atomic disk persistence: writeFileAtomic (.tmp-* -> Sync -> Rename -> dir Sync)
 		if err := os.MkdirAll(h.dataDir, 0o755); err != nil {
 			return fmt.Errorf("create geodata dir: %w", err)
 		}
-
-		tmpFile := h.filePath + ".tmp"
-		if err := os.WriteFile(tmpFile, body, 0o644); err != nil {
-			return fmt.Errorf("write temp geodata: %w", err)
-		}
-		if err := os.Rename(tmpFile, h.filePath); err != nil {
-			_ = os.Remove(tmpFile)
-			return fmt.Errorf("rename geodata: %w", err)
+		if err := writeFileAtomic(h.filePath, body, 0o644); err != nil {
+			return fmt.Errorf("write geodata: %w", err)
 		}
 
 		h.mu.Lock()

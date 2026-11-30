@@ -353,11 +353,7 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 		echVal = strings.TrimSpace(p.ECH)
 	}
 	if echVal == "" && len(s.meta.Document.Servers) > 0 {
-		if s.meta.Document.Servers[0].ECH != "" {
-			echVal = s.meta.Document.Servers[0].ECH
-		} else {
-			echVal = s.meta.Document.Servers[0].ECH
-		}
+		echVal = s.meta.Document.Servers[0].ECH
 	}
 
 	srvAddr := p.Address
@@ -410,11 +406,7 @@ func (s *SubStore) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.metaPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.metaPath())
+	return writeFileAtomic(s.metaPath(), data, 0o600)
 }
 
 // withTransports 返回订阅文档的副本，每个节点都带上本程序支持的传输方式；不修改原文档。
@@ -433,52 +425,7 @@ func (s *SubStore) writeClientSubLocked() error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(s.dir, "client-sub.json")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// UpdatePrimaryPort updates the primary port and recalculates alt_ports in sub metadata & client-sub.json
-func (s *SubStore) UpdatePrimaryPort(port int, host string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if len(s.meta.Document.Servers) == 0 {
-		return nil
-	}
-	targetHost := host
-	if targetHost == "" {
-		targetHost = s.meta.Document.Servers[0].Host
-	}
-	if targetHost == "" {
-		targetHost = s.meta.Document.Servers[0].SNI
-	}
-	if port == 443 {
-		s.meta.Document.Servers[0].Address = targetHost
-	} else {
-		s.meta.Document.Servers[0].Address = net.JoinHostPort(targetHost, strconv.Itoa(port))
-	}
-
-	candidates := StandardCandidatePorts
-	altPorts := []int{443}
-	if port == 443 {
-		altPorts = append([]int(nil), candidates...)
-	} else {
-		for _, cp := range candidates {
-			if cp != port {
-				altPorts = append(altPorts, cp)
-			}
-		}
-	}
-	s.meta.Document.Servers[0].AltPorts = altPorts
-
-	if err := s.saveLocked(); err != nil {
-		return err
-	}
-	return s.writeClientSubLocked()
+	return writeFileAtomic(filepath.Join(s.dir, "client-sub.json"), data, 0o600)
 }
 
 // Secret returns the node subscription secret
@@ -503,38 +450,6 @@ func (s *SubStore) Document() SubDocument {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.meta.Document
-}
-
-// GetECH returns the current ECH configuration from the default server.
-func (s *SubStore) GetECH() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if len(s.meta.Document.Servers) > 0 {
-		if s.meta.Document.Servers[0].ECH != "" {
-			return s.meta.Document.Servers[0].ECH
-		}
-		return s.meta.Document.Servers[0].ECH
-	}
-	return ""
-}
-
-// SetECH updates the ECH configuration on the default server, re-signs the document, and persists.
-func (s *SubStore) SetECH(ech string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.meta.Document.Servers) == 0 {
-		s.meta.Document.Servers = []SubServer{{
-			Name:     "default",
-			Protocol: "connect-ip",
-			ECH:      ech,
-		}}
-	} else {
-		s.meta.Document.Servers[0].ECH = ech
-	}
-	if err := s.saveLocked(); err != nil {
-		return err
-	}
-	return s.writeClientSubLocked()
 }
 
 // UpsertUserSub adds or updates a user-specific subscription
