@@ -72,8 +72,6 @@ func copyFile(src, dst string) error {
 // unzipWorkers 是解压并行度：Windows 上每个新写入的文件都要过一次实时扫描，多个文件同时写能把等待重叠起来。
 const unzipWorkers = 4
 
-func unzipArchive(src, dest string) error { return unzipArchiveProgress(src, dest, nil) }
-
 // unzipArchiveProgress 并行解压 zip 到 dest；progress 收到已解压的文件数与总数（可为 nil，可能被多个协程并发调用，须自行加锁）。
 // 先顺序建好目录并检查所有路径（防 zip slip），再用工作协程写文件。任一文件失败即中止并返回第一个错误。
 func unzipArchiveProgress(src, dest string, progress func(done, total int)) error {
@@ -182,42 +180,6 @@ func getCfTPlatform() string {
 func getChromeCfTDownloadURL(version string) string {
 	platform := getCfTPlatform()
 	return fmt.Sprintf("https://storage.googleapis.com/chrome-for-testing-public/%s/%s/chrome-%s.zip", version, platform, platform)
-}
-
-func getSystemFirefoxLocale() string {
-	sys := GetHostSystemLocale()
-	low := strings.ToLower(sys)
-	if strings.HasPrefix(low, "zh") {
-		if strings.Contains(low, "tw") {
-			return "zh-TW"
-		}
-		return "zh-CN"
-	}
-	if strings.HasPrefix(low, "en") {
-		if strings.Contains(low, "gb") || strings.Contains(low, "uk") {
-			return "en-GB"
-		}
-		return "en-US"
-	}
-	if strings.HasPrefix(low, "ja") {
-		return "ja"
-	}
-	if strings.HasPrefix(low, "de") {
-		return "de"
-	}
-	if strings.HasPrefix(low, "fr") {
-		return "fr"
-	}
-	if strings.HasPrefix(low, "ru") {
-		return "ru"
-	}
-	if strings.HasPrefix(low, "es") {
-		return "es-ES"
-	}
-	if strings.HasPrefix(low, "it") {
-		return "it"
-	}
-	return "en-US"
 }
 
 // Firefox 内核来自 Playwright 发布的 Firefox 构建（cdn.playwright.dev/builds/firefox/<构建号>/…），构建号与 Firefox 版本一一对应。
@@ -422,54 +384,6 @@ func InvalidateOfficialKernelsCache() {
 	cachedOfficialKernelsMu.Lock()
 	cachedOfficialKernels = nil
 	cachedOfficialKernelsMu.Unlock()
-}
-
-// DetectLocalBrowsers 智能扫描宿主机已安装的 Chrome 和 Firefox 路径
-func DetectLocalBrowsers() []LocalBrowserPath {
-	var results []LocalBrowserPath
-
-	if runtime.GOOS == "windows" {
-		chromePaths := []string{
-			`C:\Program Files\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
-			filepath.Join(os.Getenv("LOCALAPPDATA"), `Google\Chrome\Application\chrome.exe`),
-		}
-		for _, p := range chromePaths {
-			if _, err := os.Stat(p); err == nil {
-				results = append(results, LocalBrowserPath{Type: "chrome", Path: p})
-				break
-			}
-		}
-
-		firefoxPaths := []string{
-			`C:\Program Files\Mozilla Firefox\firefox.exe`,
-			`C:\Program Files (x86)\Mozilla Firefox\firefox.exe`,
-			filepath.Join(os.Getenv("LOCALAPPDATA"), `Mozilla Firefox\firefox.exe`),
-		}
-		for _, p := range firefoxPaths {
-			if _, err := os.Stat(p); err == nil {
-				results = append(results, LocalBrowserPath{Type: "firefox", Path: p})
-				break
-			}
-		}
-	} else if runtime.GOOS == "darwin" {
-		chromePath := "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-		if _, err := os.Stat(chromePath); err == nil {
-			results = append(results, LocalBrowserPath{Type: "chrome", Path: chromePath})
-		}
-		firefoxPath := "/Applications/Firefox.app/Contents/MacOS/firefox"
-		if _, err := os.Stat(firefoxPath); err == nil {
-			results = append(results, LocalBrowserPath{Type: "firefox", Path: firefoxPath})
-		}
-	}
-
-	return results
-}
-
-// FetchRecentKernels 获取 Chrome 与 Firefox 官方最近两代版本信息；某一项取不到时用离线兜底补齐。
-func FetchRecentKernels(ctx context.Context, proxyCfg *ProxyConfig) ([]KernelVersionInfo, error) {
-	list, _ := fetchRecentKernelsOnline(ctx, proxyCfg)
-	return list, nil
 }
 
 // fetchRecentKernelsOnline 返回清单与“是否全部来自在线查询”。

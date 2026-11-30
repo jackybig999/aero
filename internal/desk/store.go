@@ -111,13 +111,6 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	return globalDB, nil
 }
 
-// GetDB 获取全局数据库句柄
-func GetDB() *sql.DB {
-	dbMutex.RLock()
-	defer dbMutex.RUnlock()
-	return globalDB
-}
-
 // CloseDB 关闭全局数据库连接
 func CloseDB() error {
 	dbMutex.Lock()

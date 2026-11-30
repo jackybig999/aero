@@ -37,26 +37,6 @@ func NewHistoryStore(dataDir string) *HistoryStore {
 	return s
 }
 
-func (s *HistoryStore) Record(itemType, name, detail, status string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	item := HistoryItem{
-		ID:        time.Now().Format("20060102150405.000"),
-		Type:      itemType,
-		Name:      name,
-		Detail:    detail,
-		Status:    status,
-		Timestamp: time.Now().Format("2006-01-02 15:04:05"),
-	}
-
-	s.items = append([]HistoryItem{item}, s.items...)
-	if len(s.items) > 200 {
-		s.items = s.items[:200]
-	}
-	s.save()
-}
-
 func (s *HistoryStore) GetItems() []HistoryItem {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

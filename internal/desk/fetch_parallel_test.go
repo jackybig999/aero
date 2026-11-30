@@ -48,12 +48,12 @@ func TestDownloadParallelAssemblesFileAndReportsProgress(t *testing.T) {
 	withRoutes(t, &kdlRoute{label: "a", client: srv.Client()})
 	dest := filepath.Join(t.TempDir(), "k.zip")
 	var last atomic.Int64
-	err := downloadParallel(context.Background(), srv.URL, dest, func(p int) {
+	err := downloadParallelLazy(context.Background(), srv.URL, dest, func(p int) {
 		if p < 1 || p > 70 {
 			t.Errorf("进度越界: %d", p)
 		}
 		last.Store(int64(p))
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestDownloadParallelFailsOverFromStalledRoute(t *testing.T) {
 	withRoutes(t, rs...)
 	dest := filepath.Join(t.TempDir(), "k.zip")
 	start := time.Now()
-	if err := downloadParallel(context.Background(), srv.URL, dest, nil); err != nil {
+	if err := downloadParallelLazy(context.Background(), srv.URL, dest, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(dest)
@@ -120,7 +120,7 @@ func TestDownloadParallelRejectsServerWithoutRange(t *testing.T) {
 	}))
 	defer srv.Close()
 	withRoutes(t, &kdlRoute{label: "a", client: srv.Client()})
-	if err := downloadParallel(context.Background(), srv.URL, filepath.Join(t.TempDir(), "k.zip"), nil); err == nil {
+	if err := downloadParallelLazy(context.Background(), srv.URL, filepath.Join(t.TempDir(), "k.zip"), nil, nil); err == nil {
 		t.Fatal("不支持 Range 时应返回错误，由调用方退回单流")
 	}
 }
@@ -131,7 +131,7 @@ func TestDownloadParallelHonorsCancel(t *testing.T) {
 	withRoutes(t, &kdlRoute{label: "a", client: srv.Client()})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := downloadParallel(ctx, srv.URL, filepath.Join(t.TempDir(), "k.zip"), nil); err == nil {
+	if err := downloadParallelLazy(ctx, srv.URL, filepath.Join(t.TempDir(), "k.zip"), nil, nil); err == nil {
 		t.Fatal("已取消的上下文应返回错误")
 	}
 }
@@ -191,7 +191,7 @@ func TestDownloadParallelWithMirrorRoute(t *testing.T) {
 	// 大小不符：镜像不被使用。
 	bad := &kdlRoute{label: "mirror", client: mirror.Client(), url: mirror.URL + "/mirror/k.zip", wantSize: int64(len(blob)) + 1}
 	dest := filepath.Join(t.TempDir(), "a.zip")
-	if err := downloadParallelWith(context.Background(), official.URL+"/k.zip", dest, nil, []*kdlRoute{bad}); err != nil {
+	if err := downloadParallelLazy(context.Background(), official.URL+"/k.zip", dest, nil, func() []*kdlRoute { return []*kdlRoute{bad} }); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, blob) {
@@ -205,7 +205,7 @@ func TestDownloadParallelWithMirrorRoute(t *testing.T) {
 	mirrorHits.Store(0)
 	good := &kdlRoute{label: "mirror", client: mirror.Client(), url: mirror.URL + "/mirror/k.zip", wantSize: int64(len(blob))}
 	dest2 := filepath.Join(t.TempDir(), "b.zip")
-	if err := downloadParallelWith(context.Background(), official.URL+"/k.zip", dest2, nil, []*kdlRoute{good}); err != nil {
+	if err := downloadParallelLazy(context.Background(), official.URL+"/k.zip", dest2, nil, func() []*kdlRoute { return []*kdlRoute{good} }); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dest2); !bytes.Equal(got, blob) {

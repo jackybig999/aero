@@ -48,7 +48,7 @@ func TestRealFirefoxInjectionPerEnvironment(t *testing.T) {
 	}
 	path := filepath.Join(link, filepath.Base(ff))
 
-	svc, err := StartBrowserCheck()
+	svc, err := StartBrowserCheckIn(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

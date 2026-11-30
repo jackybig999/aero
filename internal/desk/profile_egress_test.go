@@ -57,15 +57,15 @@ func newEgressTestService(t *testing.T) *AppService {
 
 func TestSaveCustomProxyEncryptsAndDedupes(t *testing.T) {
 	s := newEgressTestService(t)
-	id1, err := s.saveCustomProxy(1, "http://alice:Sup3r@1.2.3.4:8080")
+	id1, err := s.saveCustomProxyProto(1, "http://alice:Sup3r@1.2.3.4:8080", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	id2, err := s.saveCustomProxy(1, "alice:Sup3r@1.2.3.4:8080")
+	id2, err := s.saveCustomProxyProto(1, "alice:Sup3r@1.2.3.4:8080", "")
 	if err != nil || id2 != id1 {
 		t.Fatalf("相同代理应复用: %d vs %d (%v)", id1, id2, err)
 	}
-	id3, _ := s.saveCustomProxy(1, "http://alice:Other@1.2.3.4:8080")
+	id3, _ := s.saveCustomProxyProto(1, "http://alice:Other@1.2.3.4:8080", "")
 	if id3 == id1 {
 		t.Fatal("密码不同应是另一条")
 	}
@@ -80,7 +80,7 @@ func TestSaveCustomProxyEncryptsAndDedupes(t *testing.T) {
 	if err != nil || cfg.Password != "Sup3r" || cfg.Username != "alice" {
 		t.Fatalf("GetProxyConfig = %+v, %v", cfg, err)
 	}
-	if _, err := s.saveCustomProxy(1, "garbage"); err == nil {
+	if _, err := s.saveCustomProxyProto(1, "garbage", ""); err == nil {
 		t.Fatal("无法识别的代理串应报错，而不是静默忽略")
 	}
 }
@@ -135,7 +135,7 @@ func TestProfileKeepsEgressModeAcrossUpdate(t *testing.T) {
 func TestProxyParseErrorsDoNotEchoCredentials(t *testing.T) {
 	s := newEgressTestService(t)
 	for _, raw := range []string{"http://user:TOPSECRET@[bad", "user:TOPSECRET@nohostport", "a:b:c:TOPSECRET:e:f", "://user:TOPSECRET@"} {
-		_, err := s.saveCustomProxy(1, raw)
+		_, err := s.saveCustomProxyProto(1, raw, "")
 		if err == nil {
 			t.Errorf("%q 应报错", raw)
 			continue

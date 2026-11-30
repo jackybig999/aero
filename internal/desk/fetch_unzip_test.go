@@ -80,7 +80,7 @@ func TestUnzipArchiveRejectsZipSlipBeforeWritingAnything(t *testing.T) {
 	if err := os.Mkdir(dest, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := unzipArchive(src, dest); err == nil {
+	if err := unzipArchiveProgress(src, dest, nil); err == nil {
 		t.Fatal("路径越界的条目应被拒绝")
 	}
 	if _, err := os.Stat(filepath.Join(parent, "escape.txt")); err == nil {
@@ -101,7 +101,7 @@ func TestUnzipArchiveRejectsDuplicateEntries(t *testing.T) {
 	}
 	_ = zw.Close()
 	_ = f.Close()
-	if err := unzipArchive(src, t.TempDir()); err == nil {
+	if err := unzipArchiveProgress(src, t.TempDir(), nil); err == nil {
 		t.Fatal("重名条目应被拒绝")
 	}
 }

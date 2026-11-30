@@ -26,11 +26,6 @@ func TestSafariOnlyOnMac(t *testing.T) {
 			safari = append(safari, k)
 		}
 	}
-	for _, b := range DetectLocalBrowsers() {
-		if b.Type == "safari" {
-			t.Errorf("不再探测系统 Safari: %+v", b)
-		}
-	}
 	if runtime.GOOS != "darwin" {
 		if len(safari) != 0 {
 			t.Fatalf("非 macOS 的内核清单里不应有 Safari: %+v", safari)

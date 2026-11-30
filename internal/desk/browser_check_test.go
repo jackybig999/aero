@@ -12,7 +12,7 @@ import (
 )
 
 func TestBrowserCheckServiceTokensAndReports(t *testing.T) {
-	svc, err := StartBrowserCheck()
+	svc, err := StartBrowserCheckIn(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestBrowserCheckServiceTokensAndReports(t *testing.T) {
 }
 
 func TestBrowserCheckKeepsOnlyRecentEnvironments(t *testing.T) {
-	svc, err := StartBrowserCheck()
+	svc, err := StartBrowserCheckIn(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

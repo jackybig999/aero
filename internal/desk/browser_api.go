@@ -379,15 +379,6 @@ type BrowserScriptParams struct {
 // BrowserBuildScript 生成页面、iframe 与 Worker 共用的注入脚本。
 func BrowserBuildScript(p BrowserScriptParams) string { return browserBuildScript(p) }
 
-// BrowserExtensionFlag 为注入脚本生成内嵌扩展并返回 --load-extension 参数（仅 Chrome for Testing / Chromium 有效）。
-func BrowserExtensionFlag(userDataDir, script string) (string, error) {
-	dir, err := browserWriteInjectionExtension(userDataDir, script)
-	if err != nil {
-		return "", err
-	}
-	return "--load-extension=" + dir, nil
-}
-
 // BrowserBrand 是一个环境的 Aero 外观信息（环境名、强调色、出口与指纹摘要等），用法见 browser_brand.go。
 type BrowserBrand struct {
 	ProfileID int64
@@ -497,15 +488,6 @@ type BrowserExitInfo struct {
 
 // BrowserCheckService 是内嵌的本地检测页服务（回环、令牌隔离）。
 type BrowserCheckService struct{ c *browserCheckServer }
-
-// StartBrowserCheck 启动检测页服务；调用方负责 Close。
-func StartBrowserCheck() (*BrowserCheckService, error) {
-	c, err := startBrowserCheck()
-	if err != nil {
-		return nil, err
-	}
-	return &BrowserCheckService{c: c}, nil
-}
 
 // BrowserHasSession 判断环境的数据目录里是否已有可恢复的浏览器会话（有则启动时只恢复它，不再开起始页）。
 func BrowserHasSession(dataDir string, profileID int64, kernelType string) bool {

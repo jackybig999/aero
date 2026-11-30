@@ -26,8 +26,6 @@ type AppService struct {
 	SysProxyDetector SysProxyDetector
 	DataDir          string
 	ServerPort       int
-	healthTicker     *time.Ticker
-	healthStopChan   chan struct{}
 	statusCache      sync.Map      // profID(int64) -> status(string)
 	browser          *BrowserPorts // 浏览器模块依赖（见 browser_api.go）
 	checkMu          sync.Mutex
@@ -95,7 +93,6 @@ func InitAppService(db *sql.DB, detector SysProxyDetector, dataDir string, port 
 			SysProxyDetector: detector,
 			DataDir:          dataDir,
 			ServerPort:       port,
-			healthStopChan:   make(chan struct{}),
 			browser:          NewBrowserPorts(func() string { return MixedProxyAddr() }, log.Printf),
 		}
 		// 把旧版明文代理密码加密（迁移前自动备份）；失败只记日志，旧明文仍可读取。
@@ -1047,25 +1044,6 @@ func (s *AppService) BatchDeleteProfiles(ids []int64) map[string]interface{} {
 	return map[string]interface{}{"deleted_count": deleted}
 }
 
-// StartProxyHealthPoller 启动后台代理健康定期轮询协程
-func (s *AppService) StartProxyHealthPoller(interval time.Duration) {
-	if interval <= 0 {
-		interval = 5 * time.Minute
-	}
-	s.healthTicker = time.NewTicker(interval)
-
-	go func() {
-		for {
-			select {
-			case <-s.healthTicker.C:
-				s.CheckAllProxiesHealth()
-			case <-s.healthStopChan:
-				return
-			}
-		}
-	}()
-}
-
 // CheckAllProxiesHealth 检查所有已保存代理的健康状态
 func (s *AppService) CheckAllProxiesHealth() {
 	rows, err := s.DB.Query(`SELECT id, raw_input, protocol, host, port, COALESCE(username,''), COALESCE(password,'') FROM proxies`)
@@ -1140,19 +1118,6 @@ func (s *AppService) CheckAllProxiesHealth() {
 	wg.Wait()
 }
 
-// StopHealthPoller 停止健康检测定时器
-func (s *AppService) StopHealthPoller() {
-	if s.healthTicker != nil {
-		s.healthTicker.Stop()
-	}
-	if s.healthStopChan != nil {
-		select {
-		case s.healthStopChan <- struct{}{}:
-		default:
-		}
-	}
-}
-
 // VPNInfo VPN/TUN 状态模型
 type VPNInfo struct {
 	Detected  bool   `json:"detected"`
@@ -1190,66 +1155,6 @@ var (
 
 func DefaultConfigPath() string {
 	return "config.json"
-}
-
-// LoadOrCreateUnifiedConfig 加载单一全局配置文件
-func LoadOrCreateUnifiedConfig(path string) (*UnifiedConfig, error) {
-	configMutex.Lock()
-	defer configMutex.Unlock()
-
-	if path == "" {
-		path = DefaultConfigPath()
-	}
-	configFilePath = path
-
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		cfg := &UnifiedConfig{
-			AppVersion:  "2.0",
-			LastUpdated: time.Now().Format(time.RFC3339),
-			OS:          runtime.GOOS,
-			VPN: VPNInfo{
-				Detected: false,
-			},
-			SystemProxy: ProxyConfig{
-				Enabled: false,
-			},
-			Settings: AppSettings{
-				DefaultKernel: "chrome",
-				AutoCheckVPN:  true,
-				WindowWidth:   1120,
-				WindowHeight:  760,
-			},
-			Profiles: make([]*Profile, 0),
-			Proxies:  make([]*ProxyItem, 0),
-		}
-
-		data, err := json.MarshalIndent(cfg, "", "  ")
-		if err == nil {
-			_ = os.WriteFile(path, data, 0644)
-		}
-		globalConfig = cfg
-		return globalConfig, nil
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("读取配置文件失败: %w", err)
-	}
-
-	var cfg UnifiedConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("解析配置文件 JSON 失败: %w", err)
-	}
-
-	globalConfig = &cfg
-	return globalConfig, nil
-}
-
-// GetUnifiedConfig 获取当前全局内存配置
-func GetUnifiedConfig() *UnifiedConfig {
-	configMutex.RLock()
-	defer configMutex.RUnlock()
-	return globalConfig
 }
 
 // SaveUnifiedConfig 保存全局配置回唯一配置文件

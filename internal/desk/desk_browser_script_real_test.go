@@ -215,7 +215,7 @@ func TestBrowserBuildScriptEmbedsParamsSafely(t *testing.T) {
 
 // 回归：三种预设的环境，经真实 Chromium 加载本地自检页，页面、iframe、Worker 三处与期望值全部一致。
 func TestRealBrowserLocalCheckPassesForEveryPreset(t *testing.T) {
-	svc, err := StartBrowserCheck()
+	svc, err := StartBrowserCheckIn(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

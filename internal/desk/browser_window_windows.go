@@ -17,7 +17,6 @@ import (
 
 var (
 	brandUser32               = syscall.NewLazyDLL("user32.dll")
-	brandKernel32             = syscall.NewLazyDLL("kernel32.dll")
 	procEnumWindows           = brandUser32.NewProc("EnumWindows")
 	procGetWindowThreadProcID = brandUser32.NewProc("GetWindowThreadProcessId")
 	procIsWindowVisible       = brandUser32.NewProc("IsWindowVisible")
