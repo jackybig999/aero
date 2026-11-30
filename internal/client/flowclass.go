@@ -353,7 +353,11 @@ func (c *flowClassifier) classifyG(pkt []byte, gen uint64) (class flowClass, new
 		cl = flowReliable
 	}
 	if cl == flowDefault {
-		gen = 0
+		// default 流不进流表：查表落空本来就按 default 处理（见上面“中途包”分支）。
+		// 若写入，每条普通连接都会占一个表项，表满后按 LRU 把已固定在 AI/R 会话上的流挤出去，
+		// 被挤掉的流之后改走 default 就会卡住。源端口复用时要清掉同键的旧条目。
+		c.flows.remove(key)
+		return flowDefault, true, 0
 	}
 	c.flows.set(key, cl, gen)
 	return cl, true, gen

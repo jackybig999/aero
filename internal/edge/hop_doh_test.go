@@ -37,7 +37,7 @@ func startHopPair(t *testing.T, egressUp, ingressUp *fakeDNS, ingressCred string
 
 	ingressListen, ingressHost := findTestAddr()
 	ingress, err = NewServer(ServerConfig{
-		Listen: ingressListen, Domain: ingressHost, Token: "client-user-token", Role: "ingress",
+		Listen: ingressListen, Domain: ingressHost, Token: "client-user-token", Role: "ingress", ExperimentalIngress: true,
 		HopCredential: ingressCred, NextHopAddr: egress.Addr(), DataDir: t.TempDir(), AllowSelfSignedCertForTest: true,
 	})
 	if err != nil {

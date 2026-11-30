@@ -461,11 +461,17 @@ func ConfigureGlobalTunnelDevice(devName string, ipv4CIDR, ipv6CIDR string, mtu 
 		mtu = 1360
 	}
 
+	// IPv4 地址是 CONNECT-IP 数据面的必要条件：配不上就必须报错，否则服务照样“就绪”，数据面却静默不通。
 	if ipv4CIDR != "" {
-		_ = runHostCmd("ip", "addr", "replace", ipv4CIDR, "dev", devName)
+		if err := runHostCmd("ip", "addr", "replace", ipv4CIDR, "dev", devName); err != nil {
+			return fmt.Errorf("set IPv4 address %s on %s: %w", ipv4CIDR, devName, err)
+		}
 	}
+	// IPv6 允许失败：宿主可能禁用了 IPv6，此时只是不提供 IPv6，不应让节点起不来。
 	if ipv6CIDR != "" {
-		_ = runHostCmd("ip", "-6", "addr", "replace", ipv6CIDR, "dev", devName)
+		if err := runHostCmd("ip", "-6", "addr", "replace", ipv6CIDR, "dev", devName); err != nil {
+			log.Printf("[EDGE-NET] WARN: set IPv6 address %s on %s failed (IPv6 unavailable on host?): %v", ipv6CIDR, devName, err)
+		}
 	}
 	if err := runHostCmd("ip", "link", "set", "dev", devName, "mtu", strconv.Itoa(mtu), "up"); err != nil {
 		return fmt.Errorf("set dev %s mtu and up: %w", devName, err)

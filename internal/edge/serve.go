@@ -64,9 +64,10 @@ type ServerConfig struct {
 	ISPAffinity                string                        `json:"isp_affinity,omitempty" yaml:"isp_affinity"`
 	IP                         string                        `json:"ip,omitempty" yaml:"ip"`
 	AltPorts                   []int                         `json:"alt_ports,omitempty" yaml:"alt_ports"`
-	AllowSelfSignedCertForTest bool                          `json:"-"`                        // 仅允许单元测试显式开启，生产环境严禁自签
-	Role                       string                        `json:"role,omitempty"`           // single|ingress|egress, default single
-	HopCredential              string                        `json:"hop_credential,omitempty"` // hop credential for multi-hop (strictly distinct from user token)
+	AllowSelfSignedCertForTest bool                          `json:"-"`                              // 仅允许单元测试显式开启，生产环境严禁自签
+	Role                       string                        `json:"role,omitempty"`                 // single|ingress|egress, default single
+	ExperimentalIngress        bool                          `json:"experimental_ingress,omitempty"` // role=ingress 生产不启用（api/dataplane.md §8）：必须显式打开此实验开关才允许启动
+	HopCredential              string                        `json:"hop_credential,omitempty"`       // hop credential for multi-hop (strictly distinct from user token)
 	NextHopAddr                string                        `json:"next_hop_addr,omitempty" yaml:"next_hop_addr"`
 	NextHopSNI                 string                        `json:"next_hop_sni,omitempty" yaml:"next_hop_sni"`
 	ECH                        string                        `json:"ech,omitempty" yaml:"ech"`
@@ -190,6 +191,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if role == "ingress" && strings.TrimSpace(cfg.NextHopAddr) == "" {
 		return nil, fmt.Errorf("next hop address required: ingress role requires valid next_hop_addr")
+	}
+	if role == "ingress" && !cfg.ExperimentalIngress {
+		// 多跳入口生产已锁定（2026-12-01 用户决定）：默认拒绝启动，避免误配置后把入口暴露成出口。
+		return nil, fmt.Errorf("role=ingress is disabled in production (experimental): set experimental_ingress=true to enable")
 	}
 
 	if cfg.Listen == "" {
@@ -470,7 +475,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			log.Printf("[EDGE] [WARN] Auto-configured global TUN %s could not be attached: %v (CONNECT-IP proxy may be disabled)", tunDevice, err)
 		} else {
 			log.Printf("[EDGE] Global TUN device %s attached and active for CONNECT-IP data plane", tunDevice)
-			_ = ConfigureGlobalTunnelDevice(tunDevice, "10.88.0.1/16", "fd88:ae80::1/64", 1360)
+			// 地址或链路没配好时拒绝启动：否则 CONNECT-IP 照常接受连接，数据面却静默不通。
+			if err := ConfigureGlobalTunnelDevice(tunDevice, "10.88.0.1/16", "fd88:ae80::1/64", 1360); err != nil {
+				quicServer.Close()
+				return nil, fmt.Errorf("configure global TUN %s: %w (set connect_ip=false to run TCP/UDP proxy only)", tunDevice, err)
+			}
 			// 只有 TUN 就绪后才修改宿主（ADR-0012）；失败时已做的修改由 PrepareHostForTunnel 自行还原。
 			// 准备失败时拒绝启动：否则 CONNECT-IP 照常接受连接但出口不通（静默断网）。
 			if err := PrepareHostForTunnel(absDataDir, tunDevice); err != nil {

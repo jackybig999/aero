@@ -198,7 +198,11 @@ func CheckNode(path string) []CheckItem {
 		} else if strings.TrimSpace(cfg.HopCredential) == "" {
 			add("FAIL", "role", "ingress requires hop_credential")
 		} else {
-			add("OK", "role", "ingress -> %s (TCP/UDP/DoH forwarded; CONNECT-IP disabled)", cfg.NextHopAddr)
+			if !cfg.ExperimentalIngress {
+				add("FAIL", "role", "ingress is disabled in production (experimental): set experimental_ingress=true to enable")
+			} else {
+				add("OK", "role", "ingress -> %s (TCP/UDP/DoH forwarded; CONNECT-IP disabled; experimental)", cfg.NextHopAddr)
+			}
 		}
 	}
 

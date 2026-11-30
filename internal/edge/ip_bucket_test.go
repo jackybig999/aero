@@ -6,6 +6,7 @@ package edge
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestIPBucketKey(t *testing.T) {
@@ -83,5 +84,56 @@ func TestRateLimiterSharesIPv6Prefix(t *testing.T) {
 	}
 	if !rl.Allow("2001:db8:5:6::1") {
 		t.Fatal("其他 /64 有自己的桶")
+	}
+}
+
+// 失败表被活跃条目填满时：新来源的失败仍要被记录并能被封禁（淘汰最久没活动的未封禁条目），
+// 既不能“满了就不记录”（调用方只看 IsBanned，新来源永远不会被封 = 放行），也不能一律拒绝新来源。
+func TestAuthJailFullTableStillBansNewSource(t *testing.T) {
+	j := NewAuthFailureJail()
+	t.Cleanup(j.Close)
+	now := time.Now()
+	j.mu.Lock()
+	for i := 0; i < maxJailEntries; i++ {
+		// lastActive 依次递增：10.0.0.0 最旧。
+		j.records[fmt.Sprintf("10.%d.%d.%d", i>>16&0xff, i>>8&0xff, i&0xff)] = &jailEntry{failures: 1, firstFail: now, lastActive: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	j.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		j.RecordFailure("203.0.113.77")
+	}
+	if !j.IsBanned("203.0.113.77") {
+		t.Fatal("表满后新来源连续失败 5 次仍必须被封禁")
+	}
+	j.mu.RLock()
+	n := len(j.records)
+	_, oldestStillThere := j.records["10.0.0.0"]
+	j.mu.RUnlock()
+	if n > maxJailEntries {
+		t.Fatalf("表不能超过上限: %d", n)
+	}
+	if oldestStillThere {
+		t.Fatal("应淘汰最久没活动的未封禁条目")
+	}
+}
+
+// 全表都在封禁中：淘汰封禁最早到期的，新来源照样能被记录。
+func TestAuthJailFullTableAllBannedEvictsEarliestExpiry(t *testing.T) {
+	j := NewAuthFailureJail()
+	t.Cleanup(j.Close)
+	now := time.Now()
+	j.mu.Lock()
+	for i := 0; i < maxJailEntries; i++ {
+		j.records[fmt.Sprintf("10.%d.%d.%d", i>>16&0xff, i>>8&0xff, i&0xff)] = &jailEntry{failures: 5, firstFail: now, lastActive: now, banUntil: now.Add(time.Hour + time.Duration(i)*time.Second)}
+	}
+	j.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		j.RecordFailure("203.0.113.78")
+	}
+	if !j.IsBanned("203.0.113.78") {
+		t.Fatal("全表封禁时新来源仍应被记录并封禁")
+	}
+	if j.IsBanned("10.0.0.0") {
+		t.Fatal("应淘汰封禁最早到期的条目")
 	}
 }

@@ -479,3 +479,40 @@ func TestClassifyDisabledOverridesReliable(t *testing.T) {
 		t.Fatalf("class=%d", cl)
 	}
 }
+
+// default 流不进流表：大量普通连接不能把已固定在 AI/R 会话上的流按 LRU 挤出去
+// （被挤掉的流之后改走 default 会卡住）；源端口复用时旧条目要被清掉。
+func TestDefaultFlowsDoNotEvictPinnedFlows(t *testing.T) {
+	c, _ := newTestClassifier()
+	c.flows.max = 20
+	c.ai.Add(aiHost, 100*time.Hour)
+	// 一条 AI 流先固定。
+	if cl, _ := c.classify(tcpPacket(natTun, aiHost, 50000, 443, fSYN)); cl != flowAI {
+		t.Fatalf("setup: class=%d", cl)
+	}
+	// 之后来 100 条普通连接（远多于表容量）。
+	for i := 0; i < 100; i++ {
+		if cl, isSYN := c.classify(tcpPacket(natTun, otherHost, uint16(41000+i), 443, fSYN)); cl != flowDefault || !isSYN {
+			t.Fatalf("ordinary connection %d: class=%d syn=%v", i, cl, isSYN)
+		}
+	}
+	if c.flows.len() != 1 || c.flows.evicted.Load() != 0 {
+		t.Fatalf("default flows must not occupy the table: len=%d evicted=%d", c.flows.len(), c.flows.evicted.Load())
+	}
+	if cl, _ := c.classify(tcpPacket(natTun, aiHost, 50000, 443, fACK)); cl != flowAI {
+		t.Fatal("the pinned AI flow was pushed out by default flows")
+	}
+	// 源端口复用：同一键先是 AI 流；登记过期（但流表条目还没空闲过期）后，同键的新 SYN 变成 default，旧条目必须被清掉。
+	c2, clk2 := newTestClassifier()
+	c2.ai.Add(aiHost, time.Minute)
+	if cl, _ := c2.classify(tcpPacket(natTun, aiHost, 50001, 443, fSYN)); cl != flowAI {
+		t.Fatalf("port reuse setup: class=%d", cl)
+	}
+	clk2.advance(6 * time.Minute) // 登记（最短保留 5 分钟）过期，流表空闲期（15 分钟）更长
+	if cl, _ := c2.classify(tcpPacket(natTun, aiHost, 50001, 443, fSYN)); cl != flowDefault {
+		t.Fatalf("port reuse: class=%d, want default after the registration expired", cl)
+	}
+	if _, _, ok := c2.flows.lookup(tcpFlowKey{dst: aiHost, sport: 50001, dport: 443}); ok {
+		t.Fatal("port reuse: stale AI entry must be removed when the same key becomes a default flow")
+	}
+}

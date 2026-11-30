@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -429,9 +428,9 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 		}
 
 		// WARP 策略收敛：统一支持 Fail-Open（平滑放行直连）与 Fail-Closed（审计阻断防泄漏）。
-		// 当配置 FailOpen=true 或设置 AERO_WARP_MODE=fail-open 时平滑放行直连出站；默认保留 Fail-Closed 保护。
-		mode := os.Getenv("AERO_WARP_MODE")
-		failOpen := (warpCfg != nil && warpCfg.FailOpen) || strings.EqualFold(mode, "fail-open")
+		// 只有显式配置的 FailOpen=true 才平滑放行直连出站；默认 Fail-Closed（ADR-0003）。
+		// 不再读取环境变量：运维一个环境变量就能让 AI 流量回落直连，违反 fail-closed。
+		failOpen := warpCfg != nil && warpCfg.FailOpen
 		if (warpCfg.WarpAll || isTargetAIDomain(address)) && !failOpen {
 			return nil, fmt.Errorf("%w: direct dial refused to prevent AI region leak (target: %s)", errWarpFailClosed, address)
 		}
@@ -1088,8 +1087,7 @@ func (g *DialGuard) DialUDPViaWARP(targetAddr string, timeout time.Duration) (ne
 		default:
 		}
 		log.Printf("[WARP-UDP-CIRCUIT-OPEN] Upstream WARP UDP Associate failed for %s (%v). Circuit tripped.", targetAddr, err)
-		mode := os.Getenv("AERO_WARP_MODE")
-		failOpen := (cfg != nil && cfg.FailOpen) || strings.EqualFold(mode, "fail-open")
+		failOpen := cfg != nil && cfg.FailOpen
 		if !failOpen {
 			return nil, fmt.Errorf("%w: WARP UDP Associate failed to prevent AI region leak (target: %s): %v", errWarpFailClosed, targetAddr, err)
 		}

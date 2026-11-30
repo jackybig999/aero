@@ -46,12 +46,10 @@ func TestDialGuard_WarpPolicyConfigurableFailOpen(t *testing.T) {
 	}
 	_ = c.Close()
 
-	// 3. With AERO_WARP_MODE=fail-open via environment, fallback is permitted
+	// 3. 环境变量 AERO_WARP_MODE=fail-open 不再生效：仍然 fail-closed（防止运维环境变量让 AI 流量回落直连）。
 	dg.SetWarpProxyWithPolicy("127.0.0.1:59997", true, false)
 	t.Setenv("AERO_WARP_MODE", "fail-open")
-	c2, err := dg.DialTimeout("tcp", targetLn.Addr().String(), 500*time.Millisecond)
-	if err != nil {
-		t.Fatalf("expected direct dial fallback on env fail-open, got error: %v", err)
+	if _, err := dg.DialTimeout("tcp", targetLn.Addr().String(), 200*time.Millisecond); err == nil || !strings.Contains(err.Error(), "AERO_WARP_FAIL_CLOSED") {
+		t.Fatalf("env AERO_WARP_MODE must not open the fail-open path, got: %v", err)
 	}
-	_ = c2.Close()
 }

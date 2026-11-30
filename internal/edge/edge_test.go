@@ -1391,10 +1391,10 @@ func TestHopCredentialRequired(t *testing.T) {
 
 	// 1. Role = ingress，空凭证：必须失败，错误含 "hop credential required"
 	cfgIngress := ServerConfig{
-		Listen:                     "127.0.0.1:0",
-		Domain:                     "localhost",
-		DataDir:                    dataDir,
-		Role:                       "ingress",
+		Listen:  "127.0.0.1:0",
+		Domain:  "localhost",
+		DataDir: dataDir,
+		Role:    "ingress", ExperimentalIngress: true,
 		HopCredential:              "",
 		AllowSelfSignedCertForTest: true,
 	}
@@ -1425,10 +1425,10 @@ func TestHopCredentialRequired(t *testing.T) {
 
 	// 3. 配置了非空跳间凭证时：创建成功
 	cfgValid := ServerConfig{
-		Listen:                     "127.0.0.1:0",
-		Domain:                     "localhost",
-		DataDir:                    dataDir,
-		Role:                       "ingress",
+		Listen:  "127.0.0.1:0",
+		Domain:  "localhost",
+		DataDir: dataDir,
+		Role:    "ingress", ExperimentalIngress: true,
 		HopCredential:              "secret-hop-credential-xyz",
 		NextHopAddr:                "127.0.0.1:1",
 		AllowSelfSignedCertForTest: true,
@@ -3498,15 +3498,15 @@ func TestPhase7Gate_MultiHopChaining(t *testing.T) {
 	}
 	defer egressSrv.Close()
 
-	// 3. 搭建 Ingress 节点 (Role: "ingress", HopCredential: "hop-secret-999", NextHopAddr: egress.Addr())
+	// 3. 搭建 Ingress 节点 (Role: "ingress", ExperimentalIngress: true, HopCredential: "hop-secret-999", NextHopAddr: egress.Addr())
 	ingressDataDir := t.TempDir()
 	ingressListen, ingressHost := findTestAddr()
 	clientToken := "client-user-token"
 	ingressCfg := ServerConfig{
-		Listen:                     ingressListen,
-		Domain:                     ingressHost,
-		Token:                      clientToken,
-		Role:                       "ingress",
+		Listen: ingressListen,
+		Domain: ingressHost,
+		Token:  clientToken,
+		Role:   "ingress", ExperimentalIngress: true,
 		HopCredential:              "hop-secret-999",
 		NextHopAddr:                egressSrv.Addr(),
 		DataDir:                    ingressDataDir,
@@ -3661,10 +3661,10 @@ func TestPhase7Gate_MultiHopChaining(t *testing.T) {
 	ingressWrongDataDir := t.TempDir()
 	ingressWrongListen, ingressWrongHost := findTestAddr()
 	ingressWrongCfg := ServerConfig{
-		Listen:                     ingressWrongListen,
-		Domain:                     ingressWrongHost,
-		Token:                      clientToken,
-		Role:                       "ingress",
+		Listen: ingressWrongListen,
+		Domain: ingressWrongHost,
+		Token:  clientToken,
+		Role:   "ingress", ExperimentalIngress: true,
 		HopCredential:              "wrong-hop-key",
 		NextHopAddr:                egressSrv.Addr(),
 		DataDir:                    ingressWrongDataDir,
@@ -3725,9 +3725,9 @@ func TestPhase7Gate_MultiHopChaining(t *testing.T) {
 
 	// 2.5 入口角色必须配置 next_hop_addr（生产与测试一致）
 	_, errProd := NewServer(ServerConfig{
-		Listen:        ":443",
-		Domain:        "example.com",
-		Role:          "ingress",
+		Listen: ":443",
+		Domain: "example.com",
+		Role:   "ingress", ExperimentalIngress: true,
 		HopCredential: "hop-secret-999",
 		NextHopAddr:   "",
 	})

@@ -222,8 +222,15 @@ func TestIngressRoleConfigChecks(t *testing.T) {
 	if got := level(`{"role":"ingress","domain":"n.example.com","next_hop_addr":"e.example.com:443"}`); got != "FAIL" {
 		t.Fatalf("missing hop_credential: role check = %q, want FAIL", got)
 	}
-	if got := level(`{"role":"ingress","domain":"n.example.com","next_hop_addr":"e.example.com:443","hop_credential":"h"}`); got != "OK" {
-		t.Fatalf("complete ingress config: role check = %q, want OK", got)
+	if got := level(`{"role":"ingress","experimental_ingress":true,"domain":"n.example.com","next_hop_addr":"e.example.com:443","hop_credential":"h"}`); got != "OK" {
+		t.Fatalf("complete ingress config with experimental switch: role check = %q, want OK", got)
+	}
+	// 生产默认不启用多跳入口：配置齐全但没有实验开关，check 必须报 FAIL，NewServer 必须拒绝启动。
+	if got := level(`{"role":"ingress","domain":"n.example.com","next_hop_addr":"e.example.com:443","hop_credential":"h"}`); got != "FAIL" {
+		t.Fatalf("ingress without experimental switch: role check = %q, want FAIL", got)
+	}
+	if _, err := NewServer(ServerConfig{Listen: listen, Domain: "n.example.com", DataDir: t.TempDir(), Role: "ingress", HopCredential: "hop", NextHopAddr: "e.example.com:443"}); err == nil || !strings.Contains(err.Error(), "disabled in production") {
+		t.Fatalf("ingress without experimental switch must be refused, got: %v", err)
 	}
 }
 

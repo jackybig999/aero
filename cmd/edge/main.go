@@ -48,7 +48,6 @@ func main() {
 	bwUser := flag.Int("bw-user", 0, "max bandwidth bytes/s per user (0=unlimited)")
 	advHost := flag.String("advertise-host", "", "public advertise host in subscription")
 	coverName := flag.String("cover-name", "CloudEdge CDN", "cover site title")
-	allowSelfSigned := flag.Bool("allow-self-signed-test", false, "allow self-signed certs and loopback targets for testing")
 	configPath := flag.String("config", "", "path to JSON configuration file")
 	warpProxy := flag.String("warp-proxy", "", "WARP egress plugin: local SOCKS5 of the official client, e.g. 127.0.0.1:40000 (empty = off; toggle in console)")
 	warpAll := flag.Bool("warp-all", false, "route all outbound traffic via WARP proxy instead of only AI & Google domains")
@@ -69,24 +68,23 @@ func main() {
 	raiseFileLimits()
 
 	cfg := edge.ServerConfig{
-		Listen:                     *listen,
-		Domain:                     *domain,
-		Token:                      *token,
-		CertFile:                   *certFile,
-		KeyFile:                    *keyFile,
-		DataDir:                    *dataDir,
-		AdminKey:                   *adminKey,
-		Profile:                    *profile,
-		MaxConn:                    *maxConn,
-		MaxConnUser:                *maxConnUser,
-		RateIP:                     *rateIP,
-		BWUser:                     *bwUser,
-		AdvertiseHost:              *advHost,
-		CoverName:                  *coverName,
-		AllowSelfSignedCertForTest: *allowSelfSigned,
-		WarpProxy:                  *warpProxy,
-		WarpAll:                    *warpAll,
-		GlobalTUNDevice:            *globalTUNDevice,
+		Listen:          *listen,
+		Domain:          *domain,
+		Token:           *token,
+		CertFile:        *certFile,
+		KeyFile:         *keyFile,
+		DataDir:         *dataDir,
+		AdminKey:        *adminKey,
+		Profile:         *profile,
+		MaxConn:         *maxConn,
+		MaxConnUser:     *maxConnUser,
+		RateIP:          *rateIP,
+		BWUser:          *bwUser,
+		AdvertiseHost:   *advHost,
+		CoverName:       *coverName,
+		WarpProxy:       *warpProxy,
+		WarpAll:         *warpAll,
+		GlobalTUNDevice: *globalTUNDevice,
 	}
 
 	targetConfig := *configPath
