@@ -1,0 +1,70 @@
+name: AERO netem throughput matrix (manual)
+
+# 手动触发的“受控链路吞吐矩阵”：在 CI 的虚拟机里用 tc netem 模拟长距离/丢包/抖动/瓶颈链路，
+# 复用 tests/e2e 已有的 AERO_E2E_NETEM / AERO_E2E_TBF / AERO_E2E_BULK_MB（不改测试代码），
+# 对同一提交跑 lossy 与 cubic 两种拥塞控制，结果汇总成表。用途：给 fork 变更（R1a、PMTU、拥塞控制修正）做前后对比。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 要测的分支或提交（例如 team/R1a）
+        default: main
+      bulk_mb:
+        description: 每次下载的大小（MiB）
+        default: "8"
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: ${{ matrix.cc }} / ${{ matrix.row.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [lossy, cubic]
+        row:
+          - { name: "延迟 190ms 无丢包", netem: "delay 95ms", tbf: "" }
+          - { name: "丢包 0.1%", netem: "delay 95ms loss 0.1%", tbf: "" }
+          - { name: "丢包 0.5%", netem: "delay 95ms loss 0.5%", tbf: "" }
+          - { name: "丢包 1.5%", netem: "delay 95ms loss 1.5%", tbf: "" }
+          - { name: "丢包 3%", netem: "delay 95ms loss 3%", tbf: "" }
+          - { name: "抖动 ±5ms", netem: "delay 95ms 5ms", tbf: "" }
+          - { name: "瓶颈 20Mbit + 丢包 0.5%", netem: "delay 95ms loss 0.5%", tbf: "rate 20mbit burst 32kb limit 150kb" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Run end-to-end with netem
+        env:
+          AERO_REQUIRE_NETNS: "1"
+          AERO_E2E_BULK_MB: ${{ inputs.bulk_mb }}
+          AERO_E2E_NETEM: ${{ matrix.row.netem }}
+          AERO_E2E_TBF: ${{ matrix.row.tbf }}
+          AERO_CONGESTION_CONTROL: ${{ matrix.cc }}
+          AERO_E2E_LOGS: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -timeout 15m -run TestEdgeClientEndToEnd -v ./tests/e2e 2>&1 | tee e2e.log
+      - name: Summary
+        if: always()
+        env:
+          REF: ${{ inputs.ref }}
+          CC: ${{ matrix.cc }}
+          ROW: ${{ matrix.row.name }}
+        run: |
+          # 输入值只经环境变量进入脚本，避免 workflow_dispatch 输入被当作脚本注入
+          {
+            echo "### ${CC} / ${ROW}（ref=${REF}）"
+            echo '```'
+            grep -E "BULK run|QSTAT" e2e.log | tail -12 || echo "没有吞吐输出（测试可能失败或被跳过）"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
