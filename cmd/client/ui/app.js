@@ -1420,6 +1420,7 @@ function init() {
     try {
       const res = await api('POST', '/api/v1/chain/config', payload)
       if (res && res.status === 'ok') {
+        if (raw && $('chainRawInput')) $('chainRawInput').value = ''
         applyChainConfigToUI(res.config)
         msg(t('chainSaveOk'), 'ok')
         return true

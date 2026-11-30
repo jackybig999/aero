@@ -6,6 +6,7 @@ package edge
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -629,5 +630,17 @@ func TestConsoleAPI_MissingCertAndJSGuard(t *testing.T) {
 	}
 	if !strings.Contains(string(consoleJS), "days_remaining != null") || !strings.Contains(string(consoleJS), "无证书") {
 		t.Fatal("console.js missing null-safe cert guard")
+	}
+
+	// 证书字节存在但解析失败时状态应为 unknown（不能显示 none）
+	hBad := NewConsoleHandler(testConsoleKey, &Server{tlsCert: &tls.Certificate{Certificate: [][]byte{{0x01, 0x02}}}}, nil, nil, nil, nil, nil, nil)
+	recBad := httptest.NewRecorder()
+	hBad.handleAPIStatus(recBad, req)
+	var resBad map[string]any
+	if err := json.Unmarshal(recBad.Body.Bytes(), &resBad); err != nil {
+		t.Fatalf("unmarshal bad cert: %v", err)
+	}
+	if certBad, _ := resBad["cert"].(map[string]any); certBad["status"] != "unknown" {
+		t.Fatalf("unparseable cert status = %v, want unknown", certBad["status"])
 	}
 }

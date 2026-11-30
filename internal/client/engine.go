@@ -138,7 +138,7 @@ type Engine struct {
 	mode          string
 	listenAddr    string
 	mixedListener net.Listener
-	mixedListen   func(network, address string) (net.Listener, error) // nil 时用 net.Listen；仅测试注入
+	mixedListen   func(network, address string) (net.Listener, error) // NewEngine 默认 net.Listen；测试可注入
 	// mixedHandshakeTimeout 为 0 时用默认 10 秒；仅测试注入更短的值（须在连接建立前设置）
 	mixedHandshakeTimeout time.Duration
 	// startTr 是最近一次启动的阶段耗时记录（只写日志）。启动由 lifecycleMu 串行，其他协程只读指针。
@@ -194,7 +194,7 @@ type Engine struct {
 
 	chainMu sync.Mutex
 	chain   *chainDialer
-	vpsDial func(ctx context.Context, target string) (net.Conn, error) // nil 时走 e.sessionMgr.DialTCP；测试可注入计数
+	vpsDial func(ctx context.Context, target string) (net.Conn, error) // NewEngine 默认 sessionMgr.DialTCP；测试可注入
 
 	lastErrMu          sync.RWMutex
 	lastErr            string
@@ -232,8 +232,10 @@ func NewEngine() *Engine {
 		sessionMgr:        sessMgr,
 		mode:              "tun",
 		listenAddr:        "127.0.0.1:55555",
+		mixedListen:       net.Listen,
 		netMon:            NewNetworkMonitor(),
 		packetConnFactory: ListenPhysicalPacket,
+		vpsDial:           sessMgr.DialTCP,
 	}
 	eng.aiCls = newFlowClassifier()
 	eng.ai.enabled.Store(true)
@@ -334,7 +336,7 @@ func (e *Engine) SetChainProxyConfig(cfg ChainProxyConfig) error {
 	return nil
 }
 
-// UpdateChainProxyConfig 支持“住宅 IP 串”或结构化更新；未带 password 时保留原密码。
+// UpdateChainProxyConfig 支持“住宅 IP 串”或结构化更新；未带 password 且协议/主机/端口均未变时保留原密码，目标变更则清空密码。
 func (e *Engine) UpdateChainProxyConfig(req ChainProxyUpdateRequest) (ChainProxyPublicConfig, error) {
 	e.chainMu.Lock()
 	defer e.chainMu.Unlock()
@@ -350,18 +352,18 @@ func (e *Engine) UpdateChainProxyConfig(req ChainProxyUpdateRequest) (ChainProxy
 		parsed.Enabled = req.Enabled
 		cfg = parsed
 	} else {
-		pass := cur.Password
-		if req.Password != nil {
-			pass = *req.Password
-		}
 		cfg = ChainProxyConfig{
 			Enabled:  req.Enabled,
 			Protocol: req.Protocol,
 			Host:     req.Host,
 			Port:     req.Port,
 			Username: req.Username,
-			Password: pass,
 		}.normalized()
+		if req.Password != nil {
+			cfg.Password = *req.Password
+		} else if cfg.Protocol == cur.Protocol && cfg.Host == cur.Host && cfg.Port == cur.Port {
+			cfg.Password = cur.Password
+		}
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -1882,8 +1884,6 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 		conn, err = e.chain.Dial(ctx, target)
 	} else if e.vpsDial != nil {
 		conn, err = e.vpsDial(ctx, target)
-	} else if e.sessionMgr != nil {
-		conn, err = e.sessionMgr.DialTCP(ctx, target)
 	} else {
 		return nil, fmt.Errorf("no dialer available")
 	}
@@ -2010,16 +2010,12 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 		return err
 	}
 
-	listenFn := net.Listen
-	if e.mixedListen != nil {
-		listenFn = e.mixedListen
-	}
-	ln, err := listenFn("tcp", targetAddr)
+	ln, err := e.mixedListen("tcp", targetAddr)
 	moved := false
 	if err != nil && targetAddr == defaultMixedListen {
 		firstErr := err
 		for _, alt := range residentFallbackAddrs() {
-			if l2, e2 := net.Listen("tcp", alt); e2 == nil {
+			if l2, e2 := e.mixedListen("tcp", alt); e2 == nil {
 				log.Printf("[PROXY] %s unavailable (%v); resident mixed proxy moved to %s", targetAddr, firstErr, l2.Addr())
 				ln, err, targetAddr, moved = l2, nil, l2.Addr().String(), true
 				rememberResidentPort(l2.Addr())

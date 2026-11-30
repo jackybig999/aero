@@ -9,11 +9,13 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -211,19 +213,26 @@ func TestChainProxyConfigAPI_PasswordRedactedAndAtomic(t *testing.T) {
 	if rawJSON, _ := json.Marshal(pub); strings.Contains(string(rawJSON), "TOP_SECRET") || !pub.PasswordSet {
 		t.Fatalf("public config leaked or missing password_set: %s", rawJSON)
 	}
-	if info, err := os.Stat(filepath.Join(dir, "chain_proxy.json")); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("chain_proxy.json stat err=%v mode=%v", err, info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(filepath.Join(dir, "chain_proxy.json")); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("chain_proxy.json stat err=%v mode=%v", err, info.Mode().Perm())
+		}
 	}
 
 	pub2, err := eng.UpdateChainProxyConfig(ChainProxyUpdateRequest{Enabled: false, Protocol: "http", Host: "1.2.3.4", Port: 1080, Username: "alice"})
 	if err != nil || !pub2.PasswordSet || eng.GetChainProxyConfig().Password != "TOP_SECRET" {
 		t.Fatalf("omitting password should keep old password: pub=%+v err=%v", pub2, err)
 	}
-	if _, err := eng.UpdateChainProxyConfig(ChainProxyUpdateRequest{Enabled: true, Protocol: "http", Host: "", Port: 99999}); err == nil || eng.GetChainProxyConfig().Host != "1.2.3.4" {
+	// A4: 主机/端口/协议变更且未传 password 时必须清空旧密码，防止把旧网关密码发往新网关。
+	pubChanged, err := eng.UpdateChainProxyConfig(ChainProxyUpdateRequest{Enabled: false, Protocol: "http", Host: "9.9.9.9", Port: 1080, Username: "alice"})
+	if err != nil || pubChanged.PasswordSet || eng.GetChainProxyConfig().Password != "" {
+		t.Fatalf("changing host without password must clear old password: pub=%+v err=%v", pubChanged, err)
+	}
+	if _, err := eng.UpdateChainProxyConfig(ChainProxyUpdateRequest{Enabled: true, Protocol: "http", Host: "", Port: 99999}); err == nil || eng.GetChainProxyConfig().Host != "9.9.9.9" {
 		t.Fatalf("invalid config should reject cleanly: err=%v", err)
 	}
 	empty := ""
-	pub3, err := eng.UpdateChainProxyConfig(ChainProxyUpdateRequest{Enabled: true, Protocol: "http", Host: "1.2.3.4", Port: 1080, Password: &empty})
+	pub3, err := eng.UpdateChainProxyConfig(ChainProxyUpdateRequest{Enabled: true, Protocol: "http", Host: "9.9.9.9", Port: 1080, Password: &empty})
 	if err != nil || pub3.PasswordSet || eng.GetChainProxyConfig().Password != "" {
 		t.Fatalf("explicit empty password should clear: pub=%+v", pub3)
 	}
@@ -302,5 +311,21 @@ func TestResidentDialTimeout_ChainProxy(t *testing.T) {
 	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: false, Protocol: "socks5", Host: gh, Port: gp})
 	if dialProxy(true) || dialProxy(false) {
 		t.Fatal("disabled chain proxy unexpectedly succeeded")
+	}
+}
+
+func TestApplyHandshakeDeadline_CanceledBeforeCleanupReturnsErr(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cleanup, err := applyHandshakeDeadline(ctx, c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	var buf [1]byte
+	_, _ = c2.Read(buf[:]) // 等待 AfterFunc 关闭 c1，确保 stop() 返回 false
+	if err := cleanup(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cleanup() = %v, want context.Canceled", err)
 	}
 }

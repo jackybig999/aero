@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
+// WARP 出站策略恒为 fail-closed，验证环境变量 AERO_WARP_MODE=fail-open 不再生效。
 package edge
 
 import (
@@ -10,7 +11,7 @@ import (
 	"time"
 )
 
-func TestDialGuard_WarpPolicyConfigurableFailOpen(t *testing.T) {
+func TestDialGuard_WarpAlwaysFailClosed(t *testing.T) {
 	dg := NewDialGuard(64)
 	defer dg.Close()
 	dg.AllowLocal = true

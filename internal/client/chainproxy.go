@@ -226,7 +226,7 @@ func (d *chainDialer) Dial(ctx context.Context, target string) (net.Conn, error)
 	return conn, nil
 }
 
-func applyHandshakeDeadline(ctx context.Context, conn net.Conn) (func(), error) {
+func applyHandshakeDeadline(ctx context.Context, conn net.Conn) (func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -238,10 +238,17 @@ func applyHandshakeDeadline(ctx context.Context, conn net.Conn) (func(), error) 
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	return func() { stop(); _ = conn.SetDeadline(time.Time{}) }, nil
+	return func() error {
+		stopped := stop()
+		_ = conn.SetDeadline(time.Time{})
+		if !stopped && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}, nil
 }
 
-func socks5ClientHandshake(ctx context.Context, conn net.Conn, target, user, pass string) error {
+func socks5ClientHandshake(ctx context.Context, conn net.Conn, target, user, pass string) (retErr error) {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
 		return fmt.Errorf("invalid target address: %w", err)
@@ -254,7 +261,11 @@ func socks5ClientHandshake(ctx context.Context, conn net.Conn, target, user, pas
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer func() {
+		if cerr := cleanup(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 
 	greeting := []byte{0x05, 0x01, 0x00}
 	if user != "" || pass != "" {
@@ -324,7 +335,7 @@ func socks5ClientHandshake(ctx context.Context, conn net.Conn, target, user, pas
 	return ctx.Err()
 }
 
-func httpConnectHandshake(ctx context.Context, conn net.Conn, target, user, pass string) error {
+func httpConnectHandshake(ctx context.Context, conn net.Conn, target, user, pass string) (retErr error) {
 	if strings.ContainsAny(target+user+pass, "\r\n") {
 		return errors.New("invalid CR/LF in http connect parameters")
 	}
@@ -332,7 +343,11 @@ func httpConnectHandshake(ctx context.Context, conn net.Conn, target, user, pass
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer func() {
+		if cerr := cleanup(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 
 	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
 	if user != "" || pass != "" {

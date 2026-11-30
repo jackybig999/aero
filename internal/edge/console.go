@@ -325,6 +325,8 @@ func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request)
 				if parsed.Issuer.CommonName == parsed.Subject.CommonName {
 					certInfo["is_self_signed"] = true
 				}
+			} else {
+				certInfo["status"] = "unknown"
 			}
 		}
 	}
