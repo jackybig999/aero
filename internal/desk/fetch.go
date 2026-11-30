@@ -30,6 +30,7 @@ import (
 var (
 	cachedOfficialKernels   []KernelVersionInfo
 	cachedOfficialKernelsMu sync.RWMutex
+	singleStreamMaxRetries  = 5
 )
 
 func copyDir(src, dst string) error {
@@ -561,7 +562,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 	var downloaded int64
 	var total int64
-	maxRetries := 5
+	maxRetries := singleStreamMaxRetries
 	var lastErr error
 	useProxy := false
 
@@ -617,8 +618,10 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		default:
 		}
 
-		req, err := http.NewRequestWithContext(ctx, "GET", dlURL, nil)
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(reqCtx, "GET", dlURL, nil)
 		if err != nil {
+			reqCancel()
 			return err
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -629,6 +632,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		client := createKernelHTTPClient(useProxy)
 		resp, err := client.Do(req)
 		if err != nil {
+			reqCancel()
 			if !useProxy {
 				log.Printf("[KERNEL-FETCH] 直连官方源超时或失败 (%v)，自动切换至本地代理 %s 进行境内网络重试...", err, MixedProxyAddr())
 				useProxy = true
@@ -646,6 +650,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
+			reqCancel()
 			if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && total > 0 && downloaded >= total {
 				break
 			}
@@ -680,25 +685,20 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		out, err := os.OpenFile(tmpPackage, openFlag, 0644)
 		if err != nil {
 			resp.Body.Close()
+			reqCancel()
 			return fmt.Errorf("打开临时安装包失败: %w", err)
 		}
 
 		buf := make([]byte, 64*1024)
 		var readErr error
+		idle := time.AfterFunc(kdlIdleTimeout, reqCancel)
+		closeAttempt := func() { idle.Stop(); reqCancel(); out.Close(); resp.Body.Close() }
 		for {
-			select {
-			case <-ctx.Done():
-				out.Close()
-				resp.Body.Close()
-				return ctx.Err()
-			default:
-			}
-
 			n, rErr := resp.Body.Read(buf)
 			if n > 0 {
+				idle.Reset(kdlIdleTimeout)
 				if _, wErr := out.Write(buf[:n]); wErr != nil {
-					out.Close()
-					resp.Body.Close()
+					closeAttempt()
 					return fmt.Errorf("写入临时安装包失败 (可能磁盘空间不足): %w", wErr)
 				}
 				downloaded += int64(n)
@@ -718,12 +718,17 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 				break
 			}
 		}
-		out.Close()
-		resp.Body.Close()
+		closeAttempt()
 
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if readErr == io.EOF {
 			lastErr = nil
 			break
+		}
+		if reqCtx.Err() != nil {
+			readErr = fmt.Errorf("单流下载读空闲超时（超过 %v 无数据）", kdlIdleTimeout)
 		}
 		if !useProxy {
 			log.Printf("[KERNEL-FETCH] 官方源网络流中断 (%v)，自动切换至本地代理 %s 重试...", readErr, MixedProxyAddr())
