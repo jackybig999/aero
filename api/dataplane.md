@@ -80,7 +80,7 @@ edge 以 HTTP 状态 + `Proxy-Status`（RFC 9209，`aero; error=<token>; details
 客户端把拒绝原因反映到状态的 `error_code`（取 `details` 中的 `EDGE_*` 错误码，或按上表映射，见 `api/errors.yaml`）。
 
 ## 8. 多跳转发（入口 ingress → 出口 egress）
-状态：第 1 步已实现并有测试（`internal/edge/hop_doh_test.go`、`TestPhase7Gate_MultiHopChaining`）。
+状态：第 1 步已实现并有测试（`internal/edge/hop_doh_test.go`、`TestPhase7Gate_MultiHopChaining`）。**生产不启用**：edge 对 `role=ingress` 默认拒绝启动（需显式实验开关，2026-12-01 用户决定；整套删除另行立项）。
 - 角色（edge 配置 `role`）：`single`（默认）、`ingress`、`egress`。客户端只连入口，不感知出口；订阅里只出现入口。
 - 入口配置：`next_hop_addr`（出口 `host:port`，必填）、`next_hop_sni`（可选，默认取 `next_hop_addr` 的主机名）、`hop_credential`（必填）。
   出口配置：`hop_credential`（必填，与入口相同）。`aero-edge check` 在入口缺任一项时报 FAIL。

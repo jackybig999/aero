@@ -32,7 +32,7 @@
 | `address` | string | 否 | `host:port`；缺省端口为 443 |
 | `ip` | string | 否 | 节点 IP（域名解析失败时的备选） |
 | `token` | string | 是 | 用户 token（C3：`aero1.` 签名 token 或过渡期的不透明 token） |
-| `sni` | string | 是 | TLS SNI 与证书校验名，通常等于节点域名 |
+| `sni` | string | 是 | TLS SNI 与证书校验名，通常等于节点域名。客户端实现：当节点地址（`address`/`host`）是域名时，**SNI 与证书校验名强制取该域名**，订阅里的 `sni` 仅在地址是 IP 时生效（2026-12-01 用户决定保留此行为） |
 | `protocol` | string | 是 | `connect-ip`（HTTP/3 MASQUE；不降级到 TCP） |
 | `alt_ports` | int[] | 否 | 主端口不可用时的候选端口（ADR-0005） |
 | `transports` | string[] | 否 | 节点支持的 CONNECT-IP 传输方式：`datagram`、`capsule`（C1 §4.1）。缺省表示只支持 `datagram`；客户端不得在没有 `capsule` 的节点上开 `ai` 会话 |
