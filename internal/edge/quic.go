@@ -2121,6 +2121,20 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 须在 ProxyWithMode（会立即写入 200）之前判定隧道 reader 是否就绪；否则 503 与 Proxy-Status 无效。
+	reader := s.globalTunnelReader()
+	if reader == nil && s.ServerConfig() != nil && s.ServerConfig().AllowSelfSignedCertForTest {
+		memDev := newInMemoryTunnelDevice(s)
+		if err := s.AttachGlobalTunnelDevice(r.Context(), memDev); err == nil {
+			reader = s.globalTunnelReader()
+		}
+	}
+	if reader == nil {
+		w.Header().Set("Proxy-Status", `aero; error=connect_ip_disabled; details="EDGE_NOT_READY"`)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
 	w.Header().Set(headerTransport, class.transport)
 	conn, err := s.connectIPProxy.ProxyWithMode(w, proxyReq, class.mode)
 	if err != nil {
@@ -2167,32 +2181,22 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	if assignedIPv6.IsValid() {
 		binding.IPv6 = assignedIPv6.Addr()
 	}
+	// 注意：ProxyWithMode 已向客户端发送 HTTP 200；以下 Register/StartBinding 依赖 conn，失败时无法再修改状态码，
+	// 只能记日志并 return（由 defer conn.Close 关闭流），让客户端感知流结束并重连。
 	if s.globalRouter != nil {
 		binding.Generation, err = s.globalRouter.Register(binding)
 		if err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			log.Printf("[CONNECT-IP] register binding failed for %s (stream closed after 200 OK): %v", assignedPrefix.Addr(), err)
 			return
 		}
 		defer s.globalRouter.Unregister(assignedPrefix.Addr(), binding.Generation)
 	}
 
-	reader := s.globalTunnelReader()
-	if reader == nil && s.ServerConfig() != nil && s.ServerConfig().AllowSelfSignedCertForTest {
-		memDev := newInMemoryTunnelDevice(s)
-		if err := s.AttachGlobalTunnelDevice(r.Context(), memDev); err == nil {
-			reader = s.globalTunnelReader()
-		}
-	}
-	if reader != nil {
-		if err := reader.StartBinding(r.Context(), binding); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		<-r.Context().Done()
+	if err := reader.StartBinding(r.Context(), binding); err != nil {
+		log.Printf("[CONNECT-IP] start binding failed for %s (stream closed after 200 OK): %v", assignedPrefix.Addr(), err)
 		return
 	}
-
-	w.WriteHeader(http.StatusServiceUnavailable)
+	<-r.Context().Done()
 }
 
 // connectIPMaxSessionsOpaque 是不透明 token（没有 max_devices）与未设置设备数上限的签名 token 的
