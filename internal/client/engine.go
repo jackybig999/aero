@@ -6,7 +6,6 @@ package client
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -197,8 +196,6 @@ type Engine struct {
 	lastErr            string
 	lastErrCode        string
 	lastErrConflictVPN string
-
-	socksAuthToken string
 
 	// AI 稳定通道（ADR-0017）：ai 是通道状态，aiCls 由 DNS 处理器登记 AI 地址、供复用层分类（跨重连保留）。
 	ai    aiChannel
@@ -1872,8 +1869,6 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 		conn, err = e.vpsDial(ctx, target)
 	} else if e.sessionMgr != nil {
 		conn, err = e.sessionMgr.DialTCP(ctx, target)
-	} else if e.tunnelClient != nil {
-		conn, err = e.tunnelClient.DialTCP(ctx, target)
 	} else {
 		return nil, fmt.Errorf("no dialer available")
 	}
@@ -2129,61 +2124,9 @@ func (e *Engine) handleSocks5(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	e.mu.RLock()
-	authToken := e.socksAuthToken
-	e.mu.RUnlock()
-
-	if authToken != "" {
-		hasUserPass := false
-		for _, m := range methods {
-			if m == 0x02 { // USERNAME/PASSWORD 认证
-				hasUserPass = true
-				break
-			}
-		}
-		if !hasUserPass {
-			_, _ = conn.Write([]byte{0x05, 0xFF}) // No acceptable methods
-			return
-		}
-		// 响应选择 0x02 认证
-		if _, err := conn.Write([]byte{0x05, 0x02}); err != nil {
-			return
-		}
-		// 读取子协商版本与用户名密码
-		ver, err := br.ReadByte()
-		if err != nil || ver != 0x01 {
-			return
-		}
-		ulen, err := br.ReadByte()
-		if err != nil {
-			return
-		}
-		user := make([]byte, ulen)
-		if _, err := io.ReadFull(br, user); err != nil {
-			return
-		}
-		plen, err := br.ReadByte()
-		if err != nil {
-			return
-		}
-		pass := make([]byte, plen)
-		if _, err := io.ReadFull(br, pass); err != nil {
-			return
-		}
-
-		// 密码常数时间核对 (NEW-08)
-		if subtle.ConstantTimeCompare(pass, []byte(authToken)) != 1 {
-			_, _ = conn.Write([]byte{0x01, 0x01}) // 认证失败
-			return
-		}
-		if _, err := conn.Write([]byte{0x01, 0x00}); err != nil { // 认证成功
-			return
-		}
-	} else {
-		// 响应无鉴权 (0x05, 0x00)
-		if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
-			return
-		}
+	// 响应无鉴权 (0x05, 0x00)
+	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+		return
 	}
 
 	// 读取请求头
@@ -2201,7 +2144,7 @@ func (e *Engine) handleSocks5(conn net.Conn, br *bufio.Reader) {
 	_ = conn.SetReadDeadline(time.Time{}) // 握手完成，清除 deadline
 
 	if cmd == 0x03 { // UDP ASSOCIATE
-		e.handleSocks5UDPAssociate(conn, host, port)
+		e.handleSocks5UDPAssociate(conn)
 		return
 	}
 	if cmd != 0x01 { // 仅支持 CONNECT (0x01) 与 UDP ASSOCIATE (0x03)
@@ -2295,7 +2238,7 @@ func readSocks5Target(br *bufio.Reader, atyp byte) (string, uint16, error) {
 	return host, port, nil
 }
 
-func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn, clientHost string, clientPort uint16) {
+func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 	localUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		_, _ = tcpConn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
