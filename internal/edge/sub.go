@@ -438,13 +438,6 @@ func (s *SubStore) Secret() string {
 // Dir returns the data directory
 func (s *SubStore) Dir() string { return s.dir }
 
-// DocumentJSON returns JSON bytes of the default subscription
-func (s *SubStore) DocumentJSON() ([]byte, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return json.Marshal(s.meta.Document.withTransports())
-}
-
 // Document returns copy of default subscription document
 func (s *SubStore) Document() SubDocument {
 	s.mu.RLock()

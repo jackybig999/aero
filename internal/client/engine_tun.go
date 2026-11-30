@@ -182,7 +182,6 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	// 断线恢复：数据泵断开后自动重建 CONNECT-IP（M2-9）
 	e.startReconnector(e.rootCtx, e.stackEngine, host, prefix)
 	e.stackEngine.SetWebRTCActive(true)
-	SetGlobalMobileWebRTCActive(true)
 	tr.finish()
 	log.Printf("[ENGINE] TUN %s up: %s, %d IPv4 + %d IPv6 routes", tunName, prefix, len(plan.IPv4), len(plan.IPv6))
 	return nil
@@ -194,7 +193,6 @@ func (e *Engine) releaseTunLocked() {
 	e.resetAIState()
 	if e.stackEngine != nil {
 		e.stackEngine.SetWebRTCActive(false)
-		SetGlobalMobileWebRTCActive(false)
 		e.stackEngine.Stop()
 		e.stackEngine = nil
 	}

@@ -1313,9 +1313,6 @@ func (e *Engine) startLocked(ticket uint64) error {
 	// 本次启动的取消域：后面的协程必须用这个局部变量，不能在协程里再读 e.rootCtx——
 	// Stop 之后紧接着再 Start 会重写该字段，协程会读到下一轮的上下文（数据竞争，也让上一轮的哨兵停不下来）。
 	rootCtx := e.rootCtx
-	if e.dnsHandler != nil {
-		SetGlobalMobileDNSHandler(e.dnsHandler)
-	}
 
 	// 本地代理数据面：只启动哨兵、网络监控与本地混合代理，不碰宿主网络。
 	// 命令行/无头的 sysproxy 模式走这里；TUN 虚拟网卡不可用时降级也走这里。
@@ -1440,7 +1437,6 @@ func (e *Engine) onNetworkChange(newGW, ifName string) {
 	if stackEng != nil {
 		stackEng.SetWebRTCActive(false)
 	}
-	SetGlobalMobileWebRTCActive(false)
 
 	if sentinel != nil {
 		sentinel.wakeup()
@@ -1488,7 +1484,6 @@ func (e *Engine) onNetworkChange(newGW, ifName string) {
 		if _, err := e.sessionPool.Get(ctx, cfg); err == nil {
 			if stackEng != nil && e.running.Load() {
 				stackEng.SetWebRTCActive(true)
-				SetGlobalMobileWebRTCActive(true)
 			}
 		}
 	}()

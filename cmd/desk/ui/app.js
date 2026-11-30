@@ -659,26 +659,9 @@ function escapeHtml(str) {
 
         let isInitializing = false;
 
-        function restoreSidebarState() {
-            try {
-                if (localStorage.getItem('aero_sidebar_collapsed') === '1') {
-                    const sidebar = document.querySelector('.sidebar');
-                    if (sidebar) {
-                        sidebar.classList.add('collapsed');
-                        const btn = document.getElementById('sidebarToggleBtn');
-                        if (btn) {
-                            btn.innerText = '▶';
-                            btn.title = '展开侧边栏';
-                        }
-                    }
-                }
-            } catch(e) {}
-        }
-
         async function init() {
             if (isInitializing) return;
             isInitializing = true;
-            restoreSidebarState();
             await initPlatform();
             loadUIPrefs();
             if (window.goLog) window.goLog('[JS] >>> init() 流程开始启动');

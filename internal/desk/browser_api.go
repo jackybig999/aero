@@ -424,7 +424,7 @@ func BrowserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
 // BrowserAccentHue 返回环境的强调色色相；与界面里头像光环用同一公式，颜色处处一致。
 func BrowserAccentHue(profileID int64) int { return int((profileID*47 + 150) % 360) }
 
-// BrowserExtensionFlags 同 BrowserExtensionFlag；环境登记过外观信息时再加载 Aero 主题扩展，并让注入扩展提供 Aero 新标签页。
+// BrowserExtensionFlags 生成注入扩展加载参数；环境登记过外观信息时再加载 Aero 主题扩展，并让注入扩展提供 Aero 新标签页。
 func BrowserExtensionFlags(userDataDir, script string, profileID int64) (string, error) {
 	dir, err := browserWriteInjectionExtension(userDataDir, script)
 	if err != nil {
@@ -497,7 +497,7 @@ func BrowserHasSession(dataDir string, profileID int64, kernelType string) bool 
 // browserCheckPortFile 记着检测页服务上次用的端口。端口稳定，浏览器还原会话时恢复出来的起始页标签才连得上。
 const browserCheckPortFile = "browser_check.port"
 
-// StartBrowserCheckIn 同 StartBrowserCheck，但优先沿用 dataDir 里记录的上次端口（被占用时换一个并记下）。
+// StartBrowserCheckIn 启动本地检测页服务，优先沿用 dataDir 里记录的上次端口（被占用时换一个并记下）。
 func StartBrowserCheckIn(dataDir string) (*BrowserCheckService, error) {
 	prefer := ""
 	if b, err := os.ReadFile(filepath.Join(dataDir, browserCheckPortFile)); err == nil {

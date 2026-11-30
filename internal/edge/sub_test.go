@@ -129,3 +129,10 @@ func TestWriteFileAtomicConcurrentAndFailure(t *testing.T) {
 		t.Fatalf("target modified: %q", b)
 	}
 }
+
+// DocumentJSON 仅测试用，从 sub.go 迁出。
+func (s *SubStore) DocumentJSON() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return json.Marshal(s.meta.Document.withTransports())
+}

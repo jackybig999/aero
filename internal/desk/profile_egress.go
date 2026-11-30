@@ -62,7 +62,7 @@ func (s *AppService) loadProxyConfig(proxyID int64) (*ProxyConfig, error) {
 	return &ProxyConfig{Enabled: true, Protocol: proto, Host: host, Port: port, Username: user, Password: plain}, nil
 }
 
-// saveCustomProxyProto 同 saveCustomProxy；protocol 非空（http | https | socks5）时覆盖代理串里的协议，
+// saveCustomProxyProto 解析并保存自定义代理；protocol 非空（http | https | socks5）时覆盖代理串里的协议，
 // 用于界面上显式选择了协议的情况（商家给的 host:port:user:pass 不带协议，默认按 http 解析，socks5 代理必须显式选）。
 func (s *AppService) saveCustomProxyProto(userID int64, raw, protocol string) (int64, error) {
 	cfg, err := ParseProxyString(raw)
