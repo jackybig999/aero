@@ -11,10 +11,13 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // DefaultMaxFakeIPSlots 限制 65535 槽位上限
@@ -254,11 +257,17 @@ func (t *FakeIPTable) Contains(ip net.IP) bool {
 // DefaultFakeIPTable 全局 Fake-IP 表
 var DefaultFakeIPTable = NewFakeIPTable("198.18.0.0/15")
 
-// DNS 应答缓存参数：条目上限、TTL 钳制范围（取应答答案记录的最小 TTL）。
+// DNS 应答缓存参数：条目上限、正应答与否定应答 TTL 钳制范围。
+// 否定应答 TTL 按 RFC 2308 §5 取 min(SOA 记录 TTL, SOA.MINIMUM)；[5s, 60s] 上下限为工程选择
+// （降低跨境 DoH 频次同时兼顾域名变更生效），非 RFC 规定。
 const (
 	dnsCacheMaxEntries = 4096
 	dnsCacheMinTTL     = 30 * time.Second
 	dnsCacheMaxTTL     = 10 * time.Minute
+	dnsNegCacheMinTTL  = 5 * time.Second
+	dnsNegCacheMaxTTL  = 60 * time.Second
+	dnsNegCacheEnv     = "AERO_DNS_NEGCACHE"
+	dnsDoHTimeout      = 2500 * time.Millisecond
 	dnsCacheEvictProbe = 8 // 满时抽样淘汰：随机抽取若干条，淘汰最早过期者
 )
 
@@ -299,8 +308,10 @@ type DNSHandler struct {
 	// 默认 false（客户端 TUN 不配内层 IPv6），AAAA 返回空 NOERROR 应答，应用直接用 IPv4。
 	ipv6Available atomic.Bool
 
-	cacheMu sync.Mutex
-	cache   map[dnsCacheKey]dnsCacheEntry
+	cacheMu   sync.Mutex
+	cache     map[dnsCacheKey]dnsCacheEntry
+	cacheGen  atomic.Uint64 // Flush 时递增，防止在途 DoH 结果回填已清空缓存
+	dohFlight singleflight.Group
 
 	// aiRecorder 在 AI 域名的 A 记录应答（含缓存命中）时被调用，登记地址与最小 TTL（ADR-0017 决定 4）。
 	aiRecorder atomic.Pointer[func([]netip.Addr, time.Duration)]
@@ -467,15 +478,25 @@ func (h *DNSHandler) SetIPv6Available(ok bool) {
 func (h *DNSHandler) Flush() {
 	h.cacheMu.Lock()
 	h.cache = make(map[dnsCacheKey]dnsCacheEntry)
+	h.cacheGen.Add(1)
 	h.cacheMu.Unlock()
 }
 
 // DNS 记录类型
 const (
 	dnsTypeA     = 0x0001
+	dnsTypeSOA   = 0x0006
 	dnsTypeAAAA  = 0x001C
 	dnsTypeHTTPS = 0x0041
 )
+
+func dnsNegCacheEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(dnsNegCacheEnv))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
 
 // HandleQuery 两级 DNS 漏斗核心入口：
 // 阶段 1：.cn 与直连规则域名走物理 DNS（AAAA、HTTPS 返回空应答）；
@@ -579,7 +600,7 @@ func (h *DNSHandler) handleQuery(pkt []byte, srcIP net.IP, srcPort uint16) []byt
 // 不返回假 IP（CONNECT-IP 数据面无法翻译假 IP，只会黑洞）。
 func (h *DNSHandler) resolveViaDoH(cfg dnsConfig, pkt []byte, qname, qnameLower string, qtype uint16) []byte {
 	if cfg.dohResolver != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), dnsDoHTimeout)
 		resp := h.queryDoH(ctx, cfg.dohResolver, pkt, qnameLower, qtype)
 		cancel()
 		if resp != nil {
@@ -589,28 +610,66 @@ func (h *DNSHandler) resolveViaDoH(cfg dnsConfig, pkt []byte, qname, qnameLower 
 	return buildServFailResponse(pkt, qname, qtype)
 }
 
-// queryDoH 把查询报文原样交给 DoH，应答只改回事务 ID；符合条件的应答写入缓存。
+// queryDoH 对同键 (小写域名, 类型) 合并并发 DoH 查询，各自独立回写事务 ID 并写入正/负缓存。
 func (h *DNSHandler) queryDoH(ctx context.Context, doh DoHResolver, pkt []byte, qnameLower string, qtype uint16) []byte {
-	if doh == nil {
+	if doh == nil || ctx.Err() != nil {
 		return nil
 	}
-	resp, err := doh(ctx, pkt)
-	if err == nil && len(resp) < 12 {
-		err = fmt.Errorf("short DoH response (%d bytes)", len(resp))
+	qnameLower = strings.ToLower(qnameLower)
+	reqCopy := append([]byte(nil), pkt...)
+	sfKey := fmt.Sprintf("%s\x00%d", qnameLower, qtype)
+	flightTimeout := dnsDoHTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > flightTimeout && rem <= 10*time.Second {
+			flightTimeout = rem
+		}
 	}
-	if err != nil {
-		logDoHFailure(err)
+	ch := h.dohFlight.DoChan(sfKey, func() (any, error) {
+		if cached := h.cacheGet(qnameLower, qtype, reqCopy); cached != nil {
+			return cached, nil
+		}
+		gen := h.cacheGen.Load()
+		fctx, cancel := context.WithTimeout(context.Background(), flightTimeout)
+		defer cancel()
+		resp, err := doh(fctx, reqCopy)
+		if err == nil && len(resp) < 12 {
+			err = fmt.Errorf("short DoH response (%d bytes)", len(resp))
+		}
+		if err != nil {
+			logDoHFailure(err)
+			return nil, err
+		}
+		raw := append([]byte(nil), resp...)
+		if ttl, ok := dnsAnswerMinTTL(raw); ok {
+			h.cacheStore(gen, qnameLower, qtype, raw, clampDuration(ttl, dnsCacheMinTTL, dnsCacheMaxTTL), true)
+		} else if dnsNegCacheEnabled() {
+			if ttl, ok := dnsNegativeTTL(raw); ok {
+				h.cacheStore(gen, qnameLower, qtype, raw, ttl, true)
+			}
+		}
+		return raw, nil
+	})
+	select {
+	case <-ctx.Done():
 		return nil
+	case res := <-ch:
+		raw, ok := res.Val.([]byte)
+		if res.Err != nil || !ok || len(raw) < 12 {
+			return nil
+		}
+		out := append([]byte(nil), raw...)
+		if len(pkt) >= 2 {
+			out[0], out[1] = pkt[0], pkt[1]
+		}
+		return out
 	}
-	// 不改动调用方返回的切片：复制后再改事务 ID
-	resp = append([]byte(nil), resp...)
-	if len(pkt) >= 2 {
-		resp[0], resp[1] = pkt[0], pkt[1]
-	}
-	if ttl, ok := dnsAnswerMinTTL(resp); ok {
-		h.cachePut(qnameLower, qtype, resp, ttl)
-	}
-	return resp
+}
+
+func clampDuration(d, lo, hi time.Duration) time.Duration { return min(max(d, lo), hi) }
+
+// cachePut 写入正应答缓存（TTL 钳在 [dnsCacheMinTTL, dnsCacheMaxTTL]）。
+func (h *DNSHandler) cachePut(qnameLower string, qtype uint16, resp []byte, ttl time.Duration) {
+	h.cacheStore(h.cacheGen.Load(), qnameLower, qtype, resp, clampDuration(ttl, dnsCacheMinTTL, dnsCacheMaxTTL), false)
 }
 
 // cacheGet 命中时返回缓存的完整应答副本，事务 ID 改写为本次查询的 ID。
@@ -633,19 +692,14 @@ func (h *DNSHandler) cacheGet(qnameLower string, qtype uint16, pkt []byte) []byt
 	return resp
 }
 
-// cachePut 写入缓存。TTL 取答案记录最小 TTL，钳在 [dnsCacheMinTTL, dnsCacheMaxTTL]；
-// 条目数达到上限时抽样淘汰最早过期者（均摊 O(1)）。
-func (h *DNSHandler) cachePut(qnameLower string, qtype uint16, resp []byte, ttl time.Duration) {
-	if ttl < dnsCacheMinTTL {
-		ttl = dnsCacheMinTTL
-	}
-	if ttl > dnsCacheMaxTTL {
-		ttl = dnsCacheMaxTTL
-	}
+func (h *DNSHandler) cacheStore(gen uint64, qnameLower string, qtype uint16, resp []byte, ttl time.Duration, checkGen bool) {
 	key := dnsCacheKey{qnameLower, qtype}
 	now := time.Now()
 	h.cacheMu.Lock()
 	defer h.cacheMu.Unlock()
+	if checkGen && h.cacheGen.Load() != gen {
+		return
+	}
 	if h.cache == nil {
 		h.cache = make(map[dnsCacheKey]dnsCacheEntry)
 	}
@@ -706,6 +760,61 @@ func dnsAnswerMinTTL(resp []byte) (time.Duration, bool) {
 		}
 	}
 	return time.Duration(minTTL) * time.Second, true
+}
+
+// dnsNegativeTTL 按 RFC 2308 §5 计算 NODATA/NXDOMAIN 的负缓存 TTL（[5s, 60s] 为工程选择）。
+func dnsNegativeTTL(resp []byte) (time.Duration, bool) {
+	if len(resp) < 12 || resp[2]&0x80 == 0 || resp[2]&0x02 != 0 {
+		return 0, false
+	}
+	rcode := resp[3] & 0x0F
+	qd, an, ns := int(binary.BigEndian.Uint16(resp[4:6])), int(binary.BigEndian.Uint16(resp[6:8])), int(binary.BigEndian.Uint16(resp[8:10]))
+	if (rcode != 0 && rcode != 3) || (rcode == 0 && an != 0) || ns == 0 {
+		return 0, false
+	}
+	off := 12
+	for i := 0; i < qd; i++ {
+		var ok bool
+		if off, ok = skipDNSName(resp, off); !ok || off+4 > len(resp) {
+			return 0, false
+		}
+		off += 4
+	}
+	for i := 0; i < an; i++ {
+		var ok bool
+		if off, ok = skipDNSName(resp, off); !ok || off+10 > len(resp) {
+			return 0, false
+		}
+		off += 10 + int(binary.BigEndian.Uint16(resp[off+8:off+10]))
+		if off > len(resp) {
+			return 0, false
+		}
+	}
+	for i := 0; i < ns; i++ {
+		var ok bool
+		if off, ok = skipDNSName(resp, off); !ok || off+10 > len(resp) {
+			return 0, false
+		}
+		rtype, rclass := binary.BigEndian.Uint16(resp[off:off+2]), binary.BigEndian.Uint16(resp[off+2:off+4])
+		rrTTL, rdlen := binary.BigEndian.Uint32(resp[off+4:off+8]), int(binary.BigEndian.Uint16(resp[off+8:off+10]))
+		rdataStart, rdataEnd := off+10, off+10+rdlen
+		if rdataEnd > len(resp) {
+			return 0, false
+		}
+		if rtype == dnsTypeSOA && rclass == 1 {
+			p, ok := skipDNSName(resp, rdataStart)
+			if ok && p <= rdataEnd {
+				p, ok = skipDNSName(resp, p)
+			}
+			if !ok || p+20 != rdataEnd {
+				return 0, false
+			}
+			minimum := binary.BigEndian.Uint32(resp[p+16 : p+20])
+			return clampDuration(time.Duration(min(rrTTL, minimum))*time.Second, dnsNegCacheMinTTL, dnsNegCacheMaxTTL), true
+		}
+		off = rdataEnd
+	}
+	return 0, false
 }
 
 // DoH 失败日志限速：首次立即记录，之后每 30 秒最多一条，并带上期间被抑制的次数。
