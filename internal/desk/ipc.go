@@ -65,10 +65,9 @@ func RegisterFingerprintHandlers(w IPCBinder, appService *AppService, dataDir st
 		vpn, _ := DetectSystemVPN() // 只用本次检测结果，不写共享的全局配置（绑定现在并发执行）
 		sysLocale := GetHostSystemLocale()
 		res := map[string]interface{}{
-			"os":                  runtime.GOOS,
-			"system_locale":       sysLocale,
-			"default_startup_url": GetDefaultFingerprintCheckURL(sysLocale),
-			"vpn_detected":        false,
+			"os":            runtime.GOOS,
+			"system_locale": sysLocale,
+			"vpn_detected":  false,
 		}
 		if vpn != nil && vpn.Detected {
 			res["vpn_detected"] = true
