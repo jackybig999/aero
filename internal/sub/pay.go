@@ -322,6 +322,20 @@ func (p *AeroPayDB) SavePayChannelConfig(cfg *PayChannelConfig) error {
 	return err
 }
 
+// UpdatePayChannelSecrets 只更新两个密文列，且仅当库里仍是读取时的旧值（compare-and-set）；
+// 不碰其他列（含 plan_mapping_json、updated_at）。返回是否真的更新了一行。
+func (p *AeroPayDB) UpdatePayChannelSecrets(id int64, oldAPIKey, oldWebhook, newAPIKey, newWebhook string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	res, err := p.db.Exec(`UPDATE pay_channel_config SET api_key_enc = ?, webhook_secret_enc = ? WHERE id = ? AND api_key_enc = ? AND webhook_secret_enc = ?`,
+		newAPIKey, newWebhook, id, oldAPIKey, oldWebhook)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (p *AeroPayDB) RecordPaymentEvent(event *WebhookEvent) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

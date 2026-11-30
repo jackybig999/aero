@@ -773,6 +773,20 @@ func (b *SecretBox) Encrypt(plain string) (string, error) {
 	return base64.StdEncoding.EncodeToString(out), nil
 }
 
+// rotate 把旧密钥加密的密文换成主密钥加密的新密文（changed=true）；空串或已是主密钥的原样返回。
+// 解不开时返回错误，调用方必须保留原密文。
+func (b *SecretBox) rotate(blob string) (out string, changed bool, err error) {
+	plain, usedLegacy, err := b.decrypt(blob)
+	if err != nil || !usedLegacy {
+		return blob, false, err
+	}
+	enc, err := b.Encrypt(plain)
+	if err != nil {
+		return blob, false, err
+	}
+	return enc, true, nil
+}
+
 func (b *SecretBox) Decrypt(blob string) (string, error) {
 	plain, _, err := b.decrypt(blob)
 	return plain, err
@@ -1102,6 +1116,31 @@ func (s *FileVPSStore) load() error {
 		}
 	}
 	return nil
+}
+
+// RotateLegacySecrets 启动时把仍用旧密钥加密的 SSH 口令换成主密钥加密并落盘。
+// 解不开的口令保持原样（不丢弃），计入 failed 由调用方告警。
+func (s *FileVPSStore) RotateLegacySecrets() (rotated, failed int, err error) {
+	if s.box == nil {
+		return 0, 0, nil
+	}
+	s.mu.Lock()
+	for id, enc := range s.passwords {
+		out, changed, rerr := s.box.rotate(enc)
+		if rerr != nil {
+			failed++
+			continue
+		}
+		if changed {
+			s.passwords[id] = out
+			rotated++
+		}
+	}
+	s.mu.Unlock()
+	if rotated > 0 {
+		err = s.save()
+	}
+	return rotated, failed, err
 }
 
 func (s *FileVPSStore) save() error {

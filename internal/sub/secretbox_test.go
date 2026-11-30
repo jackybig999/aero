@@ -210,3 +210,157 @@ func TestFileVPSStore_MixedLegacyAndPrimaryCiphertext(t *testing.T) {
 	}
 	check("保存并重开后")
 }
+
+// primaryOnly 返回一个只认主密钥的 box，用来证明密文确实已换成主密钥。
+func primaryOnly(b *SecretBox) *SecretBox { return &SecretBox{gcm: b.gcm} }
+
+func TestFileVPSStore_RotateLegacySecrets(t *testing.T) {
+	t.Setenv("SSH_CRED_KEY", "")
+	t.Setenv("HMAC_SECRET", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vps.json")
+	legacyGCM, err := passphraseGCM("dev-ssh-cred-key-change-me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStore, err := NewFileVPSStore(path, &SecretBox{gcm: legacyGCM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := oldStore.Create(CreateVPSParams{Name: "a", Role: "edge", IP: "203.0.113.1", SSHPort: 22, SSHUsername: "root", SSHPassword: "pw-one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := oldStore.Create(CreateVPSParams{Name: "b", Role: "edge", IP: "203.0.113.2", SSHPort: 22, SSHUsername: "root", SSHPassword: "pw-two"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// h2 的口令换成别人的密钥加密：本机解不开，必须原样保留。
+	foreign := sealWithPassphrase(t, "foreign-key", "pw-two")
+	oldStore.mu.Lock()
+	oldStore.passwords[h2.ID] = foreign
+	oldStore.mu.Unlock()
+	if err := oldStore.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	box, err := NewSecretBox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewFileVPSStore(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, failed, err := st.RotateLegacySecrets()
+	if err != nil || rotated != 1 || failed != 1 {
+		t.Fatalf("rotated=%d failed=%d err=%v, want 1/1/nil", rotated, failed, err)
+	}
+
+	reopened, err := NewFileVPSStore(path, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := primaryOnly(box).Decrypt(reopened.passwords[h1.ID]); err != nil || got != "pw-one" {
+		t.Fatalf("h1 口令应已是主密钥密文: %q, %v", got, err)
+	}
+	if reopened.passwords[h2.ID] != foreign {
+		t.Fatal("解不开的口令必须原样保留")
+	}
+	if rotated, failed, err := reopened.RotateLegacySecrets(); err != nil || rotated != 0 || failed != 1 {
+		t.Fatalf("第二次应无可轮换项: rotated=%d failed=%d err=%v", rotated, failed, err)
+	}
+}
+
+func TestGatewayRegistry_RotateLegacySecrets(t *testing.T) {
+	t.Setenv("SSH_CRED_KEY", "")
+	t.Setenv("HMAC_SECRET", "")
+	payDB, err := NewAeroPayDB(filepath.Join(t.TempDir(), "aeropay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = payDB.Close() })
+	box, err := NewSecretBox(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := payDB.SavePayChannelConfig(&PayChannelConfig{
+		Channel: "creem", DisplayName: "Creem", Enabled: true, Priority: 1,
+		APIKey:        sealWithPassphrase(t, "dev-secret-change-me", "api-key-1"),
+		WebhookSecret: sealWithPassphrase(t, "dev-secret-change-me", "whsec-1"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := payDB.SavePayChannelConfig(&PayChannelConfig{
+		Channel: "lemonsqueezy", DisplayName: "LS", Enabled: true, Priority: 2,
+		APIKey: "plaintext-key", // 历史明文：不是合法密文，保持原样并计入 failed
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := &GatewayRegistry{gateways: map[string]PaymentGateway{}, box: box, payDB: payDB}
+	rotated, failed, err := reg.RotateLegacySecrets()
+	if err != nil || rotated != 1 || failed != 1 {
+		t.Fatalf("rotated=%d failed=%d err=%v, want 1/1/nil", rotated, failed, err)
+	}
+	c, err := payDB.GetPayChannelConfig("creem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := primaryOnly(box).Decrypt(c.APIKey); err != nil || got != "api-key-1" {
+		t.Fatalf("api key: %q, %v", got, err)
+	}
+	if got, err := primaryOnly(box).Decrypt(c.WebhookSecret); err != nil || got != "whsec-1" {
+		t.Fatalf("webhook secret: %q, %v", got, err)
+	}
+	if ls, _ := payDB.GetPayChannelConfig("lemonsqueezy"); ls == nil || ls.APIKey != "plaintext-key" {
+		t.Fatalf("明文配置被改动: %+v", ls)
+	}
+	if rotated, _, err := reg.RotateLegacySecrets(); err != nil || rotated != 0 {
+		t.Fatalf("第二次 rotated=%d err=%v, want 0", rotated, err)
+	}
+}
+
+// 轮换只能改两个密文列：库里 plan_mapping_json 即使格式特殊、updated_at 是旧值，也必须原样不动；
+// 同一行一个字段是旧密文、另一个解不开时，只换前者。
+func TestGatewayRegistry_RotateLegacySecrets_TouchesOnlySecretColumns(t *testing.T) {
+	t.Setenv("SSH_CRED_KEY", "")
+	t.Setenv("HMAC_SECRET", "")
+	payDB, err := NewAeroPayDB(filepath.Join(t.TempDir(), "aeropay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = payDB.Close() })
+	box, err := NewSecretBox(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oddMapping = `{"1":1001,"x":"y"}` // 非字符串值：经 UnmarshalPlanMapping 往返会被清空
+	const oldTime = "2020-01-02T03:04:05Z"
+	foreign := sealWithPassphrase(t, "foreign-key", "whsec")
+	legacyKey := sealWithPassphrase(t, "dev-secret-change-me", "api-key-1")
+	// 库初始化时可能已预置 creem 行，直接按 channel 改成测试数据。
+	if _, err := payDB.db.Exec(`UPDATE pay_channel_config SET api_key_enc=?, webhook_secret_enc=?, store_id='store-9', plan_mapping_json=?, is_test=1, priority=7, enabled=1, updated_at=? WHERE channel='creem'`,
+		legacyKey, foreign, oddMapping, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	reg := &GatewayRegistry{gateways: map[string]PaymentGateway{}, box: box, payDB: payDB}
+	rotated, failed, err := reg.RotateLegacySecrets()
+	if err != nil || rotated != 1 || failed != 1 {
+		t.Fatalf("rotated=%d failed=%d err=%v, want 1/1/nil", rotated, failed, err)
+	}
+	var apiKey, webhook, store, mapping, updated string
+	var isTest, priority, enabled int
+	if err := payDB.db.QueryRow(`SELECT api_key_enc, webhook_secret_enc, store_id, plan_mapping_json, is_test, priority, enabled, updated_at FROM pay_channel_config WHERE channel='creem'`).
+		Scan(&apiKey, &webhook, &store, &mapping, &isTest, &priority, &enabled, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := primaryOnly(box).Decrypt(apiKey); err != nil || got != "api-key-1" {
+		t.Fatalf("api key 应已换为主密钥密文: %q, %v", got, err)
+	}
+	if webhook != foreign {
+		t.Fatal("解不开的 webhook 密文必须原样保留")
+	}
+	if mapping != oddMapping || updated != oldTime || store != "store-9" || isTest != 1 || priority != 7 || enabled != 1 {
+		t.Fatalf("其他列被改动: mapping=%q updated=%q store=%q is_test=%d priority=%d enabled=%d", mapping, updated, store, isTest, priority, enabled)
+	}
+}
