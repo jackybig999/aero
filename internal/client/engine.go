@@ -1835,7 +1835,6 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	e.mu.RLock()
 	dialer := e.tcpDialer
 	split := e.splitEngine
-	dnsH := e.dnsHandler
 	e.mu.RUnlock()
 	if dialer != nil {
 		conn, err := dialer(ctx, target)
@@ -1855,15 +1854,7 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	if err != nil {
 		host = target
 	}
-	var ip net.IP
-	if dnsH != nil && dnsH.FakeIP() != nil {
-		if parsedIP := net.ParseIP(host); parsedIP != nil && dnsH.FakeIP().Contains(parsedIP) {
-			if domain, _ := dnsH.FakeIP().Acquire(parsedIP); domain != "" {
-				host = domain
-			}
-		}
-	}
-	ip = net.ParseIP(host)
+	ip := net.ParseIP(host)
 
 	if split != nil && split.Match(host, ip) == DIRECT {
 		conn, err := DialPhysicalDirect(ctx, "tcp", target)
@@ -1907,22 +1898,13 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 func (e *Engine) DialUDP(ctx context.Context, target string) (net.Conn, error) {
 	e.mu.RLock()
 	split := e.splitEngine
-	dnsH := e.dnsHandler
 	e.mu.RUnlock()
 
 	host, _, err := net.SplitHostPort(target)
 	if err != nil {
 		host = target
 	}
-	var ip net.IP
-	if dnsH != nil && dnsH.FakeIP() != nil {
-		if parsedIP := net.ParseIP(host); parsedIP != nil && dnsH.FakeIP().Contains(parsedIP) {
-			if domain, _ := dnsH.FakeIP().Acquire(parsedIP); domain != "" {
-				host = domain
-			}
-		}
-	}
-	ip = net.ParseIP(host)
+	ip := net.ParseIP(host)
 
 	// 分流匹配：如果目标属于 DIRECT，直接走物理网卡 DialPhysicalDirect
 	if split != nil && split.Match(host, ip) == DIRECT {

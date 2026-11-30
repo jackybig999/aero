@@ -247,74 +247,41 @@ func (e *StackEngine) runLegacyDispatcher() {
 				continue // 阶段一防泄漏丢弃
 			}
 
-			// 3. Fake-IP 查找与生命周期 Acquire
+			// 3. 发起拨号与中继 (优先使用 PhysicalDialerHook)
 			targetAddr := dstIP.String() + ":" + strconv.Itoa(int(dstPort))
 			targetHost := dstIP.String()
-			var fakeRelease func()
-			if e.dns != nil && e.dns.FakeIP() != nil && e.dns.FakeIP().Contains(dstIP) {
-				domain, rel := e.dns.FakeIP().Acquire(dstIP)
-				if domain == "" {
-					continue // 孤儿 Fake-IP 熔断阻断
-				}
-				targetHost = domain
-				targetAddr = domain + ":" + strconv.Itoa(int(dstPort))
-				fakeRelease = rel
-			}
-
-			// 4. 发起拨号与中继 (优先使用 PhysicalDialerHook)
 			hook := getPhysicalDialerHook()
 			if hook != nil {
-				go func(target string, data []byte, rel func()) {
-					if rel != nil {
-						defer rel()
-					}
+				go func(target string, data []byte) {
 					conn, dErr := hook(e.ctx, "udp", target)
 					if dErr == nil && conn != nil {
 						defer conn.Close()
 						_, _ = conn.Write(data)
 					}
-				}(targetAddr, payload, fakeRelease)
+				}(targetAddr, payload)
 			} else if e.dialer != nil {
-				go func(host string, port uint32, rel func()) {
-					if rel != nil {
-						defer rel()
-					}
+				go func(host string, port uint32) {
 					_ = e.dialer.RegisterUDPContext(e.ctx, 1, host, port)
-				}(targetHost, uint32(dstPort), fakeRelease)
+				}(targetHost, uint32(dstPort))
 			}
 		} else if proto == 6 && n >= ihl+20 { // TCP
 			dstPort := binary.BigEndian.Uint16(raw[ihl+2 : ihl+4])
 			targetAddr := dstIP.String() + ":" + strconv.Itoa(int(dstPort))
-			var fakeRelease func()
-			if e.dns != nil && e.dns.FakeIP() != nil && e.dns.FakeIP().Contains(dstIP) {
-				domain, rel := e.dns.FakeIP().Acquire(dstIP)
-				if domain == "" {
-					continue // 孤儿 Fake-IP 熔断阻断
-				}
-				targetAddr = domain + ":" + strconv.Itoa(int(dstPort))
-				fakeRelease = rel
-			}
 			hook := getPhysicalDialerHook()
 			if hook != nil {
-				go func(target string, rel func()) {
-					if rel != nil {
-						defer rel()
-					}
+				go func(target string) {
 					conn, dErr := hook(e.ctx, "tcp", target)
 					if dErr == nil && conn != nil {
 						defer conn.Close()
 					}
-				}(targetAddr, fakeRelease)
+				}(targetAddr)
 			} else if e.dialer != nil {
-				go func(target string, rel func()) {
-					if rel != nil {
-						defer rel()
-					}
+				go func(target string) {
 					conn, _ := e.dialer.DialTCP(e.ctx, target)
 					if conn != nil {
 						_ = conn.Close()
 					}
-				}(targetAddr, fakeRelease)
+				}(targetAddr)
 			}
 		} else if proto == 1 && n >= ihl+8 { // ICMP
 			if !dstIP.Equal(net.IPv4(10, 88, 0, 2)) && !dstIP.Equal(net.IPv4(10, 88, 0, 1)) && e.icmpOutboundHook != nil {
