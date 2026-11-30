@@ -296,7 +296,7 @@ func TestAdversarial_Production_SelfSignedBan_Strictness(t *testing.T) {
 	}
 	defer s4.Close()
 
-	if s4.CertLoader() == nil || s4.CertLoader().CurrentCert() == nil {
+	if s4.certLoader == nil || s4.certLoader.CurrentCert() == nil {
 		t.Fatal("test server should have an initialized self-signed cert")
 	}
 }

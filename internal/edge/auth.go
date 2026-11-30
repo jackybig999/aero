@@ -5,7 +5,6 @@ package edge
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,7 +14,7 @@ import (
 )
 
 // ==========================================
-// 1. Token Validator & Nonce Anti-Replay
+// 1. Token Validator
 // ==========================================
 
 // TokenInfo holds in-memory metadata for a token
@@ -62,9 +61,7 @@ func (v *Validator) Validate(token string) bool {
 		return false
 	}
 
-	match := subtle.ConstantTimeCompare([]byte(token), []byte(info.Token)) == 1
-	valid := time.Now().Before(info.ExpiresAt)
-	return match && valid
+	return time.Now().Before(info.ExpiresAt)
 }
 
 // RemoveToken removes token from in-memory validator

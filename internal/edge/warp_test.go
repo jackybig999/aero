@@ -17,6 +17,10 @@ import (
 	"time"
 )
 
+func (g *DialGuard) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	return g.DialTimeoutFor("", network, address, timeout)
+}
+
 func TestDialGuard_WarpToggle_RaceSafety(t *testing.T) {
 	dg := NewDialGuard(128)
 	dg.AllowLocal = true

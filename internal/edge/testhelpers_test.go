@@ -24,7 +24,6 @@ func NewIPv6Pool(cidrStr string) (*IPv6Pool, error) {
 	}
 	return &IPv6Pool{
 		baseIP:   prefix.Addr(),
-		prefix:   prefix.Bits(),
 		nextHost: 2,
 		maxHost:  65534,
 		used:     make(map[netip.Addr]struct{}),
@@ -50,7 +49,6 @@ func newIPv6PoolForTests() (*IPv6Pool, error) {
 	}
 	return &IPv6Pool{
 		baseIP:   prefix.Addr(),
-		prefix:   prefix.Bits(),
 		nextHost: 2,
 		maxHost:  65534,
 		used:     make(map[netip.Addr]struct{}),

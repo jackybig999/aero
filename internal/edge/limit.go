@@ -107,13 +107,6 @@ func (l *ConnLimiter) Active() int64 {
 	return l.global.Load()
 }
 
-// ActiveToken returns active count for a specific token
-func (l *ConnLimiter) ActiveToken(token string) int64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.perTok[token]
-}
-
 // MaxGlobal returns maximum global limit
 func (l *ConnLimiter) MaxGlobal() int64 { return l.maxGlobal }
 
@@ -153,14 +146,6 @@ func NewBandwidthLimiter(bytesPerSec int) *BandwidthLimiter {
 // Enabled returns true if bandwidth limiting is active
 func (l *BandwidthLimiter) Enabled() bool {
 	return l != nil && l.rate > 0
-}
-
-// Rate returns configured rate in bytes/sec
-func (l *BandwidthLimiter) Rate() float64 {
-	if l == nil {
-		return 0
-	}
-	return l.rate
 }
 
 // TakeContext deducts n bytes; sleeps until available or until ctx is canceled
@@ -258,7 +243,6 @@ func IsBlockedIP(ip net.IP) (bool, string) {
 type WarpRouteConfig struct {
 	ProxyAddr string // e.g. "127.0.0.1:40000"
 	WarpAll   bool   // true: route all outbound traffic; false: AI & Google domains only
-	FailOpen  bool   // true: fail-open to direct dial on WARP error; false: fail-closed for AI domains (M4)
 }
 
 // DialGuard provides concurrency limiting, SSRF protection, and intelligent Cloudflare WARP upstream routing
@@ -327,18 +311,9 @@ func (g *DialGuard) SetWarpProxy(proxyAddr string, warpAll ...bool) {
 	if len(warpAll) > 0 {
 		all = warpAll[0]
 	}
-	g.SetWarpProxyWithPolicy(proxyAddr, all, false)
-}
-
-// SetWarpProxyWithPolicy configures upstream Cloudflare WARP SOCKS5 proxy with explicit Fail-Open policy (M4)
-func (g *DialGuard) SetWarpProxyWithPolicy(proxyAddr string, all bool, failOpen bool) {
 	if g != nil {
 		cleanAddr := strings.TrimSpace(proxyAddr)
-		g.warpCfg.Store(&WarpRouteConfig{
-			ProxyAddr: cleanAddr,
-			WarpAll:   all,
-			FailOpen:  failOpen,
-		})
+		g.warpCfg.Store(&WarpRouteConfig{ProxyAddr: cleanAddr, WarpAll: all})
 		if cleanAddr != "" {
 			select {
 			case g.probeTrigger <- struct{}{}:
@@ -387,11 +362,6 @@ func (g *DialGuard) releaseToken(token string) {
 	}
 }
 
-// DialTimeout 等同于不带 token 的 DialTimeoutFor（不做按 token 限制）。
-func (g *DialGuard) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
-	return g.DialTimeoutFor("", network, address, timeout)
-}
-
 // DialTimeoutFor dials with concurrency limiting (global and per token), SSRF protection, and WARP unblocking.
 // token 非空时，该 token 并发拨号数超过上限立即返回 errDialTokenLimit。
 func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.Duration) (net.Conn, error) {
@@ -427,15 +397,11 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 			log.Printf("[WARP-CIRCUIT-OPEN] Upstream WARP dial failed for %s (%v). Circuit tripped.", address, err)
 		}
 
-		// WARP 策略收敛：统一支持 Fail-Open（平滑放行直连）与 Fail-Closed（审计阻断防泄漏）。
-		// 只有显式配置的 FailOpen=true 才平滑放行直连出站；默认 Fail-Closed（ADR-0003）。
-		// 不再读取环境变量：运维一个环境变量就能让 AI 流量回落直连，违反 fail-closed。
-		failOpen := warpCfg != nil && warpCfg.FailOpen
-		if (warpCfg.WarpAll || isTargetAIDomain(address)) && !failOpen {
+		if warpCfg.WarpAll || isTargetAIDomain(address) {
 			return nil, fmt.Errorf("%w: direct dial refused to prevent AI region leak (target: %s)", errWarpFailClosed, address)
 		}
 
-		log.Printf("[WARP-FALLBACK] Target %s dial via direct due to open circuit (fail-open=%v).", address, failOpen)
+		log.Printf("[WARP-FALLBACK] Target %s dial via direct due to open circuit.", address)
 	}
 
 	if g == nil || g.sem == nil {
@@ -1087,11 +1053,7 @@ func (g *DialGuard) DialUDPViaWARP(targetAddr string, timeout time.Duration) (ne
 		default:
 		}
 		log.Printf("[WARP-UDP-CIRCUIT-OPEN] Upstream WARP UDP Associate failed for %s (%v). Circuit tripped.", targetAddr, err)
-		failOpen := cfg != nil && cfg.FailOpen
-		if !failOpen {
-			return nil, fmt.Errorf("%w: WARP UDP Associate failed to prevent AI region leak (target: %s): %v", errWarpFailClosed, targetAddr, err)
-		}
-		return nil, err
+		return nil, fmt.Errorf("%w: WARP UDP Associate failed to prevent AI region leak (target: %s): %v", errWarpFailClosed, targetAddr, err)
 	}
 	return conn, nil
 }
@@ -1129,28 +1091,10 @@ func safeDial(network, address string, timeout time.Duration) (net.Conn, error) 
 	return d.Dial(network, address)
 }
 
-// Cap returns concurrency capacity
-func (g *DialGuard) Cap() int {
-	if g == nil || g.sem == nil {
-		return 0
-	}
-	return cap(g.sem)
-}
-
-// ==========================================
-// 4. Rate Limiter (IP Connection Rate & Ban)
-// ==========================================
-
-// RateLimiter limits incoming connection rates per IP and manages temporary bans
 type RateLimiter struct {
 	mu            sync.Mutex
 	buckets       map[string]*rateTokenBucket
 	maxPerIP      float64
-	banAfter      int
-	banDuration   time.Duration
-	bans          map[string]time.Time
-	fails         map[string]int
-	lastSweep     time.Time
 	lastSweepUnix atomic.Int64
 }
 
@@ -1166,15 +1110,7 @@ func NewRateLimiter(maxConnsPerIPPerSec int) *RateLimiter {
 	if maxConnsPerIPPerSec <= 0 {
 		maxConnsPerIPPerSec = 200
 	}
-	return &RateLimiter{
-		buckets:     make(map[string]*rateTokenBucket),
-		maxPerIP:    float64(maxConnsPerIPPerSec),
-		banAfter:    20,
-		banDuration: 10 * time.Minute,
-		bans:        make(map[string]time.Time),
-		fails:       make(map[string]int),
-		lastSweep:   time.Now(),
-	}
+	return &RateLimiter{buckets: make(map[string]*rateTokenBucket), maxPerIP: float64(maxConnsPerIPPerSec)}
 }
 
 // ipBucketKey 把客户端地址归并成限速/封禁用的键：IPv4（含 v4-mapped）按单个地址，IPv6 按 /64。
@@ -1221,14 +1157,6 @@ func (l *RateLimiter) Allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if until, ok := l.bans[ip]; ok {
-		if time.Now().Before(until) {
-			return false
-		}
-		delete(l.bans, ip)
-		delete(l.fails, ip)
-	}
-
 	now := time.Now()
 	b, ok := l.buckets[ip]
 	if !ok {
@@ -1253,44 +1181,11 @@ func (l *RateLimiter) Allow(ip string) bool {
 	return false
 }
 
-// RecordFail increments failure count and bans IP if threshold exceeded
-func (l *RateLimiter) RecordFail(ip string) bool {
-	ip = ipBucketKey(ip)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.fails[ip]++
-	if l.fails[ip] >= l.banAfter {
-		l.bans[ip] = time.Now().Add(l.banDuration)
-		l.fails[ip] = 0
-		return true
-	}
-	return false
-}
-
-// IsBanned returns true if IP is currently banned
-func (l *RateLimiter) IsBanned(ip string) bool {
-	ip = ipBucketKey(ip)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	until, ok := l.bans[ip]
-	return ok && time.Now().Before(until)
-}
-
 func (l *RateLimiter) sweepLocked() {
-	if time.Since(l.lastSweep) < 2*time.Minute {
-		return
-	}
-	l.lastSweep = time.Now()
 	cutoff := time.Now().Add(-5 * time.Minute)
 	for k, b := range l.buckets {
 		if b.lastTime.Before(cutoff) {
 			delete(l.buckets, k)
-		}
-	}
-	now := time.Now()
-	for k, until := range l.bans {
-		if now.After(until) {
-			delete(l.bans, k)
 		}
 	}
 }

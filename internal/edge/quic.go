@@ -172,7 +172,6 @@ func (p *IPPool) Available() bool {
 type IPv6Pool struct {
 	mu       sync.Mutex
 	baseIP   netip.Addr
-	prefix   int
 	nextHost uint32
 	maxHost  uint32
 	used     map[netip.Addr]struct{}
@@ -257,27 +256,6 @@ func NewConnTracker() *ConnTracker {
 	return &ConnTracker{conns: make(map[*quic.Conn]connBinding)}
 }
 
-// Get returns the token bound to c.
-func (ct *ConnTracker) Get(c *quic.Conn) (string, bool) {
-	if c == nil {
-		return "", false
-	}
-	ct.mu.RLock()
-	defer ct.mu.RUnlock()
-	b, ok := ct.conns[c]
-	return b.token, ok
-}
-
-// UID 返回 c 绑定的签名 token 的 uid（不透明 token 或未绑定时为空）。
-func (ct *ConnTracker) UID(c *quic.Conn) string {
-	if c == nil {
-		return ""
-	}
-	ct.mu.RLock()
-	defer ct.mu.RUnlock()
-	return ct.conns[c].uid
-}
-
 // Limits 返回 c 绑定的 uid 与其设备数上限（不透明 token 或未绑定时为 "", 0）。
 func (ct *ConnTracker) Limits(c *quic.Conn) (uid string, maxDevices int) {
 	if c == nil {
@@ -287,28 +265,6 @@ func (ct *ConnTracker) Limits(c *quic.Conn) (uid string, maxDevices int) {
 	defer ct.mu.RUnlock()
 	b := ct.conns[c]
 	return b.uid, b.maxDevices
-}
-
-// Bind associates token with c.
-func (ct *ConnTracker) Bind(c *quic.Conn, token string) {
-	if c == nil {
-		return
-	}
-	ct.mu.Lock()
-	ct.conns[c] = connBinding{token: token}
-	ct.mu.Unlock()
-}
-
-// BindEvictOldest 在同一把锁内计数并绑定（L0 §7.5 原子，C3 §3 第 7 步）：uid 非空且 max > 0 时，
-// 若该 uid 在本节点的存活连接加上本连接超过 max，则摘除最早的连接并返回它们，由调用方在锁外断开。
-// 新连接总是被接受：服务端无法及时区分“同一设备换网重连”与“另一设备上线”（最长 90 秒空闲超时）。
-func (ct *ConnTracker) BindEvictOldest(c *quic.Conn, token, uid string, max int) []*quic.Conn {
-	if c == nil {
-		return nil
-	}
-	ct.mu.Lock()
-	defer ct.mu.Unlock()
-	return ct.bindEvictOldestLocked(c, token, uid, max)
 }
 
 // BindOrVerify 在同一把锁内完成“首次绑定”或“核对已绑定的 token”（L0 §7.5：检查与登记原子）。
@@ -368,48 +324,6 @@ func (ct *ConnTracker) Remove(c *quic.Conn) {
 	ct.mu.Lock()
 	delete(ct.conns, c)
 	ct.mu.Unlock()
-}
-
-// CloseByToken actively disconnects and removes all QUIC connections associated with the specified token.
-func (ct *ConnTracker) CloseByToken(token string) {
-	if ct == nil || token == "" {
-		return
-	}
-	ct.mu.Lock()
-	var toClose []*quic.Conn
-	for c, b := range ct.conns {
-		if b.token == token {
-			toClose = append(toClose, c)
-			delete(ct.conns, c)
-		}
-	}
-	ct.mu.Unlock()
-
-	for _, c := range toClose {
-		if c != nil {
-			_ = c.CloseWithError(0x100, "token revoked / quota exceeded")
-		}
-	}
-}
-
-// CloseAll actively disconnects and removes all tracked QUIC connections.
-func (ct *ConnTracker) CloseAll() {
-	if ct == nil {
-		return
-	}
-	ct.mu.Lock()
-	var toClose []*quic.Conn
-	for c := range ct.conns {
-		toClose = append(toClose, c)
-		delete(ct.conns, c)
-	}
-	ct.mu.Unlock()
-
-	for _, c := range toClose {
-		if c != nil {
-			_ = c.CloseWithError(0x101, "offline grace period expired")
-		}
-	}
 }
 
 // CloseUnauthorized 断开并移除 token 已不再有效的全部连接（删除、吊销、过期），
@@ -573,7 +487,6 @@ type QUICServer struct {
 	globalReaderMu    sync.Mutex
 	globalReader      *GlobalTunnelReader
 	authJail          *AuthFailureJail
-	masqueProxy       *masque.Proxy
 	connectIPProxy    *connectip.Proxy
 	h3Server          *http3.Server
 
@@ -583,7 +496,6 @@ type QUICServer struct {
 	handlerMu sync.RWMutex
 	handler   http.Handler
 
-	tokenStore           *TokenStore
 	udpMu                sync.Mutex
 	tokenUDPCtx          map[string]int
 	globalUDPCtx         atomic.Int64
@@ -644,16 +556,6 @@ func (s *QUICServer) startTokenEnforcer() {
 			}
 		}()
 	})
-}
-
-// SetTokenStore sets the token store for token management and revocation.
-func (s *QUICServer) SetTokenStore(ts *TokenStore) {
-	s.tokenStore = ts
-}
-
-// TokenStore returns the associated TokenStore instance.
-func (s *QUICServer) TokenStore() *TokenStore {
-	return s.tokenStore
 }
 
 // SetUDPIdleTimeoutsForTest sets custom idle timeouts for STUN and standard UDP sessions in unit tests.
@@ -1072,7 +974,6 @@ func newRoutedIPv6Pool(cidrStr string) (*IPv6Pool, error) {
 	}
 	return &IPv6Pool{
 		baseIP:   addr,
-		prefix:   prefix.Bits(),
 		nextHost: 2,
 		maxHost:  65534,
 		used:     make(map[netip.Addr]struct{}),
@@ -1092,7 +993,6 @@ func newQUICServer(v *Validator, cl *ConnLimiter, bl *BandwidthLimiter, dg *Dial
 		ipv6Pool:         ipv6Pool,
 		globalRouter:     NewGlobalTunnelRouter(),
 		authJail:         NewAuthFailureJail(),
-		masqueProxy:      &masque.Proxy{},
 		connectIPProxy:   &connectip.Proxy{},
 		tokenUDPCtx:      make(map[string]int),
 		maxGlobalUDP:     DefaultMaxGlobalUDP,
@@ -1201,13 +1101,6 @@ func (s *QUICServer) SetHandler(h http.Handler) {
 	s.handlerMu.Lock()
 	defer s.handlerMu.Unlock()
 	s.handler = h
-}
-
-// Handler returns the current HTTP handler.
-func (s *QUICServer) Handler() http.Handler {
-	s.handlerMu.RLock()
-	defer s.handlerMu.RUnlock()
-	return s.handler
 }
 
 func (s *QUICServer) acquireUDPSlot(token string) bool {
@@ -1403,20 +1296,6 @@ func StartQUIC(addr string, tlsConfig *tls.Config, server *QUICServer, ctx conte
 	}()
 
 	return ln, nil
-}
-
-// ServeListener accepts and handles connections from an existing quic.Listener with external context
-func (s *QUICServer) ServeListener(ctx context.Context, ln *quic.Listener) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for {
-		conn, err := ln.Accept(ctx)
-		if err != nil {
-			return err
-		}
-		go s.handleQUICConn(conn)
-	}
 }
 
 // handleQUICConn is the connection-level handler
@@ -2346,11 +2225,6 @@ type connectIPSessionTable struct {
 	byConn map[*quic.Conn]map[string]*connectIPSession
 	byKey  map[string]map[*connectIPSession]struct{}
 	total  int
-}
-
-// acquire 登记一个 default 类别会话（保留给不区分类别的调用方）。
-func (t *connectIPSessionTable) acquire(conn *quic.Conn, key string, perKey, global int) (*connectIPSession, bool) {
-	return t.acquireClass(conn, key, classDefault, perKey, global)
 }
 
 // devicesLocked 返回 key 下的设备数：不同的 QUIC 连接各算一台，没有连接的会话（测试）各算一台。
