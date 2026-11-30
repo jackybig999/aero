@@ -63,7 +63,6 @@ RestartSec=5
 WorkingDirectory=/opt/aero
 Environment="PORT=${PORT}"
 Environment="DATA_DIR=${DATA_DIR}"
-Environment="HMAC_SECRET=dev-secret-change-me"
 ExecStart=${BIN} -port ${PORT} -data ${DATA_DIR}
 LimitNOFILE=65535
 
