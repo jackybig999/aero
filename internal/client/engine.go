@@ -189,8 +189,9 @@ type Engine struct {
 	lastAuthRefresh   time.Time // 上次因 401 强制刷新订阅的时间（至多每分钟一次）
 	tokenRefreshOnce  sync.Once // 首次应用订阅时才启动刷新协程
 
-	chainProxyMu  sync.RWMutex
-	chainProxyCfg ChainProxyConfig
+	chainMu sync.Mutex
+	chain   *chainDialer
+	vpsDial func(ctx context.Context, target string) (net.Conn, error) // nil 时走 e.sessionMgr.DialTCP；测试可注入计数
 
 	lastErrMu          sync.RWMutex
 	lastErr            string
@@ -249,9 +250,30 @@ func NewEngine() *Engine {
 	eng.tokenRefreshKick = make(chan struct{}, 1)
 	sessMgr.SetAuthFailureHook(eng.refreshAfterAuthFailure)
 	eng.sentinel = newNodeSentinel(eng)
+	eng.ensureChain()
 	SetPacketConnFactory(ListenPhysicalPacket)
 	eng.loadChainProxyConfig()
 	return eng
+}
+
+func (e *Engine) ensureChain() *chainDialer {
+	e.chainMu.Lock()
+	defer e.chainMu.Unlock()
+	return e.ensureChainLocked()
+}
+
+func (e *Engine) ensureChainLocked() *chainDialer {
+	if e.chain == nil {
+		e.chain = &chainDialer{
+			dialUpstream: func(ctx context.Context, addr string) (net.Conn, error) {
+				if e.sessionMgr == nil {
+					return nil, fmt.Errorf("session manager required for chain proxy dialing")
+				}
+				return e.sessionMgr.DialTCP(ctx, addr)
+			},
+		}
+	}
+	return e.chain
 }
 
 func (e *Engine) chainProxyPath() string {
@@ -259,47 +281,102 @@ func (e *Engine) chainProxyPath() string {
 }
 
 func (e *Engine) loadChainProxyConfig() {
-	p := e.chainProxyPath()
-	data, err := os.ReadFile(p)
-	if err == nil {
-		var cfg ChainProxyConfig
-		if jerr := json.Unmarshal(data, &cfg); jerr == nil {
-			e.chainProxyMu.Lock()
-			e.chainProxyCfg = cfg
-			e.chainProxyMu.Unlock()
-			if e.tunnelClient != nil {
-				e.tunnelClient.SetChainProxy(&cfg)
-			}
+	data, err := os.ReadFile(e.chainProxyPath())
+	if err != nil {
+		return
+	}
+	var cfg ChainProxyConfig
+	if jerr := json.Unmarshal(data, &cfg); jerr != nil {
+		log.Printf("[CHAIN] load config failed: %v (disabled)", jerr)
+		return
+	}
+	cfg = cfg.normalized()
+	if verr := cfg.Validate(); verr != nil {
+		log.Printf("[CHAIN] invalid saved config: %v (disabled)", verr)
+		cfg.Enabled = false
+		if cfg.Validate() != nil {
+			cfg = ChainProxyConfig{}
 		}
 	}
+	e.ensureChain().Set(cfg)
 }
 
 // GetChainProxyConfig 获取当前配置的链式代理参数
 func (e *Engine) GetChainProxyConfig() ChainProxyConfig {
-	e.chainProxyMu.RLock()
-	defer e.chainProxyMu.RUnlock()
-	return e.chainProxyCfg
+	return e.ensureChain().Get()
 }
 
-// SetChainProxyConfig 设置并持久化链式代理配置 (静态住宅出口净化)
+// GetChainProxyPublicConfig 获取脱敏后的链式代理配置（不含密码）
+func (e *Engine) GetChainProxyPublicConfig() ChainProxyPublicConfig {
+	return e.ensureChain().Get().public()
+}
+
+// SetChainProxyConfig 校验并持久化链式代理配置 (静态住宅出口净化)
 func (e *Engine) SetChainProxyConfig(cfg ChainProxyConfig) error {
-	e.chainProxyMu.Lock()
-	defer e.chainProxyMu.Unlock()
-	e.chainProxyCfg = cfg
-	if e.tunnelClient != nil {
-		e.tunnelClient.SetChainProxy(&cfg)
+	e.chainMu.Lock()
+	defer e.chainMu.Unlock()
+	d := e.ensureChainLocked()
+	cfg = cfg.normalized()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := e.saveChainProxyConfigLocked(cfg); err != nil {
+		return err
+	}
+	d.Set(cfg)
+	return nil
+}
+
+// UpdateChainProxyConfig 支持“住宅 IP 串”或结构化更新；未带 password 时保留原密码。
+func (e *Engine) UpdateChainProxyConfig(req ChainProxyUpdateRequest) (ChainProxyPublicConfig, error) {
+	e.chainMu.Lock()
+	defer e.chainMu.Unlock()
+	d := e.ensureChainLocked()
+	cur := d.Get()
+
+	var cfg ChainProxyConfig
+	if strings.TrimSpace(req.Raw) != "" {
+		parsed, err := ParseChainProxyString(req.Raw)
+		if err != nil {
+			return ChainProxyPublicConfig{}, err
+		}
+		parsed.Enabled = req.Enabled
+		cfg = parsed
+	} else {
+		pass := cur.Password
+		if req.Password != nil {
+			pass = *req.Password
+		}
+		cfg = ChainProxyConfig{
+			Enabled:  req.Enabled,
+			Protocol: req.Protocol,
+			Host:     req.Host,
+			Port:     req.Port,
+			Username: req.Username,
+			Password: pass,
+		}.normalized()
 	}
 
+	if err := cfg.Validate(); err != nil {
+		return ChainProxyPublicConfig{}, err
+	}
+	if err := e.saveChainProxyConfigLocked(cfg); err != nil {
+		return ChainProxyPublicConfig{}, err
+	}
+	d.Set(cfg)
+	return cfg.public(), nil
+}
+
+func (e *Engine) saveChainProxyConfigLocked(cfg ChainProxyConfig) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	p := e.chainProxyPath()
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	return writeFileAtomic(p, data)
 }
 
 // SessionManager 获取当前会话管理器
@@ -1803,7 +1880,11 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	}
 
 	var conn net.Conn
-	if e.sessionMgr != nil {
+	if e.chain != nil && e.chain.Enabled() {
+		conn, err = e.chain.Dial(ctx, target)
+	} else if e.vpsDial != nil {
+		conn, err = e.vpsDial(ctx, target)
+	} else if e.sessionMgr != nil {
 		conn, err = e.sessionMgr.DialTCP(ctx, target)
 	} else if e.tunnelClient != nil {
 		conn, err = e.tunnelClient.DialTCP(ctx, target)
