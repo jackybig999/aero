@@ -3902,9 +3902,9 @@ func TestDNSVirtualGatewayInterception(t *testing.T) {
 	requireServFail(t, dnsPayload, "virtual gateway reply without DoH")
 }
 
-// 验证 Type 65 (HTTPS RR) 与非 A 查询经 DoH 原样转发（api/dataplane.md §6）；
-// 没有 DoH 上游时返回 SERVFAIL，绝不塞入 Fake-IP Type A 造成报文畸变
+// 关闭本地短路时 Type 65 (HTTPS RR) 与非 A 查询经 DoH 原样转发（api/dataplane.md §6）；无上游则 SERVFAIL
 func TestDNS_Type65_And_NonA_CleanResponse(t *testing.T) {
+	t.Setenv(dnsHTTPSLocalEnv, "0")
 	split := NewSplitEngine()
 	dnsHandler := NewDNSHandler(split)
 

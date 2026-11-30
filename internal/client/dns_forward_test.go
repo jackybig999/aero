@@ -95,6 +95,7 @@ func TestDNSSetEdgeConcurrentWithHandleQuery(t *testing.T) {
 }
 
 func TestDNSForwardAllRecordTypesViaDoH(t *testing.T) {
+	t.Setenv(dnsHTTPSLocalEnv, "0")
 	cases := []struct {
 		name  string
 		qtype uint16
@@ -298,7 +299,7 @@ func TestDNSCacheCapacityBounded(t *testing.T) {
 	h := NewDNSHandler(nil)
 	resp := buildTestDNSResponse(buildTestQuery(1, "a.example.org", 1), 0, false, testRR{1, 60, []byte{1, 2, 3, 4}})
 	for i := 0; i < dnsCacheMaxEntries+500; i++ {
-		h.cachePut(fmt.Sprintf("host%d.example.org", i), 1, resp, time.Minute)
+		h.cacheStore(0, fmt.Sprintf("host%d.example.org", i), 1, resp, time.Minute, false)
 	}
 	h.cacheMu.Lock()
 	n := len(h.cache)
@@ -314,7 +315,7 @@ func TestDNSCacheCapacityBounded(t *testing.T) {
 		break
 	}
 	h.cacheMu.Unlock()
-	h.cachePut(existing.name, existing.qtype, resp, time.Minute)
+	h.cacheStore(0, existing.name, existing.qtype, resp, time.Minute, false)
 	h.cacheMu.Lock()
 	n = len(h.cache)
 	h.cacheMu.Unlock()
@@ -510,4 +511,88 @@ func TestQueryFastUDPTruncatedTCPFailureIsServfail(t *testing.T) {
 	h := newPhysicalTestHandler(f)
 	resp := h.HandleQuery(buildTestQuery(1, "www.example.cn", 1), nil, 0)
 	requireServFail(t, resp, "TC with TCP failure")
+}
+
+func TestDNSType65Local(t *testing.T) {
+	split := NewSplitEngine()
+	if got := split.Decide("api.openai.com"); got != "ai" {
+		t.Fatalf("api.openai.com Decide = %q, want ai", got)
+	}
+	newHandler := func() (*DNSHandler, *atomic.Int32, *atomic.Int32) {
+		var dohCalls, physCalls atomic.Int32
+		h := NewDNSHandler(split)
+		h.SetDoHResolver(func(ctx context.Context, req []byte) ([]byte, error) {
+			dohCalls.Add(1)
+			_, qt := extractDNSQuestionAndType(req)
+			if qt == dnsTypeHTTPS {
+				return buildTestDNSResponse(req, 0, false, testRR{dnsTypeHTTPS, 60, []byte{0, 1, 0}}), nil
+			}
+			return buildTestDNSResponse(req, 0, false, testRR{1, 60, []byte{1, 2, 3, 4}}), nil
+		})
+		h.SetPhysicalDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			physCalls.Add(1)
+			return nil, io.EOF
+		})
+		return h, &dohCalls, &physCalls
+	}
+
+	assertEmpty := func(t *testing.T, resp, req []byte, label string) {
+		t.Helper()
+		wantQ, ok := dnsQuestionBytes(req)
+		gotQ, ok2 := dnsQuestionBytes(resp)
+		if !ok || !ok2 || !bytes.Equal(gotQ, wantQ) || !bytes.Equal(resp[:2], req[:2]) {
+			t.Fatalf("%s: ID/问题段不一致", label)
+		}
+		if dnsRcode(resp) != 0 || dnsAnswerCount(resp) != 0 {
+			t.Fatalf("%s: 期望 NOERROR 空应答，实际 rcode=%d an=%d", label, dnsRcode(resp), dnsAnswerCount(resp))
+		}
+	}
+
+	t.Run("default_on", func(t *testing.T) {
+		h, dohCalls, physCalls := newHandler()
+		for i, dom := range []string{"proxied.example.org", "api.openai.com"} {
+			q := buildTestQuery(uint16(0x1100+i), dom, dnsTypeHTTPS)
+			assertEmpty(t, h.HandleQuery(q, nil, 0), q, dom)
+		}
+		if dohCalls.Load() != 0 || physCalls.Load() != 0 {
+			t.Fatalf("默认开启时 Type 65 不应发往 DoH/物理 DNS: doh=%d phys=%d", dohCalls.Load(), physCalls.Load())
+		}
+		for i, dom := range []string{"proxied.example.org", "api.openai.com"} {
+			r := h.HandleQuery(buildTestQuery(uint16(0x2200+i), dom, dnsTypeA), nil, 0)
+			if dnsAnswerCount(r) != 1 {
+				t.Fatalf("%s A 记录应正常返回: an=%d", dom, dnsAnswerCount(r))
+			}
+		}
+		if dohCalls.Load() != 2 {
+			t.Fatalf("其他类型（A）应仍走 DoH: calls=%d", dohCalls.Load())
+		}
+	})
+
+	for _, offVal := range []string{"0", "OFF"} {
+		t.Run("switch_"+offVal, func(t *testing.T) {
+			t.Setenv(dnsHTTPSLocalEnv, offVal)
+			h, dohCalls, _ := newHandler()
+			for i, dom := range []string{"proxied.example.org", "api.openai.com"} {
+				r := h.HandleQuery(buildTestQuery(uint16(0x3300+i), dom, dnsTypeHTTPS), nil, 0)
+				if dnsAnswerCount(r) != 1 {
+					t.Fatalf("%s 关闭短路后应原样转发: an=%d", dom, dnsAnswerCount(r))
+				}
+			}
+			if dohCalls.Load() != 2 {
+				t.Fatalf("关闭开关时 DoH 应被调用 2 次: calls=%d", dohCalls.Load())
+			}
+		})
+	}
+
+	t.Run("direct_cn_always_empty", func(t *testing.T) {
+		for _, env := range []string{"1", "0"} {
+			t.Setenv(dnsHTTPSLocalEnv, env)
+			h, dohCalls, physCalls := newHandler()
+			q := buildTestQuery(0x4401, "www.example.cn", dnsTypeHTTPS)
+			assertEmpty(t, h.HandleQuery(q, nil, 0), q, "cn_"+env)
+			if dohCalls.Load() != 0 || physCalls.Load() != 0 {
+				t.Fatalf(".cn Type 65 env=%s 不应走 DoH/物理 DNS: doh=%d phys=%d", env, dohCalls.Load(), physCalls.Load())
+			}
+		}
+	})
 }

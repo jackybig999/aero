@@ -267,6 +267,7 @@ const (
 	dnsNegCacheMinTTL  = 5 * time.Second
 	dnsNegCacheMaxTTL  = 60 * time.Second
 	dnsNegCacheEnv     = "AERO_DNS_NEGCACHE"
+	dnsHTTPSLocalEnv   = "AERO_DNS_HTTPS_LOCAL"
 	dnsDoHTimeout      = 2500 * time.Millisecond
 	dnsCacheEvictProbe = 8 // 满时抽样淘汰：随机抽取若干条，淘汰最早过期者
 )
@@ -490,17 +491,21 @@ const (
 	dnsTypeHTTPS = 0x0041
 )
 
-func dnsNegCacheEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(dnsNegCacheEnv))) {
+func envEnabledDefaultTrue(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
 	case "0", "false", "off", "no":
 		return false
 	}
 	return true
 }
 
+func dnsNegCacheEnabled() bool   { return envEnabledDefaultTrue(dnsNegCacheEnv) }
+func dnsHTTPSLocalEnabled() bool { return envEnabledDefaultTrue(dnsHTTPSLocalEnv) }
+
 // HandleQuery 两级 DNS 漏斗核心入口：
 // 阶段 1：.cn 与直连规则域名走物理 DNS（AAAA、HTTPS 返回空应答）；
-// 阶段 2：AI 与其余非直连域名经 DoH 由 edge 原样转发，所有记录类型一视同仁，客户端只改回事务 ID；
+// 阶段 2：AI 与其余非直连域名经 DoH 由 edge 原样转发，客户端只改回事务 ID；
+// Type 65（HTTPS）默认对所有域名返回本地空 NOERROR 应答（AERO_DNS_HTTPS_LOCAL=0 可关闭并回到 DoH 转发），其余记录类型仍经 DoH；
 // TUN 没有 IPv6 路由时 AAAA 返回空 NOERROR 应答；上游失败返回 SERVFAIL
 func (h *DNSHandler) HandleQuery(pkt []byte, srcIP net.IP, srcPort uint16) []byte {
 	resp := h.handleQuery(pkt, srcIP, srcPort)
@@ -546,6 +551,12 @@ func (h *DNSHandler) handleQuery(pkt []byte, srcIP net.IP, srcPort uint16) []byt
 
 	// TUN 无 IPv6 路由：AAAA 空 NOERROR 应答（直连与 DoH 路径一致），应用直接用 IPv4
 	if qtype == dnsTypeAAAA && !h.ipv6Available.Load() {
+		return buildEmptyResponse(pkt, qname, qtype)
+	}
+
+	// Type 65（HTTPS RR）默认对所有域名本地空应答（AERO_DNS_HTTPS_LOCAL=0 回退为经 DoH 转发）：
+	// 绝大多数站点无 HTTPS 记录，省去一次跨境 DoH 往返；不查缓存、不写缓存。
+	if qtype == dnsTypeHTTPS && dnsHTTPSLocalEnabled() {
 		return buildEmptyResponse(pkt, qname, qtype)
 	}
 
@@ -618,18 +629,12 @@ func (h *DNSHandler) queryDoH(ctx context.Context, doh DoHResolver, pkt []byte, 
 	qnameLower = strings.ToLower(qnameLower)
 	reqCopy := append([]byte(nil), pkt...)
 	sfKey := fmt.Sprintf("%s\x00%d", qnameLower, qtype)
-	flightTimeout := dnsDoHTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem > flightTimeout && rem <= 10*time.Second {
-			flightTimeout = rem
-		}
-	}
 	ch := h.dohFlight.DoChan(sfKey, func() (any, error) {
 		if cached := h.cacheGet(qnameLower, qtype, reqCopy); cached != nil {
 			return cached, nil
 		}
 		gen := h.cacheGen.Load()
-		fctx, cancel := context.WithTimeout(context.Background(), flightTimeout)
+		fctx, cancel := context.WithTimeout(context.Background(), dnsDoHTimeout)
 		defer cancel()
 		resp, err := doh(fctx, reqCopy)
 		if err == nil && len(resp) < 12 {
@@ -666,11 +671,6 @@ func (h *DNSHandler) queryDoH(ctx context.Context, doh DoHResolver, pkt []byte, 
 }
 
 func clampDuration(d, lo, hi time.Duration) time.Duration { return min(max(d, lo), hi) }
-
-// cachePut 写入正应答缓存（TTL 钳在 [dnsCacheMinTTL, dnsCacheMaxTTL]）。
-func (h *DNSHandler) cachePut(qnameLower string, qtype uint16, resp []byte, ttl time.Duration) {
-	h.cacheStore(h.cacheGen.Load(), qnameLower, qtype, resp, clampDuration(ttl, dnsCacheMinTTL, dnsCacheMaxTTL), false)
-}
 
 // cacheGet 命中时返回缓存的完整应答副本，事务 ID 改写为本次查询的 ID。
 func (h *DNSHandler) cacheGet(qnameLower string, qtype uint16, pkt []byte) []byte {
