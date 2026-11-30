@@ -1125,6 +1125,9 @@ func (s *QUICServer) acquireUDPSlot(token string) bool {
 	s.udpMu.Lock()
 	defer s.udpMu.Unlock()
 
+	if s.globalUDPCtx.Load() >= s.maxGlobalUDP {
+		return false
+	}
 	n = s.tokenUDPCtx[token]
 	if n >= s.maxUDPPerToken {
 		return false
