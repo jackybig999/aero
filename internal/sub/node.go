@@ -633,6 +633,9 @@ type SecretBox struct {
 
 const credKeyFile = "cred.key"
 
+// errCredentialDecrypt 标记“凭据存在但解不开”，与“主机不存在”区分，供 HTTP 层返回 500 而非 404。
+var errCredentialDecrypt = errors.New("credential decrypt failed")
+
 // 旧版本在 SSH_CRED_KEY、HMAC_SECRET 都未设置时使用的内置口令，以及 mid-install.sh 写入的口令。
 // 只用于解密回退，不再用于加密。
 var legacySecretBoxPassphrases = []string{"dev-ssh-cred-key-change-me", "dev-secret-change-me"}
@@ -1108,10 +1111,13 @@ func (s *FileVPSStore) load() error {
 	}
 	if doc.IPs != nil && s.box != nil {
 		for id, encIP := range doc.IPs {
-			if plain, err := s.box.Decrypt(encIP); err == nil {
-				if h, ok := s.hosts[id]; ok {
-					h.IP = plain
-				}
+			plain, err := s.box.Decrypt(encIP)
+			if err != nil {
+				log.Printf("[SECURITY] vps %d 的加密 IP 无法解密，沿用 hosts 里的 IP: %v", id, err)
+				continue
+			}
+			if h, ok := s.hosts[id]; ok {
+				h.IP = plain
 			}
 		}
 	}
@@ -1222,10 +1228,14 @@ func (s *FileVPSStore) Create(p CreateVPSParams) (*VPSHost, error) {
 		UpdatedAt:   now,
 	}
 	s.hosts[id] = h
-	if p.SSHPassword != "" && s.box != nil {
-		if enc, err := s.box.Encrypt(p.SSHPassword); err == nil {
-			s.passwords[id] = enc
+	if p.SSHPassword != "" {
+		enc, err := s.encryptPasswordLocked(p.SSHPassword)
+		if err != nil {
+			delete(s.hosts, id)
+			s.mu.Unlock()
+			return nil, err
 		}
+		s.passwords[id] = enc
 	}
 	s.mu.Unlock()
 	_ = s.save()
@@ -1360,6 +1370,18 @@ func (s *FileVPSStore) UpdateDNSStatus(id uint64, st *DNSStatusInfo) error {
 	return s.save()
 }
 
+// encryptPasswordLocked 加密 SSH 口令；没有 SecretBox 或加密失败都返回错误，绝不静默丢弃或明文落盘。
+func (s *FileVPSStore) encryptPasswordLocked(password string) (string, error) {
+	if s.box == nil {
+		return "", errors.New("cannot store ssh password: no secret box configured")
+	}
+	enc, err := s.box.Encrypt(password)
+	if err != nil {
+		return "", fmt.Errorf("encrypt ssh password: %w", err)
+	}
+	return enc, nil
+}
+
 func (s *FileVPSStore) UpdatePassword(id uint64, password string) error {
 	s.mu.Lock()
 	h, ok := s.hosts[id]
@@ -1367,12 +1389,15 @@ func (s *FileVPSStore) UpdatePassword(id uint64, password string) error {
 		s.mu.Unlock()
 		return errors.New("not found")
 	}
-	if password != "" && s.box != nil {
-		if enc, err := s.box.Encrypt(password); err == nil {
-			s.passwords[id] = enc
-			h.HasPassword = true
+	if password != "" {
+		enc, err := s.encryptPasswordLocked(password)
+		if err != nil {
+			s.mu.Unlock()
+			return err
 		}
-	} else if password == "" {
+		s.passwords[id] = enc
+		h.HasPassword = true
+	} else {
 		delete(s.passwords, id)
 		h.HasPassword = false
 	}
@@ -1390,10 +1415,15 @@ func (s *FileVPSStore) GetCredentials(id uint64) (*Credentials, error) {
 		return nil, errors.New("not found")
 	}
 	pass := ""
-	if encPass != "" && s.box != nil {
-		if plain, err := s.box.Decrypt(encPass); err == nil {
-			pass = plain
+	if encPass != "" {
+		if s.box == nil {
+			return nil, fmt.Errorf("ssh password is stored but no secret box is configured: %w", errCredentialDecrypt)
 		}
+		plain, err := s.box.Decrypt(encPass)
+		if err != nil {
+			return nil, fmt.Errorf("ssh password of vps %d cannot be decrypted (check SSH_CRED_KEY/HMAC_SECRET and %s): %w: %v", id, credKeyFile, errCredentialDecrypt, err)
+		}
+		pass = plain
 	}
 	return &Credentials{
 		VPSID:       h.ID,
@@ -1858,7 +1888,14 @@ func (h *VPSHandler) Patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.SSHPassword != "" {
-		_ = h.svc.UpdatePassword(id, req.SSHPassword)
+		if err := h.svc.UpdatePassword(id, req.SSHPassword); err != nil {
+			status := 500
+			if err.Error() == "not found" {
+				status = 404
+			}
+			writeJSON(w, status, errResp(1003, "update ssh password: "+err.Error()))
+			return
+		}
 	}
 	if req.Domain != "" {
 		_ = h.svc.UpdateDomain(id, req.Domain)

@@ -3,9 +3,14 @@ package sub
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -362,5 +367,110 @@ func TestGatewayRegistry_RotateLegacySecrets_TouchesOnlySecretColumns(t *testing
 	}
 	if mapping != oddMapping || updated != oldTime || store != "store-9" || isTest != 1 || priority != 7 || enabled != 1 {
 		t.Fatalf("其他列被改动: mapping=%q updated=%q store=%q is_test=%d priority=%d enabled=%d", mapping, updated, store, isTest, priority, enabled)
+	}
+}
+
+// 解密失败必须作为错误交给调用方，不能返回空口令让 SSH 用空密码去试。
+func TestFileVPSStore_GetCredentialsFailsWhenPasswordUndecryptable(t *testing.T) {
+	t.Setenv("SSH_CRED_KEY", "")
+	t.Setenv("HMAC_SECRET", "")
+	dir := t.TempDir()
+	box, err := NewSecretBox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewFileVPSStore(filepath.Join(dir, "vps.json"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := st.Create(CreateVPSParams{Name: "a", Role: "edge", IP: "203.0.113.1", SSHPort: 22, SSHUsername: "root", SSHPassword: "pw"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := st.GetCredentials(h.ID); err != nil || c.SSHPassword != "pw" {
+		t.Fatalf("正常解密: %+v, %v", c, err)
+	}
+	st.mu.Lock()
+	st.passwords[h.ID] = sealWithPassphrase(t, "foreign-key", "pw")
+	st.mu.Unlock()
+	c, err := st.GetCredentials(h.ID)
+	if err == nil {
+		t.Fatalf("解不开的口令必须返回错误，得到 %+v", c)
+	}
+	if !errors.Is(err, errCredentialDecrypt) {
+		t.Fatalf("错误应可识别为解密失败: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	writeCredentialsError(rec, err)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("解密失败应为 500，得到 %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	writeCredentialsError(rec, errors.New("not found"))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("主机不存在应为 404，得到 %d", rec.Code)
+	}
+	// 没有口令的主机不受影响。
+	h2, err := st.Create(CreateVPSParams{Name: "b", Role: "edge", IP: "203.0.113.2", SSHPort: 22, SSHUsername: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := st.GetCredentials(h2.ID); err != nil || c.SSHPassword != "" {
+		t.Fatalf("无口令主机: %+v, %v", c, err)
+	}
+}
+
+// 没有 SecretBox 时写入口令必须报错，而不是静默不存。
+func TestFileVPSStore_PasswordWriteFailsWithoutBox(t *testing.T) {
+	st, err := NewFileVPSStore(filepath.Join(t.TempDir(), "vps.json"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(CreateVPSParams{Name: "a", Role: "edge", IP: "203.0.113.1", SSHPort: 22, SSHUsername: "root", SSHPassword: "pw"}); err == nil {
+		t.Fatal("没有 SecretBox 时带口令创建必须报错")
+	}
+	if hosts, _ := st.List(); len(hosts) != 0 {
+		t.Fatalf("创建失败不应留下主机记录: %d", len(hosts))
+	}
+	h, err := st.Create(CreateVPSParams{Name: "b", Role: "edge", IP: "203.0.113.2", SSHPort: 22, SSHUsername: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdatePassword(h.ID, "pw"); err == nil {
+		t.Fatal("没有 SecretBox 时设置口令必须报错")
+	}
+	if got, _ := st.Get(h.ID); got.HasPassword {
+		t.Fatal("设置失败后 HasPassword 不应为 true")
+	}
+
+	// 管理接口 PATCH 必须把失败如实返回，而不是 200。
+	mux := http.NewServeMux()
+	NewVPSHandler(NewVPSService(st, nil, nil)).RegisterRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/api/v1/vps/"+strconv.FormatUint(h.ID, 10)+"/", strings.NewReader(`{"ssh_password":"pw"}`)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("PATCH 口令写入失败应为 500，得到 %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 管理接口保存支付密钥：没有 SecretBox 时拒绝，且库里不能出现明文。
+func TestSaveAccount_RejectsWhenSecretCannotBeEncrypted(t *testing.T) {
+	payDB, err := NewAeroPayDB(filepath.Join(t.TempDir(), "aeropay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = payDB.Close() })
+	h := &PayWebhookHandler{payDB: payDB, box: nil}
+	body := `{"channel":"creem","api_key":"plain-api-key","webhook_secret":"plain-whsec","enabled":true}`
+	rec := httptest.NewRecorder()
+	h.SaveAccount(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+	var apiKey, webhook string
+	if err := payDB.db.QueryRow(`SELECT api_key_enc, webhook_secret_enc FROM pay_channel_config WHERE channel='creem'`).Scan(&apiKey, &webhook); err == nil {
+		if strings.Contains(apiKey, "plain-api-key") || strings.Contains(webhook, "plain-whsec") {
+			t.Fatalf("明文密钥被写入库: %q %q", apiKey, webhook)
+		}
 	}
 }

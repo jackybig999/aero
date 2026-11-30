@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -585,35 +586,29 @@ func (h *PayWebhookHandler) SaveAccount(w http.ResponseWriter, r *http.Request) 
 
 	existing, _ := h.payDB.GetPayChannelConfig(req.Channel)
 
-	// Encrypt keys before storing in DB (retaining existing encrypted secrets if masked or omitted)
-	apiKeyEnc := ""
-	if strings.Contains(req.APIKey, "****") || req.APIKey == "" {
-		if existing != nil && existing.APIKey != "" {
-			apiKeyEnc = existing.APIKey
+	// 密钥只以密文入库（留空或带 **** 时沿用已有密文）；没有 SecretBox 或加密失败一律拒绝，绝不明文落库。
+	sealSecret := func(plain, existingEnc string) (string, error) {
+		if strings.Contains(plain, "****") || plain == "" {
+			return existingEnc, nil
 		}
-	} else if h.box != nil && req.APIKey != "" {
-		if enc, err := h.box.Encrypt(req.APIKey); err == nil {
-			apiKeyEnc = enc
-		} else {
-			apiKeyEnc = req.APIKey
+		if h.box == nil {
+			return "", errors.New("secret box not configured")
 		}
-	} else {
-		apiKeyEnc = req.APIKey
+		return h.box.Encrypt(plain)
 	}
-
-	webhookSecretEnc := ""
-	if strings.Contains(req.WebhookSecret, "****") || req.WebhookSecret == "" {
-		if existing != nil && existing.WebhookSecret != "" {
-			webhookSecretEnc = existing.WebhookSecret
-		}
-	} else if h.box != nil && req.WebhookSecret != "" {
-		if enc, err := h.box.Encrypt(req.WebhookSecret); err == nil {
-			webhookSecretEnc = enc
-		} else {
-			webhookSecretEnc = req.WebhookSecret
-		}
-	} else {
-		webhookSecretEnc = req.WebhookSecret
+	existingAPIKey, existingWebhook := "", ""
+	if existing != nil {
+		existingAPIKey, existingWebhook = existing.APIKey, existing.WebhookSecret
+	}
+	apiKeyEnc, err := sealSecret(req.APIKey, existingAPIKey)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1500, "cannot encrypt api key: "+err.Error()))
+		return
+	}
+	webhookSecretEnc, err := sealSecret(req.WebhookSecret, existingWebhook)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1500, "cannot encrypt webhook secret: "+err.Error()))
+		return
 	}
 
 	if req.DisplayName == "" && existing != nil {

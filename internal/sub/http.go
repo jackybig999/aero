@@ -6,6 +6,7 @@ package sub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -593,7 +594,7 @@ func (h *AeroHandler) Install(w http.ResponseWriter, r *http.Request) {
 	}
 	cred, err := h.svc.store.GetCredentials(req.VPSID)
 	if err != nil {
-		writeJSON(w, 404, errResp(1001, "vps not found: "+err.Error()))
+		writeCredentialsError(w, err)
 		return
 	}
 	task := globalTaskManager.CreateTask("install", req.VPSID, cred.Name, DefaultInstallSteps())
@@ -609,7 +610,7 @@ func (h *AeroHandler) Uninstall(w http.ResponseWriter, r *http.Request) {
 	}
 	cred, err := h.svc.store.GetCredentials(vpsID)
 	if err != nil {
-		writeJSON(w, 404, errResp(1001, "vps not found: "+err.Error()))
+		writeCredentialsError(w, err)
 		return
 	}
 	task := globalTaskManager.CreateTask("uninstall", vpsID, cred.Name, DefaultUninstallSteps())
@@ -833,4 +834,13 @@ func (h *AeroHandler) TokenIssuer(w http.ResponseWriter, r *http.Request) {
 		"public_key":    ti.PublicKeyBase64(),
 		"token_issuers": map[string]string{ti.Kid(): ti.PublicKeyBase64()},
 	}})
+}
+
+// writeCredentialsError 区分“主机不存在”（404）与“口令解不开”（500），避免运维被误导去查 ID。
+func writeCredentialsError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errCredentialDecrypt) {
+		writeJSON(w, 500, errResp(1003, "vps credentials unavailable: "+err.Error()))
+		return
+	}
+	writeJSON(w, 404, errResp(1001, "vps not found: "+err.Error()))
 }

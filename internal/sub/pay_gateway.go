@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -219,11 +220,16 @@ func (r *GatewayRegistry) Reload() error {
 		apiKey := cfg.APIKey
 		webhookSecret := cfg.WebhookSecret
 		if r.box != nil {
+			// 解不开时沿用原值（兼容历史明文配置），但必须留日志，免得把无法解密的密文当密钥用而无人知晓。
 			if dec, err := r.box.Decrypt(apiKey); err == nil && dec != "" {
 				apiKey = dec
+			} else if err != nil {
+				log.Printf("[PAY] %s 的 API 密钥无法解密，按明文使用（历史明文，或密钥与旧版不一致）: %v", cfg.Channel, err)
 			}
 			if dec, err := r.box.Decrypt(webhookSecret); err == nil && dec != "" {
 				webhookSecret = dec
+			} else if err != nil {
+				log.Printf("[PAY] %s 的 Webhook 密钥无法解密，按明文使用（历史明文，或密钥与旧版不一致）: %v", cfg.Channel, err)
 			}
 		}
 
