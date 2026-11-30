@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -623,28 +624,138 @@ type Credentials struct {
 	Domain      string `json:"domain,omitempty"`
 }
 
+// SecretBox 用 AES-256-GCM 加密落盘的敏感字段（SSH 口令、VPS IP、支付密钥）。
+// 加密只用主密钥 gcm；解密先试主密钥，再试 legacy（旧版内置/环境派生密钥，仅为读取存量密文）。
 type SecretBox struct {
-	gcm cipher.AEAD
+	gcm    cipher.AEAD
+	legacy []cipher.AEAD
 }
 
-func NewSecretBox() (*SecretBox, error) {
-	raw := strings.TrimSpace(os.Getenv("SSH_CRED_KEY"))
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("HMAC_SECRET"))
-	}
-	if raw == "" {
-		raw = "dev-ssh-cred-key-change-me"
-	}
-	sum := sha256.Sum256([]byte(raw))
-	block, err := aes.NewCipher(sum[:])
+const credKeyFile = "cred.key"
+
+// 旧版本在 SSH_CRED_KEY、HMAC_SECRET 都未设置时使用的内置口令，以及 mid-install.sh 写入的口令。
+// 只用于解密回退，不再用于加密。
+var legacySecretBoxPassphrases = []string{"dev-ssh-cred-key-change-me", "dev-secret-change-me"}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
+	return cipher.NewGCM(block)
+}
+
+func passphraseGCM(pass string) (cipher.AEAD, error) {
+	sum := sha256.Sum256([]byte(pass))
+	return newGCM(sum[:])
+}
+
+// NewSecretBox 取主密钥：环境变量 SSH_CRED_KEY（非空）；否则读取 dataDir/cred.key（64 位十六进制）；
+// 文件不存在才用 CSPRNG 生成并原子写入（0600）。文件存在但内容无效时报错，绝不覆盖。
+func NewSecretBox(dataDir string) (*SecretBox, error) {
+	var primaryPass string
+	var primary cipher.AEAD
+	var err error
+	if raw := strings.TrimSpace(os.Getenv("SSH_CRED_KEY")); raw != "" {
+		primaryPass = raw
+		if primary, err = passphraseGCM(raw); err != nil {
+			return nil, err
+		}
+	} else {
+		if dataDir == "" {
+			return nil, errors.New("secret box: data dir is empty and SSH_CRED_KEY is not set")
+		}
+		key, err := loadOrCreateCredKey(filepath.Join(dataDir, credKeyFile))
+		if err != nil {
+			return nil, err
+		}
+		if primary, err = newGCM(key); err != nil {
+			return nil, err
+		}
 	}
-	return &SecretBox{gcm: gcm}, nil
+	box := &SecretBox{gcm: primary}
+	seen := map[string]bool{primaryPass: primaryPass != ""}
+	cands := []string{strings.TrimSpace(os.Getenv("HMAC_SECRET"))}
+	cands = append(cands, legacySecretBoxPassphrases...)
+	for _, pass := range cands {
+		if pass == "" || seen[pass] {
+			continue
+		}
+		seen[pass] = true
+		g, err := passphraseGCM(pass)
+		if err != nil {
+			return nil, err
+		}
+		box.legacy = append(box.legacy, g)
+	}
+	return box, nil
+}
+
+func loadOrCreateCredKey(path string) ([]byte, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			key, derr := hex.DecodeString(strings.TrimSpace(string(b)))
+			if derr != nil || len(key) != 32 {
+				return nil, fmt.Errorf("invalid credential key in %s: want 64 hex chars", path)
+			}
+			if info, serr := os.Stat(path); serr == nil && info.Mode().Perm()&0o077 != 0 {
+				log.Printf("[SECURITY] %s 权限为 %v，应为 0600", path, info.Mode().Perm())
+			}
+			return key, nil
+		}
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+		key := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, key); err != nil {
+			return nil, err
+		}
+		created, err := createFileExclusive0600(path, []byte(hex.EncodeToString(key)))
+		if err != nil {
+			return nil, fmt.Errorf("persist %s: %w", path, err)
+		}
+		if created {
+			log.Printf("[SECURITY] Generated new credential key at %s", path)
+			return key, nil
+		}
+		// 另一进程抢先创建了：丢弃自己生成的密钥，重读那一份。
+	}
+	return nil, fmt.Errorf("credential key %s keeps changing during startup", path)
+}
+
+// createFileExclusive0600 写临时文件并 fsync 后用硬链接发布到 path：path 已存在时不覆盖，返回 created=false。
+// 发布后 fsync 父目录，避免断电后密钥文件丢失而依赖它的密文还在。
+func createFileExclusive0600(path string, data []byte) (created bool, err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp.Name())
+	_, werr := tmp.Write(data)
+	if werr == nil {
+		werr = tmp.Chmod(0o600)
+	}
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return false, werr
+	}
+	if err := os.Link(tmp.Name(), path); err != nil {
+		if os.IsExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return true, nil
 }
 
 func (b *SecretBox) Encrypt(plain string) (string, error) {
@@ -663,25 +774,35 @@ func (b *SecretBox) Encrypt(plain string) (string, error) {
 }
 
 func (b *SecretBox) Decrypt(blob string) (string, error) {
+	plain, _, err := b.decrypt(blob)
+	return plain, err
+}
+
+// decrypt 额外返回是否用了旧密钥，供后续把存量密文重加密到主密钥。
+func (b *SecretBox) decrypt(blob string) (plain string, usedLegacy bool, err error) {
 	if blob == "" {
-		return "", nil
+		return "", false, nil
 	}
 	if b == nil || b.gcm == nil {
-		return "", errors.New("crypto box not initialized")
+		return "", false, errors.New("crypto box not initialized")
 	}
 	raw, err := base64.StdEncoding.DecodeString(blob)
 	if err != nil {
-		return "", fmt.Errorf("invalid ciphertext: %w", err)
+		return "", false, fmt.Errorf("invalid ciphertext: %w", err)
 	}
 	ns := b.gcm.NonceSize()
 	if len(raw) < ns {
-		return "", errors.New("ciphertext too short")
+		return "", false, errors.New("ciphertext too short")
 	}
-	plain, err := b.gcm.Open(nil, raw[:ns], raw[ns:], nil)
-	if err != nil {
-		return "", fmt.Errorf("decrypt failed: %w", err)
+	if p, err := b.gcm.Open(nil, raw[:ns], raw[ns:], nil); err == nil {
+		return string(p), false, nil
 	}
-	return string(plain), nil
+	for _, g := range b.legacy {
+		if p, err := g.Open(nil, raw[:ns], raw[ns:], nil); err == nil {
+			return string(p), true, nil
+		}
+	}
+	return "", false, errors.New("decrypt failed: no matching key")
 }
 
 // ----------------------------------------------------------------------

@@ -272,7 +272,7 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 	t.Run("ProbeHarvest_And_VPSService_ZeroPortMandate", func(t *testing.T) {
 		// VPSService.UpdateDomain zero-port test
 		memVPS := NewMemoryVPSStore()
-		box, err := NewSecretBox()
+		box, err := NewSecretBox(t.TempDir())
 		if err != nil {
 			t.Fatalf("NewSecretBox: %v", err)
 		}

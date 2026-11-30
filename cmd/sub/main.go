@@ -166,7 +166,7 @@ func main() {
 	go usageCollector.Run(context.Background())
 
 	// 6. VPS Asset Management & Probe Engine
-	box, err := sub.NewSecretBox()
+	box, err := sub.NewSecretBox(dataDir)
 	if err != nil {
 		log.Fatalf("secret box init failed: %v", err)
 	}

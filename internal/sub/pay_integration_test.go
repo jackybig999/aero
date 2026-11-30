@@ -42,7 +42,7 @@ func setupTestPaymentEnv(t *testing.T) (*AeroPayDB, *AeroDB, *SecretBox, *Gatewa
 	}
 	t.Cleanup(func() { _ = aeroDB.Close() })
 
-	box, err := NewSecretBox()
+	box, err := NewSecretBox(t.TempDir())
 	if err != nil {
 		t.Fatalf("init secret box: %v", err)
 	}
