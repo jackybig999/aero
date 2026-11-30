@@ -856,7 +856,14 @@ func DetectISP(ctx context.Context, timeout time.Duration) *ISPProbeResult {
 	case <-time.After(timeout):
 	}
 
-	return res
+	mu.Lock()
+	allCopy := make(map[string]time.Duration, len(res.AllRTTs))
+	for k, v := range res.AllRTTs {
+		allCopy[k] = v
+	}
+	out := &ISPProbeResult{BestISP: res.BestISP, BestRTT: res.BestRTT, AllRTTs: allCopy, ProbeAt: res.ProbeAt}
+	mu.Unlock()
+	return out
 }
 
 func probeTCPRTT(ctx context.Context, addr string, timeout time.Duration) (time.Duration, error) {
