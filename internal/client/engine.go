@@ -251,7 +251,6 @@ func NewEngine() *Engine {
 	eng.sentinel = newNodeSentinel(eng)
 	SetPacketConnFactory(ListenPhysicalPacket)
 	eng.loadChainProxyConfig()
-	StartAsyncSNIProber(context.Background())
 	return eng
 }
 

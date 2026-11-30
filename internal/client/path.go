@@ -91,7 +91,7 @@ func migrateLinuxClientDir(oldDir, newDir string) {
 	if _, err := os.Stat(filepath.Join(oldDir, "edge.lock")); err == nil {
 		return
 	}
-	for _, name := range []string{"chain_proxy.json", "sni_profile.json"} {
+	for _, name := range []string{"chain_proxy.json"} {
 		src := filepath.Join(oldDir, name)
 		if _, err := os.Stat(src); err != nil {
 			continue

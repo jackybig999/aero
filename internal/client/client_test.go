@@ -3691,25 +3691,6 @@ func TestI18n_SymmetricalDictionary(t *testing.T) {
 	}
 }
 
-func TestSNIProfile_InstantLoadAndOptimization(t *testing.T) {
-	start := time.Now()
-	prof := LoadSNIProfile()
-	elapsed := time.Since(start)
-	if elapsed > 500*time.Millisecond {
-		t.Errorf("LoadSNIProfile took too long: %v (expected < 500ms)", elapsed)
-	}
-	if prof == nil {
-		t.Fatalf("LoadSNIProfile returned nil")
-	}
-	snis := GetOptimalSNIs()
-	if len(snis) == 0 {
-		t.Fatalf("GetOptimalSNIs returned empty list")
-	}
-	if len(snis) > 3 {
-		t.Errorf("expected at most 3 top SNIs, got %d", len(snis))
-	}
-}
-
 func TestChainProxy_Socks5Handshake(t *testing.T) {
 	// 启动模拟 SOCKS5 服务端
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

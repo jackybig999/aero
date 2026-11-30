@@ -204,17 +204,6 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "config": eng.GetChainProxyConfig()})
 	})
 
-	// 2d. 本机 ISP 特化与优选伪装 SNI 查询
-	mux.HandleFunc("/api/v1/sni/profile", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		prof := client.LoadSNIProfile()
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":   "ok",
-			"profile":  prof,
-			"top_snis": client.GetOptimalSNIs(),
-		})
-	})
-
 	// 2b. 读取已保存的订阅地址（界面启动时用；WebView2 的 localStorage 不跨启动保留）
 	mux.HandleFunc("/api/v1/subscription", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
