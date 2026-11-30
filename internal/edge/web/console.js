@@ -216,14 +216,19 @@
     // Cert
     if (data.cert) {
       el.certDomain.textContent = data.cert.domain || '--';
-      const days = data.cert.days_remaining !== undefined ? data.cert.days_remaining : data.cert.days_left;
-      if (days !== undefined) {
+      const days = data.cert.days_remaining != null ? data.cert.days_remaining : data.cert.days_left;
+      if (days != null && !Number.isNaN(Number(days))) {
         el.certDaysBadge.textContent = `${days} 天到期`;
         el.certDaysBadge.className = 'badge ' + (days > 30 ? 'badge-success' : (days > 7 ? 'badge-warning' : 'badge-danger'));
+      } else {
+        el.certDaysBadge.textContent = data.cert.status === 'none' ? '无证书' : '未知';
+        el.certDaysBadge.className = 'badge badge-warning';
       }
       if (data.cert.not_after || data.cert.expires_at) {
         const expStr = data.cert.not_after || new Date(data.cert.expires_at * 1000).toISOString();
         el.certExpires.textContent = expStr.replace('T', ' ').substring(0, 19);
+      } else {
+        el.certExpires.textContent = '--';
       }
     }
 

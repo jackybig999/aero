@@ -297,16 +297,17 @@ func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request)
 	// Cert info
 	certInfo := map[string]any{
 		"domain":         domain,
-		"status":         "valid",
-		"auto_reload":    true,
+		"status":         "none",
+		"auto_reload":    false,
 		"is_self_signed": false,
-		"days_left":      60,
-		"days_remaining": 60,
+		"days_left":      nil,
+		"days_remaining": nil,
 	}
 	if h.server != nil {
 		if cert := h.server.CurrentCert(); cert != nil && len(cert.Certificate) > 0 {
 			if parsed, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
 				until := time.Until(parsed.NotAfter)
+				certInfo["auto_reload"] = h.server.certLoader != nil
 				certInfo["domain"] = parsed.Subject.CommonName
 				certInfo["not_after"] = parsed.NotAfter.Format(time.RFC3339)
 				certInfo["expires_at"] = parsed.NotAfter.Unix()

@@ -606,3 +606,28 @@ func TestConsoleURLFromConfig(t *testing.T) {
 		t.Fatal("short key must error")
 	}
 }
+
+func TestConsoleAPI_MissingCertAndJSGuard(t *testing.T) {
+	h := NewConsoleHandler(testConsoleKey, &Server{}, nil, nil, nil, nil, nil, nil)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/console/api/status", nil)
+	req.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	h.handleAPIStatus(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var res map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	certObj, ok := res["cert"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing cert object")
+	}
+	if certObj["status"] != "none" || certObj["days_left"] != nil || certObj["days_remaining"] != nil {
+		t.Fatalf("unexpected missing-cert payload: %+v", certObj)
+	}
+	if !strings.Contains(string(consoleJS), "days_remaining != null") || !strings.Contains(string(consoleJS), "无证书") {
+		t.Fatal("console.js missing null-safe cert guard")
+	}
+}
