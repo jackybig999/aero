@@ -17,6 +17,6 @@
 
 ## 后果
 - 要改：节点 `internal/edge`（账号库、登录/会话接口、控制台前端、订阅路径与生成）、`cmd/edge` 与 `deploy/aero`（`admin` 子命令）、`deploy/edge-install.sh`（安装时 `admin init` 并打印一次）、契约 `api/`（登录接口、订阅形式）、客户端与中台里识别/生成其他订阅 URL 形式的代码。
-- **管理员的数据面 token 仍是独立随机值，不等于 `admin_key`**：否则订阅文档会把管理密钥发给客户端（未经用户确认，不采用“token 与密钥相同”）。
+- **管理员的数据面 token 仍是独立随机值，不等于 `admin_key`**：否则订阅文档会把管理密钥发给客户端（用户 2026-12-01 已确认：不采用“token 与密钥相同”）。
 - 节点与中台的用户数据对齐（以中台 `user.uuid` 为全局账号 id）、客户端登录后的订阅导入，等数据库完善时单独处理（后期）。
 - 现有 `legacyAdminGate`、`AdminHandler`、`ConsoleHandler` 的 Bearer 密钥校验在迁移完成前保留；迁移完成后控制台 API 改认会话 token。
