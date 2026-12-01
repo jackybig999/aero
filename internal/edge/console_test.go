@@ -52,6 +52,24 @@ func setupTestConsole(t *testing.T, adminKey string) (*Server, string) {
 	return srv, tempDir
 }
 
+func setupTestConsoleWithSession(t *testing.T, adminKey string) (*Server, string, string, string, string) {
+	t.Helper()
+	srv, dir := setupTestConsole(t, adminKey)
+	user, pass, err := srv.consoleHandler.accounts.Init()
+	if err != nil {
+		t.Fatalf("init admin account: %v", err)
+	}
+	acct, err := srv.consoleHandler.accounts.Load()
+	if err != nil {
+		t.Fatalf("load admin account: %v", err)
+	}
+	tok, _, err := srv.consoleHandler.sessions.Issue(acct)
+	if err != nil {
+		t.Fatalf("issue console session: %v", err)
+	}
+	return srv, dir, user, pass, tok
+}
+
 func TestConsoleAuth_InvalidKey_CamouflageDecoy(t *testing.T) {
 	srv, _ := setupTestConsole(t, testConsoleKey)
 	defer srv.Close()
@@ -104,24 +122,23 @@ func TestConsoleAPI_UnauthorizedReturns403(t *testing.T) {
 	srv, _ := setupTestConsole(t, testConsoleKey)
 	defer srv.Close()
 
-	req := httptest.NewRequest(http.MethodGet, "/console/api/status", nil)
-	req.Header.Set("Authorization", "Bearer wrong_key_xyz")
-	rec := httptest.NewRecorder()
-
-	srv.ServeHTTP(rec, req)
-
-	// 旧管理面未鉴权统一返回伪装站，不再单独暴露 403 JSON
-	if strings.Contains(rec.Body.String(), `"ok"`) || strings.Contains(rec.Body.String(), "status") && strings.Contains(rec.Body.String(), "uptime") {
-		t.Fatalf("unauthorized API leaked data: %s", rec.Body.String())
+	for _, bearer := range []string{"wrong_key_xyz", testConsoleKey} {
+		req := httptest.NewRequest(http.MethodGet, "/console/api/status", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"ok":false`) {
+			t.Fatalf("bearer %q: status=%d body=%s, want 403", bearer, rec.Code, rec.Body.String())
+		}
 	}
 }
 
 func TestConsoleAPI_Status_ZeroPortUrls(t *testing.T) {
-	srv, _ := setupTestConsole(t, testConsoleKey)
+	srv, _, _, _, tok := setupTestConsoleWithSession(t, testConsoleKey)
 	defer srv.Close()
 
 	req := httptest.NewRequest(http.MethodGet, "/console/api/status", nil)
-	req.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	rec := httptest.NewRecorder()
 
 	srv.ServeHTTP(rec, req)
@@ -153,9 +170,9 @@ func TestConsoleAPI_Status_ZeroPortUrls(t *testing.T) {
 	if !strings.HasPrefix(adminURL, "https://") {
 		t.Errorf("admin_sub_url must start with https://, got %q", adminURL)
 	}
-	wantSuffix := "/sub/" + srv.subStore.Secret()
-	if srv.subStore.Secret() == "" || !strings.HasSuffix(adminURL, wantSuffix) {
-		t.Errorf("admin_sub_url must end with the unguessable %q, got %q", wantSuffix, adminURL)
+	wantSuffix := "/sub/" + srv.subStore.AdminSlug()
+	if srv.subStore.AdminSlug() == "" || !strings.HasSuffix(adminURL, wantSuffix) {
+		t.Errorf("admin_sub_url must end with the admin slug %q, got %q", wantSuffix, adminURL)
 	}
 	if strings.HasSuffix(adminURL, "/sub/admin") {
 		t.Errorf("admin_sub_url must not use the anonymous /sub/admin path, got %q", adminURL)
@@ -172,13 +189,13 @@ func TestConsoleAPI_Status_ZeroPortUrls(t *testing.T) {
 }
 
 func TestConsoleAPI_Users_Lifecycle(t *testing.T) {
-	srv, _ := setupTestConsole(t, testConsoleKey)
+	srv, _, _, _, tok := setupTestConsoleWithSession(t, testConsoleKey)
 	defer srv.Close()
 
 	// 1. Create user via POST /console/api/users
 	createPayload := `{"username":"alice","code":"888xyz","expire_days":30,"traffic_limit_gb":50}`
 	req := httptest.NewRequest(http.MethodPost, "/console/api/users", strings.NewReader(createPayload))
-	req.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 
@@ -230,7 +247,7 @@ func TestConsoleAPI_Users_Lifecycle(t *testing.T) {
 
 	// 3. List users via GET /console/api/users
 	listReq := httptest.NewRequest(http.MethodGet, "/console/api/users", nil)
-	listReq.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	listReq.Header.Set("Authorization", "Bearer "+tok)
 	listRec := httptest.NewRecorder()
 	srv.ServeHTTP(listRec, listReq)
 
@@ -254,7 +271,7 @@ func TestConsoleAPI_Users_Lifecycle(t *testing.T) {
 
 	// 4. Delete user via DELETE /console/api/users?slug=alice888xyz
 	delReq := httptest.NewRequest(http.MethodDelete, "/console/api/users?slug=alice888xyz", nil)
-	delReq.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	delReq.Header.Set("Authorization", "Bearer "+tok)
 	delRec := httptest.NewRecorder()
 	srv.ServeHTTP(delRec, delReq)
 
@@ -304,12 +321,12 @@ func TestWebAssets_EmbeddingAndGzipSize(t *testing.T) {
 }
 
 func TestConsoleAPI_WarpToggle(t *testing.T) {
-	srv, _ := setupTestConsole(t, testConsoleKey)
+	srv, _, _, _, tok := setupTestConsoleWithSession(t, testConsoleKey)
 	defer srv.Close()
 
 	// 1. Enabling WARP when port 40000 is closed must return 400 Bad Request
 	req := httptest.NewRequest(http.MethodPost, "/console/api/warp/toggle", strings.NewReader(`{"enabled":true,"warp_all":false}`))
-	req.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -320,7 +337,7 @@ func TestConsoleAPI_WarpToggle(t *testing.T) {
 
 	// 2. Disabling WARP
 	reqOff := httptest.NewRequest(http.MethodPost, "/console/api/warp/toggle", strings.NewReader(`{"enabled":false}`))
-	reqOff.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	reqOff.Header.Set("Authorization", "Bearer "+tok)
 	reqOff.Header.Set("Content-Type", "application/json")
 	recOff := httptest.NewRecorder()
 	srv.ServeHTTP(recOff, reqOff)
@@ -336,13 +353,13 @@ func TestConsoleAPI_WarpToggle(t *testing.T) {
 }
 
 func TestConsoleAPI_Users_Validation(t *testing.T) {
-	srv, _ := setupTestConsole(t, testConsoleKey)
+	srv, _, _, _, tok := setupTestConsoleWithSession(t, testConsoleKey)
 	defer srv.Close()
 
 	// 1. Path traversal or invalid username rejected
 	badUserJSON := `{"username":"../admin","expire_days":30,"traffic_limit_gb":50}`
 	req := httptest.NewRequest(http.MethodPost, "/console/api/users", strings.NewReader(badUserJSON))
-	req.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -352,7 +369,7 @@ func TestConsoleAPI_Users_Validation(t *testing.T) {
 	// 2. Invalid code length rejected
 	badCodeJSON := `{"username":"bob","code":"123","expire_days":30,"traffic_limit_gb":50}`
 	req2 := httptest.NewRequest(http.MethodPost, "/console/api/users", strings.NewReader(badCodeJSON))
-	req2.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	req2.Header.Set("Authorization", "Bearer "+tok)
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusBadRequest {
@@ -362,7 +379,7 @@ func TestConsoleAPI_Users_Validation(t *testing.T) {
 	// 3. Unknown fields rejected per Rule 21
 	unknownFieldJSON := `{"username":"bob","code":"123456","expire_days":30,"traffic_limit_gb":50,"evil_unknown_field":"hack"}`
 	req3 := httptest.NewRequest(http.MethodPost, "/console/api/users", strings.NewReader(unknownFieldJSON))
-	req3.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	req3.Header.Set("Authorization", "Bearer "+tok)
 	rec3 := httptest.NewRecorder()
 	srv.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusBadRequest {
@@ -371,13 +388,13 @@ func TestConsoleAPI_Users_Validation(t *testing.T) {
 }
 
 func TestConsoleAPI_UserHardening_EmailAndDirectURLAndSignature(t *testing.T) {
-	srv, _ := setupTestConsole(t, testConsoleKey)
+	srv, _, _, _, tok := setupTestConsoleWithSession(t, testConsoleKey)
 	defer srv.Close()
 
 	// 1. Create user with email format username & permanent expiration (expire_days = 0)
 	payload := `{"username":"alice.dev@company-tech.com","code":"123abc","expire_days":0,"traffic_limit_gb":100}`
 	req := httptest.NewRequest(http.MethodPost, "/console/api/users", strings.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 
@@ -396,12 +413,18 @@ func TestConsoleAPI_UserHardening_EmailAndDirectURLAndSignature(t *testing.T) {
 	}
 
 	subURL, _ := res["sub_url"].(string)
-	directSubURL, _ := res["direct_sub_url"].(string)
 	if subURL == "" {
 		t.Errorf("expected sub_url to be non-empty")
 	}
-	if directSubURL == "" {
-		t.Errorf("expected direct_sub_url to be non-empty")
+	if _, hasDirect := res["direct_sub_url"]; hasDirect {
+		t.Errorf("direct_sub_url must be removed from create user response, got %v", res["direct_sub_url"])
+	}
+	listReq := httptest.NewRequest(http.MethodGet, "/console/api/users", nil)
+	listReq.Header.Set("Authorization", "Bearer "+tok)
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, listReq)
+	if strings.Contains(listRec.Body.String(), "direct_sub_url") {
+		t.Errorf("direct_sub_url must be removed from list users response: %s", listRec.Body.String())
 	}
 
 	// 2. Fetch user subscription document
@@ -491,8 +514,8 @@ func TestLegacyAdminBearerAccepted(t *testing.T) {
 	defer srv.Close()
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, legacyReq(http.MethodGet, "/console/api/status", testConsoleKey, "198.51.100.8:1"))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "{") {
-		t.Fatalf("bearer should open console API, got %d %.80s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("admin_key must no longer open console API, got %d %.80s", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, legacyReq(http.MethodGet, "/admin/subs", testConsoleKey, "198.51.100.8:1"))
@@ -585,26 +608,143 @@ func TestConsoleShellAbsentWithShortKey(t *testing.T) {
 
 func TestConsoleURLFromConfig(t *testing.T) {
 	dir := t.TempDir()
-	write := func(listen string) string {
+	write := func(listen, key string) string {
 		p := filepath.Join(dir, "c"+listen+".json")
-		b := `{"domain":"n.example.com","admin_key":"` + testConsoleKey + `","listen":"` + listen + `"}`
-		if err := os.WriteFile(p, []byte(b), 0o600); err != nil {
+		b, _ := json.Marshal(map[string]string{"domain": "n.example.com", "admin_key": key, "listen": listen})
+		if err := os.WriteFile(p, b, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return p
 	}
 	prefix := "https://n.example.com"
-	tail := ConsoleShellPath(testConsoleKey) + "#k=" + testConsoleKey
+	tail := ConsoleShellPath(testConsoleKey)
 	for listen, want := range map[string]string{":443": prefix + tail, "": prefix + tail, ":8443": prefix + ":8443" + tail, "0.0.0.0:2083": prefix + ":2083" + tail} {
-		got, err := ConsoleURLFromConfig(write(listen))
-		if err != nil || got != want {
+		got, err := ConsoleURLFromConfig(write(listen, testConsoleKey))
+		if err != nil || got != want || strings.Contains(got, "#k=") || strings.Contains(got, testConsoleKey) {
 			t.Fatalf("listen %q: got %q err %v, want %q", listen, got, err, want)
 		}
+	}
+	// 带首尾空白的 admin_key 必须与服务端 trim 后派生出一致的 <h>
+	gotSpace, err := ConsoleURLFromConfig(write("ws", "  "+testConsoleKey+"\n"))
+	if err != nil || gotSpace != prefix+tail {
+		t.Fatalf("whitespace admin_key: got %q err %v, want %q", gotSpace, err, prefix+tail)
 	}
 	short := filepath.Join(dir, "short.json")
 	_ = os.WriteFile(short, []byte(`{"domain":"n.example.com","admin_key":"short"}`), 0o600)
 	if _, err := ConsoleURLFromConfig(short); err == nil {
 		t.Fatal("short key must error")
+	}
+}
+
+func TestConsoleLoginRateLimitJailAndChangePassword(t *testing.T) {
+	// 1. 未初始化时返回 401，且响应体与后续“用户名不存在/密码错误”完全一致
+	srvUninit, _ := setupTestConsole(t, testConsoleKey)
+	defer srvUninit.Close()
+	loginPath := ConsoleShellPath(testConsoleKey) + "login"
+	postLogin := func(srv *Server, path, body, ip string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = ip
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	recUninit := postLogin(srvUninit, loginPath, `{"username":"nouser","password":"badpassword1"}`, "198.51.100.41:1000")
+	if recUninit.Code != http.StatusUnauthorized {
+		t.Fatalf("uninit login = %d, want 401", recUninit.Code)
+	}
+
+	// 2. 初始化账号后的登录失败/成功/伪装站/限速/封禁/改密
+	srv, _, user, pass, _ := setupTestConsoleWithSession(t, testConsoleKey)
+	defer srv.Close()
+	recBadUser := postLogin(srv, loginPath, `{"username":"nouser","password":"badpassword1"}`, "198.51.100.42:1000")
+	recBadPass := postLogin(srv, loginPath, `{"username":"`+user+`","password":"badpassword1"}`, "198.51.100.43:1000")
+	if recBadPass.Code != http.StatusUnauthorized || recBadUser.Body.String() != recUninit.Body.String() || recBadPass.Body.String() != recBadUser.Body.String() {
+		t.Fatalf("error responses differ: %q / %q / %q", recUninit.Body.String(), recBadUser.Body.String(), recBadPass.Body.String())
+	}
+
+	// 错 <h> 或被封 IP 请求 login 返回伪装站
+	recWrongSeg := postLogin(srv, "/console/0000000000000000/login", `{"username":"`+user+`","password":"`+pass+`"}`, "198.51.100.44:1000")
+	if !strings.Contains(recWrongSeg.Body.String(), "CloudEdge") && !strings.Contains(recWrongSeg.Body.String(), "AERO Edge Cloud") {
+		t.Fatalf("wrong segment login did not return cover: %d %s", recWrongSeg.Code, recWrongSeg.Body.String())
+	}
+
+	// 失败 5 次进入 AuthFailureJail
+	for i := 0; i < 5; i++ {
+		_ = postLogin(srv, loginPath, `{"username":"`+user+`","password":"wrong"}`, "198.51.100.45:1000")
+	}
+	if !srv.quicServer.AuthJail().IsBanned("198.51.100.45") {
+		t.Fatal("5 failed logins did not ban IP")
+	}
+	recBanned := postLogin(srv, loginPath, `{"username":"`+user+`","password":"`+pass+`"}`, "198.51.100.45:1001")
+	if recBanned.Code != http.StatusOK || !strings.Contains(recBanned.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("banned IP login did not fall back to cover: %d", recBanned.Code)
+	}
+
+	// 同一未封禁 IP 第 11 次登录返回 429 + Retry-After
+	var tok string
+	for i := 0; i < 10; i++ {
+		r := postLogin(srv, loginPath, `{"username":"`+user+`","password":"`+pass+`"}`, "198.51.100.46:1000")
+		if r.Code != http.StatusOK {
+			t.Fatalf("valid login #%d = %d %s", i+1, r.Code, r.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(r.Body.Bytes(), &out)
+		tok, _ = out["token"].(string)
+	}
+	r11 := postLogin(srv, loginPath, `{"username":"`+user+`","password":"`+pass+`"}`, "198.51.100.46:1000")
+	if r11.Code != http.StatusTooManyRequests || r11.Header().Get("Retry-After") == "" {
+		t.Fatalf("11th login = %d Retry-After=%q, want 429", r11.Code, r11.Header().Get("Retry-After"))
+	}
+
+	// GET /console/api/account 返回用户名
+	recAcct := doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+tok, "198.51.100.47:1")
+	if recAcct.Code != http.StatusOK || !strings.Contains(recAcct.Body.String(), user) {
+		t.Fatalf("account = %d %s", recAcct.Code, recAcct.Body.String())
+	}
+
+	// 改密：旧密码错 403 且计失败（5 次封禁）；改密成功后旧 token 失效、新 token 有效
+	for i := 0; i < 5; i++ {
+		badOld := httptest.NewRequest(http.MethodPost, "/console/api/account/password", strings.NewReader(`{"old_password":"wrong","new_password":"NewStrongPassword!9"}`))
+		badOld.Header.Set("Authorization", "Bearer "+tok)
+		badOld.RemoteAddr = "198.51.100.48:1"
+		recBadOld := httptest.NewRecorder()
+		srv.ServeHTTP(recBadOld, badOld)
+		if recBadOld.Code != http.StatusForbidden {
+			t.Fatalf("bad old_password #%d = %d, want 403", i+1, recBadOld.Code)
+		}
+	}
+	if !srv.quicServer.AuthJail().IsBanned("198.51.100.48") {
+		t.Fatal("5 bad old_password attempts did not ban IP")
+	}
+
+	chgReq := httptest.NewRequest(http.MethodPost, "/console/api/account/password", strings.NewReader(`{"old_password":"`+pass+`","new_password":"NewStrongPassword!9"}`))
+	chgReq.Header.Set("Authorization", "Bearer "+tok)
+	chgReq.RemoteAddr = "198.51.100.49:1"
+	recChg := httptest.NewRecorder()
+	srv.ServeHTTP(recChg, chgReq)
+	if recChg.Code != http.StatusOK {
+		t.Fatalf("change password = %d %s", recChg.Code, recChg.Body.String())
+	}
+	var chgOut map[string]any
+	_ = json.Unmarshal(recChg.Body.Bytes(), &chgOut)
+	newTok, _ := chgOut["token"].(string)
+	if newTok == "" {
+		t.Fatal("missing new token after password change")
+	}
+	if recOld := doReqWithRemote(srv, http.MethodGet, "/console/api/status", "Bearer "+tok, "198.51.100.49:1"); recOld.Code != http.StatusForbidden {
+		t.Fatalf("old token after password change = %d, want 403", recOld.Code)
+	}
+	if recNew := doReqWithRemote(srv, http.MethodGet, "/console/api/status", "Bearer "+newTok, "198.51.100.49:1"); recNew.Code != http.StatusOK {
+		t.Fatalf("new token after password change = %d, want 200", recNew.Code)
+	}
+
+	// sessions == nil 拒绝
+	chNil := NewConsoleHandler(testConsoleKey, nil, nil, nil, nil, nil, nil, nil)
+	recNil := httptest.NewRecorder()
+	chNil.TryServe(recNil, legacyReq(http.MethodGet, "/console/api/status", newTok, "127.0.0.1:1"))
+	if recNil.Code != http.StatusForbidden {
+		t.Fatalf("sessions==nil returned %d, want 403", recNil.Code)
 	}
 }
 

@@ -61,14 +61,12 @@ func TestUserSlugSubscriptionAndMultiVPS(t *testing.T) {
 		t.Fatalf("epStore: %v", err)
 	}
 
-	legacySecretHK := "49adc46eff543149de857a49f89445b0"
 	epStore.Upsert(EndpointInfo{
 		VPSID:     1,
 		Name:      "HK-Edge-01",
 		Host:      "hk.aero-net.com",
 		IP:        "103.10.10.1",
 		Port:      443,
-		SubSecret: legacySecretHK,
 		Installed: true,
 	})
 	epStore.Upsert(EndpointInfo{
@@ -77,7 +75,6 @@ func TestUserSlugSubscriptionAndMultiVPS(t *testing.T) {
 		Host:      "jp.aero-net.com",
 		IP:        "104.20.20.2",
 		Port:      8443,
-		SubSecret: "58bcd57eff543149de857a49f89445c1",
 		Installed: true,
 	})
 

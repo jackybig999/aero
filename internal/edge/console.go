@@ -12,7 +12,9 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"math/big"
 	"net"
@@ -20,6 +22,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -45,6 +48,11 @@ type ConsoleHandler struct {
 	metricsCollector *MetricsCollector
 	purityEngine     *PurityEngine
 	coverRenderer    func(http.ResponseWriter, *http.Request)
+	sessions         *ConsoleSessions
+	accounts         AdminAccountStore
+	loginLimiter     *loginRateLimiter
+	verifySem        chan struct{}
+	warnNotInitOnce  sync.Once
 }
 
 // NewConsoleHandler instantiates the Web Console handler.
@@ -67,35 +75,58 @@ func NewConsoleHandler(
 		metricsCollector: metricsCollector,
 		purityEngine:     purityEngine,
 		coverRenderer:    coverRenderer,
+		loginLimiter:     newLoginRateLimiter(),
+		verifySem:        make(chan struct{}, 2),
 	}
 }
 
-// authenticate 只接受 Authorization: Bearer <key>（常量时间比较）；
-// 不接受查询参数、自定义头与 Cookie，避免密钥进入访问日志/浏览器历史；空密钥直接拒绝。
-func (h *ConsoleHandler) authenticate(r *http.Request) bool {
-	return h.bearerOK(r)
+// SetSessions 注入管理员账号库与会话签发验证器。
+func (h *ConsoleHandler) SetSessions(sessions *ConsoleSessions, accounts AdminAccountStore) {
+	h.sessions = sessions
+	h.accounts = accounts
 }
 
-// bearerOK 判断请求是否带有正确的 Bearer 密钥。
-func (h *ConsoleHandler) bearerOK(r *http.Request) bool {
+func (h *ConsoleHandler) effectiveAdminKey() string {
+	if h.server != nil {
+		return strings.TrimSpace(h.server.cfg.AdminKey)
+	}
+	return h.adminKey
+}
+
+func (h *ConsoleHandler) recordAuthFailure(r *http.Request) {
+	if h.server != nil && h.server.quicServer != nil {
+		if jail := h.server.quicServer.AuthJail(); jail != nil {
+			jail.RecordFailure(remoteIP(r))
+		}
+	}
+}
+
+// authenticate 校验控制台会话 Bearer token（不接受 admin_key）；续期时下发 X-Aero-Session 头。
+func (h *ConsoleHandler) authenticate(w http.ResponseWriter, r *http.Request) (AdminAccount, bool) {
+	if h.sessions == nil || (h.server != nil && h.server.isIPBanned(r)) {
+		return AdminAccount{}, false
+	}
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
-		return false
+		return AdminAccount{}, false
 	}
-	return h.checkKey(strings.TrimPrefix(auth, "Bearer "))
-}
-
-func (h *ConsoleHandler) checkKey(key string) bool {
-	key = strings.TrimSpace(key)
-	if h.adminKey == "" || key == "" {
-		return false
+	tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if tok == "" {
+		return AdminAccount{}, false
 	}
-	return subtle.ConstantTimeCompare([]byte(key), []byte(h.adminKey)) == 1
+	acct, renewed, ok := h.sessions.Verify(tok)
+	if !ok {
+		return AdminAccount{}, false
+	}
+	if renewed != "" {
+		w.Header().Set("X-Aero-Session", renewed)
+	}
+	return acct, true
 }
 
 // consoleShellSegment 由管理密钥派生控制台外壳的隐藏路径段：hex(SHA-256("aero-console:"+key)) 前 16 位。
 func consoleShellSegment(adminKey string) string {
-	sum := sha256.Sum256([]byte("aero-console:" + adminKey))
+	sum := sha256.Sum256([]byte("aero-console:" + strings.TrimSpace(adminKey)))
 	return hex.EncodeToString(sum[:])[:16]
 }
 
@@ -104,30 +135,37 @@ func ConsoleShellPath(adminKey string) string {
 	return "/console/" + consoleShellSegment(adminKey) + "/"
 }
 
-// ConsoleURL 返回完整控制台网址 https://<domain>[:port]/console/<h>/#k=<key>（端口 443 省略）。
-// 仅供运维命令（aero info）有意显示密钥时使用，不得写入日志。
+// ConsoleURL 返回控制台隐藏路径网址 https://<domain>[:port]/console/<h>/（端口 443 省略，不含任何密钥或密码）。
 func ConsoleURL(domain string, port int, adminKey string) string {
 	host := domain
 	if port > 0 && port != 443 {
 		host = fmt.Sprintf("%s:%d", domain, port)
 	}
-	return "https://" + host + ConsoleShellPath(adminKey) + "#k=" + adminKey
+	return "https://" + host + ConsoleShellPath(adminKey)
+}
+
+func (h *ConsoleHandler) matchShellSegment(r *http.Request) (string, bool) {
+	key := h.effectiveAdminKey()
+	if len(key) < minAdminKeyLen || !strings.HasPrefix(r.URL.Path, "/console/") {
+		return "", false
+	}
+	if h.server != nil && h.server.isIPBanned(r) {
+		return "", false
+	}
+	seg, file, hasSlash := strings.Cut(strings.TrimPrefix(r.URL.Path, "/console/"), "/")
+	if !hasSlash || subtle.ConstantTimeCompare([]byte(seg), []byte(consoleShellSegment(key))) != 1 {
+		return "", false
+	}
+	return file, true
 }
 
 // serveShell 在隐藏路径 /console/<h>/ 提供控制台外壳（HTML/CSS/JS，不含任何数据）。
-// 仅当 admin_key 合法（>= minAdminKeyLen）且 <h> 匹配（常量时间比较）时存在；否则返回 false，交由后续流程（伪装站）。
 func (h *ConsoleHandler) serveShell(w http.ResponseWriter, r *http.Request) bool {
-	if len(h.adminKey) < minAdminKeyLen || r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/console/") {
+	if r.Method != http.MethodGet {
 		return false
 	}
-	if h.server != nil && h.server.isIPBanned(r) {
-		return false
-	}
-	seg, file, hasSlash := strings.Cut(strings.TrimPrefix(r.URL.Path, "/console/"), "/")
-	if !hasSlash {
-		return false
-	}
-	if subtle.ConstantTimeCompare([]byte(seg), []byte(consoleShellSegment(h.adminKey))) != 1 {
+	file, ok := h.matchShellSegment(r)
+	if !ok {
 		return false
 	}
 	switch file {
@@ -150,15 +188,103 @@ func (h *ConsoleHandler) serveShell(w http.ResponseWriter, r *http.Request) bool
 	return true
 }
 
+// serveLogin 处理隐藏路径下的 POST /console/<h>/login（用户名+密码换取会话 token）。
+func (h *ConsoleHandler) serveLogin(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	file, ok := h.matchShellSegment(r)
+	if !ok || file != "login" {
+		return false
+	}
+	if h.loginLimiter != nil {
+		if allowed, retry := h.loginLimiter.allow(remoteIP(r), time.Now()); !allowed {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"too many login attempts"}`))
+			return true
+		}
+	}
+	select {
+	case h.verifySem <- struct{}{}:
+		defer func() { <-h.verifySem }()
+	default:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"login busy, retry later"}`))
+		return true
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid request"}`))
+		return true
+	}
+	writeInvalid := func() {
+		h.recordAuthFailure(r)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid credentials"}`))
+	}
+	if h.accounts == nil || h.sessions == nil {
+		writeInvalid()
+		return true
+	}
+	if _, lerr := h.accounts.Load(); errors.Is(lerr, ErrAdminAccountNotFound) {
+		h.warnNotInitOnce.Do(func() {
+			log.Printf("[CONSOLE] admin account not initialized: run `aero admin init`")
+		})
+	}
+	verified, _, verr := h.accounts.Verify(req.Username, req.Password)
+	if verr != nil || !verified {
+		writeInvalid()
+		return true
+	}
+	acct, err := h.accounts.Load()
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"account unavailable"}`))
+		return true
+	}
+	tok, exp, err := h.sessions.Issue(acct)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"session issue failed"}`))
+		return true
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, map[string]any{"ok": true, "token": tok, "expires_at": exp.Unix()})
+	return true
+}
+
 // TryServe processes /console requests. Returns false if path does not match /console.
 func (h *ConsoleHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	p := r.URL.Path
 	if p != "/console" && !strings.HasPrefix(p, "/console/") {
 		return false
 	}
+	if h.server != nil && len(h.effectiveAdminKey()) < minAdminKeyLen {
+		if h.coverRenderer != nil {
+			h.coverRenderer(w, r)
+		} else {
+			w.WriteHeader(http.StatusForbidden)
+		}
+		return true
+	}
 
-	// Active probing camouflage: unauthorized requests return decoy cover page
-	if !h.authenticate(r) {
+	acct, ok := h.authenticate(w, r)
+	if !ok {
 		if strings.HasPrefix(p, "/console/api/") {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusForbidden)
@@ -176,6 +302,14 @@ func (h *ConsoleHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	switch {
+	case p == "/console/api/account" && r.Method == http.MethodGet:
+		writeJSON(w, map[string]any{"ok": true, "username": acct.Username})
+		return true
+
+	case p == "/console/api/account/password" && r.Method == http.MethodPost:
+		h.handleAPIChangePassword(w, r, acct)
+		return true
+
 	case p == "/console/api/status" && r.Method == http.MethodGet:
 		h.handleAPIStatus(w, r)
 		return true
@@ -238,25 +372,65 @@ func (h *ConsoleHandler) primaryDomain() string {
 	return "localhost"
 }
 
-func (h *ConsoleHandler) listenPort() int {
-	if h.server != nil && h.server.cfg.Listen != "" {
-		if _, portStr, err := net.SplitHostPort(h.server.cfg.Listen); err == nil {
-			if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
-				return p
-			}
-		}
+func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.Request, acct AdminAccount) {
+	if h.accounts == nil || h.sessions == nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"account store unavailable"}`))
+		return
 	}
-	if h.subStore != nil {
-		doc := h.subStore.Document()
-		if len(doc.Servers) > 0 && doc.Servers[0].Address != "" {
-			if _, portStr, err := net.SplitHostPort(doc.Servers[0].Address); err == nil {
-				if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
-					return p
-				}
-			}
-		}
+	select {
+	case h.verifySem <- struct{}{}:
+		defer func() { <-h.verifySem }()
+	default:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"busy, retry later"}`))
+		return
 	}
-	return 443
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid request"}`))
+		return
+	}
+	ok, _, err := h.accounts.Verify(acct.Username, req.OldPassword)
+	if err != nil || !ok {
+		h.recordAuthFailure(r)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"old password incorrect"}`))
+		return
+	}
+	if _, err := h.accounts.SetPassword(req.NewPassword); err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error())))
+		return
+	}
+	updated, err := h.accounts.Load()
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"reload account failed"}`))
+		return
+	}
+	tok, exp, err := h.sessions.Issue(updated)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"issue session failed"}`))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, map[string]any{"ok": true, "token": tok, "expires_at": exp.Unix()})
 }
 
 func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
@@ -334,10 +508,12 @@ func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request)
 		warpProxy, warpAll, warpEnabled, warpHealthy = h.dialGuard.GetWarpStatus()
 	}
 
-	// 管理员订阅 URL（免端口）：仅在已鉴权的控制台返回，路径为不可猜测的 secret。
+	// 管理员订阅 URL（免端口）：仅在已鉴权的控制台返回，未初始化账号时为空。
 	adminURL := ""
-	if h.subStore != nil && h.subStore.Secret() != "" {
-		adminURL = FormatZeroPortSubURL(domain, h.subStore.Secret())
+	if h.subStore != nil {
+		if slug := h.subStore.AdminSlug(); slug != "" {
+			adminURL = FormatZeroPortSubURL(domain, slug)
+		}
 	}
 
 	var userCount int
@@ -679,7 +855,6 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 
 	domain := h.primaryDomain()
 	subURL := FormatZeroPortSubURL(domain, slug)
-	directSubURL := FormatDirectSubURL(domain, h.listenPort(), slug)
 
 	w.WriteHeader(http.StatusOK)
 	writeJSON(w, map[string]any{
@@ -687,7 +862,6 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 		"username":            req.Username,
 		"slug":                slug,
 		"sub_url":             subURL,
-		"direct_sub_url":      directSubURL,
 		"token":               token,
 		"expire_at":           req.ExpireAt,
 		"traffic_limit_bytes": req.TrafficLimitBytes,
@@ -702,7 +876,6 @@ func (h *ConsoleHandler) handleAPIListUsers(w http.ResponseWriter, r *http.Reque
 	}
 
 	domain := h.primaryDomain()
-	listenPort := h.listenPort()
 	userSubs := h.subStore.ListUserSubs()
 	out := make([]map[string]any, 0, len(userSubs))
 	now := time.Now().Unix()
@@ -718,12 +891,10 @@ func (h *ConsoleHandler) handleAPIListUsers(w http.ResponseWriter, r *http.Reque
 		}
 
 		subURL := FormatZeroPortSubURL(domain, u.Slug)
-		directSubURL := FormatDirectSubURL(domain, listenPort, u.Slug)
 		out = append(out, map[string]any{
 			"username":            u.Username,
 			"slug":                u.Slug,
 			"sub_url":             subURL,
-			"direct_sub_url":      directSubURL,
 			"expire_at":           u.ExpireAt,
 			"traffic_limit_bytes": u.TrafficLimitBytes,
 			"traffic_used_bytes":  u.TrafficUsedBytes,

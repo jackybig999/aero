@@ -53,7 +53,6 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		Host:      "edge8443.aero-net.com",
 		IP:        "103.88.1.1",
 		Port:      8443,
-		SubSecret: "sec_edge_8443",
 		Installed: true,
 	}
 	ep2 := EndpointInfo{
@@ -62,7 +61,6 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		Host:      "edge2083.aero-net.com",
 		IP:        "103.88.1.2",
 		Port:      2083,
-		SubSecret: "sec_edge_2083",
 		Installed: true,
 	}
 	ep3 := EndpointInfo{
@@ -71,7 +69,6 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		Host:      "edge2087.aero-net.com",
 		IP:        "103.88.1.3",
 		Port:      2087,
-		SubSecret: "sec_edge_2087",
 		Installed: true,
 	}
 
@@ -293,7 +290,6 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 			Name:      "Node-VPS-10",
 			Host:      "initial.aero-net.com",
 			Port:      8443,
-			SubSecret: "secret_vps_10",
 			Installed: true,
 		}
 		_ = epStoreTest.Upsert(testEP)
@@ -312,17 +308,6 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		}
 		if updatedEP.Host != "new-domain.aero-net.com" {
 			t.Errorf("UpdateDomain failed to clean ep.Host! got %q, expected %q", updatedEP.Host, "new-domain.aero-net.com")
-		}
-		if strings.Contains(updatedEP.SubURL, ":8443") {
-			t.Errorf("VIOLATION: UpdateDomain produced SubURL with port: %s", updatedEP.SubURL)
-		}
-		expectedUpdatedURL := "https://new-domain.aero-net.com/sub/secret_vps_10"
-		if updatedEP.SubURL != expectedUpdatedURL {
-			t.Errorf("expected SubURL=%s, got=%s", expectedUpdatedURL, updatedEP.SubURL)
-		}
-		uUpdated, err := url.Parse(updatedEP.SubURL)
-		if err != nil || uUpdated.Port() != "" {
-			t.Errorf("UpdateDomain SubURL must have empty port, got %s (port: %s)", updatedEP.SubURL, uUpdated.Port())
 		}
 
 		vpsSubBuilder := NewSubBuilder(uDB, epStoreTest, nil, sniMgr)
@@ -343,7 +328,7 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		}
 	})
 
-	// Subtest E: Empty Endpoints Fallback Zero-Port Mandate (Kills Mutant M6)
+	// Subtest E: Empty Endpoints leaves sub_url empty instead of fabricating domain.com
 	t.Run("EmptyEndpoints_FallbackZeroPortMandate", func(t *testing.T) {
 		emptyStore, err := NewEndpointStore(filepath.Join(tempDir, "empty_eps.json"))
 		if err != nil {
@@ -354,26 +339,11 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		if err != nil || status != http.StatusOK {
 			t.Fatalf("BuildSubscriptionDoc empty: status=%d err=%v", status, err)
 		}
-		subUrl, ok := doc["sub_url"].(string)
-		if !ok || subUrl == "" {
-			t.Fatalf("missing sub_url in empty fallback doc")
+		if subUrl, _ := doc["sub_url"].(string); subUrl != "" {
+			t.Errorf("expected empty sub_url without domain, got %q", subUrl)
 		}
-		u, err := url.Parse(subUrl)
-		if err != nil {
-			t.Fatalf("parse fallback sub_url: %v", err)
-		}
-		if u.Scheme != "https" {
-			t.Errorf("expected https, got %s", u.Scheme)
-		}
-		if u.Port() != "" {
-			t.Errorf("VIOLATION: fallback sub_url contains port: %s (port: %s)", subUrl, u.Port())
-		}
-		if strings.Contains(subUrl, ":8443") || strings.Contains(subUrl, ":443") || strings.Contains(subUrl, ":18080") {
-			t.Errorf("VIOLATION: fallback sub_url contains leaked port: %s", subUrl)
-		}
-		expectedFallbackURL := "https://domain.com/sub/" + userTom.SubSlug
-		if subUrl != expectedFallbackURL {
-			t.Errorf("expected fallback URL %s, got %s", expectedFallbackURL, subUrl)
+		if subUrlCamel, _ := doc["subUrl"].(string); subUrlCamel != "" {
+			t.Errorf("expected empty subUrl without domain, got %q", subUrlCamel)
 		}
 	})
 
@@ -389,7 +359,6 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 			Name:      "Node-DirtyDomain",
 			Host:      "dirty-domain.aero.com:8443",
 			Port:      8443,
-			SubSecret: "sec11",
 			Installed: true,
 		})
 		// Node with IP having explicit port
@@ -398,7 +367,6 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 			Name:      "Node-DirtyIP",
 			Host:      "1.2.3.4:443",
 			Port:      443,
-			SubSecret: "sec12",
 			Installed: true,
 		})
 
@@ -431,4 +399,24 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 			t.Errorf("expected clean server address dirty-domain.aero.com:8443, got %v", servers[0]["address"])
 		}
 	})
+}
+
+func TestGenerateUserSlug_NormalizedAndHexSuffix(t *testing.T) {
+	for _, tc := range []struct{ user, prefix string }{
+		{"a_b@c", "abc"},
+		{"Alice_123@x", "alice123x"},
+		{"___", "user"},
+		{"jacky", "jacky"},
+	} {
+		slug := GenerateUserSlug(tc.user)
+		if !strings.HasPrefix(slug, tc.prefix) || len(slug) != len(tc.prefix)+6 {
+			t.Fatalf("GenerateUserSlug(%q) = %q, want prefix %q + 6 hex", tc.user, slug, tc.prefix)
+		}
+		for i := 0; i < len(slug); i++ {
+			c := slug[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+				t.Fatalf("GenerateUserSlug(%q) = %q contains non-[a-z0-9] char %q", tc.user, slug, c)
+			}
+		}
+	}
 }

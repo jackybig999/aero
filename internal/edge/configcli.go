@@ -349,8 +349,7 @@ func underSystemCertDir(path string) bool {
 	return false
 }
 
-// ConsoleURLFromConfig 只读：按配置文件计算控制台完整网址 https://<domain>[:端口]/console/<h>/#k=<key>（端口 443 省略）。
-// 输出含密钥，仅供 `aero info` 有意显示。
+// ConsoleURLFromConfig 只读：按配置文件计算控制台隐藏路径网址 https://<domain>[:端口]/console/<h>/（端口 443 省略）。
 func ConsoleURLFromConfig(path string) (string, error) {
 	domain, err := ConfigGet(path, "domain")
 	if err != nil {
@@ -360,6 +359,7 @@ func ConsoleURLFromConfig(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	key = strings.TrimSpace(key)
 	listen, err := ConfigGet(path, "listen")
 	if err != nil {
 		return "", err

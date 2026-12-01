@@ -237,10 +237,28 @@ func TestSetWarpEgressPersists(t *testing.T) {
 
 // edge 不再安装或卸载 WARP：旧接口返回 410 与操作说明。
 func TestConsoleWarpInstallEndpointsGone(t *testing.T) {
+	dir := t.TempDir()
+	accts := OpenAdminAccountStore(dir)
+	if _, _, err := accts.Init(); err != nil {
+		t.Fatal(err)
+	}
+	acct, err := accts.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := NewConsoleSessions(dir, accts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := sess.Issue(acct)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := NewConsoleHandler("console_key_0123456789", nil, nil, nil, nil, nil, nil, nil)
+	h.SetSessions(sess, accts)
 	for _, path := range []string{"/console/api/warp/install", "/console/api/warp/uninstall", "/console/api/warp/logs"} {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
-		req.Header.Set("Authorization", "Bearer console_key_0123456789")
+		req.Header.Set("Authorization", "Bearer "+tok)
 		rec := httptest.NewRecorder()
 		if !h.TryServe(rec, req) {
 			t.Fatalf("%s not handled", path)

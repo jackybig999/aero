@@ -1374,19 +1374,17 @@ func (s *FileVPSStore) GetCredentials(id uint64) (*Credentials, error) {
 // ----------------------------------------------------------------------
 
 type EndpointInfo struct {
-	VPSID     uint64 `json:"vps_id"`
-	Name      string `json:"name"`
-	Region    string `json:"region,omitempty"`
-	Host      string `json:"host"`
-	IP        string `json:"ip,omitempty"`
-	Port      int    `json:"port"`
-	SubSecret string `json:"sub_secret"`
-	AdminKey  string `json:"admin_key"`
-	HasAdmin  bool   `json:"has_admin"`
+	VPSID    uint64 `json:"vps_id"`
+	Name     string `json:"name"`
+	Region   string `json:"region,omitempty"`
+	Host     string `json:"host"`
+	IP       string `json:"ip,omitempty"`
+	Port     int    `json:"port"`
+	AdminKey string `json:"admin_key"`
+	HasAdmin bool   `json:"has_admin"`
 	// MeteringKey 是节点 C6 计量只读密钥（usage_api 开启后经 SSH 只读回读）；只用于拉取 /v1/usage，
 	// 不经管理接口返回（见 public）。
 	MeteringKey string    `json:"metering_key,omitempty"`
-	SubURL      string    `json:"sub_url"`
 	Installed   bool      `json:"installed"`
 	Version     string    `json:"version,omitempty"`
 	ECHConfig   string    `json:"ech_config,omitempty"`
@@ -1665,10 +1663,6 @@ func (s *VPSService) UpdateDomain(id uint64, domain string) error {
 		if s.eps != nil && cleanDomain != "" {
 			if ep, ok := s.eps.Get(id); ok {
 				ep.Host = cleanDomain
-				ep.SubURL = ""
-				if ep.SubSecret != "" {
-					ep.SubURL = fmt.Sprintf("https://%s/sub/%s", cleanDomain, ep.SubSecret)
-				}
 				_ = s.eps.Upsert(ep)
 			}
 		}
