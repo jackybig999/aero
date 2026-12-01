@@ -19,9 +19,10 @@
 | C11 | 客户端本地 UI | client 后端 → 内嵌 UI | OpenAPI | `api/client-ui.yaml` | 连接状态、错误码、场景开关 | 连接：未连接 → 连接中 → 已连接 → 重连中 → 失败（按错误码细分） |
 | C12 | 候选端口列表 | 共享常量 | 生成代码 | `api/ports.yaml` | 端口顺序 | — |
 | C13 | edge 远程管理接口 | edge → sub（sub 调用） | OpenAPI 3.1（HTTPS，管理密钥 Bearer，未鉴权返回伪装站） | `api/edge-remote.yaml` | 状态（含主机负载、证书、端口）、纯净度、计量开关与密钥、WARP 开关、证书重新加载、优雅重启；中台不再经 SSH 读写 edge 文件（ADR-0016） | — |
+| C14 | 节点控制台（draft，实现先于契约，待用户确认定稿） | 浏览器 → edge | OpenAPI 3.1（HTTPS，隐藏路径；用户名 + 密码换会话 token，Bearer；未鉴权返回伪装站） | `api/edge-console.yaml` | 登录与会话、账号库、改密码使旧会话失效、控制台 API 鉴权；`admin_key` 只留给机器调用（ADR-0021） | — |
 
 ## 删除的旧接口
-- M1 过渡（2026-11-10）：`/sub/admin` 匿名访问已关闭（返回 404，与未知路径不可区分）；管理员订阅暂由不可猜测的 `/sub/{secret}` 提供，M3 由 C3 签名 token + C5 订阅契约取代。
-- `/sub/admin` 匿名访问、`/sub/{secret}`、`/admin/subs`（sub 写 edge）、`/admin/ech` 写入、`/console/api/warp/install|uninstall`、`Aero-Timestamp`/`Aero-Nonce`。
+- 2026-12-01（ADR-0021）：订阅 URL 只有两种——用户 `/sub/{用户名}{6位随机码}`、管理员 `/sub/{管理员用户名}{3位随机码}`（管理员用户名来自节点管理员账号，只给维护人员）。`/sub/admin` 匿名访问、32 位十六进制 `/sub/{secret}`、带端口的“直连”订阅 URL 均已删除（返回 404，与未知路径不可区分）；`/admin/subs` 的 `legacy_sub` 字段已删除，`admin_sub` 为 `/sub/{管理员 slug}`（没有管理员账号时为空）。
+- `/sub/admin` 匿名访问、`/sub/{32位hex secret}`、`direct_sub_url`、`legacy_sub`、`/admin/subs`（sub 写 edge）、`/admin/ech` 写入、`/console/api/warp/install|uninstall`、`Aero-Timestamp`/`Aero-Nonce`。
 - 2026-12-01 用户裁决（豁免）：`GET /geodata/direct-list`、`GET /api/v1/geodata/direct`（HEAD 同）是公开的直连规则数据，**客户端不带凭据、经物理网卡直接拉取**，不属于“未鉴权只见伪装站”的范围；内容是公共 geo 规则，不含用户或节点信息。其余未鉴权路径仍一律遵守伪装站规则。
 - 2026-11-12 已删除（C13 取代）：`/admin/status`、`/admin/version`、`/admin/reload`、`/admin/tokens`、`/admin/ech`；旧 `/admin/*` 未鉴权返回伪装站。`/admin/subs` 保留至签名 token 过渡期结束。

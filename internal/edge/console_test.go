@@ -8,13 +8,16 @@ import (
 	"compress/gzip"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testConsoleKey 满足 minAdminKeyLen，旧管理面才会开启。
@@ -118,18 +121,90 @@ func TestConsoleAuth_NoKey_CamouflageDecoy(t *testing.T) {
 	}
 }
 
-func TestConsoleAPI_UnauthorizedReturns403(t *testing.T) {
+// BASELINE #9：未鉴权（含伪造/错误的 Bearer、admin_key）访问 /console/api/* 经 Server 入口只能看到伪装站，
+// 不得暴露 JSON 403；带了错误 Bearer 的来源计入封禁表。
+func TestConsoleAPI_UnauthorizedReturnsCoverAndRecordsFailure(t *testing.T) {
 	srv, _ := setupTestConsole(t, testConsoleKey)
 	defer srv.Close()
 
-	for _, bearer := range []string{"wrong_key_xyz", testConsoleKey} {
-		req := httptest.NewRequest(http.MethodGet, "/console/api/status", nil)
-		req.Header.Set("Authorization", "Bearer "+bearer)
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"ok":false`) {
-			t.Fatalf("bearer %q: status=%d body=%s, want 403", bearer, rec.Code, rec.Body.String())
+	for _, bearer := range []string{"", "wrong_key_xyz", testConsoleKey} { // admin_key 也不再是控制台凭据
+		auth := ""
+		if bearer != "" {
+			auth = "Bearer " + bearer
 		}
+		rec := doReqWithRemote(srv, http.MethodGet, "/console/api/status", auth, "198.51.100.61:1234")
+		if rec.Code != http.StatusOK || !isCover(rec) || strings.Contains(rec.Body.String(), `"ok"`) {
+			t.Fatalf("bearer %q: status=%d ct=%q body=%s, want cover page", bearer, rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+		}
+	}
+	// 没带凭据的请求不计失败；上面 2 次错误 Bearer 也不足以封禁，继续发到阈值
+	jail := srv.quicServer.AuthJail()
+	if jail.IsBanned("198.51.100.61") {
+		t.Fatal("2 次失败不应封禁")
+	}
+	for i := 0; i < 5; i++ {
+		doReqWithRemote(srv, http.MethodGet, "/console/api/status", "Bearer forged-"+strconv.Itoa(i), "198.51.100.61:1234")
+	}
+	if !jail.IsBanned("198.51.100.61") {
+		t.Fatal("连续错误 Bearer 应计入封禁表（改前经 legacyAdminGate 会封）")
+	}
+	// 没带 Bearer 的探测不计失败，免得被健康检查/扫描封掉自己
+	for i := 0; i < 8; i++ {
+		doReqWithRemote(srv, http.MethodGet, "/console/api/status", "", "198.51.100.62:1234")
+	}
+	if jail.IsBanned("198.51.100.62") {
+		t.Fatal("没带凭据的请求不应计入封禁")
+	}
+}
+
+// 只有“本节点签发、但已过期/失效”的会话 token（改密码后、超过有效期）才得到可识别的 401，让前端回登录页；
+// 伪造的 token 得不到这个响应。
+func TestConsoleAPI_StaleSessionGets401ForgedGetsCover(t *testing.T) {
+	srv, _, _, pass, tok := setupTestConsoleWithSession(t, testConsoleKey)
+	defer srv.Close()
+
+	if rec := doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+tok, "198.51.100.63:1234"); rec.Code != http.StatusOK || isCover(rec) {
+		t.Fatalf("valid session: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := srv.consoleHandler.accounts.SetPassword(pass + "-changed"); err != nil { // epoch+1，旧 token 失效
+		t.Fatalf("SetPassword: %v", err)
+	}
+	rec := doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+tok, "198.51.100.63:1234")
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "session expired") {
+		t.Fatalf("stale session: %d %s, want 401 session expired", rec.Code, rec.Body.String())
+	}
+	if srv.quicServer.AuthJail().IsBanned("198.51.100.63") {
+		t.Fatal("过期 token 不应计入封禁")
+	}
+	forged := tok[:len(tok)-2] + "xx"
+	rec = doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+forged, "198.51.100.64:1234")
+	if rec.Code != http.StatusOK || !isCover(rec) {
+		t.Fatalf("forged token must get the cover page, got %d %s", rec.Code, rec.Header().Get("Content-Type"))
+	}
+}
+
+// 管理员订阅 slug 冲突：建用户前判断，不留下没有订阅的孤儿 token。
+func TestConsoleAPI_CreateUserAdminSlugConflictLeavesNoOrphanToken(t *testing.T) {
+	srv, _, _, _, tok := setupTestConsoleWithSession(t, testConsoleKey)
+	defer srv.Close()
+
+	adminSlug := srv.subStore.AdminSlug()
+	if len(adminSlug) < 8 {
+		t.Fatalf("admin slug %q too short", adminSlug)
+	}
+	name, code := adminSlug[:len(adminSlug)-6], adminSlug[len(adminSlug)-6:] // username+6 位 code == 管理员 slug
+	before := srv.tokenStore.v.Count()
+	body := fmt.Sprintf(`{"username":%q,"code":%q}`, name, code)
+	req := httptest.NewRequest(http.MethodPost, "/console/api/users", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.RemoteAddr = "198.51.100.65:1234"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if after := srv.tokenStore.v.Count(); after != before {
+		t.Fatalf("orphan token registered: count %d -> %d", before, after)
 	}
 }
 
@@ -514,8 +589,8 @@ func TestLegacyAdminBearerAccepted(t *testing.T) {
 	defer srv.Close()
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, legacyReq(http.MethodGet, "/console/api/status", testConsoleKey, "198.51.100.8:1"))
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("admin_key must no longer open console API, got %d %.80s", rec.Code, rec.Body.String())
+	if !isCover(rec) || strings.Contains(rec.Body.String(), `"ok"`) { // 与基线一致：未鉴权只见伪装站（BASELINE #9）
+		t.Fatalf("admin_key must no longer open console API (cover page expected), got %d %.80s", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, legacyReq(http.MethodGet, "/admin/subs", testConsoleKey, "198.51.100.8:1"))
@@ -732,8 +807,8 @@ func TestConsoleLoginRateLimitJailAndChangePassword(t *testing.T) {
 	if newTok == "" {
 		t.Fatal("missing new token after password change")
 	}
-	if recOld := doReqWithRemote(srv, http.MethodGet, "/console/api/status", "Bearer "+tok, "198.51.100.49:1"); recOld.Code != http.StatusForbidden {
-		t.Fatalf("old token after password change = %d, want 403", recOld.Code)
+	if recOld := doReqWithRemote(srv, http.MethodGet, "/console/api/status", "Bearer "+tok, "198.51.100.49:1"); recOld.Code != http.StatusUnauthorized {
+		t.Fatalf("old token after password change = %d, want 401 (session expired)", recOld.Code)
 	}
 	if recNew := doReqWithRemote(srv, http.MethodGet, "/console/api/status", "Bearer "+newTok, "198.51.100.49:1"); recNew.Code != http.StatusOK {
 		t.Fatalf("new token after password change = %d, want 200", recNew.Code)
@@ -782,5 +857,31 @@ func TestConsoleAPI_MissingCertAndJSGuard(t *testing.T) {
 	}
 	if certBad, _ := resBad["cert"].(map[string]any); certBad["status"] != "unknown" {
 		t.Fatalf("unparseable cert status = %v, want unknown", certBad["status"])
+	}
+}
+
+// 按时间过期的会话（不是改密码）同样得到 401 session expired；封禁中的 IP 之后不再累计失败。
+func TestConsoleAPI_ExpiredByTimeGets401AndBannedIPNotCounted(t *testing.T) {
+	srv, _, _, _, tok := setupTestConsoleWithSession(t, testConsoleKey)
+	defer srv.Close()
+
+	realNow := srv.consoleHandler.sessions.now
+	srv.consoleHandler.sessions.now = func() time.Time { return realNow().Add(consoleSessionTTL + time.Hour) }
+	rec := doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+tok, "198.51.100.66:1234")
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "session expired") {
+		t.Fatalf("time-expired session: %d %s, want 401 session expired", rec.Code, rec.Body.String())
+	}
+	srv.consoleHandler.sessions.now = realNow
+
+	jail := srv.quicServer.AuthJail()
+	for i := 0; i < 5; i++ {
+		doReqWithRemote(srv, http.MethodGet, "/console/api/status", "Bearer forged-"+strconv.Itoa(i), "198.51.100.67:1234")
+	}
+	if !jail.IsBanned("198.51.100.67") {
+		t.Fatal("setup: IP should be banned after 5 failures")
+	}
+	// 已封禁的 IP：即使带有效会话也只见伪装站（封禁优先）
+	if rec := doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+tok, "198.51.100.67:1234"); !isCover(rec) {
+		t.Fatalf("banned IP with a valid session must get the cover page, got %d %s", rec.Code, rec.Header().Get("Content-Type"))
 	}
 }

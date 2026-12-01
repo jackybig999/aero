@@ -1,0 +1,142 @@
+openapi: 3.1.0
+info:
+  title: AERO edge web console API (C14)
+  version: 0.1.0
+  description: |
+    状态：draft（2026-12-01）。依据 docs/adr/0021；实现：internal/edge/console.go、console_session.go、admin_account.go。
+    偏差声明（L0 §4.1）：本契约在实现之后补写（ADR-0021 的 Q-29/Q-30 由执行者先行实现），已按实现逐条核对；
+    用户确认定稿前保持 draft，定稿前不得作为 feature flag 开启的依据。
+    用途：节点维护人员在浏览器里用“用户名 + 密码”登录控制台，登录后全部功能开放。`admin_key` 不再是控制台凭据，
+    只留给机器调用（C13 /admin/v1/*、/admin/subs、C7）。
+    隐藏路径（BASELINE #9）：外壳在 /console/{h}/，h = hex(SHA-256("aero-console:" + trim(admin_key))) 的前 16 位；
+    路径本身不含任何凭据。路径不匹配、来源 IP 在封禁表中、方法不对、admin_key 短于 32 位（控制台关闭）：
+    一律返回伪装站（200 text/html），与未知路径不可区分。
+    错误响应：控制台自身的 JSON 为 {"ok":false,"error":"..."}（历史格式，仅限本契约内的路径）。
+servers:
+  - url: https://{node}
+    variables:
+      node:
+        default: node.example.com
+paths:
+  /console/{h}/:
+    get:
+      operationId: getConsoleShell
+      summary: 控制台外壳（HTML；同目录还有 console.css、console.js）
+      parameters:
+        - { name: h, in: path, required: true, schema: { type: string, pattern: "^[0-9a-f]{16}$" } }
+      responses:
+        "200": { description: "HTML，Cache-Control no-store；h 不匹配时返回的是伪装站（同为 200 text/html）", content: { text/html: { schema: { type: string } } } }
+  /console/{h}/login:
+    post:
+      operationId: consoleLogin
+      summary: 用户名 + 密码换取会话 token
+      description: |
+        请求体 ≤ 4 KiB。限速：每个来源 IP（IPv6 按 /64 归并）每分钟 ≤ 10 次尝试（成功失败都计），同时进行的口令校验 ≤ 2 个。
+        用户名不存在、密码错误、账号未初始化三种失败的响应字节相同，并计入 AuthFailureJail（与数据面共用；1 分钟 5 次封 15 分钟）。
+        h 不匹配、封禁中的 IP、非 POST：返回伪装站。
+      parameters:
+        - { name: h, in: path, required: true, schema: { type: string, pattern: "^[0-9a-f]{16}$" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200": { description: "成功；Cache-Control no-store", content: { application/json: { schema: { $ref: "#/components/schemas/SessionResponse" } } } }
+        "400": { description: "请求体不合法", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "401": { description: "invalid credentials", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "429": { description: "超限；带 Retry-After", headers: { Retry-After: { schema: { type: integer } } }, content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+  /console/api/account:
+    get:
+      operationId: getConsoleAccount
+      summary: 当前登录的管理员用户名
+      security: [{ session: [] }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/AccountResponse" } } } }
+        "401": { $ref: "#/components/responses/SessionExpired" }
+  /console/api/account/password:
+    post:
+      operationId: changeConsolePassword
+      summary: 修改管理员密码（旧密码校验；成功后其他会话全部失效）
+      description: 旧密码错误返回 403 并计入 AuthFailureJail；新密码长度不合规返回 400（10–128 字节）；存储失败返回 500。
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangePasswordRequest" }
+      responses:
+        "200": { description: "返回新会话 token（epoch 已 +1）", content: { application/json: { schema: { $ref: "#/components/schemas/SessionResponse" } } } }
+        "400": { description: "请求体不合法或新密码长度不合规", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "401": { $ref: "#/components/responses/SessionExpired" }
+        "403": { description: "旧密码错误", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "500": { description: "存储失败", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+  /console/api/{resource}:
+    get:
+      operationId: consoleApiGeneric
+      summary: 其余控制台功能（status、purity、users、warp/toggle、geodata/update 等）
+      description: |
+        路径与语义沿用既有实现（internal/edge/console.go），本契约只规定它们的鉴权：必须带有效会话 token。
+        /console/api/warp/install|uninstall|logs 固定返回 410。本条目不展开各功能的响应体（由 C7 同源实现定义）。
+      security: [{ session: [] }]
+      parameters:
+        - { name: resource, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: OK }
+        "401": { $ref: "#/components/responses/SessionExpired" }
+components:
+  securitySchemes:
+    session:
+      type: http
+      scheme: bearer
+      description: |
+        会话 token：`v1.<base64url(JSON {u,e,iat,exp})>.<base64url(HMAC-SHA256)>`，签名密钥为数据目录 console_session.key
+        （32 字节，0600，与 admin_key 无关）。有效期 30 天；剩余不足一半时，已鉴权响应带 X-Aero-Session: <新 token>，客户端须替换。
+        校验：签名、exp、用户名与 epoch 都匹配；改密码使 epoch +1，旧 token 立即失效。不接受 admin_key、查询参数或 Cookie。
+        未鉴权（无凭据、伪造或错误的 Bearer、admin_key）：对 /console/api/* 返回伪装站（200 text/html），不暴露接口存在；
+        带了错误 Bearer 的计入 AuthFailureJail，没带 Bearer 的不计。唯一例外见 SessionExpired。
+  responses:
+    SessionExpired:
+      description: 持有本节点签发、但已过期或已因改密码失效的 token（伪造者得不到此响应，也不计入封禁）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Failure" }
+          example: { ok: false, error: session expired }
+  schemas:
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, pattern: "^[a-z0-9]{3,32}$" }
+        password: { type: string, minLength: 1, maxLength: 128 }
+    ChangePasswordRequest:
+      type: object
+      required: [old_password, new_password]
+      properties:
+        old_password: { type: string }
+        new_password: { type: string, minLength: 10, maxLength: 128, description: "按字节计" }
+    SessionResponse:
+      type: object
+      required: [ok, token, expires_at]
+      properties:
+        ok: { type: boolean, const: true }
+        token: { type: string }
+        expires_at: { type: integer, description: Unix 秒 }
+    AccountResponse:
+      type: object
+      required: [ok, username]
+      properties:
+        ok: { type: boolean, const: true }
+        username: { type: string }
+    Failure:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { type: boolean, const: false }
+        error: { type: string }
+x-aero-decisions:
+  - 账号库：数据目录 admin_account.json（0600），用户名 + argon2id 哈希（argon2id$v=19$m=19456,t=2,p=1$<salt>$<key>，与中台同格式）+ epoch；
+    命令行 aero-edge admin init|passwd|show（aero admin 包装），输出 ADMIN_USERNAME= / ADMIN_PASSWORD= 两行 KEY=VALUE；
+    用户名 ^[a-z0-9]{3,32}$，密码 10–128 字节；账号文件损坏时登录失败且不会被覆盖。
+  - 日志不得出现密码、token、哈希。
+  - 账号库与会话存储经窄接口隔离（AdminAccountStore），后续迁移到 SQLite 不改调用方。

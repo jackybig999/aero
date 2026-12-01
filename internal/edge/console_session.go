@@ -107,39 +107,55 @@ func (s *ConsoleSessions) Issue(account AdminAccount) (string, time.Time, error)
 	return body + "." + sig, exp, nil
 }
 
+// sessionState 区分“没通过校验”的两种情形：无效（伪造、格式错）与过期/失效（签名是我们签的，但已过期、改过密码或账号不在）。
+type sessionState int
+
+const (
+	sessionInvalid sessionState = iota
+	sessionStale
+	sessionValid
+)
+
 // Verify 校验会话 token（HMAC、有效期、用户名与 epoch）；剩余不足一半时返回续期 token。
 func (s *ConsoleSessions) Verify(token string) (AdminAccount, string, bool) {
+	acct, renewed, st := s.check(token)
+	return acct, renewed, st == sessionValid
+}
+
+// check 同 Verify，但区分 sessionStale：只有持有本节点签名密钥签出的 token 才可能得到 stale，
+// 调用方据此向“曾经登录过的人”返回可识别的 401，而其余未鉴权请求仍只看到伪装站（BASELINE #9）。
+func (s *ConsoleSessions) check(token string) (AdminAccount, string, sessionState) {
 	if s == nil || len(s.key) != 32 || s.accounts == nil {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionInvalid
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] != "v1" {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionInvalid
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionInvalid
 	}
 	mac := hmac.New(sha256.New, s.key)
 	_, _ = mac.Write([]byte(parts[0] + "." + parts[1]))
 	if !hmac.Equal(sig, mac.Sum(nil)) {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionInvalid
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionInvalid
 	}
 	var p consoleSessionPayload
 	if err := json.Unmarshal(raw, &p); err != nil || p.U == "" || p.E < 1 {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionInvalid
 	}
 	now := s.now().UTC()
 	if now.Unix() >= p.Exp {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionStale
 	}
 	acct, err := s.accounts.Load()
 	if err != nil || subtle.ConstantTimeCompare([]byte(acct.Username), []byte(p.U)) != 1 || acct.Epoch != p.E {
-		return AdminAccount{}, "", false
+		return AdminAccount{}, "", sessionStale
 	}
 	var renewed string
 	if time.Unix(p.Exp, 0).Sub(now) < consoleSessionTTL/2 {
@@ -147,7 +163,7 @@ func (s *ConsoleSessions) Verify(token string) (AdminAccount, string, bool) {
 			renewed = tok
 		}
 	}
-	return acct, renewed, true
+	return acct, renewed, sessionValid
 }
 
 type loginRateEntry struct {

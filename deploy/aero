@@ -232,35 +232,69 @@ cmd_key() {
   warn "已登记该节点的中台需要同步新密钥。"
 }
 
+# cmd_admin：节点控制台管理员账号（ADR-0021）。账号库在节点数据目录，由 aero-edge 读写；密码只在 init/passwd 时显示一次。
+#   aero admin init      创建账号（已存在则报错，不覆盖）
+#   aero admin passwd    重置为新的随机密码；加 --stdin 则从标准输入读一行作为新密码
+#   aero admin show      显示用户名（密码不可恢复）
+cmd_admin() {
+  need_root
+  local sub="${1:-show}" out rc=0
+  shift || true
+  case "$sub" in
+    init|passwd|show) ;;
+    *) err "用法: aero admin [init|passwd [--stdin]|show]"; return 2 ;;
+  esac
+  if [[ "$sub" == passwd && "${1:-}" == --stdin ]]; then set -- -stdin; fi
+  out=$("$EDGE" admin "$sub" -config "$CONFIG" "$@") || rc=$?
+  if [[ $rc -ne 0 ]]; then return "$rc"; fi
+  local u pw
+  u=$(sed -n 's/^ADMIN_USERNAME=//p' <<<"$out"); pw=$(sed -n 's/^ADMIN_PASSWORD=//p' <<<"$out")
+  case "$sub" in
+    init)   ok "控制台管理员账号已创建（只显示这一次，请保存）："
+            echo "  用户名: $u"; echo "  密码:   $pw" ;;
+    passwd) ok "控制台管理员密码已重置（只显示这一次，请保存；旧登录会话全部失效）："
+            [[ -n "$pw" ]] && echo "  密码:   $pw" ;;
+    show)   echo " 控制台管理员用户名: $u" ;;
+  esac
+}
+
 cmd_setup() {
   need_root
-  echo -e "${C}== 1/5 域名${N}"
+  echo -e "${C}== 1/6 域名${N}"
   local d; d=$(cfg_get domain)
   if [[ -z "$d" || -n "${AERO_DOMAIN:-}" && "${AERO_DOMAIN:-}" != "$d" ]]; then cmd_domain "" norestart; else ok "域名: $d（修改: aero domain <域名>）"; fi
-  echo -e "${C}== 2/5 证书${N}"
+  echo -e "${C}== 2/6 证书${N}"
   cmd_cert || true
-  echo -e "${C}== 3/5 WARP（可选）${N}"
+  echo -e "${C}== 3/6 WARP（可选）${N}"
   if command -v warp-cli >/dev/null || confirm "是否安装官方 WARP（用于保护出口 IP，可稍后用 aero warp install）?"; then
     warp_install || true
     if command -v warp-cli >/dev/null && confirm "让 edge 使用 WARP（仅 AI 场景）?"; then cfg_set warp ai; fi
   fi
-  echo -e "${C}== 4/5 端口${N}"
+  echo -e "${C}== 4/6 端口${N}"
   [[ -n "$(cfg_get listen)" ]] || cfg_set listen 443
   echo " 主端口 $(cfg_get listen)（被其他程序占用时自动轮试 2083/2087/8443/...）"
-  echo -e "${C}== 5/5 管理密钥${N}"
+  echo -e "${C}== 5/6 管理密钥${N}"
   local k; k=$(cfg_get admin_key)
-  if [[ ${#k} -lt 32 ]]; then cmd_key norestart; else ok "已有管理密钥（${#k} 位）"; fi
+  if [[ ${#k} -lt 32 ]]; then cmd_key norestart; else ok "已有管理密钥（${#k} 位，仅供中台与脚本调用，不用于登录控制台）"; fi
+  echo -e "${C}== 6/6 控制台管理员账号${N}"
+  if "$EDGE" admin show -config "$CONFIG" >/dev/null 2>&1; then
+    ok "已有控制台管理员账号（查看: aero admin show；重置密码: aero admin passwd）"
+  else
+    cmd_admin init || warn "创建失败：稍后执行 aero admin init"
+  fi
   check_and_restart
 }
 
 cmd_info() {
   need_root
-  local d p k suffix
-  d=$(cfg_get domain); p=$(cfg_get listen); p=${p#:}; k=$(cfg_get admin_key)
+  local d p suffix
+  d=$(cfg_get domain); p=$(cfg_get listen); p=${p#:}
   suffix=""; [[ -n "$p" && "$p" != 443 ]] && suffix=":$p"
   echo " 节点: https://${d:-<未设置域名>}${suffix}"
   local cu; cu=$("$EDGE" console-url -config "$CONFIG" 2>&1) || true
   echo " Web 控制台: ${cu}"
+  local au; au=$("$EDGE" admin show -config "$CONFIG" 2>/dev/null | sed -n 's/^ADMIN_USERNAME=//p') || true
+  if [[ -n "$au" ]]; then echo " 控制台登录: 用户名 ${au}（忘记密码: aero admin passwd）"; else warn " 控制台登录: 尚未创建管理员账号，执行 aero admin init"; fi
   echo " 管理员订阅: 在 Web 控制台查看"
 }
 
@@ -390,7 +424,7 @@ cmd_menu() {
   while true; do
     menu_header
     menu_title "【快速开始】"
-    menu_item 1 "配置向导（域名、证书、WARP、端口、管理密钥，检查通过后启动）"
+    menu_item 1 "配置向导（域名、证书、WARP、端口、管理密钥、控制台账号，检查通过后启动）"
     menu_title "【运行】"
     menu_item 2 "服务状态与检查"
     menu_item 3 "启动 / 重启（先检查）"
@@ -403,7 +437,8 @@ cmd_menu() {
     menu_item 9 "全局隧道开关（CONNECT-IP）"
     menu_item 10 "拥塞控制开关（lossy / cubic，长距离有丢包的链路选 lossy）"
     menu_item 11 "WARP 管理"
-    menu_item 12 "重置管理密钥"
+    menu_item 12 "重置管理密钥（中台与脚本调用用）"
+    menu_item 17 "控制台管理员账号（查看用户名 / 重置密码）"
     menu_title "【信息】"
     menu_item 13 "节点地址与 Web 控制台链接"
     menu_item 14 "TUN 与转发规则状态"
@@ -412,7 +447,7 @@ cmd_menu() {
     printf " ${R}%3s.${N} ${R}%s${N}\n" 16 "卸载 AERO Edge"
     menu_item 0 "退出"
     echo
-    read -r -p "请选择 [0-16]: " c </dev/tty || { echo; return 0; }
+    read -r -p "请选择 [0-17]: " c </dev/tty || { echo; return 0; }
     case "$c" in
       1) menu_run setup ;;
       2) menu_run status ;;
@@ -438,6 +473,7 @@ cmd_menu() {
       14) menu_run net ;;
       15) menu_run update ;;
       16) menu_run uninstall ;;
+      17) if confirm "重置控制台管理员密码（旧登录会话全部失效；选否则只查看用户名）?"; then menu_run admin passwd; else menu_run admin show; fi ;;
       0|q|Q) return 0 ;;
       "") ;;
       *) warn "无效选择: $c"; sleep 1 ;;
@@ -449,7 +485,7 @@ usage() {
   cat <<'EOF'
 用法: aero [命令]        不带命令时进入功能菜单（需要终端）
   menu               功能菜单
-  setup              引导完成域名、证书、可选 WARP、端口、管理密钥，检查通过后启动服务
+  setup              引导完成域名、证书、可选 WARP、端口、管理密钥、控制台管理员账号，检查通过后启动服务
   status             服务状态与检查结果
   check              检查（全部通过才可重启）
   domain [域名]      设置节点域名
@@ -459,7 +495,9 @@ usage() {
   port [端口]        主端口（默认 443，被占用时自动轮试）
   tunnel [on|off]    全局隧道 CONNECT-IP（关闭后不建 TUN、不改宿主，只提供 TCP/UDP 代理）
   cc [lossy|cubic]   拥塞控制：lossy 对随机丢包不敏感（长距离、有丢包的链路，网页/下载/AI 慢时用），cubic 为默认
-  key                生成新的管理密钥
+  key                生成新的管理密钥（仅供中台与脚本调用）
+  admin [init|passwd|show]
+                     控制台管理员账号：创建 / 重置密码 / 查看用户名
   start|stop|restart|log
   info               节点地址与 Web 控制台链接
   net                TUN 与转发规则状态
@@ -484,6 +522,7 @@ case "${1:-menu}" in
   tunnel) cmd_tunnel "${2:-}" ;;
   cc) cmd_cc "${2:-}" ;;
   key) cmd_key ;;
+  admin) cmd_admin "${@:2}" ;;
   start|restart) need_root; check_and_restart ;;
   stop) need_root; systemctl stop aero-edge && ok "已停止" ;;
   log|logs) journalctl -u aero-edge -f ;;

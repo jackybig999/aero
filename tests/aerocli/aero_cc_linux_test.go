@@ -22,6 +22,15 @@ state="$FAKE_STATE"
 case "$1" in
   -version) echo "aero-edge 0.0.0-test" ;;
   check) echo "check" >> "$FAKE_LOG"; echo "OK   congestion_control"; exit "${FAKE_CHECK_RC:-0}" ;;
+  admin)
+    shift; sub="$1"; shift; [[ "$1" == -config ]] && shift 2
+    echo "admin $sub $*" >> "$FAKE_LOG"
+    case "$sub" in
+      show) u=$(grep '^admin_user=' "$state" | cut -d= -f2-); [[ -n "$u" ]] || { echo "未初始化" >&2; exit 1; }; echo "ADMIN_USERNAME=$u" ;;
+      init) if grep -q '^admin_user=' "$state"; then echo "已初始化" >&2; exit 1; fi
+            echo "admin_user=abcd1234" >> "$state"; echo "ADMIN_USERNAME=abcd1234"; echo "ADMIN_PASSWORD=pw-from-init" ;;
+      passwd) grep -q '^admin_user=' "$state" || { echo "未初始化" >&2; exit 1; }; echo "ADMIN_PASSWORD=pw-random" ;;
+    esac ;;
   config)
     shift; [[ "$1" == -config ]] && shift 2
     op="$1"; key="$2"; val="${3:-}"

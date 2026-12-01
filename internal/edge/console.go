@@ -102,26 +102,24 @@ func (h *ConsoleHandler) recordAuthFailure(r *http.Request) {
 }
 
 // authenticate 校验控制台会话 Bearer token（不接受 admin_key）；续期时下发 X-Aero-Session 头。
-func (h *ConsoleHandler) authenticate(w http.ResponseWriter, r *http.Request) (AdminAccount, bool) {
+// 返回 sessionStale 表示 token 是本节点签发的但已过期/失效（见 ConsoleSessions.check）。
+func (h *ConsoleHandler) authenticate(w http.ResponseWriter, r *http.Request) (AdminAccount, sessionState) {
 	if h.sessions == nil || (h.server != nil && h.server.isIPBanned(r)) {
-		return AdminAccount{}, false
+		return AdminAccount{}, sessionInvalid
 	}
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
-		return AdminAccount{}, false
+		return AdminAccount{}, sessionInvalid
 	}
 	tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	if tok == "" {
-		return AdminAccount{}, false
+		return AdminAccount{}, sessionInvalid
 	}
-	acct, renewed, ok := h.sessions.Verify(tok)
-	if !ok {
-		return AdminAccount{}, false
-	}
-	if renewed != "" {
+	acct, renewed, st := h.sessions.check(tok)
+	if st == sessionValid && renewed != "" {
 		w.Header().Set("X-Aero-Session", renewed)
 	}
-	return acct, true
+	return acct, st
 }
 
 // consoleShellSegment 由管理密钥派生控制台外壳的隐藏路径段：hex(SHA-256("aero-console:"+key)) 前 16 位。
@@ -198,23 +196,13 @@ func (h *ConsoleHandler) serveLogin(w http.ResponseWriter, r *http.Request) bool
 		return false
 	}
 	if h.loginLimiter != nil {
-		if allowed, retry := h.loginLimiter.allow(remoteIP(r), time.Now()); !allowed {
+		if allowed, retry := h.loginLimiter.allow(ipBucketKey(remoteIP(r)), time.Now()); !allowed {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"ok":false,"error":"too many login attempts"}`))
 			return true
 		}
-	}
-	select {
-	case h.verifySem <- struct{}{}:
-		defer func() { <-h.verifySem }()
-	default:
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"login busy, retry later"}`))
-		return true
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
@@ -225,6 +213,16 @@ func (h *ConsoleHandler) serveLogin(w http.ResponseWriter, r *http.Request) bool
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid request"}`))
+		return true
+	}
+	select {
+	case h.verifySem <- struct{}{}:
+		defer func() { <-h.verifySem }()
+	default:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"login busy, retry later"}`))
 		return true
 	}
 	writeInvalid := func() {
@@ -283,12 +281,20 @@ func (h *ConsoleHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
-	acct, ok := h.authenticate(w, r)
-	if !ok {
-		if strings.HasPrefix(p, "/console/api/") {
+	acct, st := h.authenticate(w, r)
+	if st != sessionValid {
+		// 与旧管理面一致（BASELINE #9）：未鉴权一律返回伪装站，不暴露 /console/api 的存在；
+		// 带了 Bearer 却校验失败的计入封禁表（伪造或无效 token；封禁中的 IP 不再计数）。
+		if st == sessionInvalid && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && (h.server == nil || !h.server.isIPBanned(r)) {
+			h.recordAuthFailure(r)
+		}
+		// 唯一例外：持有本节点签名的过期/失效 token（曾经登录过，改了密码或超过有效期），
+		// 对 /console/api/* 返回 401 JSON，让前端回到登录页；伪造者拿不到这个响应。
+		if st == sessionStale && strings.HasPrefix(p, "/console/api/") {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"ok":false,"error":"forbidden","code":403}`))
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"session expired"}`))
 			return true
 		}
 		if h.coverRenderer != nil {
@@ -379,16 +385,6 @@ func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.
 		_, _ = w.Write([]byte(`{"ok":false,"error":"account store unavailable"}`))
 		return
 	}
-	select {
-	case h.verifySem <- struct{}{}:
-		defer func() { <-h.verifySem }()
-	default:
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"busy, retry later"}`))
-		return
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
 		OldPassword string `json:"old_password"`
@@ -398,6 +394,16 @@ func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid request"}`))
+		return
+	}
+	select {
+	case h.verifySem <- struct{}{}:
+		defer func() { <-h.verifySem }()
+	default:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"busy, retry later"}`))
 		return
 	}
 	ok, _, err := h.accounts.Verify(acct.Username, req.OldPassword)
@@ -410,8 +416,14 @@ func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.
 	}
 	if _, err := h.accounts.SetPassword(req.NewPassword); err != nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error())))
+		if errors.Is(err, ErrAdminPasswordInvalid) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"new password rejected: use 10-128 bytes"}`))
+			return
+		}
+		log.Printf("[CONSOLE] change password failed: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"change password failed"}`))
 		return
 	}
 	updated, err := h.accounts.Load()
@@ -826,6 +838,14 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	// 先判与管理员订阅 slug 的冲突，再登记 token：避免留下没有订阅的长期有效 token
+	if adminSlug := h.subStore.AdminSlug(); adminSlug != "" && slug == adminSlug {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"slug conflicts with admin subscription"}`))
+		return
+	}
+
 	// Generate & register user token
 	token, err := h.tokenStore.AddReturn("", "user:"+slug, ttl)
 	if err != nil {
@@ -847,9 +867,13 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 		CreatedAt:         now,
 	}
 	if err := h.subStore.UpsertUserSub(userSub); err != nil {
+		if rerr := h.tokenStore.Remove(token); rerr != nil { // 订阅没写成：撤销刚登记的 token，不留孤儿
+			log.Printf("[CONSOLE] revoke orphan user token: %v", rerr)
+		}
+		log.Printf("[CONSOLE] upsert user sub: %v", err)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":"upsert user sub: %s"}`, err.Error())))
+		_, _ = w.Write([]byte(`{"ok":false,"error":"upsert user sub failed"}`))
 		return
 	}
 

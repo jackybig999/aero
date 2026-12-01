@@ -286,7 +286,7 @@ func NewSubStore(dir string) (*SubStore, error) {
 
 func (s *SubStore) metaPath() string { return filepath.Join(s.dir, "sub_meta.json") }
 
-// Ensure ensures secret exists, updates default server, and persists both sub_meta.json and client-sub.json
+// Ensure updates default server, and persists both sub_meta.json and client-sub.json
 func (s *SubStore) Ensure(p EnsureSubParams) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -458,18 +458,23 @@ func (s *SubStore) AdminSlug() string {
 	if isValidAdminSlugFor(s.meta.AdminSlug, acct.Username) {
 		return s.meta.AdminSlug
 	}
-	suf, err := randomFromAlphabet(adminUsernameAlphabet, 3)
-	if err != nil {
-		return ""
-	}
-	next := acct.Username + suf
-	if _, exists := s.meta.UserSubs[next]; exists {
-		if suf2, rerr := randomFromAlphabet(adminUsernameAlphabet, 3); rerr == nil {
-			next = acct.Username + suf2
+	next := ""
+	for i := 0; i < 8 && next == ""; i++ { // 避开已存在的用户 slug；3 位随机码撞车概率极低，8 次仍撞则放弃
+		suf, err := randomFromAlphabet(adminUsernameAlphabet, 3)
+		if err != nil {
+			return ""
+		}
+		if _, exists := s.meta.UserSubs[acct.Username+suf]; !exists {
+			next = acct.Username + suf
 		}
 	}
+	if next == "" {
+		return ""
+	}
+	prev := s.meta.AdminSlug
 	s.meta.AdminSlug = next
 	if err := s.saveLocked(); err != nil {
+		s.meta.AdminSlug = prev // 没落盘的 slug 不能留在内存里，否则下次直接用它、重启后又变
 		return ""
 	}
 	return next
@@ -640,7 +645,7 @@ type SubHandler struct {
 	Store *SubStore
 }
 
-// TryServe handles GET /sub/{secret}
+// TryServe handles GET /sub/{slug}：用户 {用户名}{6位随机码} 或管理员 {管理员用户名}{3位随机码}
 func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	if h == nil || h.Store == nil {
 		return false

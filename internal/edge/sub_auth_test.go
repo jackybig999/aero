@@ -197,3 +197,37 @@ func TestSubFormsOnlyUser6AndAdmin3_Q31(t *testing.T) {
 		t.Fatalf("/admin/subs unexpected payload: %+v", subsJSON)
 	}
 }
+
+// 升级兼容：旧版本 sub_meta.json 里的 32 位 hex secret 不再是订阅路径，且落盘后字段被清除。
+func TestSubStore_LegacySecretIgnoredAndDropped(t *testing.T) {
+	dir := t.TempDir()
+	const legacy = "786d35aabbccddeeff00112233445566"
+	if err := os.WriteFile(filepath.Join(dir, "sub_meta.json"), []byte(`{"secret":"`+legacy+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := BootstrapSubscription(ServerConfig{
+		DataDir: dir, Listen: ":443", Domain: "edge.aero.test", Token: subAuthTestToken, AllowSelfSignedCertForTest: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("BootstrapSubscription: %v", err)
+	}
+	user := bindTestAdminAccount(t, dir, store)
+	h := &SubHandler{Store: store}
+	if rec := subAuthGet(t, h, "/sub/"+legacy); rec.Code != http.StatusNotFound {
+		t.Fatalf("legacy secret path = %d, want 404", rec.Code)
+	}
+	if slug := store.AdminSlug(); !strings.HasPrefix(slug, user) || subAuthGet(t, h, "/sub/"+slug).Code != http.StatusOK {
+		t.Fatalf("admin slug %q should serve the admin subscription", slug)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "sub_meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["secret"]; ok {
+		t.Fatalf("legacy secret still persisted: %s", raw)
+	}
+}

@@ -67,7 +67,9 @@
       sessionToken = renewed;
       localStorage.setItem(SESSION_KEY, renewed);
     }
-    if ((res.status === 401 || res.status === 403) && !authResetting) {
+    // 401/403，或收到伪装站网页（令牌无效时服务端不暴露接口）：回到登录页
+    const ct = res.headers.get('Content-Type') || '';
+    if ((res.status === 401 || res.status === 403 || ct.startsWith('text/html')) && !authResetting) {
       authResetting = true;
       localStorage.removeItem(SESSION_KEY);
       window.location.reload();
@@ -606,6 +608,12 @@
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
           body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
         });
+        // 会话过期（401 session expired）或收到伪装站网页：回到登录页（旧密码错是 403 JSON，不登出）
+        if (res.status === 401 || (res.headers.get('Content-Type') || '').startsWith('text/html')) {
+          localStorage.removeItem(SESSION_KEY);
+          window.location.reload();
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.ok && data.token) {
           sessionToken = data.token;

@@ -30,6 +30,8 @@ const (
 var (
 	// ErrAdminAccountNotFound 表示节点管理员账号尚未初始化。
 	ErrAdminAccountNotFound = errors.New("admin account not initialized")
+	// ErrAdminPasswordInvalid 表示新密码长度不合规（10..128 字节）。
+	ErrAdminPasswordInvalid = errors.New("password length must be 10..128 bytes")
 	// ErrAdminAccountExists 表示节点管理员账号已存在，拒绝覆盖。
 	ErrAdminAccountExists = errors.New("admin account already exists")
 	adminUserRx           = regexp.MustCompile(`^[a-z0-9]{3,32}$`)
@@ -97,7 +99,7 @@ func randomFromAlphabet(alphabet string, length int) (string, error) {
 
 func hashEdgePassword(password string) string {
 	salt := make([]byte, 16)
-	_, _ = rand.Read(salt)
+	_, _ = rand.Read(salt) // Go 1.24 起 crypto/rand.Read 不会返回错误（失败时进程终止），与 internal/sub/password.go 一致
 	key := argon2.IDKey([]byte(password), salt, 2, edgeArgonMemKiB, 1, 32)
 	enc := base64.RawStdEncoding
 	return "argon2id$" + edgeArgonParams + "$" + enc.EncodeToString(salt) + "$" + enc.EncodeToString(key)
@@ -214,7 +216,7 @@ func (s *fileAdminAccountStore) Init() (string, string, error) {
 
 func (s *fileAdminAccountStore) SetPassword(password string) (int64, error) {
 	if len(password) < 10 || len(password) > 128 {
-		return 0, errors.New("password length must be 10..128 bytes")
+		return 0, ErrAdminPasswordInvalid
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
