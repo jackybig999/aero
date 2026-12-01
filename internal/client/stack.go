@@ -4,7 +4,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -301,8 +300,7 @@ func relayTraffic(a, b net.Conn, ctxs ...context.Context) {
 				n, err := src.Read(buf)
 				if n > 0 {
 					lastActive.Store(time.Now().UnixNano())
-					payload := SanitizeWebRTCPayload(buf[:n])
-					if _, werr := dst.Write(payload); werr != nil {
+					if _, werr := dst.Write(buf[:n]); werr != nil {
 						break
 					}
 				}
@@ -330,11 +328,7 @@ func relayTraffic(a, b net.Conn, ctxs ...context.Context) {
 			n, err := src.Read(buf)
 			if n > 0 {
 				_ = src.SetReadDeadline(time.Now().Add(300 * time.Second))
-				payload := buf[:n]
-				if bytes.Contains(payload, []byte("candidate")) || bytes.Contains(payload, []byte("c=IN IP6")) || isSTUNPacket(payload) {
-					payload = SanitizeWebRTCPayload(payload)
-				}
-				if _, werr := dst.Write(payload); werr != nil {
+				if _, werr := dst.Write(buf[:n]); werr != nil {
 					break
 				}
 			}
