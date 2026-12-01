@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -263,14 +264,24 @@ func browserMaskedRaw(proto, user, host string, port int) string {
 	return proto + "://" + hp
 }
 
-// browserRawCreds 从 user:pass@ 或 4 段代理串提取用户名与密码（因 ADR-0020 边界不直接调 proxy.go）。
+// browserRawCreds 从 ://、user:pass@ 或 4 段代理串提取用户名与密码（因 ADR-0020 边界不直接调 proxy.go）。
 func browserRawCreds(raw string) (user, pass string, has bool) {
 	if i := strings.Index(raw, "://"); i >= 0 {
+		if u, err := url.Parse(raw); err == nil {
+			if u.User == nil {
+				return "", "", false
+			}
+			p, set := u.User.Password()
+			return u.User.Username(), p, set && p != ""
+		}
 		raw = raw[i+3:]
 	}
 	if at := strings.LastIndex(raw, "@"); at >= 0 {
 		u, p, ok := strings.Cut(raw[:at], ":")
 		return u, p, ok && p != ""
+	}
+	if strings.HasPrefix(raw, "[") {
+		return "", "", false
 	}
 	parts := strings.Split(raw, ":")
 	if len(parts) != 4 {

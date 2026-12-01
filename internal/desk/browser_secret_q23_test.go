@@ -70,3 +70,35 @@ func TestBrowserMigrateProxySecrets_RawPasswordAndPreEncrypted(t *testing.T) {
 		t.Fatalf("二次迁移应保持幂等（1 份备份），得到 %v", bk)
 	}
 }
+
+func TestBrowserRawCreds(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantUser string
+		wantPass string
+		wantHas  bool
+	}{
+		{"host_port_user_pass", "5.6.7.8:1080:bob:pw2", "bob", "pw2", true},
+		{"user_pass_host_port", "bob:pw2:5.6.7.8:1080", "bob", "pw2", true},
+		{"v6_bare", "[2001:db8::1]:1080", "", "", false},
+		{"v6_scheme_no_auth", "socks5://[2001:db8::1]:1080", "", "", false},
+		{"v6_scheme_with_auth", "http://u:pw@[2001:db8::1]:8080", "u", "pw", true},
+		{"pass_with_colon", "http://u:a:b@h:80", "u", "a:b", true},
+		{"pass_with_at_no_scheme", "u:p@ss@h:80", "u", "p@ss", true},
+		{"pass_with_at_scheme", "http://u:p@ss@h:80", "u", "p@ss", true},
+		{"empty_pass_scheme", "http://u:@h:80", "u", "", false},
+		{"empty_pass_4part", "5.6.7.8:1080:bob:", "bob", "", false},
+		{"host_port_only", "1.2.3.4:8080", "", "", false},
+		{"percent_encoded_pass", "http://u:p%40ss@h:80", "u", "p@ss", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, p, ok := browserRawCreds(tc.raw)
+			if u != tc.wantUser || p != tc.wantPass || ok != tc.wantHas {
+				t.Fatalf("browserRawCreds(%q) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.raw, u, p, ok, tc.wantUser, tc.wantPass, tc.wantHas)
+			}
+		})
+	}
+}
