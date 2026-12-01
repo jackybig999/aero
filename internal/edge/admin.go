@@ -6,7 +6,6 @@ package edge
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -28,35 +27,20 @@ type AdminHandler struct {
 
 // NewAdminHandler 创建旧管理接口处理器（只剩 /admin/subs）。
 func NewAdminHandler(key string, v *Validator, ts *TokenStore, ss *SubStore) *AdminHandler {
-	return &AdminHandler{adminKey: key, validator: v, tokenStore: ts, subStore: ss}
-}
-
-func (h *AdminHandler) isLoopback(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return &AdminHandler{adminKey: strings.TrimSpace(key), validator: v, tokenStore: ts, subStore: ss}
 }
 
 func (h *AdminHandler) adminOK(r *http.Request) bool {
-	// 只接受 Authorization: Bearer <key>，不接受查询参数与自定义头。
-	var key string
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		key = strings.TrimPrefix(auth, "Bearer ")
+	// 只接受 Authorization: Bearer <key>，两侧均 TrimSpace；空密钥直接拒绝。
+	expected := strings.TrimSpace(h.adminKey)
+	if expected == "" {
+		return false
 	}
-
-	// 模式 A：配置了 adminKey，强校验必须匹配（彻底杜绝反代穿透绕过）
-	if h.adminKey != "" {
-		if key == "" {
-			return false
-		}
-		return subtle.ConstantTimeCompare([]byte(key), []byte(h.adminKey)) == 1
+	tok, ok := bearerToken(r)
+	if !ok {
+		return false
 	}
-
-	// 模式 B：未配置 adminKey，仅允许本地回环（保留无 Key 单机部署便利）
-	return h.isLoopback(r)
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1
 }
 
 // TryServe processes /admin/* requests. Returns false if path does not start with /admin.

@@ -48,6 +48,8 @@ type usageAPI struct {
 	status func() nodeStatus // 由 Server 提供（就绪状态、在线会话）
 	now    func() time.Time
 	lim    minuteLimiter
+
+	isBanned func(*http.Request) bool
 }
 
 func newUsageAPI(meter *UsageMeter, key, nodeID string, status func() nodeStatus) *usageAPI {
@@ -57,6 +59,9 @@ func newUsageAPI(meter *UsageMeter, key, nodeID string, status func() nodeStatus
 // TryServe 处理 /v1/usage 与 /v1/status；返回 false 表示交给伪装站。
 func (a *usageAPI) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	if a == nil || len(a.key) == 0 || (r.URL.Path != "/v1/usage" && r.URL.Path != "/v1/status") {
+		return false
+	}
+	if a.isBanned != nil && a.isBanned(r) {
 		return false
 	}
 	tok, ok := bearerToken(r)

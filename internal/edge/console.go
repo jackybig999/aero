@@ -71,16 +71,9 @@ func NewConsoleHandler(
 }
 
 // authenticate 只接受 Authorization: Bearer <key>（常量时间比较）；
-// 不接受查询参数、自定义头与 Cookie，避免密钥进入访问日志/浏览器历史。
+// 不接受查询参数、自定义头与 Cookie，避免密钥进入访问日志/浏览器历史；空密钥直接拒绝。
 func (h *ConsoleHandler) authenticate(r *http.Request) bool {
-	if h.bearerOK(r) {
-		return true
-	}
-	// 未配置 adminKey 时仅回环可用（Server 层对非回环已关闭）
-	if h.adminKey == "" {
-		return h.isLoopback(r)
-	}
-	return false
+	return h.bearerOK(r)
 }
 
 // bearerOK 判断请求是否带有正确的 Bearer 密钥。
@@ -98,15 +91,6 @@ func (h *ConsoleHandler) checkKey(key string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(key), []byte(h.adminKey)) == 1
-}
-
-func (h *ConsoleHandler) isLoopback(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // consoleShellSegment 由管理密钥派生控制台外壳的隐藏路径段：hex(SHA-256("aero-console:"+key)) 前 16 位。
@@ -134,6 +118,9 @@ func ConsoleURL(domain string, port int, adminKey string) string {
 // 仅当 admin_key 合法（>= minAdminKeyLen）且 <h> 匹配（常量时间比较）时存在；否则返回 false，交由后续流程（伪装站）。
 func (h *ConsoleHandler) serveShell(w http.ResponseWriter, r *http.Request) bool {
 	if len(h.adminKey) < minAdminKeyLen || r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/console/") {
+		return false
+	}
+	if h.server != nil && h.server.isIPBanned(r) {
 		return false
 	}
 	seg, file, hasSlash := strings.Cut(strings.TrimPrefix(r.URL.Path, "/console/"), "/")
