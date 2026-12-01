@@ -196,6 +196,8 @@ type Engine struct {
 	chain   *chainDialer
 	vpsDial func(ctx context.Context, target string) (net.Conn, error) // NewEngine 默认 sessionMgr.DialTCP；测试可注入
 
+	socksUDPAssocs atomic.Int32
+
 	lastErrMu          sync.RWMutex
 	lastErr            string
 	lastErrCode        string
@@ -532,8 +534,11 @@ func (e *Engine) SetNetworkMonitor(nm NetworkMonitor) {
 // SetKillSwitch 激活或关闭客户端纯内存 Kill Switch
 func (e *Engine) SetKillSwitch(active bool) {
 	e.killSwitch.Store(active)
-	if e.stackEngine != nil {
-		e.stackEngine.SetKillSwitch(active)
+	e.mu.RLock()
+	se := e.stackEngine
+	e.mu.RUnlock()
+	if se != nil {
+		se.SetKillSwitch(active)
 	}
 }
 
@@ -1136,6 +1141,7 @@ func (e *Engine) startLocked(ticket uint64) error {
 	if curAddr, _, _, curIP := getActiveEdge(); curAddr == activeAddr && curIP != nil {
 		nodeIP = curIP
 	}
+	e.mu.RLock()
 	if nodeIP == nil && e.appliedSub != nil && e.appliedSub.IPs != nil {
 		if ipStr, ok := e.appliedSub.IPs[activeAddr]; ok && ipStr != "" {
 			if parsed := net.ParseIP(ipStr); parsed != nil {
@@ -1153,6 +1159,7 @@ func (e *Engine) startLocked(ticket uint64) error {
 			}
 		}
 	}
+	e.mu.RUnlock()
 	if nodeIP == nil {
 		var rerr error
 		nodeIP, rerr = resolvePhysicalIPv4(host)
@@ -1162,6 +1169,7 @@ func (e *Engine) startLocked(ticket uint64) error {
 	}
 	ip = nodeIP
 
+	e.mu.RLock()
 	var ech []byte
 	if e.appliedSub != nil && e.appliedSub.ECHConfigs != nil {
 		if c, ok := e.appliedSub.ECHConfigs[activeAddr]; ok && len(c) > 0 {
@@ -1185,6 +1193,7 @@ func (e *Engine) startLocked(ticket uint64) error {
 			}
 		}
 	}
+	e.mu.RUnlock()
 	SetActiveEdgePinSPKI(activePins)
 
 	if len(ech) > 0 {
@@ -1935,8 +1944,10 @@ func (c *trackedConn) Close() error {
 // 固定备用端口选在 8000–11000 之间，避开常见软件占用的端口（8080、8888、9090、9050、10808/10809 等）。
 // 只有使用默认地址时才回退；用户显式指定的地址失败就如实报错。
 const (
-	defaultMixedListen = "127.0.0.1:55555"
-	residentPortFile   = "resident_port" // 记住上次成功的备用端口，让浏览器里填的端口尽量保持不变
+	defaultMixedListen         = "127.0.0.1:55555"
+	residentPortFile           = "resident_port" // 记住上次成功的备用端口，让浏览器里填的端口尽量保持不变
+	maxSocks5UDPAssocs         = 32              // 并发 SOCKS5 UDP ASSOCIATE 关联上限
+	maxSocks5UDPRelaysPerAssoc = 64              // 单关联并发远端中继上限
 )
 
 var mixedFallbackPorts = []string{"8731", "9457", "10231"}
@@ -2288,6 +2299,13 @@ func readSocks5Target(br *bufio.Reader, atyp byte) (string, uint16, error) {
 }
 
 func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
+	if e.socksUDPAssocs.Add(1) > maxSocks5UDPAssocs {
+		e.socksUDPAssocs.Add(-1)
+		_, _ = tcpConn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer e.socksUDPAssocs.Add(-1)
+
 	localUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		_, _ = tcpConn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -2318,6 +2336,7 @@ func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 		closed atomic.Bool
 	}
 	var relays sync.Map
+	var relayCount atomic.Int32
 	defer func() {
 		relays.Range(func(k, v any) bool {
 			if r, ok := v.(*udpRelayEntry); ok {
@@ -2380,10 +2399,15 @@ func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 		val, ok := relays.Load(target)
 		var entry *udpRelayEntry
 		if !ok {
+			if relayCount.Add(1) > maxSocks5UDPRelaysPerAssoc {
+				relayCount.Add(-1)
+				continue
+			}
 			ctx, cancel := context.WithTimeout(e.getContext(), 5*time.Second)
 			remote, err := e.DialUDP(ctx, target)
 			cancel()
 			if err != nil {
+				relayCount.Add(-1)
 				continue
 			}
 			entry = &udpRelayEntry{remote: remote}
@@ -2394,6 +2418,7 @@ func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 					r.closed.Store(true)
 					_ = r.remote.Close()
 					relays.Delete(tgt)
+					relayCount.Add(-1)
 				}()
 				replyBuf := make([]byte, 65535)
 				for {

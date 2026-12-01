@@ -257,6 +257,7 @@ type DialGuard struct {
 	probeTrigger chan struct{}
 	stopCh       chan struct{}
 	closeOnce    sync.Once
+	lookupIP     func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 // maxDialsPerToken 是单个 token 并发拨号数的绝对上限；同时不超过总量的 1/8（见 NewDialGuard），
@@ -289,6 +290,7 @@ func NewDialGuard(maxConcurrent int) *DialGuard {
 		perTokMax:    perTokMax,
 		probeTrigger: make(chan struct{}, 1),
 		stopCh:       make(chan struct{}),
+		lookupIP:     net.DefaultResolver.LookupIPAddr,
 	}
 	dg.warpCfg.Store(&WarpRouteConfig{})
 	dg.warpHealthy.Store(true)
@@ -384,6 +386,9 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 	// WARP 出站通道：当配置远端 VPS 运行了 Cloudflare WARP SOCKS5 代理时，
 	// 若开启 warpAll 或目标属于 AI 域名，经由 WARP 出口转发，消灭数据中心 IP 标记。
 	if g != nil && hasWarp && (warpCfg.WarpAll || isTargetAIDomain(address)) {
+		if err := g.checkWarpTarget(address); err != nil {
+			return nil, err
+		}
 		if g.warpHealthy.Load() {
 			c, err := dialViaSOCKS5(warpCfg.ProxyAddr, address, timeout)
 			if err == nil {
@@ -1042,6 +1047,9 @@ func (g *DialGuard) DialUDPViaWARP(targetAddr string, timeout time.Duration) (ne
 	if cfg == nil || cfg.ProxyAddr == "" {
 		return nil, fmt.Errorf("warp proxy not configured")
 	}
+	if err := g.checkWarpTarget(targetAddr); err != nil {
+		return nil, err
+	}
 	if !g.warpHealthy.Load() {
 		return nil, fmt.Errorf("%w: WARP circuit open, direct dial refused (target: %s)", errWarpFailClosed, targetAddr)
 	}
@@ -1056,6 +1064,29 @@ func (g *DialGuard) DialUDPViaWARP(targetAddr string, timeout time.Duration) (ne
 		return nil, fmt.Errorf("%w: WARP UDP Associate failed to prevent AI region leak (target: %s): %v", errWarpFailClosed, targetAddr, err)
 	}
 	return conn, nil
+}
+
+// checkWarpTarget 在 WARP 拨号前校验目标 IP 或域名解析结果，拦截内网/回环/元数据地址（SSRF 防护）。
+func (g *DialGuard) checkWarpTarget(address string) error {
+	if g == nil || g.AllowLocal {
+		return nil
+	}
+	if h, _, err := net.SplitHostPort(address); err == nil {
+		address = h
+	}
+	host := strings.Trim(strings.TrimRight(strings.ToLower(strings.TrimSpace(address)), "."), "[]")
+	addrs := []net.IPAddr{{IP: net.ParseIP(host)}}
+	if addrs[0].IP == nil && g.lookupIP != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		addrs, _ = g.lookupIP(ctx, host)
+		cancel()
+	}
+	for _, a := range addrs {
+		if blocked, why := IsBlockedIP(a.IP); a.IP != nil && blocked {
+			return fmt.Errorf("%w %s (%s)", errBlockedTarget, a.IP, why)
+		}
+	}
+	return nil
 }
 
 func safeDial(network, address string, timeout time.Duration) (net.Conn, error) {
@@ -1091,10 +1122,13 @@ func safeDial(network, address string, timeout time.Duration) (net.Conn, error) 
 	return d.Dial(network, address)
 }
 
+const defaultMaxRateBuckets = 65536 // 5 分钟清扫窗口内 RateLimiter 桶上限，防止源地址洪泛耗尽内存
+
 type RateLimiter struct {
 	mu            sync.Mutex
 	buckets       map[string]*rateTokenBucket
 	maxPerIP      float64
+	maxBuckets    int
 	lastSweepUnix atomic.Int64
 }
 
@@ -1110,7 +1144,7 @@ func NewRateLimiter(maxConnsPerIPPerSec int) *RateLimiter {
 	if maxConnsPerIPPerSec <= 0 {
 		maxConnsPerIPPerSec = 200
 	}
-	return &RateLimiter{buckets: make(map[string]*rateTokenBucket), maxPerIP: float64(maxConnsPerIPPerSec)}
+	return &RateLimiter{buckets: make(map[string]*rateTokenBucket), maxPerIP: float64(maxConnsPerIPPerSec), maxBuckets: defaultMaxRateBuckets}
 }
 
 // ipBucketKey 把客户端地址归并成限速/封禁用的键：IPv4（含 v4-mapped）按单个地址，IPv6 按 /64。
@@ -1160,6 +1194,15 @@ func (l *RateLimiter) Allow(ip string) bool {
 	now := time.Now()
 	b, ok := l.buckets[ip]
 	if !ok {
+		if l.maxBuckets > 0 && len(l.buckets) >= l.maxBuckets {
+			if now.Unix()-l.lastSweepUnix.Load() > 10 {
+				l.lastSweepUnix.Store(now.Unix())
+				l.sweepLocked()
+			}
+			if len(l.buckets) >= l.maxBuckets {
+				return false // 表满时仅拒绝新键，不淘汰已有合法/被限速键
+			}
+		}
 		l.buckets[ip] = &rateTokenBucket{
 			tokens:   l.maxPerIP - 1,
 			lastTime: now,

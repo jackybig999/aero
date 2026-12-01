@@ -4,47 +4,50 @@ package client
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"testing"
 	"time"
 )
 
 func TestDetectISPCancelAndTimeoutNoDataRace(t *testing.T) {
-	orig := DefaultISPProbeTargets
-	t.Cleanup(func() { DefaultISPProbeTargets = orig })
+	origTargets, origDial := DefaultISPProbeTargets, ispProbeDialFn
+	t.Cleanup(func() { DefaultISPProbeTargets, ispProbeDialFn = origTargets, origDial })
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	DefaultISPProbeTargets = []ISPProbeTarget{
+		{Code: "CT", Name: "ct", Addr: "198.51.100.1:443"},
+		{Code: "CU", Name: "cu", Addr: "198.51.100.2:443"},
 	}
-	defer ln.Close()
-	go func() {
-		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
-			_ = c.Close()
-		}
-	}()
 
-	targets := make([]ISPProbeTarget, 128)
-	for i := range targets {
-		targets[i] = ISPProbeTarget{Code: fmt.Sprintf("ISP%03d", i), Name: "probe", Addr: ln.Addr().String()}
+	entered := make(chan struct{}, len(DefaultISPProbeTargets)*2)
+	release := make(chan struct{})
+	ispProbeDialFn = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		entered <- struct{}{}
+		<-release
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
 	}
-	DefaultISPProbeTargets = targets
 
+	// 1. 先验证已取消 ctx 路径：探测在 DetectISP 超时返回后才放行成功
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	r1 := DetectISP(ctx, 20*time.Millisecond)
 	_ = r1.BestISP
 
-	for _, to := range []time.Duration{time.Millisecond, 300 * time.Microsecond} {
-		r := DetectISP(context.Background(), to)
-		// 超时返回后仍有大量探测协程在并发写入内部 map，修复前此处读 AllRTTs 必触发 DATA RACE
-		for deadline := time.Now().Add(30 * time.Millisecond); time.Now().Before(deadline); {
-			_ = r.BestISP
-			_ = r.BestRTT
-			for k, v := range r.AllRTTs {
-				_, _ = k, v
-			}
+	// 2. 确定性复现：20ms 超时返回后放行所有 4 个探测协程，修复前遍历/断言必报 DATA RACE 或结果被篡改。
+	r := DetectISP(context.Background(), 20*time.Millisecond)
+	for i := 0; i < len(DefaultISPProbeTargets)*2; i++ {
+		<-entered
+	}
+	close(release)
+	for deadline := time.Now().Add(30 * time.Millisecond); time.Now().Before(deadline); {
+		_ = r.BestISP
+		_ = r.BestRTT
+		for k, v := range r.AllRTTs {
+			_, _ = k, v
+		}
+		if len(r.AllRTTs) != 0 || r.BestISP != "DEFAULT" {
+			t.Fatalf("returned result mutated after DetectISP returned: best=%s rtts=%v", r.BestISP, r.AllRTTs)
 		}
 	}
 }

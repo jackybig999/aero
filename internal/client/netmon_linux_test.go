@@ -8,6 +8,8 @@ package client
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,4 +65,37 @@ func TestNetmonDebounceWatcherRestart(t *testing.T) {
 		w.stop()
 		w.stop() // 幂等
 	}
+}
+
+func TestNetmonLinuxStopWakesReaderNoLeak(t *testing.T) {
+	m := newPlatformNetworkMonitor().(*linuxNetworkMonitor)
+	m.Start(func(string, string) {})
+	m.mu.Lock()
+	opened := m.file != nil
+	m.mu.Unlock()
+	if !opened {
+		t.Fatal("netlink socket not opened")
+	}
+	time.Sleep(30 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		m.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("linuxNetworkMonitor.Stop did not return within 2s")
+	}
+	for dl := time.Now().Add(200 * time.Millisecond); time.Now().Before(dl); {
+		buf := make([]byte, 1<<18)
+		n := runtime.Stack(buf, true)
+		if !strings.Contains(string(buf[:n]), "netmon_linux.go") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	buf := make([]byte, 1<<18)
+	n := runtime.Stack(buf, true)
+	t.Fatalf("leaked netmon reader goroutine after Stop:\n%s", buf[:n])
 }

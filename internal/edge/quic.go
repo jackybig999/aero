@@ -283,7 +283,7 @@ func (ct *ConnTracker) BindOrVerify(c *quic.Conn, token, uid string, max int) (e
 	return ct.bindEvictOldestLocked(c, token, uid, max), true
 }
 
-// bindEvictOldestLocked 是 BindEvictOldest 的主体，调用方持 ct.mu。
+// bindEvictOldestLocked 在 ct.mu 保护下绑定连接；同 uid 超限时按连接序号淘汰最旧记录。
 func (ct *ConnTracker) bindEvictOldestLocked(c *quic.Conn, token, uid string, max int) []*quic.Conn {
 	var evict []*quic.Conn
 	if uid != "" && max > 0 {

@@ -307,7 +307,10 @@ func TestSubscriptionStoreAndSigning(t *testing.T) {
 	}
 
 	// 订阅文档符合 C5（不再签名）
-	docJSON, _ := store.DocumentJSON()
+	docJSON, err := store.AdminDocumentJSON()
+	if err != nil {
+		t.Fatalf("AdminDocumentJSON: %v", err)
+	}
 	assertSubConforms(t, docJSON)
 
 	// Test User Subscription (Slug)

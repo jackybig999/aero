@@ -866,10 +866,15 @@ func DetectISP(ctx context.Context, timeout time.Duration) *ISPProbeResult {
 	return out
 }
 
-func probeTCPRTT(ctx context.Context, addr string, timeout time.Duration) (time.Duration, error) {
+// ispProbeDialFn 负责 ISP RTT 探测拨号，默认等价于 net.Dialer.DialContext；测试可注入以构造确定性时序。
+var ispProbeDialFn = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
 	d := net.Dialer{Timeout: timeout}
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+func probeTCPRTT(ctx context.Context, addr string, timeout time.Duration) (time.Duration, error) {
 	start := time.Now()
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	conn, err := ispProbeDialFn(ctx, addr, timeout)
 	if err != nil {
 		return 0, err
 	}

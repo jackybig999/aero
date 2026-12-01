@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright 2026 Aero AI System
+
+package edge
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDialGuard_WarpSSRFBlocked(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dialedCh := make(chan string, 8)
+	go func() {
+		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var b [260]byte
+				if _, err := conn.Read(b[:3]); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				if n, err := conn.Read(b[:]); err == nil && n >= 7 && b[3] == 0x03 {
+					dl := int(b[4])
+					dialedCh <- fmt.Sprintf("%s:%d", string(b[5:5+dl]), binary.BigEndian.Uint16(b[5+dl:7+dl]))
+					_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80})
+				}
+			}(c)
+		}
+	}()
+	dg := NewDialGuard(16)
+	defer dg.Close()
+	dg.lookupIP = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "loopback.evil.test":
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		case "meta.evil.test":
+			return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
+		case "mixed.evil.test":
+			return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}, {IP: net.ParseIP("169.254.169.254")}}, nil
+		}
+		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+	}
+	dg.SetWarpProxy(ln.Addr().String(), true)
+	for _, tgt := range []string{"169.254.169.254:80", "127.0.0.1:80", "loopback.evil.test:443", "meta.evil.test:443", "mixed.evil.test:443"} {
+		if _, err := dg.DialTimeout("tcp", tgt, time.Second); !errors.Is(err, errBlockedTarget) {
+			t.Fatalf("TCP %s: err=%v, want errBlockedTarget", tgt, err)
+		}
+	}
+	if _, err := dg.DialUDPViaWARP("meta.evil.test:443", time.Second); !errors.Is(err, errBlockedTarget) {
+		t.Fatalf("UDP meta.evil.test: err=%v, want errBlockedTarget", err)
+	}
+	c, err := dg.DialTimeout("tcp", "public.ok.test:443", time.Second)
+	if err != nil {
+		t.Fatalf("public.ok.test failed: %v", err)
+	}
+	_ = c.Close()
+	if len(dialedCh) != 1 || <-dialedCh != "public.ok.test:443" {
+		t.Fatalf("unexpected WARP SOCKS5 dials (remaining=%d)", len(dialedCh))
+	}
+	dg.SetWarpProxy("127.0.0.1:59996", true)
+	if _, err := dg.DialTimeout("tcp", "public.ok.test:443", 300*time.Millisecond); err == nil || !strings.Contains(err.Error(), "AERO_WARP_FAIL_CLOSED") {
+		t.Fatalf("dead WARP must remain fail-closed, got %v", err)
+	}
+}
