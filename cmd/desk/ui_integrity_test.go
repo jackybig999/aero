@@ -96,6 +96,12 @@ func TestStyleVariablesAreDefined(t *testing.T) {
 		t.Fatal(err)
 	}
 	css := string(cssB)
+	// 变量定义可以在共享基座 aero-ui.css 里（ui/ 目录同步副本）；用到的变量取自本文件。
+	baseB, err := os.ReadFile("ui/aero-ui.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs := css + string(baseB)
 	var undefined []string
 	seen := map[string]bool{}
 	for _, m := range regexp.MustCompile(`var\((--[a-z0-9-]+)`).FindAllStringSubmatch(css, -1) {
@@ -104,7 +110,7 @@ func TestStyleVariablesAreDefined(t *testing.T) {
 			continue
 		}
 		seen[v] = true
-		if !strings.Contains(css, v+":") {
+		if !strings.Contains(defs, v+":") {
 			undefined = append(undefined, v)
 		}
 	}
