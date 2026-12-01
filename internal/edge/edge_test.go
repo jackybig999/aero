@@ -201,6 +201,7 @@ func TestDialGuard_WarpSOCKS5Routing(t *testing.T) {
 	}()
 
 	dg := NewDialGuard(10)
+	dg.lookupIP = staticPublicResolver
 	dg.SetWarpProxy(socksLn.Addr().String(), false)
 
 	// 1. 验证 AI 域名通过 WARP SOCKS5 路由出站
@@ -4642,6 +4643,7 @@ func TestSOCKS5UDPAssociate_ProtocolAndEcho(t *testing.T) {
 
 func TestDialGuard_ShouldRouteUDP_And_FailClosed(t *testing.T) {
 	dg := NewDialGuard(16)
+	dg.lookupIP = staticPublicResolver
 	defer dg.Close()
 
 	// 1. Without WARP configured -> ShouldRouteUDP always false

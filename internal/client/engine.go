@@ -197,6 +197,9 @@ type Engine struct {
 	vpsDial func(ctx context.Context, target string) (net.Conn, error) // NewEngine 默认 sessionMgr.DialTCP；测试可注入
 
 	socksUDPAssocs atomic.Int32
+	socksUDPRelays atomic.Int32  // 全部关联的活动中继总数（观测用）
+	udpRelayIdle   time.Duration // 零值=defaultSocks5UDPRelayIdle；仅在启动代理前由测试设置
+	udpReapTick    time.Duration // 零值=defaultSocks5UDPReapTick
 
 	lastErrMu          sync.RWMutex
 	lastErr            string
@@ -1947,7 +1950,15 @@ const (
 	defaultMixedListen         = "127.0.0.1:55555"
 	residentPortFile           = "resident_port" // 记住上次成功的备用端口，让浏览器里填的端口尽量保持不变
 	maxSocks5UDPAssocs         = 32              // 并发 SOCKS5 UDP ASSOCIATE 关联上限
-	maxSocks5UDPRelaysPerAssoc = 64              // 单关联并发远端中继上限
+	maxSocks5UDPRelaysPerAssoc = 256             // 单关联并发远端中继上限；满了淘汰最久没活动的，不丢包
+	maxSocks5UDPRelaysTotal    = 1024            // 全部关联的中继总上限（每个中继读缓冲 64KiB，最坏约 64MiB）
+)
+
+// 中继空闲回收：超过 defaultSocks5UDPRelayIdle 没有任何方向的数据就关闭，每 defaultSocks5UDPReapTick 检查一次。
+// 测试通过 Engine 字段 udpRelayIdle/udpReapTick 缩短（字段零值用默认），避免改包级变量引起并发读写。
+const (
+	defaultSocks5UDPRelayIdle = 90 * time.Second
+	defaultSocks5UDPReapTick  = 30 * time.Second
 )
 
 var mixedFallbackPorts = []string{"8731", "9457", "10231"}
@@ -2332,11 +2343,60 @@ func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 	}()
 
 	type udpRelayEntry struct {
-		remote net.Conn
-		closed atomic.Bool
+		remote     net.Conn
+		closed     atomic.Bool
+		lastActive atomic.Int64 // UnixNano，任一方向有数据就刷新
 	}
 	var relays sync.Map
 	var relayCount atomic.Int32
+	reaperDone := make(chan struct{})
+	relayIdle, reapTick := e.udpRelayIdle, e.udpReapTick
+	if relayIdle <= 0 {
+		relayIdle = defaultSocks5UDPRelayIdle
+	}
+	if reapTick <= 0 {
+		reapTick = defaultSocks5UDPReapTick
+	}
+	go func() {
+		t := time.NewTicker(reapTick)
+		defer t.Stop()
+		for {
+			select {
+			case <-reaperDone:
+				return
+			case <-t.C:
+				cutoff := time.Now().Add(-relayIdle).UnixNano()
+				relays.Range(func(_, v any) bool {
+					if r, ok := v.(*udpRelayEntry); ok && r.lastActive.Load() < cutoff {
+						_ = r.remote.Close() // 关闭会让该中继的读协程退出并回减计数
+					}
+					return true
+				})
+			}
+		}
+	}()
+	// evictOldest 关闭最久没活动的中继（回减由它的读协程完成）；找不到可淘汰的返回 false。
+	evictOldest := func() bool {
+		var oldest *udpRelayEntry
+		var oldestKey any
+		var oldestAt int64
+		relays.Range(func(k, v any) bool {
+			if r, ok := v.(*udpRelayEntry); ok && !r.closed.Load() {
+				if at := r.lastActive.Load(); oldest == nil || at < oldestAt {
+					oldest, oldestKey, oldestAt = r, k, at
+				}
+			}
+			return true
+		})
+		if oldest == nil || !oldest.closed.CompareAndSwap(false, true) {
+			return false
+		}
+		// 立刻摘出表并标记已关闭：连续到来的新目标不会反复选中同一个条目，计数过冲不会累积。
+		relays.CompareAndDelete(oldestKey, oldest)
+		_ = oldest.remote.Close()
+		return true
+	}
+	defer close(reaperDone)
 	defer func() {
 		relays.Range(func(k, v any) bool {
 			if r, ok := v.(*udpRelayEntry); ok {
@@ -2399,26 +2459,30 @@ func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 		val, ok := relays.Load(target)
 		var entry *udpRelayEntry
 		if !ok {
-			if relayCount.Add(1) > maxSocks5UDPRelaysPerAssoc {
-				relayCount.Add(-1)
+			if (relayCount.Load() >= maxSocks5UDPRelaysPerAssoc || e.socksUDPRelays.Load() >= maxSocks5UDPRelaysTotal) && !evictOldest() {
 				continue
 			}
+			relayCount.Add(1)
+			e.socksUDPRelays.Add(1)
 			ctx, cancel := context.WithTimeout(e.getContext(), 5*time.Second)
 			remote, err := e.DialUDP(ctx, target)
 			cancel()
 			if err != nil {
 				relayCount.Add(-1)
+				e.socksUDPRelays.Add(-1)
 				continue
 			}
 			entry = &udpRelayEntry{remote: remote}
+			entry.lastActive.Store(time.Now().UnixNano())
 			relays.Store(target, entry)
 
 			go func(tgt string, hdr []byte, r *udpRelayEntry, cAddr *net.UDPAddr) {
 				defer func() {
 					r.closed.Store(true)
 					_ = r.remote.Close()
-					relays.Delete(tgt)
+					relays.CompareAndDelete(tgt, r) // 只删自己：被淘汰后同目标可能已建好新中继
 					relayCount.Add(-1)
+					e.socksUDPRelays.Add(-1)
 				}()
 				replyBuf := make([]byte, 65535)
 				for {
@@ -2429,6 +2493,7 @@ func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 					if err != nil {
 						return
 					}
+					r.lastActive.Store(time.Now().UnixNano())
 					outPkt := make([]byte, len(hdr)+rn)
 					copy(outPkt, hdr)
 					copy(outPkt[len(hdr):], replyBuf[:rn])
@@ -2441,6 +2506,7 @@ func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 			entry = val.(*udpRelayEntry)
 		}
 
+		entry.lastActive.Store(time.Now().UnixNano())
 		_, _ = entry.remote.Write(payload)
 	}
 }

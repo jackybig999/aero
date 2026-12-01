@@ -33,6 +33,7 @@ func TestDialGuard_WarpAlwaysFailClosed(t *testing.T) {
 	}()
 
 	// 1. By default with dead WARP proxy and WarpAll=true, dial must fail closed
+	dg.lookupIP = staticPublicResolver
 	dg.SetWarpProxy("127.0.0.1:59997", true)
 	_, err = dg.DialTimeout("tcp", "chatgpt.com:443", 200*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "AERO_WARP_FAIL_CLOSED") {

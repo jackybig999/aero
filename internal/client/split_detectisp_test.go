@@ -37,7 +37,11 @@ func TestDetectISPCancelAndTimeoutNoDataRace(t *testing.T) {
 	// 2. 确定性复现：20ms 超时返回后放行所有 4 个探测协程，修复前遍历/断言必报 DATA RACE 或结果被篡改。
 	r := DetectISP(context.Background(), 20*time.Millisecond)
 	for i := 0; i < len(DefaultISPProbeTargets)*2; i++ {
-		<-entered
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("探测协程没有进入拨号：DetectISP 在 ctx 已超时时跳过了拨号？")
+		}
 	}
 	close(release)
 	for deadline := time.Now().Add(30 * time.Millisecond); time.Now().Before(deadline); {

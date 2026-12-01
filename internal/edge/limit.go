@@ -386,7 +386,7 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 	// WARP 出站通道：当配置远端 VPS 运行了 Cloudflare WARP SOCKS5 代理时，
 	// 若开启 warpAll 或目标属于 AI 域名，经由 WARP 出口转发，消灭数据中心 IP 标记。
 	if g != nil && hasWarp && (warpCfg.WarpAll || isTargetAIDomain(address)) {
-		if err := g.checkWarpTarget(address); err != nil {
+		if err := g.checkWarpTarget(address, timeout); err != nil {
 			return nil, err
 		}
 		if g.warpHealthy.Load() {
@@ -1047,7 +1047,7 @@ func (g *DialGuard) DialUDPViaWARP(targetAddr string, timeout time.Duration) (ne
 	if cfg == nil || cfg.ProxyAddr == "" {
 		return nil, fmt.Errorf("warp proxy not configured")
 	}
-	if err := g.checkWarpTarget(targetAddr); err != nil {
+	if err := g.checkWarpTarget(targetAddr, timeout); err != nil {
 		return nil, err
 	}
 	if !g.warpHealthy.Load() {
@@ -1067,7 +1067,7 @@ func (g *DialGuard) DialUDPViaWARP(targetAddr string, timeout time.Duration) (ne
 }
 
 // checkWarpTarget 在 WARP 拨号前校验目标 IP 或域名解析结果，拦截内网/回环/元数据地址（SSRF 防护）。
-func (g *DialGuard) checkWarpTarget(address string) error {
+func (g *DialGuard) checkWarpTarget(address string, timeout time.Duration) error {
 	if g == nil || g.AllowLocal {
 		return nil
 	}
@@ -1076,10 +1076,27 @@ func (g *DialGuard) checkWarpTarget(address string) error {
 	}
 	host := strings.Trim(strings.TrimRight(strings.ToLower(strings.TrimSpace(address)), "."), "[]")
 	addrs := []net.IPAddr{{IP: net.ParseIP(host)}}
-	if addrs[0].IP == nil && g.lookupIP != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		addrs, _ = g.lookupIP(ctx, host)
+	if addrs[0].IP == nil {
+		// 不是规范 IP 字面量：必须本地解析并逐个校验。解析失败、结果为空都拒绝（fail-closed）：
+		// "127.1"、"0x7f000001" 这类非规范写法本地解析不了，却可能被 WARP 远端按 inet_aton 解释成回环。
+		// 局限：本地与 WARP 远端的解析结果可能不一致（DNS rebinding），这一层只是尽力而为。
+		if g.lookupIP == nil {
+			return fmt.Errorf("%w: warp target %q cannot be resolved locally", errBlockedTarget, host)
+		}
+		wait := 2 * time.Second
+		if timeout > 0 && timeout < wait {
+			wait = timeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		resolved, err := g.lookupIP(ctx, host)
 		cancel()
+		if err != nil {
+			return fmt.Errorf("warp target %q lookup failed: %w", host, err)
+		}
+		if len(resolved) == 0 {
+			return fmt.Errorf("warp target %q lookup: %w", host, &net.DNSError{Err: "no addresses", Name: host, IsNotFound: true})
+		}
+		addrs = resolved
 	}
 	for _, a := range addrs {
 		if blocked, why := IsBlockedIP(a.IP); a.IP != nil && blocked {
@@ -1129,6 +1146,7 @@ type RateLimiter struct {
 	buckets       map[string]*rateTokenBucket
 	maxPerIP      float64
 	maxBuckets    int
+	lastFullSweep time.Time // 表满时上一次按“空闲 1 秒”清理的时间（持 mu）
 	lastSweepUnix atomic.Int64
 }
 
@@ -1195,13 +1213,7 @@ func (l *RateLimiter) Allow(ip string) bool {
 	b, ok := l.buckets[ip]
 	if !ok {
 		if l.maxBuckets > 0 && len(l.buckets) >= l.maxBuckets {
-			if now.Unix()-l.lastSweepUnix.Load() > 10 {
-				l.lastSweepUnix.Store(now.Unix())
-				l.sweepLocked()
-			}
-			if len(l.buckets) >= l.maxBuckets {
-				return false // 表满时仅拒绝新键，不淘汰已有合法/被限速键
-			}
+			l.evictLocked(now)
 		}
 		l.buckets[ip] = &rateTokenBucket{
 			tokens:   l.maxPerIP - 1,
@@ -1222,6 +1234,30 @@ func (l *RateLimiter) Allow(ip string) bool {
 		return true
 	}
 	return false
+}
+
+// evictLocked 在桶表已满时为新键腾位，**绝不拒绝新键**：Allow 在 QUIC 鉴权之前被调用，源地址可以伪造，
+// “满了就拒新键”会让攻击者一秒填满表、把所有新的合法客户端挡在门外（拒绝服务）。
+// 空闲超过 1 秒的桶令牌已回满（rate==max），删掉它与这个键从没出现过等价，不损失任何限速状态；
+// 仍然满（攻击者持续刷新）就淘汰任意一个，最坏后果只是被淘汰的键多放行一次。封禁表是 AuthFailureJail，与此无关。
+func (l *RateLimiter) evictLocked(now time.Time) {
+	if now.Sub(l.lastFullSweep) >= time.Second {
+		l.lastFullSweep = now
+		idleBefore := now.Add(-time.Second)
+		for k, b := range l.buckets {
+			if b.lastTime.Before(idleBefore) {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	if len(l.buckets) >= l.maxBuckets {
+		// 取舍：被伪造源地址刷满表时，这里可能删掉一个正被限速的真实键（约 1/maxBuckets 概率），它的令牌随之重置，
+		// 最坏多放行一次；换来的是新的合法客户端永远不会被拒。每秒最多一次全表扫描，随机取首个键是均摊 O(1)。
+		for k := range l.buckets {
+			delete(l.buckets, k)
+			break
+		}
+	}
 }
 
 func (l *RateLimiter) sweepLocked() {

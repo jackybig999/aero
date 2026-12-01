@@ -94,6 +94,8 @@ func TestDialGuard_AIFailClosed(t *testing.T) {
 	dg := NewDialGuard(64)
 	defer dg.Close()
 
+	dg.lookupIP = staticPublicResolver
+
 	// Configure WARP to an unreachable local port
 	dg.SetWarpProxy("127.0.0.1:59998", false)
 
@@ -136,6 +138,8 @@ func TestDialGuard_AIFailClosed_TrailingDotFQDN(t *testing.T) {
 	dg := NewDialGuard(64)
 	defer dg.Close()
 	dg.AllowLocal = false
+	// 目标校验要本地解析域名；注入固定的公网结果，让本测试只验证“WARP 死亡时 fail-closed”，不依赖真实 DNS。
+	dg.lookupIP = staticPublicResolver
 
 	// Dead WARP proxy port with WarpAll=true (default)
 	dg.SetWarpProxy("127.0.0.1:59998", true)

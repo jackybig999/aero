@@ -123,8 +123,7 @@ func TestWriteFileAtomicConcurrentAndFailure(t *testing.T) {
 		t.Fatalf("leftover tmp in parent: %v", entries)
 	}
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Log("skipping 0o555 parent dir subtest under root/windows")
-		return
+		t.Skip("root/windows 下无法验证只读(0o555)父目录用例：以上断言已执行，此段未验证")
 	}
 	roDir := t.TempDir()
 	roTarget, oldData := filepath.Join(roDir, "t.json"), []byte(`{"keep":true}`)

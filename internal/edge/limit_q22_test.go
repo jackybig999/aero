@@ -32,27 +32,38 @@ func TestRateLimiterBucketsBounded(t *testing.T) {
 	}
 	rl.mu.Lock()
 	n := len(rl.buckets)
-	_, hasExisting := rl.buckets["198.51.100.1"]
-	var oneOther string
-	for k := range rl.buckets {
-		if k != "198.51.100.1" {
-			oneOther = k
-			break
-		}
-	}
 	rl.mu.Unlock()
-	if n > 65536 {
-		t.Fatalf("RateLimiter.buckets grew unbounded: len=%d > 65536 (rejected=%d)", n, rejected)
+	if n > defaultMaxRateBuckets {
+		t.Fatalf("RateLimiter.buckets grew unbounded: len=%d > %d", n, defaultMaxRateBuckets)
 	}
-	if !hasExisting || rejected == 0 {
-		t.Fatalf("expected existing bucket preserved (%v) and excess rejected (%d)", hasExisting, rejected)
+	// 表满也**不能**拒绝新的合法客户端：Allow 在鉴权前被调用，源地址可伪造，拒新键等于拒绝服务。
+	if rejected != 0 {
+		t.Fatalf("表满后新键被拒绝 %d 次；应淘汰旧桶而不是拒绝", rejected)
 	}
-	// 满容量后若有旧桶过期（>5m）且过清扫冷却期，新键触发清理并放行，且已有的活跃桶不被挤出
+	if !rl.Allow("198.51.100.77") {
+		t.Fatal("满表后全新的合法 IP 必须仍被放行")
+	}
+	// 空闲超过 1 秒的桶令牌已回满，满表时优先被清掉；仍活跃的桶保留限速状态。
+	rl.Allow("198.51.100.1") // 填表过程中它可能已被淘汰；确保它在表里
 	rl.mu.Lock()
-	rl.buckets[oneOther].lastTime = time.Now().Add(-6 * time.Minute)
+	for _, b := range rl.buckets {
+		b.lastTime = time.Now().Add(-2 * time.Second)
+	}
+	rl.buckets["198.51.100.1"].lastTime = time.Now()
+	rl.buckets["198.51.100.1"].tokens = 0
+	rl.lastFullSweep = time.Time{}
 	rl.mu.Unlock()
-	rl.lastSweepUnix.Store(0)
-	if !rl.Allow("203.0.113.99") || !rl.Allow("198.51.100.1") {
-		t.Fatal("expected sweep to free space for new IP while keeping active existing IP")
+	if !rl.Allow("203.0.113.99") {
+		t.Fatal("满表后新键应放行")
+	}
+	rl.mu.Lock()
+	b, kept := rl.buckets["198.51.100.1"]
+	size := len(rl.buckets)
+	rl.mu.Unlock()
+	if !kept || b.tokens >= 1 {
+		t.Fatalf("活跃的被限速桶不应被淘汰或重置: kept=%v", kept)
+	}
+	if size > defaultMaxRateBuckets {
+		t.Fatalf("清理后仍超上限: %d", size)
 	}
 }

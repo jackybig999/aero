@@ -176,6 +176,7 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	se := NewStackEngineWithConn(host.Device(), ipConn, e.dnsHandler)
 	se.SetKillSwitch(e.killSwitch.Load())
 	if err := se.Start(); err != nil {
+		se.Stop() // se 还没发布到 e.stackEngine，releaseTunLocked 摘不到它
 		e.releaseTunLocked()
 		return fmt.Errorf("start data plane: %w", err)
 	}
