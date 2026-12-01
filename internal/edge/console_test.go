@@ -681,6 +681,14 @@ func TestConsoleShellHiddenPath(t *testing.T) {
 			t.Fatalf("%s leaked console shell or css", p)
 		}
 	}
+	// 非 GET 请求 aero-ui.css（含 POST）：伪装站，不返回样式
+	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		recM := httptest.NewRecorder()
+		srv.ServeHTTP(recM, legacyReq(m, shell+"aero-ui.css", "", "198.51.100.23:1"))
+		if strings.Contains(recM.Body.String(), "--mint:") {
+			t.Fatalf("%s %saero-ui.css leaked the stylesheet", m, shell)
+		}
+	}
 	// 已封禁 IP 请求 aero-ui.css：回落伪装站
 	for i := 0; i < 6; i++ {
 		srv.quicServer.AuthJail().RecordFailure("198.51.100.22")

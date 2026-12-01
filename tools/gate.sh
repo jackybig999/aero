@@ -16,6 +16,8 @@ bash tools/check-imports.sh >/dev/null
 bash tools/check-version.sh >/dev/null
 bash tools/check-licenses.sh >/dev/null
 bash tools/sync-ui.sh check >/dev/null
+bash tools/check-ui-colors.sh >/dev/null
+bash tools/check-ui-vars.sh >/dev/null
 for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh; do bash -n "$f"; done
 
 # 两个 fork 有独立的 go.mod，主模块的 ./... 不包含它们（CI 同款）

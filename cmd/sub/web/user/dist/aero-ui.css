@@ -87,7 +87,6 @@ html, body {
   font-size: 13px;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  user-select: none;
   overflow: hidden;
 }
 

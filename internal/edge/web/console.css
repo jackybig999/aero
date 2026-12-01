@@ -1,6 +1,7 @@
 /* AERO Edge Web Console CSS（共享基座来自 aero-ui.css） */
 
 html, body {
+  font-size: 16px; /* 本文件全部用 rem 写尺寸，按 16px 基准设计；基座的 13px 会让整体缩小约 19% */
   height: auto;
   min-height: 100%;
   overflow-y: auto;
