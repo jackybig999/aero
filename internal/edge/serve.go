@@ -630,27 +630,26 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("tcp listen %s: %w", s.cfg.Listen, err)
 	}
-	s.tcpListener = ln
-
-	s.httpServer = &http.Server{
+	httpSrv := &http.Server{
 		Handler:           s,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	go func() {
-		_ = s.httpServer.Serve(ln)
-	}()
-
 	// 2. QUIC Listener
 	s.quicServer.SetHandler(s)
-	s.quicServer.startTokenEnforcer()
 	quicLn, err := StartQUIC(s.cfg.Listen, tlsCfg, s.quicServer, s.ctx)
 	if err != nil {
-		_ = s.tcpListener.Close()
+		_ = ln.Close()
 		return fmt.Errorf("quic listen %s: %w", s.cfg.Listen, err)
 	}
+	s.tcpListener = ln
+	s.httpServer = httpSrv
 	s.quicListener = quicLn
+	go func() {
+		_ = httpSrv.Serve(ln)
+	}()
+	s.quicServer.startTokenEnforcer()
 
 	// 2b. Multi-port Hopping Alternative Listeners（严格去重并跳过主端口；独占绑定，被占用的端口直接跳过）
 	host := ""
@@ -964,6 +963,7 @@ func Run(cfg ServerConfig) error {
 		return err
 	}
 	if err := server.Start(); err != nil {
+		server.Close()
 		return err
 	}
 
