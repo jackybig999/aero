@@ -656,44 +656,12 @@ function escapeHtml(str) {
         let availableKernels = [];
         let selectedProfileIds = new Set();
         let currentView = 'card'; // 'card'（默认）或 'table'
-        let defaultStartupURL = 'https://whoer.net/en';
 
         let isInitializing = false;
-
-        function toggleSidebar() {
-            const sidebar = document.querySelector('.sidebar');
-            if (!sidebar) return;
-            const isCollapsed = sidebar.classList.toggle('collapsed');
-            const btn = document.getElementById('sidebarToggleBtn');
-            if (btn) {
-                btn.innerText = isCollapsed ? '▶' : '◀';
-                btn.title = isCollapsed ? '展开侧边栏' : '折叠侧边栏';
-            }
-            try {
-                localStorage.setItem('aero_sidebar_collapsed', isCollapsed ? '1' : '0');
-            } catch(e) {}
-        }
-
-        function restoreSidebarState() {
-            try {
-                if (localStorage.getItem('aero_sidebar_collapsed') === '1') {
-                    const sidebar = document.querySelector('.sidebar');
-                    if (sidebar) {
-                        sidebar.classList.add('collapsed');
-                        const btn = document.getElementById('sidebarToggleBtn');
-                        if (btn) {
-                            btn.innerText = '▶';
-                            btn.title = '展开侧边栏';
-                        }
-                    }
-                }
-            } catch(e) {}
-        }
 
         async function init() {
             if (isInitializing) return;
             isInitializing = true;
-            restoreSidebarState();
             await initPlatform();
             loadUIPrefs();
             if (window.goLog) window.goLog('[JS] >>> init() 流程开始启动');
@@ -857,9 +825,6 @@ function escapeHtml(str) {
                 } else {
                     const res = await fetch('/api/system-proxy');
                     data = await res.json();
-                }
-                if (data && data.default_startup_url) {
-                    defaultStartupURL = data.default_startup_url;
                 }
                 if (data && data.system_locale) {
                     const sysOpt = document.querySelector('#modalProfLangSelect option[value="system"]');
@@ -2095,24 +2060,6 @@ function escapeHtml(str) {
                 fb.textContent = '测试异常: ' + e;
             } finally {
                 if (btn) btn.disabled = false;
-            }
-        }
-
-        function switchTab(tab, el) {
-            document.querySelectorAll('.nav-list .nav-item').forEach(item => item.classList.remove('active'));
-            const target = el || (window.event && window.event.currentTarget) || document.querySelector(`.nav-list .nav-item[onclick*="${tab}"]`);
-            if (target) target.classList.add('active');
-
-            const profSec = document.getElementById('profilesSection');
-            const kernSec = document.getElementById('kernelsSection');
-            if (profSec) profSec.style.display = tab === 'profiles' ? 'flex' : 'none';
-            if (kernSec) kernSec.style.display = tab === 'kernels' ? 'flex' : 'none';
-
-            if (tab === 'kernels') {
-                renderCurrentKernelView();
-                loadKernels();
-            } else if (tab === 'profiles') {
-                loadProfiles();
             }
         }
 

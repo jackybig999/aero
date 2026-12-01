@@ -326,3 +326,23 @@ func TestEvaluatePurityReport_IdempotencyAndRegionMismatch(t *testing.T) {
 		t.Fatalf("expected score to recover to 100, got %d", rMismatch.Score)
 	}
 }
+
+func TestPurityEngine_GeminiOKWithoutCountryCode(t *testing.T) {
+	yt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"INNERTUBE_CONTEXT_GL":"US"}`))
+	}))
+	defer yt.Close()
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("loc=US\nwarp=off\n"))
+	}))
+	defer okSrv.Close()
+	eng := NewPurityEngine("127.0.0.1:59999")
+	eng.SetTestEndpoints(yt.URL, okSrv.URL, okSrv.URL, okSrv.URL)
+	rep, err := eng.Probe(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if !rep.NativeGeminiOK || rep.GeminiCountry != "" || rep.IsCNMarked || rep.Score != 100 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+}

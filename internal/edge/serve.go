@@ -111,9 +111,7 @@ type Server struct {
 	tokenStore       *TokenStore
 	subStore         *SubStore
 	connLimit        *ConnLimiter
-	bwLimit          *BandwidthLimiter
 	dialGuard        *DialGuard
-	rateLimit        *RateLimiter
 	quicServer       *QUICServer
 	adminHandler     *AdminHandler
 	subHandler       *SubHandler
@@ -517,9 +515,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		tokenStore:       tokenStore,
 		subStore:         subStore,
 		connLimit:        connLimit,
-		bwLimit:          bwLimit,
 		dialGuard:        dialGuard,
-		rateLimit:        rateLimit,
 		quicServer:       quicServer,
 		adminHandler:     adminHandler,
 		subHandler:       subHandler,
@@ -594,37 +590,12 @@ func syncUserTokensFromSubs(subStore *SubStore, tokenStore *TokenStore) {
 	}
 }
 
-// ConsoleHandler returns the Web Console handler
-func (s *Server) ConsoleHandler() *ConsoleHandler { return s.consoleHandler }
-
-// MetricsCollector returns the hardware metrics collector
-func (s *Server) MetricsCollector() *MetricsCollector { return s.metricsCollector }
-
-// PurityEngine returns the IP cleanliness engine
-func (s *Server) PurityEngine() *PurityEngine { return s.purityEngine }
-
-// CertLoader returns the server's dynamic cert loader
-func (s *Server) CertLoader() *DynamicCertLoader {
-	return s.certLoader
-}
-
 // CurrentCert returns the active TLS certificate
 func (s *Server) CurrentCert() *tls.Certificate {
 	if s.certLoader != nil {
 		return s.certLoader.CurrentCert()
 	}
 	return s.tlsCert
-}
-
-// GetCertificateDynamic implements dynamic certificate retrieval tracking ModTime
-func (s *Server) GetCertificateDynamic(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if s.certLoader != nil {
-		return s.certLoader.GetCertificate(hello)
-	}
-	if s.tlsCert != nil {
-		return s.tlsCert, nil
-	}
-	return nil, fmt.Errorf("no certificate available")
 }
 
 // Start launches the TCP/TLS and QUIC servers
@@ -1132,16 +1103,6 @@ func (d *DynamicCertLoader) Reload(certFile, keyFile string) error {
 	defer d.mu.Unlock()
 	d.certFile, d.keyFile, d.cachedCert, d.certModTime = certFile, keyFile, &c, mod
 	return nil
-}
-
-// CertModTime returns the last recorded ModTime of the certificate file
-func (d *DynamicCertLoader) CertModTime() time.Time {
-	if d == nil {
-		return time.Time{}
-	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.certModTime
 }
 
 // GetCertificate dynamically returns the certificate, reloading if the certificate file has updated

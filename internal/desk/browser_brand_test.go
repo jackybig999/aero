@@ -22,7 +22,8 @@ func TestBrandIconAndColors(t *testing.T) {
 			t.Fatalf("图标 %d 应是合法 PNG: %v", sz, err)
 		}
 	}
-	if browserAccentHex(165) == browserAccentHex(35) {
+	r1, g1, b1 := browserHSL(165, 0.72, 0.62)
+	if r2, g2, b2 := browserHSL(35, 0.72, 0.62); r1 == r2 && g1 == g2 && b1 == b2 {
 		t.Error("不同环境应有不同强调色")
 	}
 	if r, g, b := browserHSL(0, 1, 0.5); r != 255 || g != 0 || b != 0 {

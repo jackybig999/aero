@@ -229,11 +229,6 @@ func TestSimulatedBrowserFunnelAndDNS(t *testing.T) {
 		return cConn, nil
 	})
 
-	// 设置海外短流解析器
-	dnsHandler.SetTunnelResolver(func(ctx context.Context, domain string) (net.IP, error) {
-		return net.ParseIP("93.184.216.34"), nil
-	})
-
 	// 3. 测试国内域名 Type A: 应打到物理 DNS 并获得 1.2.3.4
 	reqBaiduA := buildDNSQuery("baidu.com", 0x0001)
 	respBaiduA := dnsHandler.HandleQuery(reqBaiduA, net.ParseIP("10.88.0.2"), 53)
@@ -354,61 +349,4 @@ func TestSimulatedFingerprintBrowserSocks5(t *testing.T) {
 	}
 	profileWg.Wait()
 	_ = eng.Stop()
-}
-
-// ============================================================================
-// 5. 游戏加速场景模拟 (Gaming Acceleration: UDP / MTU 1224 / Jitter)
-// ============================================================================
-
-// TestSimulatedGameAccelerationDatagramGuard 模拟游戏 UDP 数据报转发预检、原生 ICMP 回写与抗 DPI 混淆包长
-func TestSimulatedGameAccelerationDatagramGuard(t *testing.T) {
-	// 1. 验证生产代码 TunnelClient.SendDatagram 预检丢弃逻辑 (规范 P2: 4 + len(payload) > currentMaxDatagramSize 立即丢弃)
-	tc := NewTunnelClient(GlobalSessionPool, NewSplitEngine())
-	curMax := GetCurrentMaxDatagramSize() // 1200
-
-	// 构造超限 UDP 数据报 (1200 字节 + 4 字节头部 = 1204 > 1200)
-	oversizedPayload := make([]byte, curMax)
-	err := tc.SendDatagram(42, oversizedPayload)
-	// 核心断言：超限直接静默返回 nil (丢弃)，严禁调用底层 Client.SendDatagram，严禁降级为 stream
-	if err != nil {
-		t.Fatalf("oversized datagram should be silently dropped, got err: %v", err)
-	}
-
-	// 2. 验证生产代码 buildICMPFragNeeded: 栈入口超限 IPv4 且 DF=1 生成 ICMP Type 3 Code 4
-	bigPacketDF := make([]byte, 1400)
-	bigPacketDF[0] = 0x45
-	bigPacketDF[8] = 64   // TTL/Hop Limit：真实报文不为 0，≤1 的报文不可转发
-	bigPacketDF[6] = 0x40 // DF=1
-	binary.BigEndian.PutUint16(bigPacketDF[2:4], 1400)
-	copy(bigPacketDF[12:16], net.ParseIP("10.88.0.2").To4()) // 原源 IP
-	copy(bigPacketDF[16:20], net.ParseIP("1.1.1.1").To4())   // 原目的 IP
-
-	gwIP := net.ParseIP("10.88.0.1")
-	icmpReply := buildICMPFragNeeded(bigPacketDF, gwIP, 1224)
-	if icmpReply == nil {
-		t.Fatalf("expected non-nil ICMP Fragmentation Needed reply")
-	}
-	if len(icmpReply) < 28 {
-		t.Fatalf("ICMP reply too short: %d", len(icmpReply))
-	}
-	// 验证 IP 协议为 ICMP (1)
-	if icmpReply[9] != 1 {
-		t.Fatalf("expected IP protocol 1 (ICMP), got %d", icmpReply[9])
-	}
-	// 验证源 IP 为网关 10.88.0.1，目的 IP 为原源 IP 10.88.0.2
-	if !net.IP(icmpReply[12:16]).Equal(gwIP) {
-		t.Fatalf("expected ICMP source IP %v, got %v", gwIP, net.IP(icmpReply[12:16]))
-	}
-	if !net.IP(icmpReply[16:20]).Equal(net.ParseIP("10.88.0.2")) {
-		t.Fatalf("expected ICMP dest IP 10.88.0.2, got %v", net.IP(icmpReply[16:20]))
-	}
-	// 验证 ICMP Type=3, Code=4
-	if icmpReply[20] != 3 || icmpReply[21] != 4 {
-		t.Fatalf("expected ICMP Type 3 Code 4, got Type %d Code %d", icmpReply[20], icmpReply[21])
-	}
-	// 验证 Next-Hop MTU 为 1224
-	nextMTU := binary.BigEndian.Uint16(icmpReply[26:28])
-	if nextMTU != 1224 {
-		t.Fatalf("expected Next-Hop MTU 1224, got %d", nextMTU)
-	}
 }

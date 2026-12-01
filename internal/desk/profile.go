@@ -4,7 +4,6 @@
 package desk
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,8 +24,6 @@ type AppService struct {
 	SysProxyDetector SysProxyDetector
 	DataDir          string
 	ServerPort       int
-	healthTicker     *time.Ticker
-	healthStopChan   chan struct{}
 	statusCache      sync.Map      // profID(int64) -> status(string)
 	browser          *BrowserPorts // 浏览器模块依赖（见 browser_api.go）
 	checkMu          sync.Mutex
@@ -95,7 +91,6 @@ func InitAppService(db *sql.DB, detector SysProxyDetector, dataDir string, port 
 			SysProxyDetector: detector,
 			DataDir:          dataDir,
 			ServerPort:       port,
-			healthStopChan:   make(chan struct{}),
 			browser:          NewBrowserPorts(func() string { return MixedProxyAddr() }, log.Printf),
 		}
 		// 把旧版明文代理密码加密（迁移前自动备份）；失败只记日志，旧明文仍可读取。
@@ -1047,112 +1042,6 @@ func (s *AppService) BatchDeleteProfiles(ids []int64) map[string]interface{} {
 	return map[string]interface{}{"deleted_count": deleted}
 }
 
-// StartProxyHealthPoller 启动后台代理健康定期轮询协程
-func (s *AppService) StartProxyHealthPoller(interval time.Duration) {
-	if interval <= 0 {
-		interval = 5 * time.Minute
-	}
-	s.healthTicker = time.NewTicker(interval)
-
-	go func() {
-		for {
-			select {
-			case <-s.healthTicker.C:
-				s.CheckAllProxiesHealth()
-			case <-s.healthStopChan:
-				return
-			}
-		}
-	}()
-}
-
-// CheckAllProxiesHealth 检查所有已保存代理的健康状态
-func (s *AppService) CheckAllProxiesHealth() {
-	rows, err := s.DB.Query(`SELECT id, raw_input, protocol, host, port, COALESCE(username,''), COALESCE(password,'') FROM proxies`)
-	if err != nil {
-		return
-	}
-
-	type proxyItem struct {
-		id  int64
-		cfg *ProxyConfig
-	}
-	var items []proxyItem
-
-	for rows.Next() {
-		var id int64
-		var raw, proto, host, user, pass string
-		var port int
-		if err := rows.Scan(&id, &raw, &proto, &host, &port, &user, &pass); err != nil {
-			continue
-		}
-		if plain, err := BrowserOpenSecret(s.DataDir, pass); err == nil {
-			pass = plain
-		} else {
-			log.Printf("[BROWSER] 代理 #%d 密码无法解密，跳过健康检测: %v", id, err)
-			continue
-		}
-		items = append(items, proxyItem{
-			id: id,
-			cfg: &ProxyConfig{
-				Enabled:  true,
-				Protocol: proto,
-				Host:     host,
-				Port:     port,
-				Username: user,
-				Password: pass,
-			},
-		})
-	}
-	_ = rows.Close()
-
-	if len(items) == 0 {
-		return
-	}
-
-	maxWorkers := 8
-	if len(items) < maxWorkers {
-		maxWorkers = len(items)
-	}
-	sem := make(chan struct{}, maxWorkers)
-	var wg sync.WaitGroup
-
-	for _, it := range items {
-		wg.Add(1)
-		go func(item proxyItem) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			info, _ := TestOutbound(ctx, item.cfg, 6*time.Second)
-			cancel()
-
-			if info != nil {
-				s.mu.Lock()
-				_, _ = s.DB.Exec(`UPDATE proxies SET outbound_ip = ?, latency_ms = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-					info.OutboundIP, info.LatencyMs, info.Status, item.id,
-				)
-				s.mu.Unlock()
-			}
-		}(it)
-	}
-	wg.Wait()
-}
-
-// StopHealthPoller 停止健康检测定时器
-func (s *AppService) StopHealthPoller() {
-	if s.healthTicker != nil {
-		s.healthTicker.Stop()
-	}
-	if s.healthStopChan != nil {
-		select {
-		case s.healthStopChan <- struct{}{}:
-		default:
-		}
-	}
-}
-
 // VPNInfo VPN/TUN 状态模型
 type VPNInfo struct {
 	Detected  bool   `json:"detected"`
@@ -1161,128 +1050,6 @@ type VPNInfo struct {
 	IP        string `json:"ip"`
 	IsActive  bool   `json:"is_active"`
 	CheckedAt string `json:"checked_at"`
-}
-
-// UnifiedConfig 跨平台唯一配置文件模型
-type UnifiedConfig struct {
-	AppVersion  string       `json:"app_version"`
-	LastUpdated string       `json:"last_updated"`
-	OS          string       `json:"os"`
-	VPN         VPNInfo      `json:"vpn"`
-	SystemProxy ProxyConfig  `json:"system_proxy"`
-	Settings    AppSettings  `json:"settings"`
-	Profiles    []*Profile   `json:"profiles"`
-	Proxies     []*ProxyItem `json:"proxies"`
-}
-
-type AppSettings struct {
-	DefaultKernel string `json:"default_kernel"`
-	AutoCheckVPN  bool   `json:"auto_check_vpn"`
-	WindowWidth   int    `json:"window_width"`
-	WindowHeight  int    `json:"window_height"`
-}
-
-var (
-	globalConfig   *UnifiedConfig
-	configMutex    sync.RWMutex
-	configFilePath string
-)
-
-func DefaultConfigPath() string {
-	return "config.json"
-}
-
-// LoadOrCreateUnifiedConfig 加载单一全局配置文件
-func LoadOrCreateUnifiedConfig(path string) (*UnifiedConfig, error) {
-	configMutex.Lock()
-	defer configMutex.Unlock()
-
-	if path == "" {
-		path = DefaultConfigPath()
-	}
-	configFilePath = path
-
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		cfg := &UnifiedConfig{
-			AppVersion:  "2.0",
-			LastUpdated: time.Now().Format(time.RFC3339),
-			OS:          runtime.GOOS,
-			VPN: VPNInfo{
-				Detected: false,
-			},
-			SystemProxy: ProxyConfig{
-				Enabled: false,
-			},
-			Settings: AppSettings{
-				DefaultKernel: "chrome",
-				AutoCheckVPN:  true,
-				WindowWidth:   1120,
-				WindowHeight:  760,
-			},
-			Profiles: make([]*Profile, 0),
-			Proxies:  make([]*ProxyItem, 0),
-		}
-
-		data, err := json.MarshalIndent(cfg, "", "  ")
-		if err == nil {
-			_ = os.WriteFile(path, data, 0644)
-		}
-		globalConfig = cfg
-		return globalConfig, nil
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("读取配置文件失败: %w", err)
-	}
-
-	var cfg UnifiedConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("解析配置文件 JSON 失败: %w", err)
-	}
-
-	globalConfig = &cfg
-	return globalConfig, nil
-}
-
-// GetUnifiedConfig 获取当前全局内存配置
-func GetUnifiedConfig() *UnifiedConfig {
-	configMutex.RLock()
-	defer configMutex.RUnlock()
-	return globalConfig
-}
-
-// SaveUnifiedConfig 保存全局配置回唯一配置文件
-func SaveUnifiedConfig(cfg *UnifiedConfig) error {
-	configMutex.Lock()
-	defer configMutex.Unlock()
-
-	if cfg == nil {
-		cfg = globalConfig
-	}
-	if cfg == nil {
-		return fmt.Errorf("未初始化的配置")
-	}
-
-	cfg.LastUpdated = time.Now().Format(time.RFC3339)
-	cfg.OS = runtime.GOOS
-
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("序列化配置失败: %w", err)
-	}
-
-	path := configFilePath
-	if path == "" {
-		path = DefaultConfigPath()
-	}
-
-	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0755)
-	}
-
-	return os.WriteFile(path, data, 0644)
 }
 
 // DetectSystemVPN 跨平台智能检测系统是否已开启 VPN / TUN 虚拟网卡
@@ -1374,20 +1141,13 @@ func DetectAeroTUN() bool {
 	return false
 }
 
-// BackgroundAsyncVPNCheck 异步后台执行 VPN 探测并自动写入单配置文件
+// BackgroundAsyncVPNCheck 异步后台执行 VPN 探测并回调通知
 func BackgroundAsyncVPNCheck(onDetected func(info *VPNInfo)) {
 	go func() {
 		time.Sleep(1 * time.Second)
 
 		vpn, err := DetectSystemVPN()
 		if err == nil && vpn.Detected {
-			configMutex.Lock()
-			if globalConfig != nil {
-				globalConfig.VPN = *vpn
-			}
-			configMutex.Unlock()
-			_ = SaveUnifiedConfig(nil)
-
 			if onDetected != nil {
 				onDetected(vpn)
 			}

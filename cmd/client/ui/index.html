@@ -279,7 +279,14 @@
       <!-- 链式代理配置：静态住宅 IP 出口净化 (可选)；开关在主页 -->
       <section class="card" id="chainProxyCard">
         <div class="card-hd"><span class="strong" data-i18n="chainTitle">链式代理 (住宅IP净化)</span></div>
-        <p class="chain-tip" data-i18n="chainTip">通过 AERO 隧道级联上游住宅/数据中心代理，实现出口 IP 净化与抗封锁</p>
+        <p class="chain-tip" data-i18n="chainTip">仅对经本机代理端口的 TCP 连接生效；国内直连不走住宅；UDP 与 TUN 模式的流量不经过住宅。</p>
+        <div class="mb-6">
+          <label class="field-label" data-i18n="chainRawLabel">粘贴住宅 IP 串</label>
+          <div class="grid-2">
+            <input type="text" id="chainRawInput" data-i18n-placeholder="chainRawPh" placeholder="host:port:用户名:密码 或 socks5://用户:密码@host:port" class="input-sm" />
+            <button type="button" id="btnParseChainRaw" class="ghost" data-i18n="chainRawApply">解析并保存</button>
+          </div>
+        </div>
         <div class="grid-2 mb-6">
           <div>
             <label class="field-label" data-i18n="chainProto">代理协议</label>

@@ -154,18 +154,35 @@ func (s *Session) DialTCP(ctx context.Context, target string) (net.Conn, error) 
 		return nil, fmt.Errorf("open h3 request stream: %w", err)
 	}
 
+	cancelCode := quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
 	if err := str.SendRequestHeader(req); err != nil {
+		str.CancelRead(cancelCode)
 		_ = str.Close()
 		return nil, fmt.Errorf("send connect header: %w", err)
 	}
 
+	stop := context.AfterFunc(ctx, func() {
+		str.CancelRead(cancelCode)
+		str.CancelWrite(cancelCode)
+	})
 	resp, err := str.ReadResponse()
+	stopped := stop()
 	if err != nil {
+		str.CancelRead(cancelCode)
 		_ = str.Close()
+		if !stopped && ctx.Err() != nil {
+			return nil, fmt.Errorf("read connect response: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("read connect response: %w", err)
+	}
+	if !stopped && ctx.Err() != nil {
+		str.CancelRead(cancelCode)
+		_ = str.Close()
+		return nil, fmt.Errorf("read connect response: %w", ctx.Err())
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		str.CancelRead(cancelCode)
 		_ = str.Close()
 		return nil, s.noteRejection(rejectionFrom("connect", resp))
 	}
@@ -821,6 +838,7 @@ func (c *h3StreamConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		if c.str != nil {
+			c.str.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 			err = c.str.Close()
 		}
 	})

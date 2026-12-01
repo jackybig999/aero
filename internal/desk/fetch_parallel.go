@@ -124,18 +124,7 @@ func kdlProbe(ctx context.Context, r *kdlRoute, url string) (total int64, err er
 	return total, nil
 }
 
-// downloadParallel 并行多线路下载到 dest。progress 收到 0–70 的百分比（与单流下载一致）。
-// 任一前置条件不满足（不支持 Range、所有线路试读失败）时返回错误，由调用方退回单流下载。
-func downloadParallel(ctx context.Context, url, dest string, progress func(pct int)) error {
-	return downloadParallelWith(ctx, url, dest, progress, nil)
-}
-
-// downloadParallelWith 同 downloadParallel，额外加入 extra 线路（镜像）。
-func downloadParallelWith(ctx context.Context, url, dest string, progress func(pct int), extra []*kdlRoute) error {
-	return downloadParallelLazy(ctx, url, dest, progress, func() []*kdlRoute { return extra })
-}
-
-// downloadParallelLazy 同 downloadParallelWith，额外线路由 extraFn 提供：它在后台协程里调用，可以阻塞（例如先去取官方 MD5），
+// downloadParallelLazy 多线路并行下载（先试读测速、再按块并行取回）；额外线路由 extraFn 提供（在后台协程调用，可阻塞如先取官方 MD5），
 // 期间直连与本机代理线路已经在试读，两者并行。extraFn 为 nil 表示没有额外线路。
 func downloadParallelLazy(ctx context.Context, url, dest string, progress func(pct int), extraFn func() []*kdlRoute) error {
 	var wg sync.WaitGroup

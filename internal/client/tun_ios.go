@@ -13,65 +13,9 @@ package client
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
-	"os"
 	"strings"
 )
-
-// StartTunnel 启动 iOS 移动端 TUN 转发隧道。
-// 当 fd <= 0 时，返回错误 fmt.Errorf("TUN not supported on this platform")。
-// 当 fd > 0 时，通过 os.NewFile(uintptr(fd), "tun") 打开描述符，连接真实 RFC 9484 CONNECT-IP 隧道并调用 CopyCONNECTIPTunnel 驱动双向转发。
-func StartTunnel(fd int) error {
-	if fd <= 0 {
-		return fmt.Errorf("TUN not supported on this platform")
-	}
-	f := os.NewFile(uintptr(fd), "tun")
-	if f == nil {
-		return fmt.Errorf("invalid file descriptor: %d", fd)
-	}
-	defer f.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sessMgr := GetGlobalSessionManager()
-	if sessMgr == nil {
-		return fmt.Errorf("session manager not initialized")
-	}
-	ipConn, _, err := sessMgr.DialIP(ctx)
-	if err != nil {
-		return fmt.Errorf("dial connect-ip: %w", err)
-	}
-	defer ipConn.Close()
-
-	return CopyCONNECTIPTunnel(ctx, f, ipConn)
-}
-
-// StartTunnelWithConn 允许使用指定的底层 IP 传输流驱动移动端 TUN 转发
-func StartTunnelWithConn(ctx context.Context, fd int, ipConn io.ReadWriteCloser) error {
-	if fd <= 0 {
-		return fmt.Errorf("TUN not supported on this platform")
-	}
-	f := os.NewFile(uintptr(fd), "tun")
-	if f == nil {
-		return fmt.Errorf("invalid file descriptor: %d", fd)
-	}
-	defer f.Close()
-	return CopyTunnel(ctx, f, ipConn)
-}
-
-// StartTunnelWithController 启动带生命周期控制器的 iOS 移动端 TUN 转发隧道。
-func StartTunnelWithController(fd int, ipConn io.ReadWriteCloser) (*MobileTunnelController, error) {
-	if fd <= 0 {
-		return nil, fmt.Errorf("TUN not supported on this platform")
-	}
-	f := os.NewFile(uintptr(fd), "tun")
-	if f == nil {
-		return nil, fmt.Errorf("invalid file descriptor: %d", fd)
-	}
-	return StartMobileTunnel(context.Background(), f, ipConn), nil
-}
 
 // OpenTunDevice 移动端占位
 func OpenTunDevice(name string, mtu int) (TunDevice, error) {

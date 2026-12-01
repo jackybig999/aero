@@ -18,6 +18,15 @@ import (
 	"time"
 )
 
+func SignToken(priv ed25519.PrivateKey, c TokenClaims) (string, error) {
+	payload, err := json.Marshal(c)
+	if err != nil {
+		return "", err
+	}
+	s := tokenPrefix + base64.RawURLEncoding.EncodeToString(payload)
+	return s + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(s))), nil
+}
+
 func tokenTestKeys(t *testing.T) (ed25519.PrivateKey, *TokenVerifier, time.Time) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

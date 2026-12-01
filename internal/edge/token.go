@@ -140,19 +140,6 @@ func claimsWellFormed(c *TokenClaims) bool {
 	return true
 }
 
-// SignToken 签发 token（edge 本地签发 iss=edge 与测试使用；sub 有自己的实现）。
-func SignToken(priv ed25519.PrivateKey, c TokenClaims) (string, error) {
-	payload, err := json.Marshal(c)
-	if err != nil {
-		return "", fmt.Errorf("marshal token claims: %w", err)
-	}
-	signingInput := tokenPrefix + base64.RawURLEncoding.EncodeToString(payload)
-	if len(signingInput)+1+base64.RawURLEncoding.EncodedLen(ed25519.SignatureSize) > tokenMaxLen {
-		return "", fmt.Errorf("token exceeds %d bytes", tokenMaxLen)
-	}
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(signingInput))), nil
-}
-
 // parseTokenIssuers 解析配置 token_issuers（kid → base64 的 32 字节 Ed25519 公钥，签发方 sub）。
 // 开关开启时必须至少有一把合法公钥，否则拒绝启动，不带着无法校验的配置运行。
 func parseTokenIssuers(m map[string]string) (map[string]IssuerKey, error) {

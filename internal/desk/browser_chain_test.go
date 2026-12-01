@@ -127,6 +127,15 @@ func TestBrowserEgressCheckReportsResidentialAuthFailure(t *testing.T) {
 	}
 }
 
+func (r *browserRelay) checkUpstream(ctx context.Context, host string, port int) error {
+	c, err := r.dialUpstream(ctx, host, port)
+	if err != nil {
+		return err
+	}
+	_ = c.Close()
+	return nil
+}
+
 // 有的 SOCKS5 网关对任何目标都先回“成功”，之后并不转发：只验证建隧道会误判“通”，数据往返检查必须能识破。
 func TestCheckRoundTripCatchesLazySocksGateway(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

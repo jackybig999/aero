@@ -359,101 +359,12 @@ func TestChinaIPMatcherAndISP(t *testing.T) {
 	}
 }
 
-// 验收项：物理 SNI 锁定与 DatagramTooLargeError 动态捕获
-func TestQUICConfigAndDatagramTooLargeError(t *testing.T) {
-	origSize := GetCurrentMaxDatagramSize()
-	defer func() {
-		SetCurrentMaxDatagramSize(origSize)
-		RegisterVirtualNICMTUSetter(nil)
-	}()
-
-	// 1. 物理 SNI 锁死测试：输入带伪装 SNI 的配置，必须锁死为真实 host
+// 验收项：物理 SNI 锁定
+func TestQUICConfigPhysicalSNILock(t *testing.T) {
+	// 物理 SNI 锁死测试：输入带伪装 SNI 的配置，必须锁死为真实 host
 	cfg := DefaultTransportConfig("my-node.aero-net.com:443", "edge.microsoft.com")
 	if cfg.TLSServerName != "my-node.aero-net.com" {
 		t.Fatalf("expected physical SNI to be locked to my-node.aero-net.com, got %s", cfg.TLSServerName)
-	}
-
-	// 2. 模拟捕获 *quic.DatagramTooLargeError
-	mtuSetVal := atomic.Int32{}
-	RegisterVirtualNICMTUSetter(func(mtu int) error {
-		mtuSetVal.Store(int32(mtu))
-		return nil
-	})
-
-	SetCurrentMaxDatagramSize(1200)
-
-	// 模拟返回 DatagramTooLargeError
-	var err error = &quic.DatagramTooLargeError{
-		MaxDatagramPayloadSize: 1150,
-	}
-
-	var dtle *quic.DatagramTooLargeError
-	if errors.As(err, &dtle) {
-		newSize := int(dtle.MaxDatagramPayloadSize)
-		SetCurrentMaxDatagramSize(newSize)
-		SetVirtualNICMTU(newSize + 24)
-	}
-
-	if GetCurrentMaxDatagramSize() != 1150 {
-		t.Fatalf("expected currentMaxDatagramSize updated to 1150, got %d", GetCurrentMaxDatagramSize())
-	}
-	if mtuSetVal.Load() != 1150+24 {
-		t.Fatalf("expected virtual NIC MTU setter called with %d, got %d", 1150+24, mtuSetVal.Load())
-	}
-}
-
-// 验收项：栈入口 DF 标志识别与 ICMP Type 3 Code 4 构造
-func TestICMPFragNeededOnDFOverflow(t *testing.T) {
-	origSize := GetCurrentMaxDatagramSize()
-	defer SetCurrentMaxDatagramSize(origSize)
-
-	SetCurrentMaxDatagramSize(1200)
-	limit := GetCurrentMaxDatagramSize() + 24 // 1224
-
-	gwIP := net.ParseIP("10.88.0.1")
-
-	// 1. 带 DF 标志且超限包：构造 ICMP
-	bigPacketDF := make([]byte, 1300)
-	bigPacketDF[0] = 0x45                          // IPv4, IHL=5 (20 bytes)
-	bigPacketDF[8] = 64                            // TTL/Hop Limit：真实报文不为 0，≤1 的报文不可转发
-	bigPacketDF[6] = 0x40                          // DF = 1
-	copy(bigPacketDF[12:16], []byte{10, 88, 0, 2}) // Src IP
-	copy(bigPacketDF[16:20], []byte{8, 8, 8, 8})   // Dst IP
-
-	icmpReply := buildICMPFragNeeded(bigPacketDF, gwIP, uint16(limit))
-	if icmpReply == nil {
-		t.Fatalf("expected ICMP packet generated on DF overflow, got nil")
-	}
-
-	// 校验 ICMP IP 报头
-	if icmpReply[0]>>4 != 4 {
-		t.Fatalf("expected IPv4 reply")
-	}
-	if !net.IP(icmpReply[12:16]).Equal(gwIP) {
-		t.Fatalf("expected source IP to be virtual gateway 10.88.0.1, got %v", icmpReply[12:16])
-	}
-	if !net.IP(icmpReply[16:20]).Equal(net.ParseIP("10.88.0.2")) {
-		t.Fatalf("expected dest IP to be original packet src 10.88.0.2, got %v", icmpReply[16:20])
-	}
-
-	// 校验 ICMP Type 3 Code 4 与 Next-Hop MTU
-	icmpPayload := icmpReply[20:]
-	if icmpPayload[0] != 3 || icmpPayload[1] != 4 {
-		t.Fatalf("expected ICMP Type 3 Code 4, got Type %d Code %d", icmpPayload[0], icmpPayload[1])
-	}
-	nextMTU := binary.BigEndian.Uint16(icmpPayload[6:8])
-	if nextMTU != 1224 {
-		t.Fatalf("expected Next-Hop MTU 1224, got %d", nextMTU)
-	}
-
-	// 2. 不带 DF 标志超限包：静默丢弃 (DF = 0)
-	bigPacketNoDF := make([]byte, 1300)
-	bigPacketNoDF[0] = 0x45
-	bigPacketNoDF[8] = 64   // TTL/Hop Limit：真实报文不为 0，≤1 的报文不可转发
-	bigPacketNoDF[6] = 0x00 // DF = 0
-	df := (bigPacketNoDF[6] & 0x40) != 0
-	if df {
-		t.Fatalf("expected DF=false for bigPacketNoDF")
 	}
 }
 
@@ -588,7 +499,7 @@ func TestKillSwitchInMemory(t *testing.T) {
 		t.Fatalf("expected kill switch enabled on Engine")
 	}
 
-	stackEng := NewStackEngine(nil, nil, nil)
+	stackEng := NewStackEngineWithConn(nil, nil, nil)
 	if stackEng.KillSwitch() {
 		t.Fatalf("expected stack kill switch false by default")
 	}
@@ -606,31 +517,6 @@ func TestKillSwitchInMemory(t *testing.T) {
 	eng.SetKillSwitch(true)
 	if !stackEng.KillSwitch() {
 		t.Fatalf("expected stackEngine killswitch synchronized to true")
-	}
-}
-
-// 验收项：数据报接收循环 Context 取消立即退出
-func TestTunnelDatagramReceiveLoopContextCancel(t *testing.T) {
-	tc := NewTunnelClient(nil, nil)
-	defer tc.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-
-	go func() {
-		// client with nil conn: ReceiveDatagram returns error when context canceled or immediately
-		client := &Client{}
-		tc.runDatagramReceiveLoop(ctx, client)
-		close(done)
-	}()
-
-	cancel()
-
-	select {
-	case <-done:
-		// success: exited cleanly
-	case <-time.After(1 * time.Second):
-		t.Fatalf("runDatagramReceiveLoop did not exit immediately upon context cancel")
 	}
 }
 
@@ -756,43 +642,6 @@ func TestEngineOnNetworkChange(t *testing.T) {
 	}
 }
 
-// 验收项：isPrivateOrLoopbackAddr 边界与 IPv6 防崩溃测试
-func TestIsPrivateOrLoopbackAddr(t *testing.T) {
-	tests := []struct {
-		name     string
-		ipStr    string
-		expected bool
-	}{
-		{"IPv4 Loopback", "127.0.0.1", true},
-		{"IPv4 Private Class A", "10.0.0.1", true},
-		{"IPv4 Private Class B", "172.16.0.1", true},
-		{"IPv4 Private Class C", "192.168.1.1", true},
-		{"IPv4 Fake-IP Gateway", "10.88.0.2", false}, // Fake-IP 绝不判定为私网，必须放行代理
-		{"IPv4 Public 1.1.1.1", "1.1.1.1", false},
-		{"IPv4 Public 8.8.8.8", "8.8.8.8", false},
-		{"IPv6 Loopback", "::1", true},
-		{"IPv6 ULA Private fc00", "fc00::1", true},
-		{"IPv6 ULA Private fd12", "fd12:3456:789a::1", true},
-		{"IPv6 Link Local fe80", "fe80::1", true},
-		{"IPv6 Public", "2001:4860:4860::8888", false},
-		{"IPv4 Unspecified", "0.0.0.0", true},
-		{"IPv6 Unspecified", "::", true},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			parsed := net.ParseIP(tc.ipStr)
-			if parsed == nil {
-				t.Fatalf("failed to parse IP %s", tc.ipStr)
-			}
-			result := isPrivateOrLoopbackAddr(parsed)
-			if result != tc.expected {
-				t.Errorf("isPrivateOrLoopbackAddr(%s) = %v; want %v", tc.ipStr, result, tc.expected)
-			}
-		})
-	}
-}
-
 type mockCloser struct {
 	closed atomic.Bool
 }
@@ -847,98 +696,6 @@ func (m *mockTunDevice) injectPacket(pkt []byte) {
 	}
 }
 
-// 验收项：WebRTC 两阶段精准控制
-// 断言在 webrtcRelayEnabled 为 false 时，发往 3478/19302/5349 端口的包必须被拦截丢弃；
-// 在调用 SetWebRTCActive(true) 之后，验证 WebRTCActive() 状态并验证放行。
-func TestWebRTCTwoStageControl(t *testing.T) {
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	getCalls := atomic.Int32{}
-	pool := &mockSessionPool{
-		onGet: func(ctx context.Context, cfg *TransportConfig) (*Client, error) {
-			getCalls.Add(1)
-			return nil, errors.New("mock dial error")
-		},
-	}
-	split := NewSplitEngine()
-	dialer := NewTunnelClient(pool, split)
-	defer dialer.Close()
-
-	SetActiveEdge("192.0.2.1:443", "tok_test", "edge.example.com", net.ParseIP("192.0.2.1"))
-	defer SetActiveEdge("", "", "", nil)
-
-	stackEng := NewStackEngine(mockDev, dialer, nil)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start() failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	// 1. 验证默认状态：未激活 (阶段一防泄露)
-	if stackEng.WebRTCActive() {
-		t.Fatalf("expected WebRTCActive false by default")
-	}
-
-	srcIP := net.ParseIP("10.88.0.2")
-	dstIP := net.ParseIP("198.51.100.1") // 公网目标 IP
-
-	ports := []uint16{3478, 19302, 5349}
-	for i, port := range ports {
-		pkt := buildIPv4UDPPacket(srcIP, dstIP, uint16(40001+i), port, []byte("stun-ping-blocked"))
-		mockDev.injectPacket(pkt)
-	}
-
-	// 等待协议栈处理
-	time.Sleep(50 * time.Millisecond)
-
-	// 断言：由于未激活，发往 3478/19302/5349 端口的包必须被拦截丢弃，绝不上报或发起 RegisterUDPContext
-	if calls := getCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 getCalls when WebRTC inactive, got %d", calls)
-	}
-
-	// 2. 激活 WebRTC 阶段二 (建连成功放行)
-	stackEng.SetWebRTCActive(true)
-	if !stackEng.WebRTCActive() {
-		t.Fatalf("expected WebRTCActive true after SetWebRTCActive(true)")
-	}
-
-	// 依次向 3478, 19302, 5349 发送数据包，验证放行进入普通 UDP 业务转发
-	for i, port := range ports {
-		prevCalls := getCalls.Load()
-		pkt := buildIPv4UDPPacket(srcIP, dstIP, uint16(41001+i), port, []byte("stun-ping-allowed"))
-		mockDev.injectPacket(pkt)
-
-		// 轮询等待放行触发 dialer 注册
-		success := false
-		for attempt := 0; attempt < 50; attempt++ {
-			if getCalls.Load() > prevCalls {
-				success = true
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		if !success {
-			t.Fatalf("expected port %d to be forwarded when WebRTC active, getCalls did not increment", port)
-		}
-	}
-
-	// 3. 再次关闭 WebRTC，验证重新拦截
-	stackEng.SetWebRTCActive(false)
-	if stackEng.WebRTCActive() {
-		t.Fatalf("expected WebRTCActive false after SetWebRTCActive(false)")
-	}
-
-	currentCalls := getCalls.Load()
-	for i, port := range ports {
-		pkt := buildIPv4UDPPacket(srcIP, dstIP, uint16(42001+i), port, []byte("stun-ping-blocked-again"))
-		mockDev.injectPacket(pkt)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if getCalls.Load() != currentCalls {
-		t.Fatalf("expected 0 additional calls after deactivation, got %d", getCalls.Load()-currentCalls)
-	}
-}
-
 // 验收项：多用户与多并发 WebRTC 状态生命周期
 // 验证多用户/多并发场景下 WebRTC 状态在网络切换、停止时的隔离性与正确性。
 func TestMultiUserWebRTCLifecycle(t *testing.T) {
@@ -970,7 +727,7 @@ func TestMultiUserWebRTCLifecycle(t *testing.T) {
 		eng.running.Store(true)
 		eng.state.Store(stateRunning)
 
-		stk := NewStackEngine(dev, eng.tunnelClient, nil)
+		stk := NewStackEngineWithConn(dev, newMockIPPacketConn(), nil)
 		_ = stk.Start()
 		eng.stackEngine = stk
 		stackEngines[i] = stk
@@ -1606,217 +1363,6 @@ func TestPrefixedUDPConn(t *testing.T) {
 	}
 }
 
-func TestFakeIPTableAcquireAndRelease(t *testing.T) {
-	table := NewFakeIPTable("198.18.0.0/15", 10)
-	ip := table.Allocate("example.com")
-	if ip == nil {
-		t.Fatalf("Allocate failed")
-	}
-
-	// 未分配的 IP Acquire 应返回空
-	nonExistent := net.ParseIP("198.18.254.254")
-	dom, rel := table.Acquire(nonExistent)
-	if dom != "" {
-		t.Fatalf("expected empty domain for non-existent IP, got %s", dom)
-	}
-	rel() // no-op
-
-	// 命中 Acquire
-	dom, release := table.Acquire(ip)
-	if dom != "example.com" {
-		t.Fatalf("expected example.com, got %s", dom)
-	}
-
-	// 检查 refCount
-	ipVal := binary.BigEndian.Uint32(ip.To4())
-	table.mu.RLock()
-	node := table.ipToNode[ipVal]
-	if node.refCount.Load() != 1 {
-		t.Fatalf("expected refCount=1, got %d", node.refCount.Load())
-	}
-	table.mu.RUnlock()
-
-	// 再次 Acquire
-	dom2, release2 := table.Acquire(ip)
-	if dom2 != "example.com" {
-		t.Fatalf("expected example.com, got %s", dom2)
-	}
-	if node.refCount.Load() != 2 {
-		t.Fatalf("expected refCount=2, got %d", node.refCount.Load())
-	}
-
-	// 释放一次
-	release()
-	if node.refCount.Load() != 1 {
-		t.Fatalf("expected refCount=1 after release, got %d", node.refCount.Load())
-	}
-
-	// 全部释放
-	release2()
-	if node.refCount.Load() != 0 {
-		t.Fatalf("expected refCount=0 after second release, got %d", node.refCount.Load())
-	}
-}
-
-func TestFakeIPTableEvictionRefGuardAndDynamicExpansion(t *testing.T) {
-	// 容量设为 2
-	table := NewFakeIPTable("198.18.0.0/15", 2)
-	ip1 := table.Allocate("node1.com")
-	ip2 := table.Allocate("node2.com")
-
-	// 借出 node1 和 node2
-	_, rel1 := table.Acquire(ip1)
-	defer rel1()
-	_, rel2 := table.Acquire(ip2)
-	defer rel2()
-
-	// 此时 node1 和 node2 的 refCount 均为 1。
-	// 分配 node3 时，由于所有借出中的节点 refCount > 0，绝不淘汰，触发扩容
-	ip3 := table.Allocate("node3.com")
-	if ip3 == nil {
-		t.Fatalf("Allocate node3 failed")
-	}
-
-	// 断言：table.maxSlots 扩容了 1024 槽位
-	if table.maxSlots != 1026 {
-		t.Fatalf("expected maxSlots=1026, got %d", table.maxSlots)
-	}
-
-	// node1 和 node2 依然存在且可查
-	if table.Lookup(ip1) != "node1.com" {
-		t.Fatalf("borrowed node1 was evicted!")
-	}
-	if table.Lookup(ip2) != "node2.com" {
-		t.Fatalf("borrowed node2 was evicted!")
-	}
-}
-
-func TestFakeIPTable32ConsecutiveBorrowedTriggersExpansion(t *testing.T) {
-	// 构造具有 35 个节点的表，容量为 35
-	table := NewFakeIPTable("198.18.0.0/15", 35)
-	var releases []func()
-	defer func() {
-		for _, r := range releases {
-			r()
-		}
-	}()
-
-	for i := 0; i < 35; i++ {
-		host := fmt.Sprintf("host%02d.com", i)
-		ip := table.Allocate(host)
-		_, rel := table.Acquire(ip)
-		releases = append(releases, rel)
-	}
-
-	// 连续 32 个借出节点导致遍历 32 个后停止并动态扩容
-	ipNew := table.Allocate("newhost.com")
-	if ipNew == nil {
-		t.Fatalf("Allocate newhost failed")
-	}
-
-	if table.maxSlots < 1059 { // 35 + 1024 = 1059
-		t.Fatalf("expected maxSlots >= 1059, got %d", table.maxSlots)
-	}
-}
-
-func TestStackDeepSTUNInterception(t *testing.T) {
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	getCalls := atomic.Int32{}
-	pool := &mockSessionPool{
-		onGet: func(ctx context.Context, cfg *TransportConfig) (*Client, error) {
-			getCalls.Add(1)
-			return nil, errors.New("mock dial error")
-		},
-	}
-	split := NewSplitEngine()
-	dialer := NewTunnelClient(pool, split)
-	defer dialer.Close()
-
-	SetActiveEdge("192.0.2.1:443", "tok_test", "edge.example.com", net.ParseIP("192.0.2.1"))
-	defer SetActiveEdge("", "", "", nil)
-
-	stackEng := NewStackEngine(mockDev, dialer, nil)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start() failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	// 默认 WebRTC 未激活
-	srcIP := net.ParseIP("10.88.0.2")
-	dstIP := net.ParseIP("198.51.100.55") // 非 Fake-IP 外部目标
-
-	// 构造发往非标准端口 12345 的 STUN 数据报
-	stunPktPayload := make([]byte, 20)
-	binary.BigEndian.PutUint16(stunPktPayload[0:2], 0x0001)     // STUN binding req
-	binary.BigEndian.PutUint32(stunPktPayload[4:8], 0x2112A442) // Magic Cookie
-	copy(stunPktPayload[8:20], []byte("deep_stun_tx"))
-
-	pkt := buildIPv4UDPPacket(srcIP, dstIP, 41234, 12345, stunPktPayload)
-	mockDev.injectPacket(pkt)
-
-	// 等待协议栈处理与 40ms 超时判定
-	time.Sleep(100 * time.Millisecond)
-
-	// 断言：深度拦截生效，绝不上报或外拨
-	if calls := getCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 getCalls for deep STUN packet, got %d", calls)
-	}
-}
-
-func TestStackOrphanFakeIPCircuitBreaking(t *testing.T) {
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	getCalls := atomic.Int32{}
-	pool := &mockSessionPool{
-		onGet: func(ctx context.Context, cfg *TransportConfig) (*Client, error) {
-			getCalls.Add(1)
-			return nil, errors.New("mock dial error")
-		},
-	}
-	split := NewSplitEngine()
-	dialer := NewTunnelClient(pool, split)
-	defer dialer.Close()
-
-	SetActiveEdge("192.0.2.1:443", "tok_test", "edge.example.com", net.ParseIP("192.0.2.1"))
-	defer SetActiveEdge("", "", "", nil)
-
-	dnsHandler := NewDNSHandler(split)
-	stackEng := NewStackEngine(mockDev, dialer, dnsHandler)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start() failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	srcIP := net.ParseIP("10.88.0.2")
-	// 198.18.99.99 属于 Fake-IP 网段，但未在 dnsHandler.fakeIP 中登记（孤儿 Fake-IP）
-	orphanFakeIP := net.ParseIP("198.18.99.99")
-
-	// 1. 发送 UDP 数据报到孤儿 Fake-IP
-	udpPkt := buildIPv4UDPPacket(srcIP, orphanFakeIP, 51234, 8080, []byte("udp-test"))
-	mockDev.injectPacket(udpPkt)
-
-	time.Sleep(100 * time.Millisecond)
-
-	// 断言：UDP 孤儿 Fake-IP 被熔断丢弃，绝不上报或发起外拨
-	if calls := getCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 getCalls for orphan Fake-IP UDP, got %d", calls)
-	}
-
-	// 2. 发送 TCP SYN 到孤儿 Fake-IP
-	tcpPkt := buildIPv4TCPPacket(srcIP, orphanFakeIP, 51235, 8080, 0x02, nil, 1000)
-	mockDev.injectPacket(tcpPkt)
-
-	time.Sleep(100 * time.Millisecond)
-
-	// 断言：TCP 孤儿 Fake-IP 被直接 Complete(true) 熔断，绝不上报或发起外拨
-	if calls := getCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 getCalls for orphan Fake-IP TCP, got %d", calls)
-	}
-}
-
 func buildIPv4TCPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, flags uint8, payload []byte, seq uint32) []byte {
 	totalLen := 20 + 20 + len(payload)
 	b := make([]byte, totalLen)
@@ -1846,154 +1392,6 @@ func buildIPv4TCPPacket(srcIP, dstIP net.IP, srcPort, dstPort uint16, flags uint
 	binary.BigEndian.PutUint16(b[34:36], 65535)
 	copy(b[40:], payload)
 	return b
-}
-
-func TestStackDeepNonSTUNLosslessReplay(t *testing.T) {
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	receivedData := make(chan []byte, 1)
-	origDialer := getPhysicalDialerHook()
-	defer SetPhysicalDialerHook(origDialer)
-	SetPhysicalDialerHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		cliConn, srvConn := net.Pipe()
-		go func() {
-			defer srvConn.Close()
-			buf := make([]byte, 1024)
-			_ = srvConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-			n, err := srvConn.Read(buf)
-			if err == nil && n > 0 {
-				receivedData <- append([]byte(nil), buf[:n]...)
-			}
-		}()
-		return cliConn, nil
-	})
-
-	split := NewSplitEngine()
-	// 设置 223.5.5.5 为 DIRECT 规则
-	split.AddRule(Rule{
-		Strategy: DIRECT,
-		IPRanges: []string{"223.5.5.5/32"},
-	})
-
-	dialer := NewTunnelClient(nil, split)
-	defer dialer.Close()
-
-	stackEng := NewStackEngine(mockDev, dialer, nil)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start() failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	// 构造非 STUN 数据包发往非标准端口 12345
-	srcIP := net.ParseIP("10.88.0.2")
-	dstIP := net.ParseIP("223.5.5.5")
-	testPayload := []byte("non-stun-test-payload-12345")
-
-	pkt := buildIPv4UDPPacket(srcIP, dstIP, 41234, 12345, testPayload)
-	mockDev.injectPacket(pkt)
-
-	select {
-	case data := <-receivedData:
-		if string(data) != string(testPayload) {
-			t.Fatalf("expected payload %q, got %q", string(testPayload), string(data))
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatalf("timeout waiting for non-STUN UDP packet lossless replay")
-	}
-}
-
-func TestStackValidFakeIPAcquireLifecycle(t *testing.T) {
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	split := NewSplitEngine()
-	split.AddRule(Rule{
-		Strategy:       DIRECT,
-		DomainSuffixes: []string{"example.com"},
-	})
-
-	var dialTarget string
-	var dialMu sync.Mutex
-	connDone := make(chan struct{})
-
-	origDialer := getPhysicalDialerHook()
-	defer SetPhysicalDialerHook(origDialer)
-	SetPhysicalDialerHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		dialMu.Lock()
-		dialTarget = addr
-		dialMu.Unlock()
-		cliConn, srvConn := net.Pipe()
-		go func() {
-			<-connDone
-			srvConn.Close()
-		}()
-		return cliConn, nil
-	})
-
-	dnsHandler := NewDNSHandler(split)
-	fakeIPTable := NewFakeIPTable("198.18.0.0/15", 10)
-	dnsHandler.SetFakeIP(fakeIPTable)
-
-	fakeIP := fakeIPTable.Allocate("example.com")
-	if fakeIP == nil {
-		t.Fatalf("Allocate fakeIP failed")
-	}
-
-	dialer := NewTunnelClient(nil, split)
-	defer dialer.Close()
-
-	stackEng := NewStackEngine(mockDev, dialer, dnsHandler)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start() failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	srcIP := net.ParseIP("10.88.0.2")
-	udpPkt := buildIPv4UDPPacket(srcIP, fakeIP, 51236, 8080, []byte("udp-fakeip-lifecycle"))
-	mockDev.injectPacket(udpPkt)
-
-	// 等待拨号触发
-	for i := 0; i < 50; i++ {
-		dialMu.Lock()
-		target := dialTarget
-		dialMu.Unlock()
-		if target != "" {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	dialMu.Lock()
-	target := dialTarget
-	dialMu.Unlock()
-	if target != "example.com:8080" {
-		t.Fatalf("expected dialTarget example.com:8080, got %q", target)
-	}
-
-	// 此时连接活跃，refCount 应为 1
-	ipVal := binary.BigEndian.Uint32(fakeIP.To4())
-	fakeIPTable.mu.RLock()
-	node := fakeIPTable.ipToNode[ipVal]
-	refBefore := node.refCount.Load()
-	fakeIPTable.mu.RUnlock()
-
-	if refBefore != 1 {
-		t.Fatalf("expected refCount=1 during active connection, got %d", refBefore)
-	}
-
-	// 释放远端连接
-	close(connDone)
-	time.Sleep(50 * time.Millisecond)
-
-	// 连接关闭后，refCount 应释放为 0
-	fakeIPTable.mu.RLock()
-	refAfter := node.refCount.Load()
-	fakeIPTable.mu.RUnlock()
-
-	if refAfter != 0 {
-		t.Fatalf("expected refCount=0 after connection closed, got %d", refAfter)
-	}
 }
 
 // -----------------------------------------------------------------------------
@@ -2125,87 +1523,10 @@ func TestProbeAllNodes(t *testing.T) {
 
 // ============================================================================
 // AERO 阶段一客户端门禁测试集
-// 【客户端数据面不断流、MTU 1360、WebRTC、0ms Fake-IP与软切线】
 // ============================================================================
 
-// 门禁 1：1200 字节 UDP 载荷对应的 1228 字节 IP 包不被 1224 丢弃，从真实 UDP 套接字读回
-func TestStage1_UDP1200PayloadNotDroppedByMTU1224(t *testing.T) {
-	origSize := GetCurrentMaxDatagramSize()
-	SetCurrentMaxDatagramSize(1336)
-	defer SetCurrentMaxDatagramSize(origSize)
-
-	// 获取宿主机本地可路由 IP，确保底层 UDP 套接字通信不受第三方 TUN/宿主机防火墙路由表阻断
-	localIP := "127.0.0.1"
-	if conn, err := net.Dial("udp4", "223.5.5.5:80"); err == nil {
-		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr.IP.To4() != nil {
-			localIP = addr.IP.String()
-		}
-		_ = conn.Close()
-	}
-
-	// 启动真实底层 UDP 接收套接字
-	pc, err := net.ListenPacket("udp4", net.JoinHostPort(localIP, "0"))
-	if err != nil {
-		t.Fatalf("listen udp socket failed: %v", err)
-	}
-	defer pc.Close()
-
-	realUDPAddr := pc.LocalAddr().String()
-
-	// 注入物理直连钩子，将测试公网 IP 路由至该真实套接字
-	SetPhysicalDialerHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, "udp4", realUDPAddr)
-	})
-	defer SetPhysicalDialerHook(nil)
-
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	split := NewSplitEngine()
-	split.AddRule(Rule{
-		Strategy: DIRECT,
-		IPRanges: []string{"198.51.100.99/32"},
-	})
-	dialer := NewTunnelClient(GlobalSessionPool, split)
-
-	stackEng := NewStackEngine(mockDev, dialer, nil)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("start stack failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	// 构造 1200 字节 UDP 载荷 (IP 头 20 + UDP 头 8 + 载荷 1200 = 1228 字节 IP 包)
-	payload := make([]byte, 1200)
-	for i := range payload {
-		payload[i] = byte((i * 7) % 256)
-	}
-	pkt := buildIPv4UDPPacket(net.ParseIP("10.88.0.2"), net.ParseIP("198.51.100.99"), 45678, 9999, payload)
-	if len(pkt) != 1228 {
-		t.Fatalf("expected packet length 1228, got %d", len(pkt))
-	}
-
-	// 注入 TunDevice，进入 pumpTunToStack
-	// 在旧版本 MTU=1224 规则下，1228 > 1224 会被直接丢弃；而在 1360 规则下，1228 <= 1360 放行并进入协议栈
-	mockDev.injectPacket(pkt)
-
-	// 从真实 UDP 套接字读取回传数据
-	recvBuf := make([]byte, 2048)
-	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, _, rerr := pc.ReadFrom(recvBuf)
-	if rerr != nil {
-		t.Fatalf("failed to read from real UDP socket: %v (packet was likely dropped by MTU!)", rerr)
-	}
-	if n != 1200 {
-		t.Fatalf("expected 1200 bytes payload, got %d", n)
-	}
-	if !bytes.Equal(recvBuf[:n], payload) {
-		t.Fatalf("received UDP payload does not match sent payload")
-	}
-}
-
-// 门禁 2：境外 A 记录在 100 毫秒内返回 198.18.0.0/15 地址，并能反查出域名
-func TestStage1_OverseasDNS0msFakeIPAndReverseLookup(t *testing.T) {
+// 门禁 2：无 DoH 解析器时，境外 A 记录在 100 毫秒内返回 SERVFAIL
+func TestStage1_OverseasDNSWithoutDoHReturnsServFail(t *testing.T) {
 	split := NewSplitEngine()
 	dnsHandler := NewDNSHandler(split)
 
@@ -2221,7 +1542,7 @@ func TestStage1_OverseasDNS0msFakeIPAndReverseLookup(t *testing.T) {
 		t.Fatalf("expected non-nil DNS response for anthropic.com")
 	}
 
-	// HandleQuery 不再分配假 IP，故不再有反查映射（FakeIPTable 自身的反查另有测试覆盖）
+	// 未提供 DoH 解析器时返回 SERVFAIL
 	requireServFail(t, resp, "anthropic.com A without DoH")
 }
 
@@ -2839,125 +2160,6 @@ func TestPhase4Gate3_InitialPacketSizeZero(t *testing.T) {
 	}
 	if defaultQC.DisablePathMTUDiscovery != false {
 		t.Fatalf("expected default quic.Config.DisablePathMTUDiscovery == false, got %v", defaultQC.DisablePathMTUDiscovery)
-	}
-}
-
-// Phase 5 Gate: Client ICMP Outbound Routing
-func TestPhase5Gate_ClientICMPOutboundRouting(t *testing.T) {
-	mockDev := newMockTunDevice()
-	defer mockDev.Close()
-
-	stackEng := NewStackEngine(mockDev, nil, nil)
-
-	hookCh := make(chan []byte, 10)
-	stackEng.SetICMPOutboundHookForTest(func(pkt []byte) {
-		cp := make([]byte, len(pkt))
-		copy(cp, pkt)
-		select {
-		case hookCh <- cp:
-		default:
-		}
-	})
-
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	// 1. 测试非 TUN IP (8.8.8.8) 的 ICMP Echo Request
-	target8888 := net.ParseIP("8.8.8.8")
-	clientTUNIP := net.ParseIP("10.88.0.2")
-
-	pingPayload := []byte("client-ping-test")
-	icmpPayload := make([]byte, 8+len(pingPayload))
-	icmpPayload[0] = 8                                   // Echo Request
-	icmpPayload[1] = 0                                   // Code 0
-	binary.BigEndian.PutUint16(icmpPayload[4:6], 0xbeef) // Identifier
-	binary.BigEndian.PutUint16(icmpPayload[6:8], 0x0001) // Sequence
-	copy(icmpPayload[8:], pingPayload)
-	chk := calcChecksum(icmpPayload)
-	binary.BigEndian.PutUint16(icmpPayload[2:4], chk)
-
-	pkt8888 := make([]byte, 20+len(icmpPayload))
-	pkt8888[0] = 0x45
-	binary.BigEndian.PutUint16(pkt8888[2:4], uint16(len(pkt8888)))
-	pkt8888[8] = 64
-	pkt8888[9] = 1 // ICMP
-	copy(pkt8888[12:16], clientTUNIP.To4())
-	copy(pkt8888[16:20], target8888.To4())
-	ipChk := calcChecksum(pkt8888[:20])
-	binary.BigEndian.PutUint16(pkt8888[10:12], ipChk)
-	copy(pkt8888[20:], icmpPayload)
-
-	mockDev.injectPacket(pkt8888)
-
-	select {
-	case captured := <-hookCh:
-		if len(captured) < 28 {
-			t.Fatalf("captured packet too short: %d", len(captured))
-		}
-		if captured[0]>>4 != 4 {
-			t.Fatalf("expected IPv4 packet, got version %d", captured[0]>>4)
-		}
-		if captured[9] != 1 {
-			t.Fatalf("expected ICMP protocol 1, got %d", captured[9])
-		}
-		dstIP := net.IP(captured[16:20])
-		if !dstIP.Equal(target8888) {
-			t.Fatalf("expected dst IP 8.8.8.8, got %v", dstIP)
-		}
-		ihl := int(captured[0]&0x0f) * 4
-		icmp := captured[ihl:]
-		if icmp[0] != 8 || icmp[1] != 0 {
-			t.Fatalf("expected ICMP Echo Request (8, 0), got (%d, %d)", icmp[0], icmp[1])
-		}
-		id := binary.BigEndian.Uint16(icmp[4:6])
-		seq := binary.BigEndian.Uint16(icmp[6:8])
-		if id != 0xbeef || seq != 0x0001 {
-			t.Fatalf("expected ID 0xbeef, Seq 1; got ID 0x%04x, Seq %d", id, seq)
-		}
-		if string(icmp[8:]) != "client-ping-test" {
-			t.Fatalf("expected payload %q, got %q", "client-ping-test", string(icmp[8:]))
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for non-TUN ICMP packet to be captured by outbound hook")
-	}
-
-	// 2. 测试本地 TUN IP (10.88.0.2)，断言不被出站 hook 捕获
-	pktLocal := make([]byte, len(pkt8888))
-	copy(pktLocal, pkt8888)
-	copy(pktLocal[16:20], clientTUNIP.To4())
-	pktLocal[10] = 0
-	pktLocal[11] = 0
-	ipChkLocal := calcChecksum(pktLocal[:20])
-	binary.BigEndian.PutUint16(pktLocal[10:12], ipChkLocal)
-
-	mockDev.injectPacket(pktLocal)
-
-	select {
-	case unexp := <-hookCh:
-		t.Fatalf("local TUN IP ICMP must not be intercepted by outbound hook, got %x", unexp)
-	case <-time.After(100 * time.Millisecond):
-		// 正确，未被拦截
-	}
-
-	// 3. 测试网关 IP (10.88.0.1)，断言不被出站 hook 捕获
-	gatewayIP := net.ParseIP("10.88.0.1")
-	pktGateway := make([]byte, len(pkt8888))
-	copy(pktGateway, pkt8888)
-	copy(pktGateway[16:20], gatewayIP.To4())
-	pktGateway[10] = 0
-	pktGateway[11] = 0
-	ipChkGateway := calcChecksum(pktGateway[:20])
-	binary.BigEndian.PutUint16(pktGateway[10:12], ipChkGateway)
-
-	mockDev.injectPacket(pktGateway)
-
-	select {
-	case unexp := <-hookCh:
-		t.Fatalf("gateway IP ICMP must not be intercepted by outbound hook, got %x", unexp)
-	case <-time.After(100 * time.Millisecond):
-		// 正确，未被拦截
 	}
 }
 
@@ -3804,85 +3006,6 @@ func (r *recordingMockTunDevice) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func TestDNSVirtualGatewayInterception(t *testing.T) {
-	split := NewSplitEngine()
-	dnsHandler := NewDNSHandler(split)
-	fakeTable := NewFakeIPTable("198.18.0.0/15", 100)
-	dnsHandler.SetFakeIP(fakeTable)
-
-	mockBase := newMockTunDevice()
-	mockDev := &recordingMockTunDevice{
-		mockTunDevice: mockBase,
-		writeCh:       make(chan []byte, 100),
-	}
-
-	stackEng := NewStackEngine(mockDev, nil, dnsHandler)
-	if err := stackEng.Start(); err != nil {
-		t.Fatalf("stackEng.Start() failed: %v", err)
-	}
-	defer stackEng.Stop()
-
-	// 构造标准 DNS 查询报文: google.com (Type A, Class IN, ID=0x1234)
-	dnsReq := []byte{
-		0x12, 0x34, // ID
-		0x01, 0x00, // Flags: Standard query, recursion desired
-		0x00, 0x01, // Questions: 1
-		0x00, 0x00, // Answers: 0
-		0x00, 0x00, // Authority: 0
-		0x00, 0x00, // Additional: 0
-	}
-	dnsReq = append(dnsReq, encodeDNSName("google.com")...)
-	dnsReq = append(dnsReq, 0x00, 0x01) // Type A
-	dnsReq = append(dnsReq, 0x00, 0x01) // Class IN
-
-	srcIP := net.ParseIP("10.88.0.2")
-	gwDNSIP := net.ParseIP("10.88.0.1") // 虚拟网关 DNS 地址
-
-	// 注入发往 10.88.0.1:53 的 DNS 查询数据包
-	udpPkt := buildIPv4UDPPacket(srcIP, gwDNSIP, 53535, 53, dnsReq)
-	mockDev.injectPacket(udpPkt)
-
-	// 监听是否有 DNS 响应包被写回虚拟网卡
-	var respPacket []byte
-	select {
-	case p := <-mockDev.writeCh:
-		respPacket = p
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timeout waiting for DNS response on virtual NIC from gateway 10.88.0.1:53")
-	}
-
-	if len(respPacket) < 20+8+12 {
-		t.Fatalf("response packet too short: %d bytes", len(respPacket))
-	}
-
-	srcAddr := net.IP(respPacket[12:16]).String()
-	dstAddr := net.IP(respPacket[16:20]).String()
-	if srcAddr != "10.88.0.1" {
-		t.Errorf("expected response from 10.88.0.1, got %s", srcAddr)
-	}
-	if dstAddr != "10.88.0.2" {
-		t.Errorf("expected response destined to 10.88.0.2, got %s", dstAddr)
-	}
-
-	srcPort := binary.BigEndian.Uint16(respPacket[20:22])
-	dstPort := binary.BigEndian.Uint16(respPacket[22:24])
-	if srcPort != 53 {
-		t.Errorf("expected source port 53, got %d", srcPort)
-	}
-	if dstPort != 53535 {
-		t.Errorf("expected dest port 53535, got %d", dstPort)
-	}
-
-	dnsPayload := respPacket[28:]
-	// 校验 Transaction ID
-	if dnsPayload[0] != 0x12 || dnsPayload[1] != 0x34 {
-		t.Errorf("mismatched transaction ID: got 0x%02x%02x, want 0x1234", dnsPayload[0], dnsPayload[1])
-	}
-
-	// 无上游时经虚拟网关回写的是 SERVFAIL 应答，不是 198.18 假 IP
-	requireServFail(t, dnsPayload, "virtual gateway reply without DoH")
-}
-
 // 关闭本地短路时 Type 65 (HTTPS RR) 与非 A 查询经 DoH 原样转发（api/dataplane.md §6）；无上游则 SERVFAIL
 func TestDNS_Type65_And_NonA_CleanResponse(t *testing.T) {
 	t.Setenv(dnsHTTPSLocalEnv, "0")
@@ -4421,4 +3544,67 @@ func routesFromText(ifaces []ifaceSummary, text string) ([]ifaceSummary, []ipv4R
 		routes = append(routes, r)
 	}
 	return out, routes
+}
+
+type loopbackPipeConn struct{ net.Conn }
+
+func (loopbackPipeConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40001}
+}
+
+type mockAcceptLn struct {
+	steps      []error
+	conn       net.Conn
+	step       atomic.Int32
+	closeCount atomic.Int32
+	closed     chan struct{}
+}
+
+func (l *mockAcceptLn) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 55555} }
+func (l *mockAcceptLn) Close() error {
+	if l.closeCount.Add(1) == 1 {
+		close(l.closed)
+	}
+	return nil
+}
+func (l *mockAcceptLn) Accept() (net.Conn, error) {
+	if i := int(l.step.Add(1)) - 1; i < len(l.steps) {
+		if l.steps[i] != nil {
+			return nil, l.steps[i]
+		}
+		return l.conn, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func TestResidentMixedProxyAcceptErrors(t *testing.T) {
+	eng := NewEngine()
+	defer eng.Close()
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	ln1 := &mockAcceptLn{steps: []error{os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, nil, errors.New("perm")}, conn: loopbackPipeConn{c1}, closed: make(chan struct{})}
+	ln2 := &mockAcceptLn{closed: make(chan struct{})}
+	var listens atomic.Int32
+	lns := []*mockAcceptLn{ln1, ln2}
+	eng.mixedListen = func(string, string) (net.Listener, error) { return lns[listens.Add(1)-1], nil }
+	if err := eng.StartResidentMixedProxy("127.0.0.1:55555"); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	for d := time.Now().Add(2 * time.Second); time.Now().Before(d) && eng.GetState().ResidentListening; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if eng.GetState().ResidentListening || ln1.step.Load() != 4 || ln1.closeCount.Load() != 1 {
+		t.Fatalf("perm fail state: listening=%v step=%d close=%d", eng.GetState().ResidentListening, ln1.step.Load(), ln1.closeCount.Load())
+	}
+	if err := eng.StartResidentMixedProxy("127.0.0.1:55555"); err != nil || !eng.GetState().ResidentListening {
+		t.Fatalf("restart failed: err=%v listening=%v", err, eng.GetState().ResidentListening)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if ln2.closeCount.Load() != 1 {
+		t.Fatalf("active close double-closed ln2: count=%d", ln2.closeCount.Load())
+	}
 }

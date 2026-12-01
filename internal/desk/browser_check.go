@@ -33,9 +33,6 @@ type browserCheckServer struct {
 
 const browserCheckMaxEnvs = 64
 
-// startBrowserCheck 在 127.0.0.1 随机端口启动检测页服务；调用方负责 Close。
-func startBrowserCheck() (*browserCheckServer, error) { return startBrowserCheckAt("") }
-
 // startBrowserCheckAt 优先监听 preferred（形如 127.0.0.1:端口，只接受回环地址），被占用或为空时换随机端口。
 // 端口稳定，浏览器恢复会话时还原出来的起始页标签才连得上本服务。
 func startBrowserCheckAt(preferred string) (*browserCheckServer, error) {
@@ -107,14 +104,6 @@ func (c *browserCheckServer) trimLocked() {
 		delete(c.reports, old)
 		delete(c.status, old)
 	}
-}
-
-// Report 返回某令牌的最新报告（页面 POST 的 JSON）；还没有时 ok 为 false。
-func (c *browserCheckServer) Report(token string) (json.RawMessage, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	r, ok := c.reports[token]
-	return r, ok
 }
 
 // Wait 等待报告出现（事件驱动），超时返回 false。

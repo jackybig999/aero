@@ -118,14 +118,6 @@ func TestAuditAndLogger(t *testing.T) {
 	if len(logs) != 1 || logs[0].Message != "hello world" {
 		t.Errorf("unexpected logs: %+v", logs)
 	}
-
-	tempDir := t.TempDir()
-	store := NewHistoryStore(tempDir)
-	store.Record("browser", "Chrome 133", "launch test", "ok")
-	items := store.GetItems()
-	if len(items) != 1 || items[0].Name != "Chrome 133" {
-		t.Errorf("unexpected history items: %+v", items)
-	}
 }
 
 func TestAPIMatrix(t *testing.T) {

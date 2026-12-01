@@ -17,10 +17,9 @@ import (
 //  1. index.html 的标签配对（不允许多余或缺失的闭合）；
 //  2. app.js 里用 getElementById('…') 取的元素在 index.html 里都存在（动态创建或确属可选的除外）。
 
-// optionalIDs 是 app.js 里有意引用、但不在静态 HTML 里的元素：侧栏折叠开关与运行时动态创建的提示条。
+// optionalIDs 是 app.js 里有意引用、但不在静态 HTML 里的元素：运行时动态创建的提示条。
 var optionalIDs = map[string]bool{
-	"aeroToastNotice":  true, // 运行时创建
-	"sidebarToggleBtn": true,
+	"aeroToastNotice": true, // 运行时创建
 }
 
 func TestIndexHTMLTagsAreBalanced(t *testing.T) {

@@ -436,16 +436,6 @@ func browserRelayTransient(err error) bool {
 	return strings.Contains(m, "connection reset") || strings.Contains(m, "broken pipe") || strings.Contains(m, "forcibly closed")
 }
 
-// checkUpstream 经完整链路（含链式上一跳）向 host:port 建一次隧道再立即关闭，用于启动前与“测速”的连通检查。
-func (r *browserRelay) checkUpstream(ctx context.Context, host string, port int) error {
-	c, err := r.dialUpstream(ctx, host, port)
-	if err != nil {
-		return err
-	}
-	_ = c.Close() // 只验证握手，关闭失败无影响
-	return nil
-}
-
 // checkRoundTrip 经上游建隧道并发一个最小 HTTP 请求，确认有数据返回。
 // 只验证“隧道已建立”不够：有的 SOCKS5 网关对任何目标都先回成功，之后并不真正转发，浏览器就是什么都打不开。
 func (r *browserRelay) checkRoundTrip(ctx context.Context, host string, port int) error {

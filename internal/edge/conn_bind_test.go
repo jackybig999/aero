@@ -27,7 +27,7 @@ func TestBindOrVerifySemantics(t *testing.T) {
 	if _, ok := ct.BindOrVerify(c, "tok-b", "", 0); ok {
 		t.Fatal("a different token was accepted on a bound connection")
 	}
-	if tok, _ := ct.Get(c); tok != "tok-a" {
+	if tok := ct.conns[c].token; tok != "tok-a" {
 		t.Fatalf("binding changed to %q", tok)
 	}
 }
@@ -66,7 +66,7 @@ func TestBindOrVerifyConcurrentDifferentTokens(t *testing.T) {
 		if (okA.Load() == 0) == (okB.Load() == 0) {
 			t.Fatalf("round %d: both or neither token bound (a=%d b=%d)", round, okA.Load(), okB.Load())
 		}
-		winner, _ := ct.Get(c)
+		winner := ct.conns[c].token
 		if winner == "tok-a" && okA.Load() != n/2 || winner == "tok-b" && okB.Load() != n/2 {
 			t.Fatalf("round %d: winner %s but accepted a=%d b=%d", round, winner, okA.Load(), okB.Load())
 		}

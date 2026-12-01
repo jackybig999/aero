@@ -379,15 +379,6 @@ type BrowserScriptParams struct {
 // BrowserBuildScript 生成页面、iframe 与 Worker 共用的注入脚本。
 func BrowserBuildScript(p BrowserScriptParams) string { return browserBuildScript(p) }
 
-// BrowserExtensionFlag 为注入脚本生成内嵌扩展并返回 --load-extension 参数（仅 Chrome for Testing / Chromium 有效）。
-func BrowserExtensionFlag(userDataDir, script string) (string, error) {
-	dir, err := browserWriteInjectionExtension(userDataDir, script)
-	if err != nil {
-		return "", err
-	}
-	return "--load-extension=" + dir, nil
-}
-
 // BrowserBrand 是一个环境的 Aero 外观信息（环境名、强调色、出口与指纹摘要等），用法见 browser_brand.go。
 type BrowserBrand struct {
 	ProfileID int64
@@ -433,7 +424,7 @@ func BrowserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
 // BrowserAccentHue 返回环境的强调色色相；与界面里头像光环用同一公式，颜色处处一致。
 func BrowserAccentHue(profileID int64) int { return int((profileID*47 + 150) % 360) }
 
-// BrowserExtensionFlags 同 BrowserExtensionFlag；环境登记过外观信息时再加载 Aero 主题扩展，并让注入扩展提供 Aero 新标签页。
+// BrowserExtensionFlags 生成注入扩展加载参数；环境登记过外观信息时再加载 Aero 主题扩展，并让注入扩展提供 Aero 新标签页。
 func BrowserExtensionFlags(userDataDir, script string, profileID int64) (string, error) {
 	dir, err := browserWriteInjectionExtension(userDataDir, script)
 	if err != nil {
@@ -498,15 +489,6 @@ type BrowserExitInfo struct {
 // BrowserCheckService 是内嵌的本地检测页服务（回环、令牌隔离）。
 type BrowserCheckService struct{ c *browserCheckServer }
 
-// StartBrowserCheck 启动检测页服务；调用方负责 Close。
-func StartBrowserCheck() (*BrowserCheckService, error) {
-	c, err := startBrowserCheck()
-	if err != nil {
-		return nil, err
-	}
-	return &BrowserCheckService{c: c}, nil
-}
-
 // BrowserHasSession 判断环境的数据目录里是否已有可恢复的浏览器会话（有则启动时只恢复它，不再开起始页）。
 func BrowserHasSession(dataDir string, profileID int64, kernelType string) bool {
 	return browserHasSession(dataDir, profileID, kernelType)
@@ -515,7 +497,7 @@ func BrowserHasSession(dataDir string, profileID int64, kernelType string) bool 
 // browserCheckPortFile 记着检测页服务上次用的端口。端口稳定，浏览器还原会话时恢复出来的起始页标签才连得上。
 const browserCheckPortFile = "browser_check.port"
 
-// StartBrowserCheckIn 同 StartBrowserCheck，但优先沿用 dataDir 里记录的上次端口（被占用时换一个并记下）。
+// StartBrowserCheckIn 启动本地检测页服务，优先沿用 dataDir 里记录的上次端口（被占用时换一个并记下）。
 func StartBrowserCheckIn(dataDir string) (*BrowserCheckService, error) {
 	prefer := ""
 	if b, err := os.ReadFile(filepath.Join(dataDir, browserCheckPortFile)); err == nil {

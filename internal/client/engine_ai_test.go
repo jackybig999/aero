@@ -599,3 +599,9 @@ func TestAIChannelRedialUsesTheSessionBoundToItsMux(t *testing.T) {
 		}
 	}
 }
+
+func (e *StackEngine) currentConn() IPPacketConn {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.conn
+}

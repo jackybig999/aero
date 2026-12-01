@@ -339,6 +339,10 @@ func withAliveConns(t *testing.T, alive func(*quic.Conn) bool) {
 	t.Cleanup(func() { connAlive = old })
 }
 
+func (t *connectIPSessionTable) acquire(conn *quic.Conn, key string, perKey, global int) (*connectIPSession, bool) {
+	return t.acquireClass(conn, key, classDefault, perKey, global)
+}
+
 func TestConnectIPSessionTableLimits(t *testing.T) {
 	withAliveConns(t, func(*quic.Conn) bool { return true })
 	var tbl connectIPSessionTable
@@ -511,12 +515,12 @@ func TestConnTrackerLimits(t *testing.T) {
 	withAliveConns(t, func(*quic.Conn) bool { return true })
 	ct := NewConnTracker()
 	c := &quic.Conn{}
-	ct.BindEvictOldest(c, "tok", "u1", 3)
+	_, _ = ct.BindOrVerify(c, "tok", "u1", 3)
 	if uid, max := ct.Limits(c); uid != "u1" || max != 3 {
 		t.Fatalf("Limits = %q,%d want u1,3", uid, max)
 	}
 	opaque := &quic.Conn{}
-	ct.BindEvictOldest(opaque, "tok2", "", 0)
+	_, _ = ct.BindOrVerify(opaque, "tok2", "", 0)
 	if uid, max := ct.Limits(opaque); uid != "" || max != 0 {
 		t.Fatalf("opaque Limits = %q,%d want empty,0", uid, max)
 	}

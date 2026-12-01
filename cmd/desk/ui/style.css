@@ -187,7 +187,6 @@ input, select, textarea { font-family: inherit; }
 /* 主按钮：薄荷青实心 */
 .btn-blue { background: var(--mint); border-color: var(--mint); color: var(--mint-ink); }
 .btn-blue:hover:not(:disabled) { background: var(--mint-hover); border-color: var(--mint-hover); box-shadow: 0 6px 20px -8px var(--mint-glow); }
-.btn-secondary { background: var(--card-hover); }
 
 .btn-success { color: var(--mint); border-color: var(--mint-line); }
 .btn-success:hover:not(:disabled) { background: var(--mint-soft); border-color: var(--mint); }
@@ -303,12 +302,7 @@ input[type="checkbox"] { accent-color: var(--mint); cursor: pointer; }
 .net-pop-row { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .net-pop-key { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; color: var(--dim); }
 .net-pop-foot { display: flex; justify-content: flex-end; padding-top: 8px; border-top: 1px solid var(--line); }
-.status-badge { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); }
 #sysProxyStatus, #aeroTunStatus, #sysEgressStatus { display: block; line-height: 1.5; user-select: text; }
-.badge-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
-.badge-green { /* 同时作为 .badge-green 徽章与状态点使用；点只在 .badge-dot 上生效 */ }
-.badge-dot.badge-green { background: var(--mint); box-shadow: 0 0 8px var(--mint-glow); border: 0; padding: 0; }
-.badge-dot.badge-yellow { background: var(--amber); box-shadow: 0 0 8px var(--amber-glow); }
 
 /* ─── 指纹环境：工具栏 ───────────────────────────────────────────────────── */
 .subsection { flex-direction: column; gap: 14px; }
@@ -399,12 +393,6 @@ input[type="checkbox"] { accent-color: var(--mint); cursor: pointer; }
 .tag-firefox { color: var(--tag-firefox-fg); border-color: var(--tag-firefox-line); background: var(--tag-firefox-bg); }
 .tag-safari { color: var(--tag-safari-fg); border-color: var(--tag-safari-line); background: var(--tag-safari-bg); }
 
-.pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); display: inline-block; animation: pulseMint 1.8s infinite; }
-@keyframes pulseMint {
-  0% { box-shadow: 0 0 0 0 rgba(70, 227, 183, 0.6); }
-  70% { box-shadow: 0 0 0 6px rgba(70, 227, 183, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(70, 227, 183, 0); }
-}
 
 /* ─── 列表视图与内核列表 ─────────────────────────────────────────────────── */
 .table-responsive { width: 100%; overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-lg); }
@@ -489,15 +477,13 @@ input[type="checkbox"] { accent-color: var(--mint); cursor: pointer; }
 .form-group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .form-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
 .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-.form-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
-.form-grid-2 > *, .form-grid-3 > * { min-width: 0; }
+.form-grid-2 > * { min-width: 0; }
 .modal-body .form-select, .modal-body .form-input { width: 100%; }
 .inline-check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 34px; }
 .inline-check .form-input { flex: 1; width: auto; }
 .inline-check .form-select { flex: 1; width: auto; }
 .inline-check .lang-code { flex: none; width: 120px; }
 .inline-status { font-size: 12px; color: var(--muted); }
-.port-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .proxy-feedback { font-size: 12px; line-height: 1.55; padding: 10px 12px; border-radius: var(--radius-md); border: 1px solid var(--line); user-select: text; word-break: break-all; }
 .fb-wait { color: var(--muted); }
 .fb-ok { color: var(--mint); background: var(--mint-soft); border-color: var(--mint-line); }
@@ -560,7 +546,7 @@ button:focus-visible, .nav-item:focus-visible, summary:focus-visible { outline: 
   .brand-text, .quick-net-pill, .nav-item span:not(.nav-icon), .nav-label, .port-badge { display: none; }
   .nav-item { justify-content: center; }
   .main-content { padding: 16px; }
-  .modal .form-grid-2, .modal .form-grid-3 { grid-template-columns: 1fr; }
+  .modal .form-grid-2 { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -581,8 +567,6 @@ button:focus-visible, .nav-item:focus-visible, summary:focus-visible { outline: 
 .stage-list .st-bad { opacity: 1; }
 .stage-list .st-detail { display: block; opacity: 0.85; margin-left: 14px; word-break: break-all; }
 
-.choice-box { padding: 12px 14px; border: 1px solid var(--mint-line); border-radius: var(--radius-md); background: var(--mint-soft); }
-.choice-box .form-label { color: var(--mint); }
 
 /* 出口分类：Aero / 本地代理 / 住宅 IP / 直连 */
 .kind-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }

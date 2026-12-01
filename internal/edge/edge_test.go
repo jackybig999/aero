@@ -86,15 +86,9 @@ func TestConnLimiter(t *testing.T) {
 	if cl.Active() != 3 {
 		t.Fatalf("expected 3 active conns, got %d", cl.Active())
 	}
-	if cl.ActiveToken("user1") != 2 {
-		t.Fatalf("expected 2 active conns for user1, got %d", cl.ActiveToken("user1"))
-	}
 
 	// Release 1 for user1
 	cl.Release("user1")
-	if cl.ActiveToken("user1") != 1 {
-		t.Fatalf("expected 1 active conn for user1, got %d", cl.ActiveToken("user1"))
-	}
 
 	// Now user1 can acquire again
 	if !cl.TryAcquire("user1") {
@@ -106,9 +100,6 @@ func TestBandwidthLimiter(t *testing.T) {
 	bl := NewBandwidthLimiter(10000)
 	if !bl.Enabled() {
 		t.Fatal("expected bandwidth limiter to be enabled")
-	}
-	if bl.Rate() != 10000 {
-		t.Fatalf("expected rate 10000, got %f", bl.Rate())
 	}
 
 	// Should not block on reasonable consumption within burst
@@ -240,19 +231,6 @@ func TestRateLimiter(t *testing.T) {
 	// Exceeded
 	if rl.Allow(ip) {
 		t.Fatal("expected 6th request to be denied")
-	}
-
-	// Test Fail Banning
-	for i := 0; i < 19; i++ {
-		if rl.RecordFail(ip) {
-			t.Fatal("should not ban before 20 failures")
-		}
-	}
-	if !rl.RecordFail(ip) {
-		t.Fatal("should ban on 20th failure")
-	}
-	if !rl.IsBanned(ip) {
-		t.Fatal("expected ip to be banned")
 	}
 }
 
@@ -1293,56 +1271,6 @@ func TestSubscriptionLineTypeAndISPAffinity(t *testing.T) {
 	}
 	if httpDoc.Servers[0].ISPAffinity != "cm" {
 		t.Fatalf("expected HTTP sub ISPAffinity 'cm', got %q", httpDoc.Servers[0].ISPAffinity)
-	}
-}
-
-func TestServeListenerContextCancel(t *testing.T) {
-	v := NewValidator()
-	cl := NewConnLimiter(100, 10)
-	bl := NewBandwidthLimiter(1000000)
-	dg := NewDialGuard(10)
-	rl := NewRateLimiter(100)
-	server := NewQUICServer(v, cl, bl, dg, rl)
-
-	cert, err := generateSelfSignedCert("localhost")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{*cert},
-		NextProtos:   []string{"h3"},
-	}
-
-	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udpConn.Close()
-
-	tr := &quic.Transport{Conn: udpConn}
-	defer tr.Close()
-
-	ln, err := tr.Listen(tlsCfg, DefaultQUICConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- server.ServeListener(ctx, ln)
-	}()
-
-	cancel()
-
-	select {
-	case err := <-errCh:
-		if err == nil {
-			t.Fatal("expected non-nil error when context is canceled")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("ServeListener did not return within 2s after context cancel")
 	}
 }
 

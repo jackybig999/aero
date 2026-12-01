@@ -134,7 +134,7 @@ func TestSignedTokenDeviceLimitEvictsOldest(t *testing.T) {
 	if len(evicted) != 1 || evicted[0] != c1 {
 		t.Fatalf("evicted = %v, want only the oldest connection c1", evicted)
 	}
-	if _, tracked := f.qs.connTracker.Get(c1); tracked {
+	if _, tracked := f.qs.connTracker.conns[c1]; tracked {
 		t.Fatal("evicted connection still tracked")
 	}
 	if ok, _ := f.auth(tok, c2, "203.0.113.30"); !ok {
@@ -201,11 +201,14 @@ func TestSignedTokenLeaseFollowsUID(t *testing.T) {
 	if ok, _ := f.auth(f.token(t, "user_grace01", 3, time.Hour), c1, "203.0.113.40"); !ok {
 		t.Fatal("signed token rejected")
 	}
-	if got := f.qs.connTracker.UID(c1); got != "user_grace01" {
+	if got, _ := f.qs.connTracker.Limits(c1); got != "user_grace01" {
 		t.Fatalf("UID = %q", got)
 	}
-	if ok, _ := f.auth("tok_opaque", c2, "203.0.113.41"); !ok || f.qs.connTracker.UID(c2) != "" {
-		t.Fatal("opaque token connection must have no uid")
+	if ok, _ := f.auth("tok_opaque", c2, "203.0.113.41"); !ok {
+		t.Fatal("opaque token rejected")
+	}
+	if uid2, _ := f.qs.connTracker.Limits(c2); uid2 != "" {
+		t.Fatalf("opaque token connection must have no uid, got %q", uid2)
 	}
 
 	pool, err := NewIPPool("10.88.0.0/16")

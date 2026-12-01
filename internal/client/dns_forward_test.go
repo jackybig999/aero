@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+func extractFirstIPv4FromResponse(resp []byte) net.IP {
+	return parseFirstIPv4FromDNSResponse(resp)
+}
+
 // testRR 是测试应答里的一条答案记录。
 type testRR struct {
 	typ   uint16
@@ -71,8 +75,6 @@ func TestDNSSetEdgeConcurrentWithHandleQuery(t *testing.T) {
 			}
 			h.SetEdge(fmt.Sprintf("node%d.example.net", i%3), net.IPv4(10, 0, 0, byte(i)))
 			h.SetPhysicalDNS("223.5.5.5:53")
-			h.SetFakeIP(NewFakeIPTable("198.18.0.0/15"))
-			h.SetTunnelResolver(nil)
 			h.SetIPv6Available(i%2 == 0)
 			h.Flush()
 		}
@@ -85,7 +87,6 @@ func TestDNSSetEdgeConcurrentWithHandleQuery(t *testing.T) {
 			for i := 0; i < 300; i++ {
 				h.HandleQuery(buildTestQuery(1, fmt.Sprintf("node%d.example.net", i%3), 1), nil, 0)
 				h.HandleQuery(buildTestQuery(2, "other.example.org", 28), nil, 0)
-				_ = h.FakeIP()
 			}
 		}()
 	}

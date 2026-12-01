@@ -72,11 +72,6 @@ func browserHSL(h int, s, l float64) (uint8, uint8, uint8) {
 	return uint8(hue(p, q, hh+1.0/3)*255 + 0.5), uint8(hue(p, q, hh)*255 + 0.5), uint8(hue(p, q, hh-1.0/3)*255 + 0.5)
 }
 
-func browserAccentHex(h int) string {
-	r, g, b := browserHSL(h, 0.72, 0.62)
-	return fmt.Sprintf("#%02x%02x%02x", r, g, b)
-}
-
 // browserBrandIconPNG 画一个环形图标：强调色圆环 + 墨色内底 + 中心圆点（和头像光环同一意象）。
 func browserBrandIconPNG(size, hue int) []byte {
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))

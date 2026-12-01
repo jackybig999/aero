@@ -1374,36 +1374,54 @@ function init() {
   // 链式代理：主页只放开关，详细配置在“线路”页
   document.querySelectorAll('.js-chain-open').forEach((el) => el.addEventListener('click', openChainConfig))
 
+  let chainPasswordDirty = false
+  if ($('chainPassInput')) {
+    $('chainPassInput').addEventListener('input', () => { chainPasswordDirty = true })
+  }
+
+  function applyChainConfigToUI(c) {
+    if (!c) return
+    if ($('chainEnableToggle')) $('chainEnableToggle').checked = !!c.enabled
+    if ($('chainProtoSelect')) $('chainProtoSelect').value = c.protocol || 'socks5'
+    if ($('chainHostInput')) $('chainHostInput').value = c.host || ''
+    if ($('chainPortInput')) $('chainPortInput').value = c.port ? String(c.port) : ''
+    if ($('chainUserInput')) $('chainUserInput').value = c.username || ''
+    if ($('chainPassInput')) {
+      $('chainPassInput').value = ''
+      $('chainPassInput').placeholder = c.password_set ? t('chainPassSaved') : ''
+    }
+    chainPasswordDirty = false
+    updateChainSummary()
+  }
+
   async function loadChainProxyUI() {
     try {
       const res = await api('GET', '/api/v1/chain/config')
       if (res && res.status === 'ok' && res.config) {
-        const c = res.config
-        if ($('chainEnableToggle')) $('chainEnableToggle').checked = !!c.enabled
-        if ($('chainProtoSelect')) $('chainProtoSelect').value = c.protocol || 'socks5'
-        if ($('chainHostInput')) $('chainHostInput').value = c.host || ''
-        if ($('chainPortInput')) $('chainPortInput').value = c.port ? String(c.port) : ''
-        if ($('chainUserInput')) $('chainUserInput').value = c.username || ''
-        if ($('chainPassInput')) $('chainPassInput').value = c.password || ''
-        updateChainSummary()
+        applyChainConfigToUI(res.config)
       }
     } catch {}
   }
 
-  // 按表单当前值保存链式配置；enabled 由开关决定。成功返回 true。
-  async function saveChain(enabled) {
-    const payload = {
-      enabled,
-      protocol: $('chainProtoSelect') ? $('chainProtoSelect').value : 'socks5',
-      host: $('chainHostInput') ? $('chainHostInput').value.trim() : '',
-      port: $('chainPortInput') ? parseInt($('chainPortInput').value.trim(), 10) || 0 : 0,
-      username: $('chainUserInput') ? $('chainUserInput').value.trim() : '',
-      password: $('chainPassInput') ? $('chainPassInput').value : ''
+  // 按表单当前值保存链式配置；未修改密码框时不传 password 字段，避免切开关清空已保存密码。
+  async function saveChain(enabled, raw) {
+    const payload = raw
+      ? { enabled, raw }
+      : {
+          enabled,
+          protocol: $('chainProtoSelect') ? $('chainProtoSelect').value : 'socks5',
+          host: $('chainHostInput') ? $('chainHostInput').value.trim() : '',
+          port: $('chainPortInput') ? parseInt($('chainPortInput').value.trim(), 10) || 0 : 0,
+          username: $('chainUserInput') ? $('chainUserInput').value.trim() : ''
+        }
+    if (!raw && chainPasswordDirty) {
+      payload.password = $('chainPassInput') ? $('chainPassInput').value : ''
     }
     try {
       const res = await api('POST', '/api/v1/chain/config', payload)
       if (res && res.status === 'ok') {
-        updateChainSummary()
+        if (raw && $('chainRawInput')) $('chainRawInput').value = ''
+        applyChainConfigToUI(res.config)
         msg(t('chainSaveOk'), 'ok')
         return true
       }
@@ -1412,6 +1430,15 @@ function init() {
       msg(e.message || String(e), 'err')
     }
     return false
+  }
+
+  if ($('btnParseChainRaw')) {
+    $('btnParseChainRaw').onclick = async () => {
+      const raw = $('chainRawInput') ? $('chainRawInput').value.trim() : ''
+      if (!raw) return
+      const en = $('chainEnableToggle') ? $('chainEnableToggle').checked : false
+      await saveChain(en, raw)
+    }
   }
 
   if ($('btnSaveChainProxy')) {

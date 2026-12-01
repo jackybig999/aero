@@ -259,35 +259,6 @@ func TestSyncGeoData(t *testing.T) {
 	}
 }
 
-// 8. 验证 TunnelClient.classifyTarget 激活 splitEngine
-func TestTunnelClassifyTarget(t *testing.T) {
-	split := NewSplitEngine()
-	tc := NewTunnelClient(nil, split)
-
-	// 普通目标 -> GENERAL
-	st1 := tc.classifyTarget("example.com:443")
-	if st1.StreamType.String() != "GENERAL" {
-		t.Errorf("expected GENERAL for example.com, got %v", st1.StreamType)
-	}
-
-	// AI 目标 -> AI
-	st2 := tc.classifyTarget("api.openai.com:443")
-	if st2.StreamType.String() != "AI" {
-		t.Errorf("expected AI for api.openai.com, got %v", st2.StreamType)
-	}
-
-	// 动态添加 AI 规则到 splitEngine
-	split.AddRule(Rule{
-		Name:           "Custom AI",
-		Strategy:       AI,
-		DomainSuffixes: []string{"custom-ai.internal"},
-	})
-	st3 := tc.classifyTarget("custom-ai.internal:8000")
-	if st3.StreamType.String() != "AI" {
-		t.Errorf("expected AI for custom-ai.internal, got %v", st3.StreamType)
-	}
-}
-
 // 9. 验证 LoadAndApplySubscription 与运营商自动分流
 func TestLoadAndApplySubscriptionWithISP(t *testing.T) {
 	subObj := &Subscription{
@@ -366,7 +337,7 @@ func TestWebRTCNetworkMonitorEventDriven(t *testing.T) {
 	defer mockDev.Close()
 
 	eng := NewEngine()
-	stackEng := NewStackEngine(mockDev, nil, nil)
+	stackEng := NewStackEngineWithConn(mockDev, newMockIPPacketConn(), nil)
 	eng.mu.Lock()
 	eng.stackEngine = stackEng
 	eng.mu.Unlock()

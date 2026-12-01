@@ -69,8 +69,8 @@ func TestTokenEnforceClosesOnlyConnectionsWithInvalidTokens(t *testing.T) {
 	validConn, _ := newLoopbackQUICPair(t)
 
 	ct := NewConnTracker()
-	ct.Bind(revokedConn, "tok_revoked")
-	ct.Bind(validConn, "tok_valid")
+	_, _ = ct.BindOrVerify(revokedConn, "tok_revoked", "", 0)
+	_, _ = ct.BindOrVerify(validConn, "tok_valid", "", 0)
 
 	closed := ct.CloseUnauthorized(func(token string) bool { return token == "tok_valid" })
 
@@ -80,10 +80,10 @@ func TestTokenEnforceClosesOnlyConnectionsWithInvalidTokens(t *testing.T) {
 	waitClosed(t, revokedConn, true)
 	waitClosed(t, revokedClient, true)
 	waitClosed(t, validConn, false)
-	if _, ok := ct.Get(revokedConn); ok {
+	if _, ok := ct.conns[revokedConn]; ok {
 		t.Fatal("revoked connection still tracked")
 	}
-	if tok, ok := ct.Get(validConn); !ok || tok != "tok_valid" {
+	if b, ok := ct.conns[validConn]; !ok || b.token != "tok_valid" {
 		t.Fatal("valid connection must stay tracked")
 	}
 }
@@ -99,7 +99,7 @@ func TestTokenEnforceServerSweepsRemovedTokens(t *testing.T) {
 	defer s.Close()
 
 	conn, _ := newLoopbackQUICPair(t)
-	s.connTracker.Bind(conn, "tok_live")
+	_, _ = s.connTracker.BindOrVerify(conn, "tok_live", "", 0)
 
 	waitClosed(t, conn, false)
 	v.RemoveToken("tok_live")

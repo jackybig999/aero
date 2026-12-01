@@ -30,6 +30,7 @@ import (
 var (
 	cachedOfficialKernels   []KernelVersionInfo
 	cachedOfficialKernelsMu sync.RWMutex
+	singleStreamMaxRetries  = 5
 )
 
 func copyDir(src, dst string) error {
@@ -71,8 +72,6 @@ func copyFile(src, dst string) error {
 
 // unzipWorkers 是解压并行度：Windows 上每个新写入的文件都要过一次实时扫描，多个文件同时写能把等待重叠起来。
 const unzipWorkers = 4
-
-func unzipArchive(src, dest string) error { return unzipArchiveProgress(src, dest, nil) }
 
 // unzipArchiveProgress 并行解压 zip 到 dest；progress 收到已解压的文件数与总数（可为 nil，可能被多个协程并发调用，须自行加锁）。
 // 先顺序建好目录并检查所有路径（防 zip slip），再用工作协程写文件。任一文件失败即中止并返回第一个错误。
@@ -182,42 +181,6 @@ func getCfTPlatform() string {
 func getChromeCfTDownloadURL(version string) string {
 	platform := getCfTPlatform()
 	return fmt.Sprintf("https://storage.googleapis.com/chrome-for-testing-public/%s/%s/chrome-%s.zip", version, platform, platform)
-}
-
-func getSystemFirefoxLocale() string {
-	sys := GetHostSystemLocale()
-	low := strings.ToLower(sys)
-	if strings.HasPrefix(low, "zh") {
-		if strings.Contains(low, "tw") {
-			return "zh-TW"
-		}
-		return "zh-CN"
-	}
-	if strings.HasPrefix(low, "en") {
-		if strings.Contains(low, "gb") || strings.Contains(low, "uk") {
-			return "en-GB"
-		}
-		return "en-US"
-	}
-	if strings.HasPrefix(low, "ja") {
-		return "ja"
-	}
-	if strings.HasPrefix(low, "de") {
-		return "de"
-	}
-	if strings.HasPrefix(low, "fr") {
-		return "fr"
-	}
-	if strings.HasPrefix(low, "ru") {
-		return "ru"
-	}
-	if strings.HasPrefix(low, "es") {
-		return "es-ES"
-	}
-	if strings.HasPrefix(low, "it") {
-		return "it"
-	}
-	return "en-US"
 }
 
 // Firefox 内核来自 Playwright 发布的 Firefox 构建（cdn.playwright.dev/builds/firefox/<构建号>/…），构建号与 Firefox 版本一一对应。
@@ -424,54 +387,6 @@ func InvalidateOfficialKernelsCache() {
 	cachedOfficialKernelsMu.Unlock()
 }
 
-// DetectLocalBrowsers 智能扫描宿主机已安装的 Chrome 和 Firefox 路径
-func DetectLocalBrowsers() []LocalBrowserPath {
-	var results []LocalBrowserPath
-
-	if runtime.GOOS == "windows" {
-		chromePaths := []string{
-			`C:\Program Files\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
-			filepath.Join(os.Getenv("LOCALAPPDATA"), `Google\Chrome\Application\chrome.exe`),
-		}
-		for _, p := range chromePaths {
-			if _, err := os.Stat(p); err == nil {
-				results = append(results, LocalBrowserPath{Type: "chrome", Path: p})
-				break
-			}
-		}
-
-		firefoxPaths := []string{
-			`C:\Program Files\Mozilla Firefox\firefox.exe`,
-			`C:\Program Files (x86)\Mozilla Firefox\firefox.exe`,
-			filepath.Join(os.Getenv("LOCALAPPDATA"), `Mozilla Firefox\firefox.exe`),
-		}
-		for _, p := range firefoxPaths {
-			if _, err := os.Stat(p); err == nil {
-				results = append(results, LocalBrowserPath{Type: "firefox", Path: p})
-				break
-			}
-		}
-	} else if runtime.GOOS == "darwin" {
-		chromePath := "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-		if _, err := os.Stat(chromePath); err == nil {
-			results = append(results, LocalBrowserPath{Type: "chrome", Path: chromePath})
-		}
-		firefoxPath := "/Applications/Firefox.app/Contents/MacOS/firefox"
-		if _, err := os.Stat(firefoxPath); err == nil {
-			results = append(results, LocalBrowserPath{Type: "firefox", Path: firefoxPath})
-		}
-	}
-
-	return results
-}
-
-// FetchRecentKernels 获取 Chrome 与 Firefox 官方最近两代版本信息；某一项取不到时用离线兜底补齐。
-func FetchRecentKernels(ctx context.Context, proxyCfg *ProxyConfig) ([]KernelVersionInfo, error) {
-	list, _ := fetchRecentKernelsOnline(ctx, proxyCfg)
-	return list, nil
-}
-
 // fetchRecentKernelsOnline 返回清单与“是否全部来自在线查询”。
 func fetchRecentKernelsOnline(ctx context.Context, proxyCfg *ProxyConfig) ([]KernelVersionInfo, bool) {
 	client, err := BuildHTTPClient(proxyCfg, 8*time.Second)
@@ -647,7 +562,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 	var downloaded int64
 	var total int64
-	maxRetries := 5
+	maxRetries := singleStreamMaxRetries
 	var lastErr error
 	useProxy := false
 
@@ -703,8 +618,10 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		default:
 		}
 
-		req, err := http.NewRequestWithContext(ctx, "GET", dlURL, nil)
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(reqCtx, "GET", dlURL, nil)
 		if err != nil {
+			reqCancel()
 			return err
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
@@ -715,6 +632,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		client := createKernelHTTPClient(useProxy)
 		resp, err := client.Do(req)
 		if err != nil {
+			reqCancel()
 			if !useProxy {
 				log.Printf("[KERNEL-FETCH] 直连官方源超时或失败 (%v)，自动切换至本地代理 %s 进行境内网络重试...", err, MixedProxyAddr())
 				useProxy = true
@@ -732,6 +650,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
+			reqCancel()
 			if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && total > 0 && downloaded >= total {
 				break
 			}
@@ -766,25 +685,24 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		out, err := os.OpenFile(tmpPackage, openFlag, 0644)
 		if err != nil {
 			resp.Body.Close()
+			reqCancel()
 			return fmt.Errorf("打开临时安装包失败: %w", err)
 		}
 
 		buf := make([]byte, 64*1024)
 		var readErr error
+		var timedOut atomic.Bool
+		idle := time.AfterFunc(kdlIdleTimeout, func() {
+			timedOut.Store(true)
+			reqCancel()
+		})
+		closeAttempt := func() { idle.Stop(); reqCancel(); out.Close(); resp.Body.Close() }
 		for {
-			select {
-			case <-ctx.Done():
-				out.Close()
-				resp.Body.Close()
-				return ctx.Err()
-			default:
-			}
-
 			n, rErr := resp.Body.Read(buf)
 			if n > 0 {
+				idle.Reset(kdlIdleTimeout)
 				if _, wErr := out.Write(buf[:n]); wErr != nil {
-					out.Close()
-					resp.Body.Close()
+					closeAttempt()
 					return fmt.Errorf("写入临时安装包失败 (可能磁盘空间不足): %w", wErr)
 				}
 				downloaded += int64(n)
@@ -804,12 +722,17 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 				break
 			}
 		}
-		out.Close()
-		resp.Body.Close()
+		closeAttempt()
 
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if readErr == io.EOF {
 			lastErr = nil
 			break
+		}
+		if timedOut.Load() {
+			readErr = fmt.Errorf("单流下载读空闲超时（超过 %v 无数据）", kdlIdleTimeout)
 		}
 		if !useProxy {
 			log.Printf("[KERNEL-FETCH] 官方源网络流中断 (%v)，自动切换至本地代理 %s 重试...", readErr, MixedProxyAddr())

@@ -432,11 +432,11 @@ func (e *PurityEngine) probeGemini(ctx context.Context) (ok bool, country string
 	}
 
 	if strings.Contains(bodyStr, "45631641,null,true") {
-		return true, "USA", nil
+		return true, "", nil
 	}
 
 	if resp.StatusCode == http.StatusOK {
-		return true, "USA", nil
+		return true, "", nil
 	}
 
 	return false, "", nil

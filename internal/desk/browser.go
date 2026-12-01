@@ -8,10 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,12 +32,6 @@ type KernelVersionInfo struct {
 	StatusMsg   string  `json:"status_msg"` // 状态详情描述
 	LocalPath   string  `json:"local_path"`
 	SizeMB      float64 `json:"size_mb"` // 占用磁盘空间 (MB)
-}
-
-// LocalBrowserPath 本地浏览器检测结果
-type LocalBrowserPath struct {
-	Type string `json:"type"`
-	Path string `json:"path"`
 }
 
 // ChromeInstance 活跃的 Chrome 进程实例
@@ -657,52 +649,6 @@ func (c *ChromeInstance) Stop() error {
 	_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonCookie"))
 	_ = os.Remove(filepath.Join(c.UserDataDir, "SingletonSocket"))
 	return err
-}
-
-// CheckCDPReady 轮询 CDP 调试端点是否就绪
-func (c *ChromeInstance) CheckCDPReady(timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	url := fmt.Sprintf("http://127.0.0.1:%d/json/version", c.CDPPort)
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-
-	for time.Now().Before(deadline) {
-		resp, err := client.Get(url)
-		if err == nil {
-			if resp.StatusCode == http.StatusOK {
-				var v map[string]interface{}
-				_ = json.NewDecoder(resp.Body).Decode(&v)
-				resp.Body.Close()
-				return nil
-			}
-			resp.Body.Close()
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("等待 CDP 端口 %d 超时", c.CDPPort)
-}
-
-// GetWebSocketDebuggerURL 获取页面或浏览器的 WebSocket 调试端点
-func (c *ChromeInstance) GetWebSocketDebuggerURL() (string, error) {
-	url := fmt.Sprintf("http://127.0.0.1:%d/json/version", c.CDPPort)
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	var data struct {
-		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-	}
-	if err := json.Unmarshal(body, &data); err != nil {
-		return "", err
-	}
-	return data.WebSocketDebuggerURL, nil
 }
 
 // GenerateFirefoxPrefs 生成隔离环境专用的 prefs.js

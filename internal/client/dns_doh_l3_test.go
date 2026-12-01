@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// TestDNS_DoH_RealPublicIP_Over_FakeIP 门禁: 验证开启 DoH 时返回真实公网 IP，彻底消灭 Fake-IP 黑洞
-func TestDNS_DoH_RealPublicIP_Over_FakeIP(t *testing.T) {
+// TestDNS_DoH_RealPublicIP 门禁: 验证开启 DoH 时返回真实公网 IP，绝不返回 198.18.0.0/15 保留段地址
+func TestDNS_DoH_RealPublicIP(t *testing.T) {
 	split := NewSplitEngine()
 	dnsHandler := NewDNSHandler(split)
 
@@ -40,12 +40,13 @@ func TestDNS_DoH_RealPublicIP_Over_FakeIP(t *testing.T) {
 		t.Fatal("no A answer in DNS response")
 	}
 
-	// 核心断言: 必须为真实公网 IP 142.250.190.46，绝不可落入 198.18.0.0/15 Fake-IP 网段
+	// 核心断言: 必须为真实公网 IP 142.250.190.46，绝不可落入 198.18.0.0/15 网段
 	if !firstIP.Equal(realGoogleIP) {
 		t.Fatalf("expected real IP %v, got %v", realGoogleIP, firstIP)
 	}
-	if dnsHandler.FakeIP().Contains(firstIP) {
-		t.Fatalf("CRITICAL: returned IP %v is inside Fake-IP subnet 198.18.0.0/15!", firstIP)
+	_, reservedCIDR, _ := net.ParseCIDR("198.18.0.0/15")
+	if reservedCIDR.Contains(firstIP) {
+		t.Fatalf("CRITICAL: returned IP %v is inside 198.18.0.0/15!", firstIP)
 	}
 
 	// 2. 第二次请求: 必须命中 0ms 内存缓存，不再发起远程 DoH
@@ -64,7 +65,7 @@ func TestDNS_DoH_RealPublicIP_Over_FakeIP(t *testing.T) {
 	}
 }
 
-// TestDNS_DoH_NilFallbackToFakeIP 门禁: 验证未提供 DoH 时向下兼容回退 Fake-IP
+// TestDNS_DoH_NilResolverReturnsServFail 门禁: 验证未提供 DoH 时返回 SERVFAIL
 func TestDNS_DoH_NilResolverReturnsServFail(t *testing.T) {
 	split := NewSplitEngine()
 	dnsHandler := NewDNSHandler(split)

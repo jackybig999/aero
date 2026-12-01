@@ -6,7 +6,6 @@ package client
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -22,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -47,10 +47,12 @@ var (
 	ErrEngineClosed = errors.New("engine closed")
 	// ErrTunUnavailable 表示虚拟网卡无法创建/配置（缺驱动或 DLL、没有管理员权限、驱动启动失败等）。
 	// 这类失败不是网络问题，引擎据此降级为“仅本地代理”而不是让整个连接失败。
-	ErrTunUnavailable   = errors.New("virtual network adapter unavailable")
-	subSingleFlight     singleflight.Group
-	detectThirdPartyTUN = DetectThirdPartyTUN
-	dialIPFn            = func(ctx context.Context, m *SessionManager) (IPPacketConn, string, error) {
+	ErrTunUnavailable = errors.New("virtual network adapter unavailable")
+	// residentBaseDialTimeout 是常驻代理端口单次拨号的基础超时（不含链式代理握手时间），测试可缩短。
+	residentBaseDialTimeout = 10 * time.Second
+	subSingleFlight         singleflight.Group
+	detectThirdPartyTUN     = DetectThirdPartyTUN
+	dialIPFn                = func(ctx context.Context, m *SessionManager) (IPPacketConn, string, error) {
 		if m != nil {
 			conn, prefixes, err := m.DialIP(ctx)
 			if err != nil {
@@ -136,6 +138,7 @@ type Engine struct {
 	mode          string
 	listenAddr    string
 	mixedListener net.Listener
+	mixedListen   func(network, address string) (net.Listener, error) // NewEngine 默认 net.Listen；测试可注入
 	// mixedHandshakeTimeout 为 0 时用默认 10 秒；仅测试注入更短的值（须在连接建立前设置）
 	mixedHandshakeTimeout time.Duration
 	// startTr 是最近一次启动的阶段耗时记录（只写日志）。启动由 lifecycleMu 串行，其他协程只读指针。
@@ -189,15 +192,14 @@ type Engine struct {
 	lastAuthRefresh   time.Time // 上次因 401 强制刷新订阅的时间（至多每分钟一次）
 	tokenRefreshOnce  sync.Once // 首次应用订阅时才启动刷新协程
 
-	chainProxyMu  sync.RWMutex
-	chainProxyCfg ChainProxyConfig
+	chainMu sync.Mutex
+	chain   *chainDialer
+	vpsDial func(ctx context.Context, target string) (net.Conn, error) // NewEngine 默认 sessionMgr.DialTCP；测试可注入
 
 	lastErrMu          sync.RWMutex
 	lastErr            string
 	lastErrCode        string
 	lastErrConflictVPN string
-
-	socksAuthToken string
 
 	// AI 稳定通道（ADR-0017）：ai 是通道状态，aiCls 由 DNS 处理器登记 AI 地址、供复用层分类（跨重连保留）。
 	ai    aiChannel
@@ -222,11 +224,6 @@ func NewEngine() *Engine {
 		return sessMgr.DoHQuery(ctx, dnsReq)
 	})
 
-	// 将短流解析器连接至 DNS 处理器
-	dns.SetTunnelResolver(func(ctx context.Context, domain string) (net.IP, error) {
-		return tunnel.ResolveDNS(ctx, domain)
-	})
-
 	eng := &Engine{
 		splitEngine:       split,
 		dnsHandler:        dns,
@@ -235,8 +232,10 @@ func NewEngine() *Engine {
 		sessionMgr:        sessMgr,
 		mode:              "tun",
 		listenAddr:        "127.0.0.1:55555",
+		mixedListen:       net.Listen,
 		netMon:            NewNetworkMonitor(),
 		packetConnFactory: ListenPhysicalPacket,
+		vpsDial:           sessMgr.DialTCP,
 	}
 	eng.aiCls = newFlowClassifier()
 	eng.ai.enabled.Store(true)
@@ -249,9 +248,30 @@ func NewEngine() *Engine {
 	eng.tokenRefreshKick = make(chan struct{}, 1)
 	sessMgr.SetAuthFailureHook(eng.refreshAfterAuthFailure)
 	eng.sentinel = newNodeSentinel(eng)
+	eng.ensureChain()
 	SetPacketConnFactory(ListenPhysicalPacket)
 	eng.loadChainProxyConfig()
 	return eng
+}
+
+func (e *Engine) ensureChain() *chainDialer {
+	e.chainMu.Lock()
+	defer e.chainMu.Unlock()
+	return e.ensureChainLocked()
+}
+
+func (e *Engine) ensureChainLocked() *chainDialer {
+	if e.chain == nil {
+		e.chain = &chainDialer{
+			dialUpstream: func(ctx context.Context, addr string) (net.Conn, error) {
+				if e.sessionMgr == nil {
+					return nil, fmt.Errorf("session manager required for chain proxy dialing")
+				}
+				return e.sessionMgr.DialTCP(ctx, addr)
+			},
+		}
+	}
+	return e.chain
 }
 
 func (e *Engine) chainProxyPath() string {
@@ -259,47 +279,113 @@ func (e *Engine) chainProxyPath() string {
 }
 
 func (e *Engine) loadChainProxyConfig() {
-	p := e.chainProxyPath()
-	data, err := os.ReadFile(p)
-	if err == nil {
-		var cfg ChainProxyConfig
-		if jerr := json.Unmarshal(data, &cfg); jerr == nil {
-			e.chainProxyMu.Lock()
-			e.chainProxyCfg = cfg
-			e.chainProxyMu.Unlock()
-			if e.tunnelClient != nil {
-				e.tunnelClient.SetChainProxy(&cfg)
-			}
+	data, err := os.ReadFile(e.chainProxyPath())
+	if err != nil {
+		return
+	}
+	var cfg ChainProxyConfig
+	if jerr := json.Unmarshal(data, &cfg); jerr != nil {
+		log.Printf("[CHAIN] load config failed: %v (disabled)", jerr)
+		return
+	}
+	cfg = cfg.normalized()
+	if verr := cfg.Validate(); verr != nil {
+		log.Printf("[CHAIN] invalid saved config: %v (disabled)", verr)
+		cfg.Enabled = false
+		if cfg.Validate() != nil {
+			cfg = ChainProxyConfig{}
 		}
 	}
+	e.ensureChain().Set(cfg)
+}
+
+// residentDialTimeout 返回常驻代理端口单次拨号超时：未开启链式时为 10 秒，开启后加上链式握手时限。
+func (e *Engine) residentDialTimeout() time.Duration {
+	e.chainMu.Lock()
+	c := e.chain
+	e.chainMu.Unlock()
+	if c != nil && c.Enabled() {
+		return residentBaseDialTimeout + chainHandshakeTimeout
+	}
+	return residentBaseDialTimeout
 }
 
 // GetChainProxyConfig 获取当前配置的链式代理参数
 func (e *Engine) GetChainProxyConfig() ChainProxyConfig {
-	e.chainProxyMu.RLock()
-	defer e.chainProxyMu.RUnlock()
-	return e.chainProxyCfg
+	return e.ensureChain().Get()
 }
 
-// SetChainProxyConfig 设置并持久化链式代理配置 (静态住宅出口净化)
+// GetChainProxyPublicConfig 获取脱敏后的链式代理配置（不含密码）
+func (e *Engine) GetChainProxyPublicConfig() ChainProxyPublicConfig {
+	return e.ensureChain().Get().public()
+}
+
+// SetChainProxyConfig 校验并持久化链式代理配置 (静态住宅出口净化)
 func (e *Engine) SetChainProxyConfig(cfg ChainProxyConfig) error {
-	e.chainProxyMu.Lock()
-	defer e.chainProxyMu.Unlock()
-	e.chainProxyCfg = cfg
-	if e.tunnelClient != nil {
-		e.tunnelClient.SetChainProxy(&cfg)
+	e.chainMu.Lock()
+	defer e.chainMu.Unlock()
+	d := e.ensureChainLocked()
+	cfg = cfg.normalized()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := e.saveChainProxyConfigLocked(cfg); err != nil {
+		return err
+	}
+	d.Set(cfg)
+	return nil
+}
+
+// UpdateChainProxyConfig 支持“住宅 IP 串”或结构化更新；未带 password 且协议/主机/端口均未变时保留原密码，目标变更则清空密码。
+func (e *Engine) UpdateChainProxyConfig(req ChainProxyUpdateRequest) (ChainProxyPublicConfig, error) {
+	e.chainMu.Lock()
+	defer e.chainMu.Unlock()
+	d := e.ensureChainLocked()
+	cur := d.Get()
+
+	var cfg ChainProxyConfig
+	if strings.TrimSpace(req.Raw) != "" {
+		parsed, err := ParseChainProxyString(req.Raw)
+		if err != nil {
+			return ChainProxyPublicConfig{}, err
+		}
+		parsed.Enabled = req.Enabled
+		cfg = parsed
+	} else {
+		cfg = ChainProxyConfig{
+			Enabled:  req.Enabled,
+			Protocol: req.Protocol,
+			Host:     req.Host,
+			Port:     req.Port,
+			Username: req.Username,
+		}.normalized()
+		if req.Password != nil {
+			cfg.Password = *req.Password
+		} else if cfg.Protocol == cur.Protocol && cfg.Host == cur.Host && cfg.Port == cur.Port {
+			cfg.Password = cur.Password
+		}
 	}
 
+	if err := cfg.Validate(); err != nil {
+		return ChainProxyPublicConfig{}, err
+	}
+	if err := e.saveChainProxyConfigLocked(cfg); err != nil {
+		return ChainProxyPublicConfig{}, err
+	}
+	d.Set(cfg)
+	return cfg.public(), nil
+}
+
+func (e *Engine) saveChainProxyConfigLocked(cfg ChainProxyConfig) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	p := e.chainProxyPath()
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	return writeFileAtomic(p, data)
 }
 
 // SessionManager 获取当前会话管理器
@@ -1227,9 +1313,6 @@ func (e *Engine) startLocked(ticket uint64) error {
 	// 本次启动的取消域：后面的协程必须用这个局部变量，不能在协程里再读 e.rootCtx——
 	// Stop 之后紧接着再 Start 会重写该字段，协程会读到下一轮的上下文（数据竞争，也让上一轮的哨兵停不下来）。
 	rootCtx := e.rootCtx
-	if e.dnsHandler != nil {
-		SetGlobalMobileDNSHandler(e.dnsHandler)
-	}
 
 	// 本地代理数据面：只启动哨兵、网络监控与本地混合代理，不碰宿主网络。
 	// 命令行/无头的 sysproxy 模式走这里；TUN 虚拟网卡不可用时降级也走这里。
@@ -1354,7 +1437,6 @@ func (e *Engine) onNetworkChange(newGW, ifName string) {
 	if stackEng != nil {
 		stackEng.SetWebRTCActive(false)
 	}
-	SetGlobalMobileWebRTCActive(false)
 
 	if sentinel != nil {
 		sentinel.wakeup()
@@ -1402,7 +1484,6 @@ func (e *Engine) onNetworkChange(newGW, ifName string) {
 		if _, err := e.sessionPool.Get(ctx, cfg); err == nil {
 			if stackEng != nil && e.running.Load() {
 				stackEng.SetWebRTCActive(true)
-				SetGlobalMobileWebRTCActive(true)
 			}
 		}
 	}()
@@ -1758,7 +1839,6 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	e.mu.RLock()
 	dialer := e.tcpDialer
 	split := e.splitEngine
-	dnsH := e.dnsHandler
 	e.mu.RUnlock()
 	if dialer != nil {
 		conn, err := dialer(ctx, target)
@@ -1778,15 +1858,7 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	if err != nil {
 		host = target
 	}
-	var ip net.IP
-	if dnsH != nil && dnsH.FakeIP() != nil {
-		if parsedIP := net.ParseIP(host); parsedIP != nil && dnsH.FakeIP().Contains(parsedIP) {
-			if domain, _ := dnsH.FakeIP().Acquire(parsedIP); domain != "" {
-				host = domain
-			}
-		}
-	}
-	ip = net.ParseIP(host)
+	ip := net.ParseIP(host)
 
 	if split != nil && split.Match(host, ip) == DIRECT {
 		conn, err := DialPhysicalDirect(ctx, "tcp", target)
@@ -1803,10 +1875,10 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	}
 
 	var conn net.Conn
-	if e.sessionMgr != nil {
-		conn, err = e.sessionMgr.DialTCP(ctx, target)
-	} else if e.tunnelClient != nil {
-		conn, err = e.tunnelClient.DialTCP(ctx, target)
+	if e.chain != nil && e.chain.Enabled() {
+		conn, err = e.chain.Dial(ctx, target)
+	} else if e.vpsDial != nil {
+		conn, err = e.vpsDial(ctx, target)
 	} else {
 		return nil, fmt.Errorf("no dialer available")
 	}
@@ -1826,22 +1898,13 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 func (e *Engine) DialUDP(ctx context.Context, target string) (net.Conn, error) {
 	e.mu.RLock()
 	split := e.splitEngine
-	dnsH := e.dnsHandler
 	e.mu.RUnlock()
 
 	host, _, err := net.SplitHostPort(target)
 	if err != nil {
 		host = target
 	}
-	var ip net.IP
-	if dnsH != nil && dnsH.FakeIP() != nil {
-		if parsedIP := net.ParseIP(host); parsedIP != nil && dnsH.FakeIP().Contains(parsedIP) {
-			if domain, _ := dnsH.FakeIP().Acquire(parsedIP); domain != "" {
-				host = domain
-			}
-		}
-	}
-	ip = net.ParseIP(host)
+	ip := net.ParseIP(host)
 
 	// 分流匹配：如果目标属于 DIRECT，直接走物理网卡 DialPhysicalDirect
 	if split != nil && split.Match(host, ip) == DIRECT {
@@ -1942,12 +2005,12 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 		return err
 	}
 
-	ln, err := net.Listen("tcp", targetAddr)
+	ln, err := e.mixedListen("tcp", targetAddr)
 	moved := false
 	if err != nil && targetAddr == defaultMixedListen {
 		firstErr := err
 		for _, alt := range residentFallbackAddrs() {
-			if l2, e2 := net.Listen("tcp", alt); e2 == nil {
+			if l2, e2 := e.mixedListen("tcp", alt); e2 == nil {
 				log.Printf("[PROXY] %s unavailable (%v); resident mixed proxy moved to %s", targetAddr, firstErr, l2.Addr())
 				ln, err, targetAddr, moved = l2, nil, l2.Addr().String(), true
 				rememberResidentPort(l2.Addr())
@@ -1985,11 +2048,44 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 	e.mu.Unlock()
 
 	go func() {
-		for {
+		ctx := e.daemonCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		for backoff := 5 * time.Millisecond; ; {
 			conn, err := ln.Accept()
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if isTemporaryAcceptErr(err) {
+					log.Printf("[PROXY] resident mixed proxy temp accept error: %v; retry in %v", err, backoff)
+					t := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+						return
+					case <-t.C:
+					}
+					backoff = min(backoff*2, time.Second)
+					e.mu.Lock()
+					same := e.mixedListener == ln
+					e.mu.Unlock()
+					if same {
+						continue
+					}
+					return
+				}
+				e.mu.Lock()
+				if e.mixedListener == ln {
+					e.mixedListener = nil
+				}
+				e.mu.Unlock()
+				_ = ln.Close()
+				log.Printf("[PROXY] resident mixed proxy accept failed permanently: %v", err)
 				return
 			}
+			backoff = 5 * time.Millisecond
 			// NEW-08: 本地绑定加固，非回环地址一律拒绝
 			rHost, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 			if rHost != "127.0.0.1" && rHost != "::1" && !strings.HasPrefix(rHost, "127.") {
@@ -2009,6 +2105,12 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 	}()
 	log.Printf("[PROXY] resident mixed proxy listening on %s (permanent daemon)", actualAddr)
 	return nil
+}
+
+func isTemporaryAcceptErr(err error) bool {
+	var ne net.Error
+	var te interface{ Temporary() bool }
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || (errors.As(err, &ne) && ne.Timeout()) || (errors.As(err, &te) && te.Temporary())
 }
 
 // startMixedProxy 启动 SOCKS5 + HTTP CONNECT 混合端口监听 (兼容旧接口)
@@ -2071,61 +2173,9 @@ func (e *Engine) handleSocks5(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	e.mu.RLock()
-	authToken := e.socksAuthToken
-	e.mu.RUnlock()
-
-	if authToken != "" {
-		hasUserPass := false
-		for _, m := range methods {
-			if m == 0x02 { // USERNAME/PASSWORD 认证
-				hasUserPass = true
-				break
-			}
-		}
-		if !hasUserPass {
-			_, _ = conn.Write([]byte{0x05, 0xFF}) // No acceptable methods
-			return
-		}
-		// 响应选择 0x02 认证
-		if _, err := conn.Write([]byte{0x05, 0x02}); err != nil {
-			return
-		}
-		// 读取子协商版本与用户名密码
-		ver, err := br.ReadByte()
-		if err != nil || ver != 0x01 {
-			return
-		}
-		ulen, err := br.ReadByte()
-		if err != nil {
-			return
-		}
-		user := make([]byte, ulen)
-		if _, err := io.ReadFull(br, user); err != nil {
-			return
-		}
-		plen, err := br.ReadByte()
-		if err != nil {
-			return
-		}
-		pass := make([]byte, plen)
-		if _, err := io.ReadFull(br, pass); err != nil {
-			return
-		}
-
-		// 密码常数时间核对 (NEW-08)
-		if subtle.ConstantTimeCompare(pass, []byte(authToken)) != 1 {
-			_, _ = conn.Write([]byte{0x01, 0x01}) // 认证失败
-			return
-		}
-		if _, err := conn.Write([]byte{0x01, 0x00}); err != nil { // 认证成功
-			return
-		}
-	} else {
-		// 响应无鉴权 (0x05, 0x00)
-		if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
-			return
-		}
+	// 响应无鉴权 (0x05, 0x00)
+	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+		return
 	}
 
 	// 读取请求头
@@ -2143,7 +2193,7 @@ func (e *Engine) handleSocks5(conn net.Conn, br *bufio.Reader) {
 	_ = conn.SetReadDeadline(time.Time{}) // 握手完成，清除 deadline
 
 	if cmd == 0x03 { // UDP ASSOCIATE
-		e.handleSocks5UDPAssociate(conn, host, port)
+		e.handleSocks5UDPAssociate(conn)
 		return
 	}
 	if cmd != 0x01 { // 仅支持 CONNECT (0x01) 与 UDP ASSOCIATE (0x03)
@@ -2154,7 +2204,7 @@ func (e *Engine) handleSocks5(conn net.Conn, br *bufio.Reader) {
 	target := fmt.Sprintf("%s:%d", host, port)
 
 	residentCtx := context.WithValue(e.daemonCtx, residentConnContextKey{}, true)
-	ctx, cancel := context.WithTimeout(residentCtx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(residentCtx, e.residentDialTimeout())
 	dialStart := time.Now()
 	remote, err := e.DialTCP(ctx, target)
 	dial := time.Since(dialStart)
@@ -2184,7 +2234,7 @@ func (e *Engine) handleHTTPConnect(conn net.Conn, br *bufio.Reader) {
 
 	target := req.RequestURI
 	residentCtx := context.WithValue(e.daemonCtx, residentConnContextKey{}, true)
-	ctx, cancel := context.WithTimeout(residentCtx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(residentCtx, e.residentDialTimeout())
 	dialStart := time.Now()
 	remote, err := e.DialTCP(ctx, target)
 	dial := time.Since(dialStart)
@@ -2237,7 +2287,7 @@ func readSocks5Target(br *bufio.Reader, atyp byte) (string, uint16, error) {
 	return host, port, nil
 }
 
-func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn, clientHost string, clientPort uint16) {
+func (e *Engine) handleSocks5UDPAssociate(tcpConn net.Conn) {
 	localUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		_, _ = tcpConn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})

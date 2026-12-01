@@ -185,23 +185,24 @@ func main() {
 		})
 	})
 
-	// 2c. 链式代理配置 (静态住宅出口净化)
+	// 2c. 链式代理配置 (静态住宅出口净化；GET/POST 绝不回传密码)
 	mux.HandleFunc("/api/v1/chain/config", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost {
-			var cfg client.ChainProxyConfig
-			if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			var req client.ChainProxyUpdateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, `{"status":"error","error":"invalid json body"}`, http.StatusBadRequest)
 				return
 			}
-			if err := eng.SetChainProxyConfig(cfg); err != nil {
+			pub, err := eng.UpdateChainProxyConfig(req)
+			if err != nil {
 				_ = json.NewEncoder(w).Encode(map[string]any{"status": "error", "error": err.Error()})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "config": eng.GetChainProxyConfig()})
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "config": pub})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "config": eng.GetChainProxyConfig()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "config": eng.GetChainProxyPublicConfig()})
 	})
 
 	// 2b. 读取已保存的订阅地址（界面启动时用；WebView2 的 localStorage 不跨启动保留）
