@@ -173,33 +173,36 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	e.mu.Unlock()
 
 	tr.enter("data-plane")
-	e.stackEngine = NewStackEngineWithConn(host.Device(), ipConn, e.dnsHandler)
-	e.stackEngine.SetKillSwitch(e.killSwitch.Load())
-	if err := e.stackEngine.Start(); err != nil {
+	se := NewStackEngineWithConn(host.Device(), ipConn, e.dnsHandler)
+	se.SetKillSwitch(e.killSwitch.Load())
+	if err := se.Start(); err != nil {
 		e.releaseTunLocked()
 		return fmt.Errorf("start data plane: %w", err)
 	}
+	e.mu.Lock()
+	se.SetKillSwitch(e.killSwitch.Load())
+	e.stackEngine = se
+	e.mu.Unlock()
 	// 断线恢复：数据泵断开后自动重建 CONNECT-IP（M2-9）
-	e.startReconnector(e.rootCtx, e.stackEngine, host, prefix)
-	e.stackEngine.SetWebRTCActive(true)
+	e.startReconnector(e.rootCtx, se, host, prefix)
+	se.SetWebRTCActive(true)
 	tr.finish()
 	log.Printf("[ENGINE] TUN %s up: %s, %d IPv4 + %d IPv6 routes", tunName, prefix, len(plan.IPv4), len(plan.IPv6))
 	return nil
 }
 
 // releaseTunLocked 停止数据面并销毁自有网卡（其上的地址、路由、DNS 及防护规则随之清除）；幂等。
-// 调用方不得持有 e.mu（本函数在 e.mu 下摘下 tunHost，再在锁外关闭）。
+// 调用方不得持有 e.mu（本函数在 e.mu 下摘下 stackEngine 与 tunHost，再在锁外关闭）。
 func (e *Engine) releaseTunLocked() {
 	e.resetAIState()
-	if e.stackEngine != nil {
-		e.stackEngine.SetWebRTCActive(false)
-		e.stackEngine.Stop()
-		e.stackEngine = nil
-	}
 	e.mu.Lock()
-	host := e.tunHost
-	e.tunHost = nil
+	se, host := e.stackEngine, e.tunHost
+	e.stackEngine, e.tunHost = nil, nil
 	e.mu.Unlock()
+	if se != nil {
+		se.SetWebRTCActive(false)
+		se.Stop()
+	}
 	if host != nil {
 		if err := host.Close(); err != nil {
 			log.Printf("[ENGINE] close TUN: %v", err)

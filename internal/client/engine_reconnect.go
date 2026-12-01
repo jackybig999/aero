@@ -97,7 +97,10 @@ func (e *Engine) reconnectOnce(ctx context.Context, stack *StackEngine, host tun
 
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
-	if ctx.Err() != nil || !e.running.Load() || e.stackEngine != stack {
+	e.mu.RLock()
+	curStack := e.stackEngine
+	e.mu.RUnlock()
+	if ctx.Err() != nil || !e.running.Load() || curStack != stack {
 		e.retireAIConn(conn)
 		_ = conn.Close()
 		return cur, errReconnectAborted
