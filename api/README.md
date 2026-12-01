@@ -23,4 +23,5 @@
 ## 删除的旧接口
 - M1 过渡（2026-11-10）：`/sub/admin` 匿名访问已关闭（返回 404，与未知路径不可区分）；管理员订阅暂由不可猜测的 `/sub/{secret}` 提供，M3 由 C3 签名 token + C5 订阅契约取代。
 - `/sub/admin` 匿名访问、`/sub/{secret}`、`/admin/subs`（sub 写 edge）、`/admin/ech` 写入、`/console/api/warp/install|uninstall`、`Aero-Timestamp`/`Aero-Nonce`。
+- 2026-12-01 用户裁决（豁免）：`GET /geodata/direct-list`、`GET /api/v1/geodata/direct`（HEAD 同）是公开的直连规则数据，**客户端不带凭据、经物理网卡直接拉取**，不属于“未鉴权只见伪装站”的范围；内容是公共 geo 规则，不含用户或节点信息。其余未鉴权路径仍一律遵守伪装站规则。
 - 2026-11-12 已删除（C13 取代）：`/admin/status`、`/admin/version`、`/admin/reload`、`/admin/tokens`、`/admin/ech`；旧 `/admin/*` 未鉴权返回伪装站。`/admin/subs` 保留至签名 token 过渡期结束。
