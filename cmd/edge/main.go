@@ -33,6 +33,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "check" {
 		os.Exit(checkCmd(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		os.Exit(adminCmd(os.Args[2:]))
+	}
 	showVer := flag.Bool("version", false, "print version and exit")
 	listen := flag.String("listen", ":443", "listen address (e.g. :443)")
 	domain := flag.String("domain", "", "public domain or SNI")
@@ -263,6 +266,34 @@ func checkCertCmd(args []string) int {
 	return 0
 }
 
+func resolveDataDir(dir, cfg string) (string, error) {
+	if dir != "" {
+		return dir, nil
+	}
+	if cfg == "" {
+		if _, err := os.Stat(defaultConfigPath); err == nil {
+			cfg = defaultConfigPath
+		}
+	}
+	if cfg != "" {
+		var c struct {
+			DataDir string `json:"data_dir"`
+		}
+		b, err := os.ReadFile(cfg)
+		if err == nil {
+			err = json.Unmarshal(b, &c)
+		}
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", cfg, err)
+		}
+		dir = c.DataDir
+	}
+	if dir == "" {
+		dir = defaultDataDir()
+	}
+	return dir, nil
+}
+
 // cleanupHostCmd 实现 `aero-edge cleanup-host [-data-dir DIR] [-config FILE]`：edge 停止后还原宿主状态
 // （带标记的规则、ip_forward）。供 systemd ExecStopPost 调用（含崩溃），也可手动执行；edge 运行中时拒绝。
 // 数据目录与服务一致：-data-dir 优先，其次配置文件的 data_dir（-config 或已存在的 /etc/aero/edge.json），最后默认值。
@@ -273,31 +304,10 @@ func cleanupHostCmd(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	dir := *dataDir
-	if dir == "" {
-		path := *configPath
-		if path == "" {
-			if _, err := os.Stat("/etc/aero/edge.json"); err == nil {
-				path = "/etc/aero/edge.json"
-			}
-		}
-		if path != "" {
-			var c struct {
-				DataDir string `json:"data_dir"`
-			}
-			b, err := os.ReadFile(path)
-			if err == nil {
-				err = json.Unmarshal(b, &c)
-			}
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "cleanup-host: read %s: %v\n", path, err)
-				return 1
-			}
-			dir = c.DataDir
-		}
-	}
-	if dir == "" {
-		dir = defaultDataDir()
+	dir, err := resolveDataDir(*dataDir, *configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cleanup-host: %v\n", err)
+		return 1
 	}
 	if err := edge.CleanupHost(dir); err != nil {
 		fmt.Fprintf(os.Stderr, "cleanup-host: %v\n", err)
