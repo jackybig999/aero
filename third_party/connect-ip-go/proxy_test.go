@@ -285,3 +285,22 @@ func TestClosing(t *testing.T) {
 	_, err = server.WritePacket(ipv6Packet)
 	require.ErrorIs(t, err, net.ErrClosed)
 }
+
+// 确定性回归：连接已被标记关闭（closeChan 已关）但底层 QUIC 连接仍可写时，WritePacket 必须返回 closeErr，
+// 而不是把包交给 SendDatagram 后返回 nil（TestClosing 在高负载下偶发失败的根因）。
+func TestWritePacketAfterClosed(t *testing.T) {
+	ipv6Packet := []byte{
+		0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A,
+		0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+		0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x88,
+	}
+	_, server := setupConns(t)
+	_, err := server.WritePacket(ipv6Packet)
+	require.NoError(t, err) // 未关闭时正常发送
+	server.mu.Lock()
+	server.closeErr = &CloseError{Remote: true}
+	close(server.closeChan)
+	server.mu.Unlock()
+	_, err = server.WritePacket(ipv6Packet)
+	require.ErrorIs(t, err, net.ErrClosed)
+}

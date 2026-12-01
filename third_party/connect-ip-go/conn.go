@@ -663,6 +663,13 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 	if c.mode == DataModeCapsule {
 		return c.writePacketCapsule(b)
 	}
+	// 连接已关闭时必须报错（与 capsule 模式一致）：SendDatagram 只在底层 QUIC 连接/流也已关闭后才失败，
+	// 对端先关闭的窗口内会返回 nil，调用方把包当成已发出。closeErr 在 close(closeChan) 之前写入。
+	select {
+	case <-c.closeChan:
+		return nil, c.closeErr
+	default:
+	}
 	data, err := c.composeDatagram(b)
 	if err != nil {
 		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)

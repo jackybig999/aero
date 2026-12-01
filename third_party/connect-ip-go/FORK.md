@@ -11,7 +11,7 @@
 | 文件 | 性质 | 内容 |
 |---|---|---|
 | `datamode.go` | 新增 | `DataMode`（`DataModeDatagram` 默认、`DataModeCapsule`）；`(*Proxy).ProxyWithMode`、`(*ClientConn).DialWithMode`；`(*Conn).DataMode`、`DroppedModeMismatch`；DATAGRAM capsule 的编码与拆包；队列常量 |
-| `conn.go` | 修改 | `Conn` 增加 `mode` 等字段；`newProxiedConn` 改为包装 `newProxiedConnMode`；`readFromStream` 增加 DATAGRAM capsule 分支（`handleDataCapsule`）；`writeToStream` 出队后通知写端；`ReadPacket`/`WritePacket` 在 capsule 模式下走 `readPacketCapsule`/`writePacketCapsule` |
+| `conn.go` | 修改 | `Conn` 增加 `mode` 等字段；`newProxiedConn` 改为包装 `newProxiedConnMode`；`readFromStream` 增加 DATAGRAM capsule 分支（`handleDataCapsule`）；`writeToStream` 出队后通知写端；`ReadPacket`/`WritePacket` 在 capsule 模式下走 `readPacketCapsule`/`writePacketCapsule`；数据报模式的 `WritePacket` 在连接已关闭时先返回 `closeErr`（原先对端先关闭的窗口内会返回 nil，`TestClosing` 在高负载下偶发失败；检查与发送之间仍有极小窗口，只能降低概率，不能保证 `SendDatagram` 之后才关闭的包被拒绝） |
 | `client.go` | 修改 | `dial` 改为包装 `dialMode`，其余不变 |
 | `datamode_test.go` | 新增 | 编码、往返、反压不丢不乱序、对端关闭后已排队的包仍交付、多写者并发、Close 释放阻塞写、模式不一致丢弃、未知 Context ID、畸形 capsule 关闭连接、真实 HTTP/3 端到端（两种模式）、模糊测试 `FuzzCapsuleStream` |
 
