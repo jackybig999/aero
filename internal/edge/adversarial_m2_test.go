@@ -347,9 +347,9 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 	}
 
 	// Check Server Address in bootstrap document: must NOT contain :443
-	docJSON, err := store.DocumentJSON()
+	docJSON, err := store.AdminDocumentJSON()
 	if err != nil {
-		t.Fatalf("DocumentJSON: %v", err)
+		t.Fatalf("AdminDocumentJSON: %v", err)
 	}
 	var doc SubDocument
 	if err := json.Unmarshal(docJSON, &doc); err != nil {

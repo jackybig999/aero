@@ -170,7 +170,9 @@ func TestEngineDialTCP_ChainProxy(t *testing.T) {
 		}
 		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nOK_HTTP"))
 	})
-	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "http", Host: hh, Port: hp})
+	if err := eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "http", Host: hh, Port: hp}); err != nil {
+		t.Fatal(err)
+	}
 	hc, err := eng.DialTCP(context.Background(), "web.example.net:8443")
 	if err != nil {
 		t.Fatal(err)
@@ -182,11 +184,22 @@ func TestEngineDialTCP_ChainProxy(t *testing.T) {
 	}
 
 	// 4. 网关不可达 + 握手超时（缩短超时）：均报错且绝不回落 VPS
-	closedLn, _ := net.Listen("tcp", "127.0.0.1:0")
-	ch, cps, _ := net.SplitHostPort(closedLn.Addr().String())
-	cp, _ := strconv.Atoi(cps)
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, cps, err := net.SplitHostPort(closedLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := strconv.Atoi(cps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = closedLn.Close()
-	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "http", Host: ch, Port: cp})
+	if err := eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "http", Host: ch, Port: cp}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := eng.DialTCP(context.Background(), "fail.example.net:443"); err == nil || vpsCalls.Load() != 1 {
 		t.Fatalf("unreachable gateway: err=%v vps=%d", err, vpsCalls.Load())
 	}
@@ -195,7 +208,9 @@ func TestEngineDialTCP_ChainProxy(t *testing.T) {
 	chainHandshakeTimeout = 80 * time.Millisecond
 	defer func() { chainHandshakeTimeout = oldTO }()
 	gh, gp := startOneConnServer(t, func(conn net.Conn) { time.Sleep(400 * time.Millisecond) })
-	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "socks5", Host: gh, Port: gp})
+	if err := eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "socks5", Host: gh, Port: gp}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := eng.DialTCP(context.Background(), "hang.example.net:443"); err == nil || vpsCalls.Load() != 1 {
 		t.Fatalf("hang timeout: err=%v vps=%d", err, vpsCalls.Load())
 	}
@@ -210,8 +225,9 @@ func TestChainProxyConfigAPI_PasswordRedactedAndAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rawJSON, _ := json.Marshal(pub); strings.Contains(string(rawJSON), "TOP_SECRET") || !pub.PasswordSet {
-		t.Fatalf("public config leaked or missing password_set: %s", rawJSON)
+	rawJSON, err := json.Marshal(pub)
+	if err != nil || strings.Contains(string(rawJSON), "TOP_SECRET") || !pub.PasswordSet {
+		t.Fatalf("public config leaked or missing password_set: err=%v json=%s", err, rawJSON)
 	}
 	if runtime.GOOS != "windows" {
 		if info, err := os.Stat(filepath.Join(dir, "chain_proxy.json")); err != nil || info.Mode().Perm() != 0o600 {
@@ -237,8 +253,13 @@ func TestChainProxyConfigAPI_PasswordRedactedAndAtomic(t *testing.T) {
 		t.Fatalf("explicit empty password should clear: pub=%+v", pub3)
 	}
 
-	badBytes, _ := json.Marshal(ChainProxyConfig{Enabled: true, Protocol: "https", Host: "bad", Port: 443, Password: "LEAK"})
-	_ = os.WriteFile(filepath.Join(dir, "chain_proxy.json"), badBytes, 0o600)
+	badBytes, err := json.Marshal(ChainProxyConfig{Enabled: true, Protocol: "https", Host: "bad", Port: 443, Password: "LEAK"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "chain_proxy.json"), badBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var logBuf bytes.Buffer
 	orig := log.Writer()
 	log.SetOutput(&logBuf)
@@ -265,7 +286,10 @@ func TestResidentDialTimeout_ChainProxy(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	}
 	eng.vpsDial = func(ctx context.Context, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
@@ -280,9 +304,17 @@ func TestResidentDialTimeout_ChainProxy(t *testing.T) {
 			}(c)
 		}
 	}()
-	gh, gpStr, _ := net.SplitHostPort(ln.Addr().String())
-	gp, _ := strconv.Atoi(gpStr)
-	_ = eng.StartResidentMixedProxy("127.0.0.1:0")
+	gh, gpStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gp, err := strconv.Atoi(gpStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.StartResidentMixedProxy("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
 	dialProxy := func(socks bool) bool {
 		c, err := net.DialTimeout("tcp", eng.GetState().Listen, time.Second)
 		if err != nil {
@@ -301,14 +333,21 @@ func TestResidentDialTimeout_ChainProxy(t *testing.T) {
 				return false
 			}
 		}
-		all, _ := io.ReadAll(c)
-		return string(all) == "SLOW_GW_OK"
+		all, err := io.ReadAll(c)
+		return err == nil && string(all) == "SLOW_GW_OK"
 	}
-	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "socks5", Host: gh, Port: gp})
+	if err := eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "socks5", Host: gh, Port: gp}); err != nil {
+		t.Fatal(err)
+	}
 	if eng.residentDialTimeout() != residentBaseDialTimeout+chainHandshakeTimeout || !dialProxy(true) || !dialProxy(false) {
 		t.Fatal("enabled chain proxy failed timeout check")
 	}
-	_ = eng.SetChainProxyConfig(ChainProxyConfig{Enabled: false, Protocol: "socks5", Host: gh, Port: gp})
+	if err := eng.SetChainProxyConfig(ChainProxyConfig{Enabled: false, Protocol: "socks5", Host: gh, Port: gp}); err != nil {
+		t.Fatal(err)
+	}
+	if eng.residentDialTimeout() != residentBaseDialTimeout {
+		t.Fatalf("disabled timeout with non-nil chain = %v, want %v", eng.residentDialTimeout(), residentBaseDialTimeout)
+	}
 	if dialProxy(true) || dialProxy(false) {
 		t.Fatal("disabled chain proxy unexpectedly succeeded")
 	}

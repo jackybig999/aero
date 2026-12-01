@@ -104,14 +104,23 @@ func TestWriteFileAtomicConcurrentAndFailure(t *testing.T) {
 			t.Fatalf("perm=%v err=%v", info, err)
 		}
 	}
-	targetDir := t.TempDir()
+	targetParent := t.TempDir()
+	targetDir := filepath.Join(targetParent, "subdir")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	keep := filepath.Join(targetDir, "keep.txt")
-	_ = os.WriteFile(keep, []byte("old"), 0o600)
+	if err := os.WriteFile(keep, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if writeFileAtomic(targetDir, []byte("new"), 0o600) == nil {
 		t.Fatal("expected error replacing non-empty dir")
 	}
 	if b, _ := os.ReadFile(keep); string(b) != "old" {
 		t.Fatalf("keep.txt altered: %q", b)
+	}
+	if entries, _ := os.ReadDir(targetParent); len(entries) != 1 || entries[0].Name() != "subdir" {
+		t.Fatalf("leftover tmp in parent: %v", entries)
 	}
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Log("skipping 0o555 parent dir subtest under root/windows")
@@ -128,11 +137,4 @@ func TestWriteFileAtomicConcurrentAndFailure(t *testing.T) {
 	if b, _ := os.ReadFile(roTarget); !bytes.Equal(b, oldData) {
 		t.Fatalf("target modified: %q", b)
 	}
-}
-
-// DocumentJSON 仅测试用，从 sub.go 迁出。
-func (s *SubStore) DocumentJSON() ([]byte, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return json.Marshal(s.meta.Document.withTransports())
 }

@@ -40,10 +40,6 @@ func TestSubscriptionOutputsDeclareTransports(t *testing.T) {
 	}
 	want := []string{"datagram", "capsule"}
 
-	def, err := store.DocumentJSON()
-	if err != nil {
-		t.Fatal(err)
-	}
 	admin, err := store.AdminDocumentJSON()
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +53,7 @@ func TestSubscriptionOutputsDeclareTransports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, body := range map[string][]byte{"default": def, "admin": admin, "user": user, "client-sub.json": clientSub} {
+	for name, body := range map[string][]byte{"admin": admin, "user": user, "client-sub.json": clientSub} {
 		assertSubConforms(t, body) // 字段必须在 api/subscription.schema.json 里
 		got := serverTransports(t, body)
 		if len(got) == 0 {
@@ -97,7 +93,7 @@ func TestSubscriptionOutputsDeclareTransports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	def2, err := store2.DocumentJSON()
+	def2, err := store2.AdminDocumentJSON()
 	if err != nil {
 		t.Fatal(err)
 	}
