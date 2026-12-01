@@ -131,7 +131,7 @@ func downloadParallelLazy(ctx context.Context, url, dest string, progress func(p
 	var mu sync.Mutex
 	var ok []*kdlRoute
 	var total int64
-	var lastErr error
+	var lastErr, sizeMismatch error
 	probe := func(r *kdlRoute) {
 		defer wg.Done()
 		t, err := kdlProbe(ctx, r, r.urlOr(url))
@@ -143,6 +143,11 @@ func downloadParallelLazy(ctx context.Context, url, dest string, progress func(p
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", r.label, err)
 			log.Printf("[KERNEL-FETCH] 线路 %s 试读失败: %v", r.label, err)
+			return
+		}
+		if total > 0 && t != total {
+			sizeMismatch = fmt.Errorf("各线路文件大小不一致: 已有 %d，%s 返回 %d", total, r.label, t)
+			log.Printf("[KERNEL-FETCH] %v", sizeMismatch)
 			return
 		}
 		log.Printf("[KERNEL-FETCH] 线路 %s 试读速度 %.0f KB/s", r.label, r.speed/1024)
@@ -164,6 +169,9 @@ func downloadParallelLazy(ctx context.Context, url, dest string, progress func(p
 		}()
 	}
 	wg.Wait()
+	if sizeMismatch != nil {
+		return sizeMismatch
+	}
 	if len(ok) == 0 {
 		return fmt.Errorf("所有线路试读失败: %v", lastErr)
 	}
@@ -220,7 +228,7 @@ func downloadParallelLazy(ctx context.Context, url, dest string, progress func(p
 				for try := 0; try < kdlChunkTries; try++ {
 					// 头一次只用够快的线路（速度不低于最快的 1/3，见 kdlSlowRatio），失败后依次换下一条，实现“慢线路自动让位”。
 					r := pickRoute(ok, fast, w, try)
-					if err = kdlFetchChunk(ctx, r, r.urlOr(url), f, start, end, &done, report); err == nil {
+					if err = kdlFetchChunk(ctx, r, r.urlOr(url), f, start, end, total, &done, report); err == nil {
 						break
 					}
 					if ctx.Err() != nil {
@@ -272,17 +280,20 @@ func pickRoute(ok, fast []*kdlRoute, w, try int) *kdlRoute {
 
 // kdlFetchChunk 取一个块并写到文件对应位置；20 秒没有新数据就放弃本次（由调用方换线路重试）。
 // 失败时已写入的字节从计数里扣回，保证进度不会超过真实完成量。
-func kdlFetchChunk(ctx context.Context, r *kdlRoute, url string, f *os.File, start, end int64, done *atomic.Int64, report func()) error {
+func kdlFetchChunk(ctx context.Context, r *kdlRoute, url string, f *os.File, start, end, total int64, done *atomic.Int64, report func()) error {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	idle := time.AfterFunc(kdlIdleTimeout, cancel)
 	defer idle.Stop()
 
-	resp, _, err := kdlGetRange(cctx, r.client, url, start, end)
+	resp, gotTotal, err := kdlGetRange(cctx, r.client, url, start, end)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if gotTotal > 0 && gotTotal != total {
+		return fmt.Errorf("下载中途文件大小变化: %d -> %d", total, gotTotal)
+	}
 
 	var wrote int64
 	buf := make([]byte, 64<<10)

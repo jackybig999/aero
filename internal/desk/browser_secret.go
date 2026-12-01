@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -188,7 +189,8 @@ func browserMigrateProxySecrets(db *sql.DB, dataDir string) error {
 			return err
 		}
 		plainPass := r.pass != "" && !strings.HasPrefix(r.pass, browserSecretPrefix)
-		if plainPass || browserRawHasPassword(r.raw) {
+		_, _, rawPass := browserRawCreds(r.raw)
+		if plainPass || rawPass {
 			todo = append(todo, r)
 		}
 	}
@@ -223,12 +225,21 @@ func browserMigrateProxySecrets(db *sql.DB, dataDir string) error {
 		return err
 	}
 	for _, r := range todo {
-		sealed, err := browserSealSecret(dataDir, r.pass)
+		pass, user := r.pass, r.user
+		if pass == "" {
+			if u, p, ok := browserRawCreds(r.raw); ok {
+				pass = p
+				if user == "" {
+					user = u
+				}
+			}
+		}
+		sealed, err := browserSealSecret(dataDir, pass)
 		if err != nil {
 			_ = tx.Rollback() // 已在报错路径
 			return err
 		}
-		masked := browserMaskedRaw(r.proto, r.user, r.host, r.port)
+		masked := browserMaskedRaw(r.proto, user, r.host, r.port)
 		if _, err := tx.Exec(`UPDATE proxies SET password = ?, raw_input = ? WHERE id = ?`, sealed, masked, r.id); err != nil {
 			_ = tx.Rollback() // 同上
 			return err
@@ -252,15 +263,26 @@ func browserMaskedRaw(proto, user, host string, port int) string {
 	return proto + "://" + hp
 }
 
-// browserRawHasPassword 判断 raw_input 是否带有 user:pass@ 或 host:port:user:pass 形式的密码。
-func browserRawHasPassword(raw string) bool {
+// browserRawCreds 从 user:pass@ 或 4 段代理串提取用户名与密码（因 ADR-0020 边界不直接调 proxy.go）。
+func browserRawCreds(raw string) (user, pass string, has bool) {
 	if i := strings.Index(raw, "://"); i >= 0 {
 		raw = raw[i+3:]
 	}
 	if at := strings.LastIndex(raw, "@"); at >= 0 {
-		return strings.Contains(raw[:at], ":")
+		u, p, ok := strings.Cut(raw[:at], ":")
+		return u, p, ok && p != ""
 	}
-	return strings.Count(raw, ":") >= 3
+	parts := strings.Split(raw, ":")
+	if len(parts) != 4 {
+		return "", "", false
+	}
+	if n, err := strconv.Atoi(parts[1]); err == nil && n > 0 && n <= 65535 {
+		return parts[2], parts[3], parts[3] != ""
+	}
+	if n, err := strconv.Atoi(parts[3]); err == nil && n > 0 && n <= 65535 {
+		return parts[0], parts[1], parts[1] != ""
+	}
+	return "", "", false
 }
 
 // browserSyncDir 尽力把目录项落盘（Windows 不支持打开目录同步，直接跳过）。
