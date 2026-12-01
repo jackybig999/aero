@@ -529,30 +529,6 @@ func ClearCachedSubPorts() {
 	subPortCache = make(map[string]int)
 }
 
-// FormatZeroPortSubURL 格式化纯净零端口订阅 URL: https://{host}/sub/{slug}
-// 严格遵守 Rule 4 零跨系统导入，客户端独立实现契约对齐
-func FormatZeroPortSubURL(domainOrHost, slug string) string {
-	raw := strings.TrimSpace(domainOrHost)
-	raw = strings.TrimPrefix(raw, "http://")
-	raw = strings.TrimPrefix(raw, "https://")
-	if idx := strings.Index(raw, "/"); idx != -1 {
-		raw = raw[:idx]
-	}
-	host, _, err := net.SplitHostPort(raw)
-	if err == nil {
-		raw = host
-	}
-	raw = strings.Trim(raw, "[]")
-	if raw == "" {
-		raw = "127.0.0.1"
-	}
-	if ip := net.ParseIP(raw); ip != nil && ip.To4() == nil {
-		raw = "[" + raw + "]"
-	}
-	cleanSlug := strings.TrimPrefix(slug, "/")
-	return fmt.Sprintf("https://%s/sub/%s", raw, cleanSlug)
-}
-
 // RenderNodeBadgesSlice 根据节点属性生成权威徽章切片
 func RenderNodeBadgesSlice(country string, purityScore int, aiBlocked bool, warpActive bool) []string {
 	var badges []string

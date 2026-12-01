@@ -372,27 +372,6 @@ func (h *ConsoleHandler) primaryDomain() string {
 	return "localhost"
 }
 
-func (h *ConsoleHandler) listenPort() int {
-	if h.server != nil && h.server.cfg.Listen != "" {
-		if _, portStr, err := net.SplitHostPort(h.server.cfg.Listen); err == nil {
-			if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
-				return p
-			}
-		}
-	}
-	if h.subStore != nil {
-		doc := h.subStore.Document()
-		if len(doc.Servers) > 0 && doc.Servers[0].Address != "" {
-			if _, portStr, err := net.SplitHostPort(doc.Servers[0].Address); err == nil {
-				if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
-					return p
-				}
-			}
-		}
-	}
-	return 443
-}
-
 func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.Request, acct AdminAccount) {
 	if h.accounts == nil || h.sessions == nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -529,10 +508,12 @@ func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request)
 		warpProxy, warpAll, warpEnabled, warpHealthy = h.dialGuard.GetWarpStatus()
 	}
 
-	// 管理员订阅 URL（免端口）：仅在已鉴权的控制台返回，路径为不可猜测的 secret。
+	// 管理员订阅 URL（免端口）：仅在已鉴权的控制台返回，未初始化账号时为空。
 	adminURL := ""
-	if h.subStore != nil && h.subStore.Secret() != "" {
-		adminURL = FormatZeroPortSubURL(domain, h.subStore.Secret())
+	if h.subStore != nil {
+		if slug := h.subStore.AdminSlug(); slug != "" {
+			adminURL = FormatZeroPortSubURL(domain, slug)
+		}
 	}
 
 	var userCount int
@@ -874,7 +855,6 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 
 	domain := h.primaryDomain()
 	subURL := FormatZeroPortSubURL(domain, slug)
-	directSubURL := FormatDirectSubURL(domain, h.listenPort(), slug)
 
 	w.WriteHeader(http.StatusOK)
 	writeJSON(w, map[string]any{
@@ -882,7 +862,6 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 		"username":            req.Username,
 		"slug":                slug,
 		"sub_url":             subURL,
-		"direct_sub_url":      directSubURL,
 		"token":               token,
 		"expire_at":           req.ExpireAt,
 		"traffic_limit_bytes": req.TrafficLimitBytes,
@@ -897,7 +876,6 @@ func (h *ConsoleHandler) handleAPIListUsers(w http.ResponseWriter, r *http.Reque
 	}
 
 	domain := h.primaryDomain()
-	listenPort := h.listenPort()
 	userSubs := h.subStore.ListUserSubs()
 	out := make([]map[string]any, 0, len(userSubs))
 	now := time.Now().Unix()
@@ -913,12 +891,10 @@ func (h *ConsoleHandler) handleAPIListUsers(w http.ResponseWriter, r *http.Reque
 		}
 
 		subURL := FormatZeroPortSubURL(domain, u.Slug)
-		directSubURL := FormatDirectSubURL(domain, listenPort, u.Slug)
 		out = append(out, map[string]any{
 			"username":            u.Username,
 			"slug":                u.Slug,
 			"sub_url":             subURL,
-			"direct_sub_url":      directSubURL,
 			"expire_at":           u.ExpireAt,
 			"traffic_limit_bytes": u.TrafficLimitBytes,
 			"traffic_used_bytes":  u.TrafficUsedBytes,

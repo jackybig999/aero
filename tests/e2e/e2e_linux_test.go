@@ -138,9 +138,25 @@ func runRoot(t *testing.T) {
 	_, tunErr := os.Stat("/dev/net/tun")
 	connectIP := tunErr == nil
 	adminKey := hex.EncodeToString(randBytes(32))
+	edgeDataDir := filepath.Join(dir, "edge-data")
+	initOut, err := exec.Command(filepath.Join(dir, "edge"), "admin", "init", "-data-dir", edgeDataDir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("edge admin init: %v\n%s", err, initOut)
+	}
+	var adminUser, adminPass string
+	for _, l := range strings.Split(string(initOut), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "ADMIN_USERNAME="); ok {
+			adminUser = v
+		} else if v, ok := strings.CutPrefix(strings.TrimSpace(l), "ADMIN_PASSWORD="); ok {
+			adminPass = v
+		}
+	}
+	if adminUser == "" || adminPass == "" {
+		t.Fatalf("missing admin credentials in init output: %s", initOut)
+	}
 	cfg := map[string]any{
 		"domain": nodeDomain, "advertise_host": nodeDomain, "listen": ":443",
-		"cert_file": certFile, "key_file": keyFile, "data_dir": filepath.Join(dir, "edge-data"),
+		"cert_file": certFile, "key_file": keyFile, "data_dir": edgeDataDir,
 		"admin_key": adminKey, "connect_ip": connectIP,
 	}
 	cfgFile := filepath.Join(dir, "edge.json")
@@ -152,9 +168,27 @@ func runRoot(t *testing.T) {
 	edge := startEdge(t, dir, cfgFile, httpc)
 	t.Logf("edge up (connect_ip=%v)", connectIP)
 
-	// 管理员订阅地址（经 edge 控制台接口，黑盒）
+	// 管理员订阅地址（经 edge 控制台用户名密码登录获取会话，再查 /console/api/status，黑盒）
+	urlOut, err := exec.Command(filepath.Join(dir, "edge"), "console-url", "-config", cfgFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("edge console-url: %v\n%s", err, urlOut)
+	}
+	loginBody, _ := json.Marshal(map[string]string{"username": adminUser, "password": adminPass})
+	loginResp, err := httpc.Post(strings.TrimRight(strings.TrimSpace(string(urlOut)), "/")+"/login", "application/json", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("console login: %v", err)
+	}
+	var loginRes struct {
+		OK    bool   `json:"ok"`
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(loginResp.Body).Decode(&loginRes)
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK || !loginRes.OK || loginRes.Token == "" {
+		t.Fatalf("console login status=%d ok=%v", loginResp.StatusCode, loginRes.OK)
+	}
 	statusReq, _ := http.NewRequest(http.MethodGet, "https://"+nodeDomain+"/console/api/status", nil)
-	statusReq.Header.Set("Authorization", "Bearer "+adminKey)
+	statusReq.Header.Set("Authorization", "Bearer "+loginRes.Token)
 	resp, err := httpc.Do(statusReq)
 	if err != nil {
 		t.Fatal(err)
@@ -164,8 +198,9 @@ func runRoot(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&st)
 	resp.Body.Close()
-	if !strings.HasPrefix(st.AdminSubURL, "https://") {
-		t.Fatalf("no admin subscription URL: %q", st.AdminSubURL)
+	wantPrefix := "https://" + nodeDomain + "/sub/" + adminUser
+	if !strings.HasPrefix(st.AdminSubURL, wantPrefix) || len(strings.TrimPrefix(st.AdminSubURL, "https://"+nodeDomain+"/sub/")) != len(adminUser)+3 {
+		t.Fatalf("unexpected admin subscription URL %q (want prefix %q + 3 chars)", st.AdminSubURL, wantPrefix)
 	}
 
 	// C：客户端

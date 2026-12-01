@@ -217,7 +217,7 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) {
 	}
 
 	if targetSub == nil {
-		newSlug := GenerateSubscriptionSlug(u.Username)
+		newSlug := GenerateUserSlug(u.Username)
 		seedRaw := make([]byte, 24)
 		_, _ = rand.Read(seedRaw)
 		tokRaw := make([]byte, 16)

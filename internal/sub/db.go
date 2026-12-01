@@ -558,7 +558,7 @@ func (a *AeroDB) UpdateUser(id uint64, params UpdateUserParams) error {
 			}
 			oldSlug := u.SubSlug
 			u.Username = newUsername
-			u.SubSlug = GenerateSubscriptionSlug(newUsername)
+			u.SubSlug = GenerateUserSlug(newUsername)
 			if oldSlug != "" {
 				_, _ = a.db.Exec(`UPDATE subscription SET sub_slug = ? WHERE sub_slug = ?`, u.SubSlug, oldSlug)
 			}

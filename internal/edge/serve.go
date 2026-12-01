@@ -549,6 +549,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	srv.hostStateDir = hostStateDir
 	srv.dataDir = absDataDir
 	adminAccounts := OpenAdminAccountStore(absDataDir)
+	subStore.SetAdminAccountSource(adminAccounts)
 	if consoleSessions, serr := NewConsoleSessions(absDataDir, adminAccounts); serr != nil {
 		log.Printf("[CONSOLE] [WARN] session store unavailable: %v", serr)
 	} else {
@@ -702,7 +703,7 @@ func (s *Server) Start() error {
 
 	s.ready.Store(true)
 	log.Printf("[EDGE] Server started on %s (TLS + QUIC)", s.cfg.Listen)
-	log.Printf("[EDGE] Subscriptions ready: Admin(/sub/<secret>, see console), User(/sub/{username}{6random}) (client-sub: %s/client-sub.json)", s.subStore.Dir())
+	log.Printf("[EDGE] Subscriptions ready: Admin(/sub/{admin}{3random}), User(/sub/{username}{6random}) (client-sub: %s/client-sub.json)", s.subStore.Dir())
 	log.Printf("[EDGE] Tokens loaded from %s (count: %d)", s.tokenStore.Path(), s.tokenStore.v.Count())
 	if trimmedKey := strings.TrimSpace(s.cfg.AdminKey); trimmedKey != "" {
 		if len(trimmedKey) >= minAdminKeyLen {

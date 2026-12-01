@@ -101,17 +101,6 @@ type Subscription struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
-func GenerateSubscriptionSlug(username string) string {
-	b := make([]byte, 3)
-	_, _ = rand.Read(b)
-	rand6 := hex.EncodeToString(b) // 3 bytes = 6 hex chars
-	cleanUser := strings.ToLower(strings.TrimSpace(username))
-	if cleanUser == "" {
-		cleanUser = "sub"
-	}
-	return fmt.Sprintf("%s%s", cleanUser, rand6)
-}
-
 type CreateUserParams struct {
 	Username   string
 	Password   string
@@ -185,12 +174,12 @@ func ValidatePassword(p string) error {
 }
 
 func GenerateUserSlug(username string) string {
-	clean := strings.ToLower(strings.Map(func(r rune) rune {
+	clean := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
 			return r
 		}
 		return -1
-	}, username))
+	}, strings.ToLower(username))
 	if clean == "" {
 		clean = "user"
 	}
@@ -1226,7 +1215,7 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 
 	now := time.Now()
 	exp := now.AddDate(0, int(req.DurationMonth), 0)
-	slug := GenerateSubscriptionSlug(u.Username)
+	slug := GenerateUserSlug(u.Username)
 	subID := fmt.Sprintf("sub_%s", slug)
 
 	sub := &Subscription{

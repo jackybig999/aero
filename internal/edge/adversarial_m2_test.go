@@ -379,7 +379,8 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 	if respAnon.StatusCode != http.StatusNotFound {
 		t.Fatalf("anonymous GET /sub/admin expected 404, got %d", respAnon.StatusCode)
 	}
-	respAdmin, err := http.Get(ts.URL + "/sub/" + store.Secret())
+	bindTestAdminAccount(t, store.Dir(), store)
+	respAdmin, err := http.Get(ts.URL + "/sub/" + store.AdminSlug())
 	if err != nil {
 		t.Fatalf("GET /sub/{secret}: %v", err)
 	}

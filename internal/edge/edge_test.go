@@ -346,14 +346,15 @@ func TestSubscriptionStoreAndSigning(t *testing.T) {
 		t.Fatalf("response body must not contain token: %s", recAdmin.Body.String())
 	}
 
-	// 1b. GET /sub/{nodeSecret} -> must return 200
-	reqNode := httptest.NewRequest(http.MethodGet, "/sub/"+store.Secret(), nil)
+	// 1b. GET /sub/{adminSlug} -> must return 200
+	bindTestAdminAccount(t, store.Dir(), store)
+	reqNode := httptest.NewRequest(http.MethodGet, "/sub/"+store.AdminSlug(), nil)
 	recNode := httptest.NewRecorder()
 	if !handler.TryServe(recNode, reqNode) {
-		t.Fatal("TryServe should handle node secret")
+		t.Fatal("TryServe should handle admin slug")
 	}
 	if recNode.Code != http.StatusOK {
-		t.Fatalf("expected 200 for node secret, got %d", recNode.Code)
+		t.Fatalf("expected 200 for admin slug, got %d", recNode.Code)
 	}
 
 	// 2. GET /sub/jacky888abc (User Slug)
@@ -1263,8 +1264,9 @@ func TestSubscriptionLineTypeAndISPAffinity(t *testing.T) {
 		t.Fatalf("expected ISPAffinity 'cm', got %q", doc.Servers[0].ISPAffinity)
 	}
 
-	// Verify /sub/{secret} HTTP response
-	secret := server.subStore.Secret()
+	// Verify /sub/{adminSlug} HTTP response
+	bindTestAdminAccount(t, tmpDir, server.subStore)
+	secret := server.subStore.AdminSlug()
 	req := httptest.NewRequest(http.MethodGet, "/sub/"+secret, nil)
 	w := httptest.NewRecorder()
 	server.ServeHTTP(w, req)
@@ -2658,9 +2660,10 @@ func TestPhase2Gate1SuperadminBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	secretKey := store.Secret()
+	bindTestAdminAccount(t, tmpDir, store)
+	secretKey := store.AdminSlug()
 	if secretKey == "" {
-		t.Fatal("expected non-empty secret key")
+		t.Fatal("expected non-empty admin slug")
 	}
 
 	// Verify client-sub.json exists and is readable
@@ -4150,7 +4153,8 @@ func TestEdge_M2_AdminSub_PermanentAndUnlimited(t *testing.T) {
 	if anon.StatusCode != http.StatusNotFound {
 		t.Fatalf("anonymous GET /sub/admin expected 404, got %d", anon.StatusCode)
 	}
-	resp, err := http.Get(srv.URL + "/sub/" + store.Secret())
+	bindTestAdminAccount(t, store.Dir(), store)
+	resp, err := http.Get(srv.URL + "/sub/" + store.AdminSlug())
 	if err != nil {
 		t.Fatalf("GET /sub/{secret}: %v", err)
 	}

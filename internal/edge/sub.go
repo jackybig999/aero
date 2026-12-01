@@ -4,13 +4,11 @@
 package edge
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -219,9 +217,9 @@ func (u *UserSub) IsTrafficExceeded() bool {
 
 // SubMeta holds on-disk subscription metadata
 type SubMeta struct {
-	Secret   string             `json:"secret"`
-	Document SubDocument        `json:"document"`
-	UserSubs map[string]UserSub `json:"user_subs,omitempty"`
+	AdminSlug string             `json:"admin_slug,omitempty"`
+	Document  SubDocument        `json:"document"`
+	UserSubs  map[string]UserSub `json:"user_subs,omitempty"`
 }
 
 // EnsureSubParams contains parameters for bootstrapping subscription
@@ -246,9 +244,17 @@ type EnsureSubParams struct {
 
 // SubStore manages sub_meta.json and client-sub.json on disk
 type SubStore struct {
-	mu   sync.RWMutex
-	dir  string
-	meta SubMeta
+	mu            sync.RWMutex
+	dir           string
+	meta          SubMeta
+	adminAccounts AdminAccountStore
+}
+
+// SetAdminAccountSource 绑定管理员账号源，用于按当前管理员用户名派生 3 位随机后缀订阅 slug。
+func (s *SubStore) SetAdminAccountSource(src AdminAccountStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.adminAccounts = src
 }
 
 // NewSubStore initializes or loads subscription store from dir
@@ -380,14 +386,6 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 		ECH:         echVal,
 	}
 
-	if s.meta.Secret == "" {
-		sec, err := randomHexSecret(16)
-		if err != nil {
-			return err
-		}
-		s.meta.Secret = sec
-	}
-
 	doc := SubDocument{
 		Version:   "aero/3.0",
 		CreatedAt: time.Now().Unix(),
@@ -428,11 +426,53 @@ func (s *SubStore) writeClientSubLocked() error {
 	return writeFileAtomic(filepath.Join(s.dir, "client-sub.json"), data, 0o600)
 }
 
-// Secret returns the node subscription secret
-func (s *SubStore) Secret() string {
+func isValidAdminSlugFor(slug, username string) bool {
+	if !ValidAdminUsername(username) || len(slug) != len(username)+3 || !strings.HasPrefix(slug, username) {
+		return false
+	}
+	for i := len(username); i < len(slug); i++ {
+		if c := slug[i]; !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// AdminSlug 返回管理员订阅 slug（{管理员用户名}{3位随机码}）；未绑定或账号未初始化时返回 ""。
+func (s *SubStore) AdminSlug() string {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.meta.Secret
+	src, cur := s.adminAccounts, s.meta.AdminSlug
+	s.mu.RUnlock()
+	if src == nil {
+		return ""
+	}
+	acct, err := src.Load()
+	if err != nil || !ValidAdminUsername(acct.Username) {
+		return ""
+	}
+	if isValidAdminSlugFor(cur, acct.Username) {
+		return cur
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if isValidAdminSlugFor(s.meta.AdminSlug, acct.Username) {
+		return s.meta.AdminSlug
+	}
+	suf, err := randomFromAlphabet(adminUsernameAlphabet, 3)
+	if err != nil {
+		return ""
+	}
+	next := acct.Username + suf
+	if _, exists := s.meta.UserSubs[next]; exists {
+		if suf2, rerr := randomFromAlphabet(adminUsernameAlphabet, 3); rerr == nil {
+			next = acct.Username + suf2
+		}
+	}
+	s.meta.AdminSlug = next
+	if err := s.saveLocked(); err != nil {
+		return ""
+	}
+	return next
 }
 
 // Dir returns the data directory
@@ -447,6 +487,7 @@ func (s *SubStore) Document() SubDocument {
 
 // UpsertUserSub adds or updates a user-specific subscription
 func (s *SubStore) UpsertUserSub(sub UserSub) error {
+	adminSlug := s.AdminSlug()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.meta.UserSubs == nil {
@@ -454,6 +495,9 @@ func (s *SubStore) UpsertUserSub(sub UserSub) error {
 	}
 	if sub.Slug == "" {
 		return fmt.Errorf("empty slug")
+	}
+	if (adminSlug != "" && sub.Slug == adminSlug) || (s.meta.AdminSlug != "" && sub.Slug == s.meta.AdminSlug) {
+		return fmt.Errorf("slug %q conflicts with admin subscription", sub.Slug)
 	}
 	if sub.CreatedAt == 0 {
 		sub.CreatedAt = time.Now().Unix()
@@ -574,14 +618,6 @@ func (s *SubStore) UserDocumentJSON(sub UserSub) ([]byte, error) {
 	return json.Marshal(doc.withTransports())
 }
 
-func randomHexSecret(n int) (string, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
 // ExtractSPKIPin extracts SPKI SHA-256 base64 pin from TLS certificate
 func ExtractSPKIPin(cert *tls.Certificate) (string, error) {
 	if cert == nil || len(cert.Certificate) == 0 {
@@ -658,9 +694,9 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
-	// 2. 管理员订阅（永久、不限量）只经不可猜测的 /sub/{secret} 提供，恒定时间比较。
-	// 不存在匿名的管理员订阅路径：/sub/admin 与任意未知路径同样返回 404。
-	if subtle.ConstantTimeCompare([]byte(secret), []byte(h.Store.Secret())) != 1 {
+	// 2. 管理员订阅（永久、不限量）只经 /sub/{admin}{3random} 提供，恒定时间比较；未初始化时不匹配。
+	adminSlug := h.Store.AdminSlug()
+	if adminSlug == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(adminSlug)) != 1 {
 		http.NotFound(w, r)
 		return true
 	}
@@ -774,30 +810,4 @@ func FormatZeroPortSubURL(domainOrHost, slug string) string {
 	}
 	cleanSlug := strings.TrimPrefix(slug, "/")
 	return fmt.Sprintf("https://%s/sub/%s", raw, cleanSlug)
-}
-
-// FormatDirectSubURL formats direct URL with port for testing/preview if port is not 443
-func FormatDirectSubURL(domainOrHost string, port int, slug string) string {
-	raw := strings.TrimSpace(domainOrHost)
-	raw = strings.TrimPrefix(raw, "http://")
-	raw = strings.TrimPrefix(raw, "https://")
-	if idx := strings.Index(raw, "/"); idx != -1 {
-		raw = raw[:idx]
-	}
-	host, _, err := net.SplitHostPort(raw)
-	if err == nil {
-		raw = host
-	}
-	raw = strings.Trim(raw, "[]")
-	if raw == "" {
-		raw = "127.0.0.1"
-	}
-	if ip := net.ParseIP(raw); ip != nil && ip.To4() == nil {
-		raw = "[" + raw + "]"
-	}
-	cleanSlug := strings.TrimPrefix(slug, "/")
-	if port <= 0 || port == 443 {
-		return fmt.Sprintf("https://%s/sub/%s", raw, cleanSlug)
-	}
-	return fmt.Sprintf("https://%s:%d/sub/%s", raw, port, cleanSlug)
 }

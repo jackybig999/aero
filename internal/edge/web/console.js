@@ -414,7 +414,6 @@
           <td>
             <div style="display: flex; gap: 6px; flex-wrap: wrap;">
               <button class="btn btn-secondary btn-sm" onclick="window.AeroCopy('${escapeHtml(u.sub_url)}')">复制零端口链接</button>
-              ${u.direct_sub_url && u.direct_sub_url !== u.sub_url ? `<button class="btn btn-secondary btn-sm" style="border-color: var(--blue);" onclick="window.AeroCopy('${escapeHtml(u.direct_sub_url)}')">复制直连链接 (测试用)</button>` : ''}
             </div>
           </td>
           <td>

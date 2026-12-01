@@ -359,36 +359,6 @@ func TestClearPins_OnApply(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// Feature 20 & Contract Formatting Tests
-// ============================================================================
-
-func TestFormatZeroPortSubURL_ClientContract(t *testing.T) {
-	cases := []struct {
-		host     string
-		slug     string
-		expected string
-	}{
-		{"example.com", "admin", "https://example.com/sub/admin"},
-		{"example.com:8443", "admin", "https://example.com/sub/admin"},
-		{"http://example.com:2083/path", "/jacky888", "https://example.com/sub/jacky888"},
-		{"https://[2001:db8::1]:2087/sub/old", "user123", "https://[2001:db8::1]/sub/user123"},
-		{"192.168.1.1:10443", "superadmin", "https://192.168.1.1/sub/superadmin"},
-		{"", "admin", "https://127.0.0.1/sub/admin"},
-	}
-
-	for _, tc := range cases {
-		out := FormatZeroPortSubURL(tc.host, tc.slug)
-		if out != tc.expected {
-			t.Errorf("FormatZeroPortSubURL(%q, %q) = %q, expected %q", tc.host, tc.slug, out, tc.expected)
-		}
-		// Invariant: MUST NOT contain non-standard port
-		if strings.Contains(out, ":8443") || strings.Contains(out, ":2083") || strings.Contains(out, ":2087") || strings.Contains(out, ":10443") {
-			t.Errorf("URL contains non-standard port: %s", out)
-		}
-	}
-}
-
 func TestRenderNodeBadges(t *testing.T) {
 	// 1. Full badge scenario
 	badges := RenderNodeBadges("US", 95, false, true)

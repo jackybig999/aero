@@ -170,9 +170,9 @@ func TestConsoleAPI_Status_ZeroPortUrls(t *testing.T) {
 	if !strings.HasPrefix(adminURL, "https://") {
 		t.Errorf("admin_sub_url must start with https://, got %q", adminURL)
 	}
-	wantSuffix := "/sub/" + srv.subStore.Secret()
-	if srv.subStore.Secret() == "" || !strings.HasSuffix(adminURL, wantSuffix) {
-		t.Errorf("admin_sub_url must end with the unguessable %q, got %q", wantSuffix, adminURL)
+	wantSuffix := "/sub/" + srv.subStore.AdminSlug()
+	if srv.subStore.AdminSlug() == "" || !strings.HasSuffix(adminURL, wantSuffix) {
+		t.Errorf("admin_sub_url must end with the admin slug %q, got %q", wantSuffix, adminURL)
 	}
 	if strings.HasSuffix(adminURL, "/sub/admin") {
 		t.Errorf("admin_sub_url must not use the anonymous /sub/admin path, got %q", adminURL)
@@ -413,12 +413,18 @@ func TestConsoleAPI_UserHardening_EmailAndDirectURLAndSignature(t *testing.T) {
 	}
 
 	subURL, _ := res["sub_url"].(string)
-	directSubURL, _ := res["direct_sub_url"].(string)
 	if subURL == "" {
 		t.Errorf("expected sub_url to be non-empty")
 	}
-	if directSubURL == "" {
-		t.Errorf("expected direct_sub_url to be non-empty")
+	if _, hasDirect := res["direct_sub_url"]; hasDirect {
+		t.Errorf("direct_sub_url must be removed from create user response, got %v", res["direct_sub_url"])
+	}
+	listReq := httptest.NewRequest(http.MethodGet, "/console/api/users", nil)
+	listReq.Header.Set("Authorization", "Bearer "+tok)
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, listReq)
+	if strings.Contains(listRec.Body.String(), "direct_sub_url") {
+		t.Errorf("direct_sub_url must be removed from list users response: %s", listRec.Body.String())
 	}
 
 	// 2. Fetch user subscription document

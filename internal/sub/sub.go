@@ -397,9 +397,6 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 			}
 		}
 	}
-	if subUrl == "" && slugToUse != "" {
-		subUrl = fmt.Sprintf("https://domain.com/sub/%s", slugToUse)
-	}
 
 	doc := map[string]any{
 		"version":          "aero/3.0",

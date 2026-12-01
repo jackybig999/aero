@@ -74,14 +74,13 @@ func (h *AdminHandler) handleListSubs(w http.ResponseWriter) {
 	}
 	subs := h.subStore.ListUserSubs()
 	adminSub := ""
-	if secret := h.subStore.Secret(); secret != "" {
-		adminSub = "/sub/" + secret
+	if slug := h.subStore.AdminSlug(); slug != "" {
+		adminSub = "/sub/" + slug
 	}
 	writeJSON(w, map[string]any{
-		"subs":       subs,
-		"count":      len(subs),
-		"legacy_sub": adminSub,
-		"admin_sub":  adminSub,
+		"subs":      subs,
+		"count":     len(subs),
+		"admin_sub": adminSub,
 	})
 }
 
