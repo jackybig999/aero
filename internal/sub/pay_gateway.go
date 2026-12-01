@@ -167,40 +167,6 @@ func (r *GatewayRegistry) Get(provider string) (PaymentGateway, error) {
 	return g, nil
 }
 
-// RotateLegacySecrets 启动时把仍用旧密钥加密的支付 API 密钥/Webhook 密钥换成主密钥加密。
-// 解不开的字段（含历史明文）保持原样，计入 failed 由调用方告警。
-func (r *GatewayRegistry) RotateLegacySecrets() (rotated, failed int, err error) {
-	if r.box == nil || r.payDB == nil {
-		return 0, 0, nil
-	}
-	configs, err := r.payDB.ListPayChannelConfigs()
-	if err != nil {
-		return 0, 0, fmt.Errorf("list channel configs: %w", err)
-	}
-	for i := range configs {
-		cfg := configs[i]
-		apiKey, c1, e1 := r.box.rotate(cfg.APIKey)
-		webhook, c2, e2 := r.box.rotate(cfg.WebhookSecret)
-		if e1 != nil {
-			failed++
-		}
-		if e2 != nil {
-			failed++
-		}
-		if !c1 && !c2 {
-			continue
-		}
-		updated, err := r.payDB.UpdatePayChannelSecrets(cfg.ID, cfg.APIKey, cfg.WebhookSecret, apiKey, webhook)
-		if err != nil {
-			return rotated, failed, fmt.Errorf("update %s: %w", cfg.Channel, err)
-		}
-		if updated {
-			rotated++
-		}
-	}
-	return rotated, failed, nil
-}
-
 // Reload queries pay_channel_config from aeropay.db and instantiates Creem and Lemon Squeezy gateways.
 func (r *GatewayRegistry) Reload() error {
 	if r.payDB == nil {

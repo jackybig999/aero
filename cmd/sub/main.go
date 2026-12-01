@@ -175,11 +175,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("vps file store failed: %v", err)
 	}
-	if n, failed, err := vpsDB.RotateLegacySecrets(); err != nil {
-		log.Fatalf("rotate vps secrets failed: %v", err)
-	} else if n > 0 || failed > 0 {
-		log.Printf("[SECURITY] vps.json：%d 个 SSH 口令已换为主密钥加密，%d 个无法用当前密钥链解密（保持原样，请确认 SSH_CRED_KEY/HMAC_SECRET 与旧版一致）", n, failed)
-	}
 	vpsSvc := sub.NewVPSService(vpsDB, box, epStore)
 	vpsSvc.SetNodeService(nodeSvc)
 	vpsSvc.SetUserStore(userDB)
@@ -321,12 +316,6 @@ func main() {
 	aeroHandler.RegisterRoutes(api)
 	gatewayRegistry := sub.NewGatewayRegistry(payDB, box)
 	_ = gatewayRegistry.Reload()
-	// 轮换失败不影响旧密文继续解密，只记日志，不阻止启动。
-	if n, failed, err := gatewayRegistry.RotateLegacySecrets(); err != nil {
-		log.Printf("[SECURITY] 支付配置密文轮换失败（旧密文仍可用）: %v", err)
-	} else if n > 0 || failed > 0 {
-		log.Printf("[SECURITY] 支付配置：%d 个渠道已换为主密钥加密；%d 个字段无法用当前密钥链解密（历史明文，或密钥与旧版不一致），保持原样", n, failed)
-	}
 	payWebhookHandler := sub.NewPayWebhookHandler(gatewayRegistry, payDB, userDB, billingSvc, userSvc, vpsSvc, box)
 	payWebhookHandler.RegisterRoutes(api)
 

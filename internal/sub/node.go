@@ -624,11 +624,9 @@ type Credentials struct {
 	Domain      string `json:"domain,omitempty"`
 }
 
-// SecretBox 用 AES-256-GCM 加密落盘的敏感字段（SSH 口令、VPS IP、支付密钥）。
-// 加密只用主密钥 gcm；解密先试主密钥，再试 legacy（旧版内置/环境派生密钥，仅为读取存量密文）。
+// SecretBox 用 AES-256-GCM 加密落盘的敏感字段（SSH 口令、支付密钥）。
 type SecretBox struct {
-	gcm    cipher.AEAD
-	legacy []cipher.AEAD
+	gcm cipher.AEAD
 }
 
 const credKeyFile = "cred.key"
@@ -636,9 +634,14 @@ const credKeyFile = "cred.key"
 // errCredentialDecrypt 标记“凭据存在但解不开”，与“主机不存在”区分，供 HTTP 层返回 500 而非 404。
 var errCredentialDecrypt = errors.New("credential decrypt failed")
 
-// 旧版本在 SSH_CRED_KEY、HMAC_SECRET 都未设置时使用的内置口令，以及 mid-install.sh 写入的口令。
-// 只用于解密回退，不再用于加密。
-var legacySecretBoxPassphrases = []string{"dev-ssh-cred-key-change-me", "dev-secret-change-me"}
+// errVPSStorage 标记“服务端存储/加密失败”（不是调用方入参问题），HTTP 层据此返回 500 而非 422。
+var errVPSStorage = errors.New("vps storage failure")
+
+// errVPSNotFound / errVPSInvalid：目标不存在（404）与调用方入参不合法（422），供 HTTP 层用 errors.Is 分类。
+var (
+	errVPSNotFound = errors.New("not found")
+	errVPSInvalid  = errors.New("invalid vps parameter")
+)
 
 func newGCM(key []byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key)
@@ -653,45 +656,28 @@ func passphraseGCM(pass string) (cipher.AEAD, error) {
 	return newGCM(sum[:])
 }
 
-// NewSecretBox 取主密钥：环境变量 SSH_CRED_KEY（非空）；否则读取 dataDir/cred.key（64 位十六进制）；
-// 文件不存在才用 CSPRNG 生成并原子写入（0600）。文件存在但内容无效时报错，绝不覆盖。
+// NewSecretBox 取主密钥：环境变量 SSH_CRED_KEY（非空，经 sha256 派生）；否则读取 dataDir/cred.key（64 位十六进制）；
+// 文件不存在才用 CSPRNG 生成并原子写入（0600）。文件存在但内容无效时报错，绝不覆盖；没有任何内置默认口令。
 func NewSecretBox(dataDir string) (*SecretBox, error) {
-	var primaryPass string
-	var primary cipher.AEAD
-	var err error
 	if raw := strings.TrimSpace(os.Getenv("SSH_CRED_KEY")); raw != "" {
-		primaryPass = raw
-		if primary, err = passphraseGCM(raw); err != nil {
-			return nil, err
-		}
-	} else {
-		if dataDir == "" {
-			return nil, errors.New("secret box: data dir is empty and SSH_CRED_KEY is not set")
-		}
-		key, err := loadOrCreateCredKey(filepath.Join(dataDir, credKeyFile))
+		g, err := passphraseGCM(raw)
 		if err != nil {
 			return nil, err
 		}
-		if primary, err = newGCM(key); err != nil {
-			return nil, err
-		}
+		return &SecretBox{gcm: g}, nil
 	}
-	box := &SecretBox{gcm: primary}
-	seen := map[string]bool{primaryPass: primaryPass != ""}
-	cands := []string{strings.TrimSpace(os.Getenv("HMAC_SECRET"))}
-	cands = append(cands, legacySecretBoxPassphrases...)
-	for _, pass := range cands {
-		if pass == "" || seen[pass] {
-			continue
-		}
-		seen[pass] = true
-		g, err := passphraseGCM(pass)
-		if err != nil {
-			return nil, err
-		}
-		box.legacy = append(box.legacy, g)
+	if dataDir == "" {
+		return nil, errors.New("secret box: data dir is empty and SSH_CRED_KEY is not set")
 	}
-	return box, nil
+	key, err := loadOrCreateCredKey(filepath.Join(dataDir, credKeyFile))
+	if err != nil {
+		return nil, err
+	}
+	g, err := newGCM(key)
+	if err != nil {
+		return nil, err
+	}
+	return &SecretBox{gcm: g}, nil
 }
 
 func loadOrCreateCredKey(path string) ([]byte, error) {
@@ -776,50 +762,26 @@ func (b *SecretBox) Encrypt(plain string) (string, error) {
 	return base64.StdEncoding.EncodeToString(out), nil
 }
 
-// rotate 把旧密钥加密的密文换成主密钥加密的新密文（changed=true）；空串或已是主密钥的原样返回。
-// 解不开时返回错误，调用方必须保留原密文。
-func (b *SecretBox) rotate(blob string) (out string, changed bool, err error) {
-	plain, usedLegacy, err := b.decrypt(blob)
-	if err != nil || !usedLegacy {
-		return blob, false, err
-	}
-	enc, err := b.Encrypt(plain)
-	if err != nil {
-		return blob, false, err
-	}
-	return enc, true, nil
-}
-
 func (b *SecretBox) Decrypt(blob string) (string, error) {
-	plain, _, err := b.decrypt(blob)
-	return plain, err
-}
-
-// decrypt 额外返回是否用了旧密钥，供后续把存量密文重加密到主密钥。
-func (b *SecretBox) decrypt(blob string) (plain string, usedLegacy bool, err error) {
 	if blob == "" {
-		return "", false, nil
+		return "", nil
 	}
 	if b == nil || b.gcm == nil {
-		return "", false, errors.New("crypto box not initialized")
+		return "", errors.New("crypto box not initialized")
 	}
 	raw, err := base64.StdEncoding.DecodeString(blob)
 	if err != nil {
-		return "", false, fmt.Errorf("invalid ciphertext: %w", err)
+		return "", fmt.Errorf("invalid ciphertext: %w", err)
 	}
 	ns := b.gcm.NonceSize()
 	if len(raw) < ns {
-		return "", false, errors.New("ciphertext too short")
+		return "", errors.New("ciphertext too short")
 	}
-	if p, err := b.gcm.Open(nil, raw[:ns], raw[ns:], nil); err == nil {
-		return string(p), false, nil
+	plain, err := b.gcm.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", fmt.Errorf("decrypt failed: %w", err)
 	}
-	for _, g := range b.legacy {
-		if p, err := g.Open(nil, raw[:ns], raw[ns:], nil); err == nil {
-			return string(p), true, nil
-		}
-	}
-	return "", false, errors.New("decrypt failed: no matching key")
+	return string(plain), nil
 }
 
 // ----------------------------------------------------------------------
@@ -859,7 +821,7 @@ func (m *MemoryVPSStore) Get(id uint64) (*VPSHost, error) {
 	defer m.mu.RUnlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, errVPSNotFound
 	}
 	cp := *h
 	return &cp, nil
@@ -909,7 +871,7 @@ func (m *MemoryVPSStore) Update(id uint64, p UpdateVPSParams) (*VPSHost, error) 
 	defer m.mu.Unlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, errVPSNotFound
 	}
 	if p.Name != "" {
 		h.Name = p.Name
@@ -944,7 +906,7 @@ func (m *MemoryVPSStore) UpdateMetrics(id uint64, met *HostMetrics, probeOK bool
 	defer m.mu.Unlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	now := time.Now()
 	h.LastProbeAt = &now
@@ -977,7 +939,7 @@ func (m *MemoryVPSStore) UpdatePurity(id uint64, res *PurityResult) error {
 	defer m.mu.Unlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	now := time.Now()
 	h.LastPurityProbeAt = &now
@@ -1006,7 +968,7 @@ func (m *MemoryVPSStore) UpdateDomain(id uint64, domain string) error {
 	defer m.mu.Unlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	h.Domain = domain
 	h.UpdatedAt = time.Now()
@@ -1018,7 +980,7 @@ func (m *MemoryVPSStore) UpdateDNSStatus(id uint64, st *DNSStatusInfo) error {
 	defer m.mu.Unlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	h.DNSStatus = st
 	h.UpdatedAt = time.Now()
@@ -1030,7 +992,7 @@ func (m *MemoryVPSStore) UpdatePassword(id uint64, password string) error {
 	defer m.mu.Unlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	m.passwords[id] = password
 	h.HasPassword = password != ""
@@ -1043,7 +1005,7 @@ func (m *MemoryVPSStore) GetCredentials(id uint64) (*Credentials, error) {
 	defer m.mu.RUnlock()
 	h, ok := m.hosts[id]
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, errVPSNotFound
 	}
 	return &Credentials{
 		VPSID:       h.ID,
@@ -1059,6 +1021,7 @@ func (m *MemoryVPSStore) GetCredentials(id uint64) (*Credentials, error) {
 // FileVPSStore provides JSON + AES-256 persistence for VPS assets
 type FileVPSStore struct {
 	mu        sync.RWMutex
+	saveMu    sync.Mutex // 串行化落盘（固定的 .tmp 文件名不能被两个写者同时用）
 	path      string
 	box       *SecretBox
 	next      uint64
@@ -1066,12 +1029,13 @@ type FileVPSStore struct {
 	passwords map[uint64]string
 }
 
+// vpsPersistFormat 是 vps.json 的格式。主机 IP 随 hosts 明文保存（控制台本来就展示它）；
+// 只有 SSH 口令是密文。旧版本多写的 "ips" 字段读取时忽略。
 type vpsPersistFormat struct {
 	Next      uint64              `json:"next"`
 	NextID    uint64              `json:"next_id"`
 	Hosts     map[uint64]*VPSHost `json:"hosts"`
 	Passwords map[uint64]string   `json:"passwords"`
-	IPs       map[uint64]string   `json:"ips"`
 }
 
 func NewFileVPSStore(path string, box *SecretBox) (*FileVPSStore, error) {
@@ -1109,68 +1073,25 @@ func (s *FileVPSStore) load() error {
 	if doc.Passwords != nil {
 		s.passwords = doc.Passwords
 	}
-	if doc.IPs != nil && s.box != nil {
-		for id, encIP := range doc.IPs {
-			plain, err := s.box.Decrypt(encIP)
-			if err != nil {
-				log.Printf("[SECURITY] vps %d 的加密 IP 无法解密，沿用 hosts 里的 IP: %v", id, err)
-				continue
-			}
-			if h, ok := s.hosts[id]; ok {
-				h.IP = plain
-			}
-		}
-	}
 	return nil
 }
 
-// RotateLegacySecrets 启动时把仍用旧密钥加密的 SSH 口令换成主密钥加密并落盘。
-// 解不开的口令保持原样（不丢弃），计入 failed 由调用方告警。
-func (s *FileVPSStore) RotateLegacySecrets() (rotated, failed int, err error) {
-	if s.box == nil {
-		return 0, 0, nil
-	}
-	s.mu.Lock()
-	for id, enc := range s.passwords {
-		out, changed, rerr := s.box.rotate(enc)
-		if rerr != nil {
-			failed++
-			continue
-		}
-		if changed {
-			s.passwords[id] = out
-			rotated++
-		}
-	}
-	s.mu.Unlock()
-	if rotated > 0 {
-		err = s.save()
-	}
-	return rotated, failed, err
-}
-
+// save 自己加读锁取快照并序列化；调用方必须已释放 s.mu（写锁），否则死锁。
 func (s *FileVPSStore) save() error {
 	if s.path == "" {
 		return nil
 	}
-	encIPs := make(map[uint64]string)
-	if s.box != nil {
-		for id, h := range s.hosts {
-			if h.IP != "" {
-				if enc, err := s.box.Encrypt(h.IP); err == nil {
-					encIPs[id] = enc
-				}
-			}
-		}
-	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	s.mu.RLock()
 	doc := vpsPersistFormat{
 		Next:      s.next,
 		NextID:    s.next,
 		Hosts:     s.hosts,
 		Passwords: s.passwords,
-		IPs:       encIPs,
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
+	s.mu.RUnlock()
 	if err != nil {
 		return err
 	}
@@ -1189,7 +1110,7 @@ func (s *FileVPSStore) Get(id uint64) (*VPSHost, error) {
 	defer s.mu.RUnlock()
 	h, ok := s.hosts[id]
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, errVPSNotFound
 	}
 	cp := *h
 	return &cp, nil
@@ -1237,9 +1158,19 @@ func (s *FileVPSStore) Create(p CreateVPSParams) (*VPSHost, error) {
 		}
 		s.passwords[id] = enc
 	}
-	s.mu.Unlock()
-	_ = s.save()
 	cp := *h
+	s.mu.Unlock()
+	if err := s.save(); err != nil {
+		s.mu.Lock()
+		delete(s.hosts, id)
+		delete(s.passwords, id)
+		s.mu.Unlock()
+		// 并发的另一次 Create 可能已把这台主机写进磁盘快照：回滚后再尽力落盘一次，免得重启后“复活”。
+		if err2 := s.save(); err2 != nil {
+			log.Printf("[VPS] 回滚后重新落盘失败（磁盘以下一次成功保存为准）: %v", err2)
+		}
+		return nil, fmt.Errorf("persist vps: %w: %v", errVPSStorage, err)
+	}
 	return &cp, nil
 }
 
@@ -1248,7 +1179,7 @@ func (s *FileVPSStore) Update(id uint64, p UpdateVPSParams) (*VPSHost, error) {
 	h, ok := s.hosts[id]
 	if !ok {
 		s.mu.Unlock()
-		return nil, errors.New("not found")
+		return nil, errVPSNotFound
 	}
 	if p.Name != "" {
 		h.Name = p.Name
@@ -1268,7 +1199,9 @@ func (s *FileVPSStore) Update(id uint64, p UpdateVPSParams) (*VPSHost, error) {
 	h.UpdatedAt = time.Now()
 	cp := *h
 	s.mu.Unlock()
-	_ = s.save()
+	if err := s.save(); err != nil {
+		return nil, fmt.Errorf("persist vps: %w: %v", errVPSStorage, err)
+	}
 	return &cp, nil
 }
 
@@ -1285,7 +1218,7 @@ func (s *FileVPSStore) UpdateMetrics(id uint64, met *HostMetrics, probeOK bool, 
 	h, ok := s.hosts[id]
 	if !ok {
 		s.mu.Unlock()
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	now := time.Now()
 	h.LastProbeAt = &now
@@ -1319,7 +1252,7 @@ func (s *FileVPSStore) UpdatePurity(id uint64, res *PurityResult) error {
 	h, ok := s.hosts[id]
 	if !ok {
 		s.mu.Unlock()
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	now := time.Now()
 	h.LastPurityProbeAt = &now
@@ -1349,7 +1282,7 @@ func (s *FileVPSStore) UpdateDomain(id uint64, domain string) error {
 	h, ok := s.hosts[id]
 	if !ok {
 		s.mu.Unlock()
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	h.Domain = domain
 	h.UpdatedAt = time.Now()
@@ -1362,7 +1295,7 @@ func (s *FileVPSStore) UpdateDNSStatus(id uint64, st *DNSStatusInfo) error {
 	h, ok := s.hosts[id]
 	if !ok {
 		s.mu.Unlock()
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	h.DNSStatus = st
 	h.UpdatedAt = time.Now()
@@ -1373,11 +1306,11 @@ func (s *FileVPSStore) UpdateDNSStatus(id uint64, st *DNSStatusInfo) error {
 // encryptPasswordLocked 加密 SSH 口令；没有 SecretBox 或加密失败都返回错误，绝不静默丢弃或明文落盘。
 func (s *FileVPSStore) encryptPasswordLocked(password string) (string, error) {
 	if s.box == nil {
-		return "", errors.New("cannot store ssh password: no secret box configured")
+		return "", fmt.Errorf("cannot store ssh password: no secret box configured: %w", errVPSStorage)
 	}
 	enc, err := s.box.Encrypt(password)
 	if err != nil {
-		return "", fmt.Errorf("encrypt ssh password: %w", err)
+		return "", fmt.Errorf("encrypt ssh password: %w: %v", errVPSStorage, err)
 	}
 	return enc, nil
 }
@@ -1387,7 +1320,7 @@ func (s *FileVPSStore) UpdatePassword(id uint64, password string) error {
 	h, ok := s.hosts[id]
 	if !ok {
 		s.mu.Unlock()
-		return errors.New("not found")
+		return errVPSNotFound
 	}
 	if password != "" {
 		enc, err := s.encryptPasswordLocked(password)
@@ -1412,7 +1345,7 @@ func (s *FileVPSStore) GetCredentials(id uint64) (*Credentials, error) {
 	encPass := s.passwords[id]
 	s.mu.RUnlock()
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, errVPSNotFound
 	}
 	pass := ""
 	if encPass != "" {
@@ -1629,8 +1562,8 @@ func (s *VPSService) Create(p CreateVPSParams) (*VPSHost, error) {
 	if p.Domain == "" {
 		return nil, fmt.Errorf("域名为必填项：严禁未绑定域名的 VPS 接入中台，杜绝源站 IP 泄露")
 	}
-	if net.ParseIP(p.Domain) != nil || !strings.Contains(p.Domain, ".") {
-		return nil, fmt.Errorf("域名格式不合法：%s 不是有效的公网域名（严禁使用纯 IP 作为域名）", p.Domain)
+	if err := validateVPSDomain(p.Domain); err != nil {
+		return nil, err
 	}
 
 	if p.SSHPort <= 0 {
@@ -1705,11 +1638,24 @@ func (s *VPSService) UpdatePassword(id uint64, password string) error {
 	return s.store.UpdatePassword(id, password)
 }
 
+// validateVPSDomain 与创建时同一套规则：必须是含点的域名，严禁纯 IP（杜绝源站 IP 泄露）。
+func validateVPSDomain(domain string) error {
+	if net.ParseIP(domain) != nil || !strings.Contains(domain, ".") {
+		return fmt.Errorf("域名格式不合法：%s 不是有效的公网域名（严禁使用纯 IP 作为域名）: %w", domain, errVPSInvalid)
+	}
+	return nil
+}
+
 func (s *VPSService) UpdateDomain(id uint64, domain string) error {
 	domain = strings.TrimSpace(domain)
 	cleanDomain := domain
 	if h, _, err := net.SplitHostPort(domain); err == nil {
 		cleanDomain = h
+	}
+	if cleanDomain != "" {
+		if err := validateVPSDomain(cleanDomain); err != nil {
+			return err
+		}
 	}
 	err := s.store.UpdateDomain(id, cleanDomain)
 	if err == nil {
@@ -1843,7 +1789,11 @@ func (h *VPSHandler) Create(w http.ResponseWriter, r *http.Request) {
 		Domain: req.Domain, Remark: req.Remark,
 	})
 	if err != nil {
-		writeJSON(w, 422, errResp(1002, err.Error()))
+		status := 422
+		if errors.Is(err, errVPSStorage) {
+			status = 500
+		}
+		writeJSON(w, status, errResp(1002, err.Error()))
 		return
 	}
 	writeJSON(w, 201, map[string]any{"code": 0, "data": v})
@@ -1887,22 +1837,34 @@ func (h *VPSHandler) Patch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 422, errResp(1002, "invalid body"))
 		return
 	}
+	fail := func(what string, err error) {
+		status := 500
+		switch {
+		case errors.Is(err, errVPSNotFound):
+			status = 404
+		case errors.Is(err, errVPSInvalid):
+			status = 422
+		}
+		writeJSON(w, status, errResp(1003, what+": "+err.Error()))
+	}
 	if req.SSHPassword != "" {
 		if err := h.svc.UpdatePassword(id, req.SSHPassword); err != nil {
-			status := 500
-			if err.Error() == "not found" {
-				status = 404
-			}
-			writeJSON(w, status, errResp(1003, "update ssh password: "+err.Error()))
+			fail("update ssh password", err)
 			return
 		}
 	}
 	if req.Domain != "" {
-		_ = h.svc.UpdateDomain(id, req.Domain)
+		if err := h.svc.UpdateDomain(id, req.Domain); err != nil {
+			fail("update domain", err)
+			return
+		}
 	}
-	_ = h.svc.UpdateMeta(id, UpdateVPSParams{
+	if err := h.svc.UpdateMeta(id, UpdateVPSParams{
 		Name: req.Name, Role: req.Role, SSHPort: req.SSHPort, SSHUsername: req.SSHUsername, Remark: req.Remark,
-	})
+	}); err != nil {
+		fail("update vps", err)
+		return
+	}
 	v, _ := h.svc.Get(id)
 	writeJSON(w, 200, map[string]any{"code": 0, "data": v})
 }
