@@ -33,11 +33,11 @@
   // --- Toast Messages ---
   function showToast(msg, type = 'info') {
     const el = document.createElement('div');
-    el.className = `toast toast-${type}`;
+    el.className = `toast toast-${type} show`;
     el.textContent = msg;
     document.body.appendChild(el);
     setTimeout(() => {
-      el.style.opacity = '0';
+      el.classList.remove('show');
       setTimeout(() => el.remove(), 300);
     }, 3000);
   }
