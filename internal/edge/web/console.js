@@ -3,28 +3,51 @@
   'use strict';
 
   // 1. Auth & State
-  // 密钥来源：地址栏 #k=<key>（读到后立即从地址栏清除）或 sessionStorage；经 Authorization 头发送，不进 URL 查询串。
-  let adminKey = '';
-  const hashKey = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('k');
-  if (hashKey) {
-    sessionStorage.setItem('aero_admin_key', hashKey.trim());
-    history.replaceState(null, '', window.location.pathname + window.location.search);
-  }
-  adminKey = sessionStorage.getItem('aero_admin_key') || '';
-  if (!adminKey) {
-    // 没有密钥：显示最简输入框，提交后存入 sessionStorage 并重载
-    const form = document.createElement('form');
-    form.style.cssText = 'max-width:360px;margin:20vh auto;font-family:sans-serif;text-align:center';
-    form.innerHTML = '<p>请输入管理密钥</p><input type="password" id="aeroKeyInput" autocomplete="off" style="width:100%;padding:8px;box-sizing:border-box"><button type="submit" style="margin-top:12px;padding:6px 16px">确定</button>';
-    form.addEventListener('submit', (ev) => {
+  // 清理历史 sessionStorage 管理密钥；仅使用 localStorage 中的会话 token，不读取 URL #k=。
+  sessionStorage.removeItem('aero_admin_key');
+  const SESSION_KEY = 'aero_console_session';
+  let sessionToken = localStorage.getItem(SESSION_KEY) || '';
+  if (!sessionToken) {
+    const app = document.querySelector('.app-container');
+    if (app) app.classList.add('hidden');
+    const box = document.createElement('form');
+    box.className = 'login-box';
+    const title = document.createElement('h2');
+    title.textContent = 'AERO 节点控制台登录';
+    const uIn = document.createElement('input');
+    uIn.type = 'text'; uIn.placeholder = '管理员用户名'; uIn.required = true; uIn.autocomplete = 'username';
+    const pIn = document.createElement('input');
+    pIn.type = 'password'; pIn.placeholder = '管理员密码'; pIn.required = true; pIn.autocomplete = 'current-password';
+    const errEl = document.createElement('div');
+    errEl.className = 'desc-text'; errEl.style.color = 'var(--danger)'; errEl.style.minHeight = '18px';
+    const btn = document.createElement('button');
+    btn.type = 'submit'; btn.className = 'btn btn-primary'; btn.style.width = '100%'; btn.textContent = '登录';
+    box.append(title, uIn, pIn, errEl, btn);
+    box.addEventListener('submit', async (ev) => {
       ev.preventDefault();
-      const v = document.getElementById('aeroKeyInput').value.trim();
-      if (v) {
-        sessionStorage.setItem('aero_admin_key', v);
-        window.location.reload();
+      errEl.textContent = '';
+      btn.disabled = true;
+      try {
+        const loginUrl = window.location.pathname.replace(/\/+$/, '') + '/login';
+        const res = await window.fetch(loginUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: uIn.value.trim(), password: pIn.value }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && data.token) {
+          localStorage.setItem(SESSION_KEY, data.token);
+          window.location.reload();
+          return;
+        }
+        errEl.textContent = data.error || `登录失败 (${res.status})`;
+      } catch (e) {
+        errEl.textContent = `请求失败: ${e.message}`;
+      } finally {
+        btn.disabled = false;
       }
     });
-    document.body.appendChild(form);
+    document.body.appendChild(box);
     return;
   }
 
@@ -32,11 +55,25 @@
     return path;
   }
 
-  // 在本作用域内遮蔽 fetch：所有 API 请求自动携带 Bearer 头。
-  const fetch = (url, opts = {}) => window.fetch(url, {
-    ...opts,
-    headers: { ...(opts.headers || {}), ...(adminKey ? { Authorization: `Bearer ${adminKey}` } : {}) },
-  });
+  let authResetting = false;
+  // 在本作用域内遮蔽 fetch：自动携带会话 Bearer 头、处理滑动续期与 401/403 退回登录页。
+  const fetch = async (url, opts = {}) => {
+    const res = await window.fetch(url, {
+      ...opts,
+      headers: { ...(opts.headers || {}), ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}) },
+    });
+    const renewed = res.headers.get('X-Aero-Session');
+    if (renewed) {
+      sessionToken = renewed;
+      localStorage.setItem(SESSION_KEY, renewed);
+    }
+    if ((res.status === 401 || res.status === 403) && !authResetting) {
+      authResetting = true;
+      localStorage.removeItem(SESSION_KEY);
+      window.location.reload();
+    }
+    return res;
+  };
 
   // 2. DOM Elements
   const el = {
@@ -519,11 +556,78 @@
     });
   }
 
-  // 6. Initialization
+  // 6. Account & Initialization
+  const adminUserEl = document.getElementById('adminUsername');
+  const btnChangePwd = document.getElementById('btnChangePwd');
+  const btnLogout = document.getElementById('btnLogout');
+  const pwdModal = document.getElementById('pwdModal');
+  const pwdForm = document.getElementById('pwdForm');
+  const pwdErr = document.getElementById('pwdErr');
+  const btnCancelPwd = document.getElementById('btnCancelPwd');
+
+  async function fetchAccount() {
+    try {
+      const res = await fetch(getApiUrl('/console/api/account'));
+      if (!res.ok) return;
+      const data = await res.json();
+      if (adminUserEl && data.username) {
+        adminUserEl.textContent = data.username;
+        adminUserEl.classList.remove('hidden');
+      }
+      if (btnChangePwd) btnChangePwd.classList.remove('hidden');
+      if (btnLogout) btnLogout.classList.remove('hidden');
+    } catch (e) {
+      console.warn('Account fetch error:', e);
+    }
+  }
+  if (btnLogout) {
+    btnLogout.addEventListener('click', () => {
+      localStorage.removeItem(SESSION_KEY);
+      window.location.reload();
+    });
+  }
+  if (btnChangePwd && pwdModal) {
+    btnChangePwd.addEventListener('click', () => {
+      if (pwdErr) pwdErr.textContent = '';
+      pwdModal.classList.remove('hidden');
+    });
+  }
+  if (btnCancelPwd && pwdModal) {
+    btnCancelPwd.addEventListener('click', () => pwdModal.classList.add('hidden'));
+  }
+  if (pwdForm && pwdModal) {
+    pwdForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (pwdErr) pwdErr.textContent = '';
+      const oldPassword = document.getElementById('oldPwd').value;
+      const newPassword = document.getElementById('newPwd').value;
+      try {
+        const res = await window.fetch(getApiUrl('/console/api/account/password'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
+          body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && data.token) {
+          sessionToken = data.token;
+          localStorage.setItem(SESSION_KEY, data.token);
+          pwdForm.reset();
+          pwdModal.classList.add('hidden');
+          showToast('管理员密码已更新');
+          return;
+        }
+        if (pwdErr) pwdErr.textContent = data.error || `修改失败 (${res.status})`;
+      } catch (e) {
+        if (pwdErr) pwdErr.textContent = `请求失败: ${e.message}`;
+      }
+    });
+  }
+
   if (el.newCode) {
     el.newCode.value = genRandomCode();
   }
 
+  fetchAccount();
   fetchStatus();
   fetchPurity();
   fetchUsers();

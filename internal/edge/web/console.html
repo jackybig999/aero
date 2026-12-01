@@ -23,6 +23,9 @@
         <span class="status-indicator live"></span>
         <span class="status-text" id="nodeStatus">运行正常</span>
         <span class="domain-badge" id="nodeDomain">加载中...</span>
+        <span class="domain-badge hidden" id="adminUsername"></span>
+        <button class="btn btn-secondary btn-sm hidden" id="btnChangePwd" type="button">修改密码</button>
+        <button class="btn btn-secondary btn-sm hidden" id="btnLogout" type="button">退出</button>
       </div>
     </header>
 
@@ -270,6 +273,22 @@
       </section>
     </main>
 
+
+    <!-- Change Password Modal -->
+    <div class="modal-backdrop hidden" id="pwdModal">
+      <div class="modal-card">
+        <h3>修改管理员密码</h3>
+        <form id="pwdForm">
+          <div class="form-group"><label>当前密码</label><input type="password" id="oldPwd" required autocomplete="current-password"></div>
+          <div class="form-group"><label>新密码（至少 10 位）</label><input type="password" id="newPwd" required minlength="10" autocomplete="new-password"></div>
+          <div id="pwdErr" class="desc-text" style="color:var(--danger);min-height:18px;margin-top:6px"></div>
+          <div class="modal-footer" style="padding:12px 0 0;gap:8px;border:none">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCancelPwd">取消</button>
+            <button type="submit" class="btn btn-primary btn-sm">确认修改</button>
+          </div>
+        </form>
+      </div>
+    </div>
 
     <!-- Toast Notification -->
     <div class="toast" id="toast">复制成功</div>

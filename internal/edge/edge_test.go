@@ -1169,10 +1169,21 @@ func TestGeoDataUpstreamFailoverAndConsole(t *testing.T) {
 	defer srv.Close()
 
 	srv.geoHandler = h
+	if _, _, err := srv.consoleHandler.accounts.Init(); err != nil {
+		t.Fatalf("init admin account: %v", err)
+	}
+	acct, err := srv.consoleHandler.accounts.Load()
+	if err != nil {
+		t.Fatalf("load admin account: %v", err)
+	}
+	sessTok, _, err := srv.consoleHandler.sessions.Issue(acct)
+	if err != nil {
+		t.Fatalf("issue console session: %v", err)
+	}
 
 	// GET /console/api/status
 	reqStatus := httptest.NewRequest(http.MethodGet, "/console/api/status", nil)
-	reqStatus.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	reqStatus.Header.Set("Authorization", "Bearer "+sessTok)
 	wStatus := httptest.NewRecorder()
 	srv.ServeHTTP(wStatus, reqStatus)
 	if wStatus.Code != http.StatusOK {
@@ -1192,7 +1203,7 @@ func TestGeoDataUpstreamFailoverAndConsole(t *testing.T) {
 
 	// POST /console/api/geodata/update
 	reqUpdate := httptest.NewRequest(http.MethodPost, "/console/api/geodata/update", nil)
-	reqUpdate.Header.Set("Authorization", "Bearer "+testConsoleKey)
+	reqUpdate.Header.Set("Authorization", "Bearer "+sessTok)
 	wUpdate := httptest.NewRecorder()
 	srv.ServeHTTP(wUpdate, reqUpdate)
 	if wUpdate.Code != http.StatusOK {

@@ -548,6 +548,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	srv.instanceLock = lock
 	srv.hostStateDir = hostStateDir
 	srv.dataDir = absDataDir
+	adminAccounts := OpenAdminAccountStore(absDataDir)
+	if consoleSessions, serr := NewConsoleSessions(absDataDir, adminAccounts); serr != nil {
+		log.Printf("[CONSOLE] [WARN] session store unavailable: %v", serr)
+	} else {
+		consoleHandler.SetSessions(consoleSessions, adminAccounts)
+	}
 	srv.certDiscovered = certDiscovered
 	srv.usageMeter = usageMeter // Start 时启用
 	srv.restartCh = make(chan struct{})
@@ -700,7 +706,7 @@ func (s *Server) Start() error {
 	log.Printf("[EDGE] Tokens loaded from %s (count: %d)", s.tokenStore.Path(), s.tokenStore.v.Count())
 	if trimmedKey := strings.TrimSpace(s.cfg.AdminKey); trimmedKey != "" {
 		if len(trimmedKey) >= minAdminKeyLen {
-			log.Printf("[EDGE] Web Console shell at %s (API needs Authorization: Bearer)", ConsoleShellPath(trimmedKey))
+			log.Printf("[EDGE] Web Console shell at %s (用户名密码登录；`aero admin show` 查看用户名)", ConsoleShellPath(trimmedKey))
 		} else {
 			log.Printf("[EDGE] Web Console disabled: admin key shorter than %d characters", minAdminKeyLen)
 		}
@@ -743,9 +749,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	// 旧管理面（/admin*、/console*、/health）：密钥过短整体关闭；鉴权失败计入封禁；
-	// 未鉴权一律返回伪装站，不暴露接口存在（ADR-0016）
-	if s.consoleHandler != nil && s.consoleHandler.serveShell(w, r) { // 隐藏路径外壳，不含数据
+	// 管理面：控制台外壳与登录走隐藏路径，控制台 API 改认会话 token；
+	// 其余旧管理面（/admin*、/health）仍由 legacyAdminGate 校验 admin_key（未鉴权返伪装站）
+	if s.consoleHandler != nil && (s.consoleHandler.serveShell(w, r) || s.consoleHandler.serveLogin(w, r)) {
 		return
 	}
 	if isLegacyAdminPath(r.URL.Path) && !s.legacyAdminGate(r) {
@@ -801,9 +807,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveCover(w, r)
 }
 
-// isLegacyAdminPath 判断路径是否属于受 admin_key 保护的旧管理面。
+// isLegacyAdminPath 判断路径是否属于受 admin_key 保护的机器/旧管理面（不含 /console*）。
 func isLegacyAdminPath(p string) bool {
-	return strings.HasPrefix(p, "/admin") || p == "/console" || strings.HasPrefix(p, "/console/") || p == "/health"
+	return strings.HasPrefix(p, "/admin") || p == "/health"
 }
 
 // legacyAdminGate 对旧管理面做统一鉴权，委托 adminAuth。
