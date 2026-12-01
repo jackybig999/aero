@@ -274,7 +274,7 @@ func TestChainProxyConfigAPI_PasswordRedactedAndAtomic(t *testing.T) {
 func TestResidentDialTimeout_ChainProxy(t *testing.T) {
 	t.Setenv("AERO_DATA_DIR", t.TempDir())
 	oldBase, oldChain := residentBaseDialTimeout, chainHandshakeTimeout
-	residentBaseDialTimeout, chainHandshakeTimeout = 120*time.Millisecond, 300*time.Millisecond
+	residentBaseDialTimeout, chainHandshakeTimeout = 100*time.Millisecond, time.Second
 	t.Cleanup(func() { residentBaseDialTimeout, chainHandshakeTimeout = oldBase, oldChain })
 
 	eng := NewEngine()
@@ -295,7 +295,7 @@ func TestResidentDialTimeout_ChainProxy(t *testing.T) {
 		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
 			go func(conn net.Conn) {
 				defer conn.Close()
-				time.Sleep(200 * time.Millisecond) // 介于基础超时与基础+链式超时之间
+				time.Sleep(400 * time.Millisecond) // 大于基础超时(100ms)、远小于基础+链式超时(1.1s)：并发负载下仍有 600ms+ 余量
 				var b [256]byte
 				_, _ = conn.Read(b[:])
 				_, _ = conn.Write([]byte{0x05, 0x00})
@@ -321,19 +321,30 @@ func TestResidentDialTimeout_ChainProxy(t *testing.T) {
 			return false
 		}
 		defer c.Close()
+		br := bufio.NewReader(c) // 全程用同一个 reader：TCP 分段不同，数据可能已被 reader 预读
 		if socks {
 			_, _ = c.Write([]byte("\x05\x01\x00\x05\x01\x00\x03\x0bexample.com\x01\xbb"))
 			var resp [12]byte
-			if _, err := io.ReadFull(c, resp[:]); err != nil || resp[3] != 0x00 {
+			if _, err := io.ReadFull(br, resp[:]); err != nil || resp[3] != 0x00 {
 				return false
 			}
 		} else {
 			_, _ = c.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
-			if line, err := bufio.NewReader(c).ReadString('\n'); err != nil || !strings.Contains(line, "200") {
+			status, err := br.ReadString('\n')
+			if err != nil || !strings.Contains(status, "200") {
 				return false
 			}
+			for { // 读完响应头（到空行），其后才是隧道数据
+				line, err := br.ReadString('\n')
+				if err != nil {
+					return false
+				}
+				if line == "\r\n" {
+					break
+				}
+			}
 		}
-		all, err := io.ReadAll(c)
+		all, err := io.ReadAll(br)
 		return err == nil && string(all) == "SLOW_GW_OK"
 	}
 	if err := eng.SetChainProxyConfig(ChainProxyConfig{Enabled: true, Protocol: "socks5", Host: gh, Port: gp}); err != nil {
