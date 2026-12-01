@@ -247,32 +247,22 @@ function renderNodesList(nodes) {
     item.className = 'node-item' + (n.active ? ' active' : '');
 
     // 时延展示规则: <100ms 绿色、100-200ms 黄色、>200ms 红色、超时灰色
-    let badgeBg = 'rgba(107, 114, 128, 0.15)';
-    let badgeColor = '#9ca3af';
-    let badgeBorder = 'rgba(107, 114, 128, 0.3)';
+    let latCls = 'lat-timeout';
     let latencyText = '超时';
 
     if (n.latency_ms > 0) {
       if (n.latency_ms < 100) {
-        badgeBg = 'rgba(34, 197, 94, 0.15)';
-        badgeColor = '#22c55e';
-        badgeBorder = 'rgba(34, 197, 94, 0.3)';
+        latCls = 'lat-ok';
         latencyText = `${n.latency_ms} ms`;
       } else if (n.latency_ms <= 200) {
-        badgeBg = 'rgba(234, 179, 8, 0.15)';
-        badgeColor = '#eab308';
-        badgeBorder = 'rgba(234, 179, 8, 0.3)';
+        latCls = 'lat-warn';
         latencyText = `${n.latency_ms} ms`;
       } else {
-        badgeBg = 'rgba(239, 68, 68, 0.15)';
-        badgeColor = 'var(--red)';
-        badgeBorder = 'rgba(239, 68, 68, 0.3)';
+        latCls = 'lat-bad';
         latencyText = `${n.latency_ms} ms`;
       }
     } else if (n.latency_ms === 0) {
-      badgeBg = 'rgba(34, 197, 94, 0.15)';
-      badgeColor = '#22c55e';
-      badgeBorder = 'rgba(34, 197, 94, 0.3)';
+      latCls = 'lat-ok';
       latencyText = '< 1 ms';
     }
 
@@ -292,7 +282,7 @@ function renderNodesList(nodes) {
         </div>
       </div>
       <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
-        <span style="font-size:11px;font-weight:600;padding:2px 7px;border-radius:4px;background:${badgeBg};color:${badgeColor};border:1px solid ${badgeBorder}">${latencyText}</span>
+        <span class="lat-badge ${latCls}">${latencyText}</span>
       </div>
     `;
 
@@ -1670,20 +1660,20 @@ function escapeHtml(str) {
         }
 
         /* 顶部/浮动消息提示 Toast */
+        let toastTimer = null;
         function showToast(msg) {
             let t = document.getElementById('aeroToastNotice');
             if (!t) {
                 t = document.createElement('div');
                 t.id = 'aeroToastNotice';
-                t.style.cssText = 'position:fixed; bottom:24px; right:24px; background:rgba(16,185,129,0.92); backdrop-filter:blur(10px); color:#fff; padding:8px 16px; border-radius:6px; font-size:12px; font-weight:600; box-shadow:0 8px 24px rgba(0,0,0,0.5); z-index:9999; transition:all 0.3s ease; opacity:0; pointer-events:none; transform:translateY(10px);';
+                t.className = 'toast';
                 document.body.appendChild(t);
             }
-            t.innerText = msg;
-            t.style.opacity = '1';
-            t.style.transform = 'translateY(0)';
-            setTimeout(() => {
-                t.style.opacity = '0';
-                t.style.transform = 'translateY(10px)';
+            t.textContent = msg;
+            t.classList.add('show');
+            if (toastTimer) clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => {
+                t.classList.remove('show');
             }, 2400);
         }
 
