@@ -42,3 +42,4 @@ target/
 /engineering-profile.yaml
 /WAIVERS.md
 dist/
+!cmd/sub/web/*/dist/
