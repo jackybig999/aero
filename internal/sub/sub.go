@@ -531,11 +531,16 @@ func (s *VPSService) SyncUsersToEdge(vpsID uint64, users []*User) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if err := edgeAuthAcquire(vpsID, port, ep.AdminKey); err != nil {
+		return fmt.Errorf("sync subs to vps %d: %w", vpsID, err)
+	}
 	resp, err := edgeDo(ctx, ep.Host, ep.IP, port, http.MethodPost, "/admin/subs", ep.AdminKey, body, 5*time.Second)
 	if err != nil {
+		edgeAuthRelease(vpsID, port, ep.AdminKey, edgeAuthNeutral)
 		return fmt.Errorf("sync subs to vps %d: %w", vpsID, err)
 	}
 	_ = resp.Body.Close()
+	edgeAuthRelease(vpsID, port, ep.AdminKey, edgeAuthClassify(resp, "/admin/subs"))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return fmt.Errorf("sync subs to vps %d: http %d", vpsID, resp.StatusCode)
 	}

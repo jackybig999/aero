@@ -6,7 +6,9 @@ package sub
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -89,6 +92,139 @@ func edgeDo(ctx context.Context, host, ip string, port int, method, path, key st
 // errEdgeAPIUnavailable：节点返回伪装站（未开启 remote_admin_v1 或管理密钥不匹配）。
 var errEdgeAPIUnavailable = errors.New("节点管理接口不可用：未开启 remote_admin_v1 或管理密钥不匹配")
 
+// ---- 管理密钥失效熔断 ----
+//
+// 节点对“带了 Bearer 却错误”的来源计入 AuthFailureJail：1 分钟 5 次即封该 IP 15 分钟，且这张表与数据面共用。
+// 中台保存的管理密钥一旦过期或写错，探测、计量、同步用户等多条路径都会反复带着错误密钥请求，
+// 很快把中台出口 IP 封掉（连带中台自己也被挡在节点之外，修好密钥后仍要等封禁到期）。
+// 判定“密钥被拒”的依据（见 edgeRejectedKey）：401/403，或在 status/subs 这两个必然存在的路径上收到伪装站。
+// 连续 edgeAuthMaxFails 次后暂停该节点 edgeAuthPause，期间不再发送密钥；成功一次或管理密钥被更换即恢复。
+// 并发约束：在途请求也计入额度（fails+inflight 不得达到上限），暂停到期后只放行一个探测请求。
+
+const (
+	edgeAuthMaxFails = 3
+	edgeAuthPause    = 10 * time.Minute
+	edgeAuthMaxKeys  = 1024 // 条目数硬顶：只会因密钥反复更换而增长，满了清空重来
+)
+
+var errEdgeAuthSuspended = errors.New("节点管理密钥疑似失效（也可能是节点关闭了 remote_admin_v1）：已暂停调用以免被节点封禁中台 IP；请核对管理密钥或开启开关")
+
+// errEdgeAuthBusy：同一节点同一密钥的在途请求已达上限（密钥尚未被证明有效时，并发太多会把错误密钥瞬间打满节点的封禁阈值）。
+var errEdgeAuthBusy = errors.New("该节点的管理请求过多，请稍后重试")
+
+type edgeAuthState struct {
+	fails    int
+	inflight int
+	until    time.Time
+}
+
+var edgeAuthBreaker = struct {
+	mu  sync.Mutex
+	m   map[string]*edgeAuthState
+	now func() time.Time
+}{m: map[string]*edgeAuthState{}, now: time.Now}
+
+// edgeAuthKey 以“节点 + 端口 + 密钥摘要”为键：换了密钥就是新键，旧的失败记录自然失效；不保存密钥本身。
+// 端口参与键，RefreshEndpoint 试候选端口时别的服务返回的网页不会连累登记端口。
+func edgeAuthKey(vpsID uint64, port int, key string) string {
+	if port <= 0 {
+		port = 443 // 与 edgeDo 一致
+	}
+	sum := sha256.Sum256([]byte(key))
+	return strconv.FormatUint(vpsID, 10) + ":" + strconv.Itoa(port) + "/" + hex.EncodeToString(sum[:6])
+}
+
+type edgeAuthOutcome int
+
+const (
+	edgeAuthNeutral  edgeAuthOutcome = iota // 网络错误、无法判断（对密钥好坏不作结论）
+	edgeAuthAccepted                        // 节点接受了密钥
+	edgeAuthRejected                        // 节点拒绝了密钥
+)
+
+// edgeAuthAcquire 在一次加锁内完成“检查 + 占用名额”；放行时调用方必须随后调用 edgeAuthRelease。
+func edgeAuthAcquire(vpsID uint64, port int, key string) error {
+	b := &edgeAuthBreaker
+	k := edgeAuthKey(vpsID, port, key)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.m[k]
+	if st == nil {
+		if len(b.m) >= edgeAuthMaxKeys {
+			b.m = map[string]*edgeAuthState{}
+		}
+		st = &edgeAuthState{}
+		b.m[k] = st
+	}
+	if st.fails > 0 {
+		busy := false
+		switch {
+		case b.now().Before(st.until):
+			return fmt.Errorf("%w（%s 后重试）", errEdgeAuthSuspended, st.until.Format("15:04"))
+		case st.fails >= edgeAuthMaxFails:
+			busy = st.inflight > 0 // 暂停已到期：只放行一个探测
+		default:
+			busy = st.fails+st.inflight >= edgeAuthMaxFails
+		}
+		if busy {
+			return fmt.Errorf("%w（正在核对密钥，请稍后重试）", errEdgeAuthSuspended)
+		}
+	} else if st.inflight >= edgeAuthMaxFails {
+		return errEdgeAuthBusy // 尚无失败记录时同样限制在途数：密钥若已失效，并发请求不能一次越过节点的 5 次阈值
+	}
+	st.inflight++
+	return nil
+}
+
+// edgeAuthRelease 归还名额并登记结果。
+func edgeAuthRelease(vpsID uint64, port int, key string, out edgeAuthOutcome) {
+	b := &edgeAuthBreaker
+	k := edgeAuthKey(vpsID, port, key)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.m[k]
+	if st == nil { // 条目已因硬顶被清空（只有密钥反复更换才会发生；之后同键重建时旧请求的归还可能少计一个在途名额，可接受）
+		return
+	}
+	if st.inflight > 0 {
+		st.inflight--
+	}
+	switch out {
+	case edgeAuthAccepted:
+		st.fails, st.until = 0, time.Time{}
+	case edgeAuthRejected:
+		st.fails++
+		if st.fails >= edgeAuthMaxFails {
+			st.until = b.now().Add(edgeAuthPause)
+		}
+	}
+	if st.fails == 0 && st.inflight == 0 {
+		delete(b.m, k)
+	}
+}
+
+// edgeRejectedKey 判断响应是否表示节点拒绝了管理密钥：401/403；或在 status/subs 路径上收到伪装站。
+// 其他 /admin/v1/* 路径（旧版节点没有的新接口）即使密钥正确也会返回伪装站，不能据此判定，
+// 且该情形节点不会调用 adminAuth，也就不会计入封禁。
+func edgeRejectedKey(resp *http.Response, path string) bool {
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return true
+	}
+	return strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") &&
+		(path == "/admin/v1/status" || path == "/admin/subs")
+}
+
+// edgeAuthClassify 把响应归为接受/拒绝/无法判断。
+func edgeAuthClassify(resp *http.Response, path string) edgeAuthOutcome {
+	switch {
+	case edgeRejectedKey(resp, path):
+		return edgeAuthRejected
+	case resp.StatusCode >= 200 && resp.StatusCode <= 299 && !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html"):
+		return edgeAuthAccepted
+	}
+	return edgeAuthNeutral
+}
+
 type edgeRemoteStatus struct {
 	NodeID      string       `json:"node_id"`
 	Version     string       `json:"version"`
@@ -144,11 +280,16 @@ func edgeAPI(ctx context.Context, ep EndpointInfo, method, path string, in, out 
 		}
 		body = b
 	}
+	if err := edgeAuthAcquire(ep.VPSID, ep.Port, ep.AdminKey); err != nil {
+		return err
+	}
 	resp, err := edgeDo(ctx, ep.Host, ep.IP, ep.Port, method, path, ep.AdminKey, body, 8*time.Second)
 	if err != nil {
+		edgeAuthRelease(ep.VPSID, ep.Port, ep.AdminKey, edgeAuthNeutral)
 		return err
 	}
 	defer resp.Body.Close()
+	edgeAuthRelease(ep.VPSID, ep.Port, ep.AdminKey, edgeAuthClassify(resp, path))
 	ct := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "text/html") {
 		return errEdgeAPIUnavailable
