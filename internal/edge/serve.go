@@ -552,8 +552,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	srv.usageMeter = usageMeter // Start 时启用
 	srv.restartCh = make(chan struct{})
 	if cfg.RemoteAdminV1 == nil || *cfg.RemoteAdminV1 {
-		if len(cfg.AdminKey) >= minAdminKeyLen {
-			srv.remoteAdmin = newRemoteAdmin(srv, cfg.AdminKey)
+		if trimmedKey := strings.TrimSpace(cfg.AdminKey); len(trimmedKey) >= minAdminKeyLen {
+			srv.remoteAdmin = newRemoteAdmin(srv, trimmedKey)
 		} else {
 			log.Printf("[ADMIN] [WARN] remote management API disabled: admin key shorter than %d characters (run `aero key`)", minAdminKeyLen)
 		}
@@ -698,9 +698,9 @@ func (s *Server) Start() error {
 	log.Printf("[EDGE] Server started on %s (TLS + QUIC)", s.cfg.Listen)
 	log.Printf("[EDGE] Subscriptions ready: Admin(/sub/<secret>, see console), User(/sub/{username}{6random}) (client-sub: %s/client-sub.json)", s.subStore.Dir())
 	log.Printf("[EDGE] Tokens loaded from %s (count: %d)", s.tokenStore.Path(), s.tokenStore.v.Count())
-	if s.cfg.AdminKey != "" {
-		if len(s.cfg.AdminKey) >= minAdminKeyLen {
-			log.Printf("[EDGE] Web Console shell at %s (API needs Authorization: Bearer)", ConsoleShellPath(s.cfg.AdminKey))
+	if trimmedKey := strings.TrimSpace(s.cfg.AdminKey); trimmedKey != "" {
+		if len(trimmedKey) >= minAdminKeyLen {
+			log.Printf("[EDGE] Web Console shell at %s (API needs Authorization: Bearer)", ConsoleShellPath(trimmedKey))
 		} else {
 			log.Printf("[EDGE] Web Console disabled: admin key shorter than %d characters", minAdminKeyLen)
 		}
@@ -806,19 +806,31 @@ func isLegacyAdminPath(p string) bool {
 	return strings.HasPrefix(p, "/admin") || p == "/console" || strings.HasPrefix(p, "/console/") || p == "/health"
 }
 
-// legacyAdminGate 对旧管理面做统一鉴权：
-// admin_key 为空或短于 minAdminKeyLen 时整体关闭；被封禁的 IP 不再比较密钥；
-// 只接受 Authorization: Bearer <key>；
-// 带了凭据却错误时计入认证失败封禁（与数据面同一套 authJail）。返回 true 表示放行。
+// legacyAdminGate 对旧管理面做统一鉴权，委托 adminAuth。
 func (s *Server) legacyAdminGate(r *http.Request) bool {
-	key := strings.TrimSpace(s.cfg.AdminKey)
+	return s.adminAuth(r, s.cfg.AdminKey)
+}
+
+func remoteIP(r *http.Request) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+func (s *Server) isIPBanned(r *http.Request) bool {
+	return s.quicServer != nil && s.quicServer.AuthJail() != nil && s.quicServer.AuthJail().IsBanned(remoteIP(r))
+}
+
+// adminAuth 对管理面做统一鉴权：key/token 均做 TrimSpace，短于 minAdminKeyLen 拒绝，
+// 被封禁 IP 直接拒绝且不比较密钥，带了 Bearer 却错误才计入 AuthFailureJail。
+func (s *Server) adminAuth(r *http.Request, key string) bool {
+	key = strings.TrimSpace(key)
 	if len(key) < minAdminKeyLen {
 		return false
 	}
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
-	}
+	ip := remoteIP(r)
 	var jail *AuthFailureJail
 	if s.quicServer != nil {
 		jail = s.quicServer.AuthJail()

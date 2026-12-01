@@ -4,7 +4,6 @@
 package edge
 
 import (
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,7 +31,7 @@ const (
 
 type remoteAdmin struct {
 	s   *Server
-	key []byte
+	key string
 	lim minuteLimiter
 	now func() time.Time
 
@@ -40,13 +40,12 @@ type remoteAdmin struct {
 }
 
 func newRemoteAdmin(s *Server, adminKey string) *remoteAdmin {
-	return &remoteAdmin{s: s, key: []byte(adminKey), lim: minuteLimiter{max: remoteAdminRatePerMinute}, now: time.Now}
+	return &remoteAdmin{s: s, key: strings.TrimSpace(adminKey), lim: minuteLimiter{max: remoteAdminRatePerMinute}, now: time.Now}
 }
 
 // serve 处理 /admin/v1/*（调用方保证 a 非 nil）。
 func (a *remoteAdmin) serve(w http.ResponseWriter, r *http.Request) {
-	tok, ok := bearerToken(r)
-	if !ok || len(a.key) == 0 || subtle.ConstantTimeCompare([]byte(tok), a.key) != 1 {
+	if !a.s.adminAuth(r, a.key) {
 		a.s.serveCover(w, r)
 		return
 	}
@@ -337,7 +336,9 @@ func (s *Server) setUsageAPI(enabled bool) (usageAPIState, error) {
 func (s *Server) startUsageLocked(m *UsageMeter) {
 	s.usageMeter = m
 	s.quicServer.SetUsageMeter(m)
-	s.usageAPI.Store(newUsageAPI(m, s.cfg.MeteringKey, s.cfg.NodeID, s.nodeStatus))
+	u := newUsageAPI(m, s.cfg.MeteringKey, s.cfg.NodeID, s.nodeStatus)
+	u.isBanned = s.isIPBanned
+	s.usageAPI.Store(u)
 	stop, done := make(chan struct{}), make(chan struct{})
 	s.usageStop, s.usageDone = stop, done
 	go func() {
