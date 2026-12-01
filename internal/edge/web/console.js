@@ -19,7 +19,7 @@
     const pIn = document.createElement('input');
     pIn.type = 'password'; pIn.placeholder = '管理员密码'; pIn.required = true; pIn.autocomplete = 'current-password';
     const errEl = document.createElement('div');
-    errEl.className = 'desc-text'; errEl.style.color = 'var(--danger)'; errEl.style.minHeight = '18px';
+    errEl.className = 'desc-text'; errEl.style.color = 'var(--red)'; errEl.style.minHeight = '18px';
     const btn = document.createElement('button');
     btn.type = 'submit'; btn.className = 'btn btn-primary'; btn.style.width = '100%'; btn.textContent = '登录';
     box.append(title, uIn, pIn, errEl, btn);
@@ -330,15 +330,13 @@
   function updatePurityUI(p) {
     const score = p.score !== undefined ? p.score : (p.purityScore || 0);
     el.purityScore.textContent = score;
+    el.scoreCircle.classList.remove('score-good', 'score-warn', 'score-bad');
     if (score >= 90) {
-      el.scoreCircle.style.borderColor = 'var(--success)';
-      el.scoreCircle.style.boxShadow = '0 0 20px rgba(16, 185, 129, 0.4)';
+      el.scoreCircle.classList.add('score-good');
     } else if (score >= 60) {
-      el.scoreCircle.style.borderColor = 'var(--warning)';
-      el.scoreCircle.style.boxShadow = '0 0 20px rgba(245, 158, 11, 0.4)';
+      el.scoreCircle.classList.add('score-warn');
     } else {
-      el.scoreCircle.style.borderColor = 'var(--danger)';
-      el.scoreCircle.style.boxShadow = '0 0 20px rgba(239, 68, 68, 0.4)';
+      el.scoreCircle.classList.add('score-bad');
     }
 
     // Egress

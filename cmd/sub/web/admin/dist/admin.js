@@ -750,7 +750,7 @@ function renderUsers() {
           ? `<span style="font-family:monospace;font-size:10px;color:var(--text-muted);white-space:nowrap">分支${idx + 1} ├─</span>`
           : '';
         return `
-          <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;padding:3px 4px;background:rgba(255,255,255,0.02);border-radius:4px">
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;padding:3px 4px;background:var(--bg-2);border-radius:4px">
             ${branchTag}
             <input type="text" class="input-text" value="${url}" readonly style="font-size:11px;width:210px;height:22px;padding:1px 5px;" />
             <button class="btn btn-sm btn-blue" style="padding:1px 6px;font-size:11px" onclick="copySubUrl('${url}', '${escapeHtml(u.username)}')">复制</button>
@@ -942,14 +942,14 @@ window.openAdminMultiSubModal = () => {
       const name = v.name || `节点 ${idx + 1}`;
       const isOnline = v.status === 'online' || v.status === true || v.status === 1;
       return `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:rgba(255,255,255,0.03);border:1px solid var(--line);border-radius:6px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:var(--bg-2);border:1px solid var(--line);border-radius:6px">
           <div style="flex:1;min-width:0">
             <div style="display:flex;align-items:center;gap:6px;margin-bottom:3px">
               <span class="tag ${isOnline ? 'tag-green' : 'tag-amber'}" style="font-size:10px">${isOnline ? '在线' : '就绪'}</span>
               <span style="font-weight:600;font-size:12px">${escapeHtml(name)}</span>
               <span style="font-size:11px;color:var(--muted)">(${escapeHtml(host)})</span>
             </div>
-            <div class="mono" style="font-size:11px;color:var(--accent);word-break:break-all">${escapeHtml(subUrl)}</div>
+            <div class="mono" style="font-size:11px;color:var(--mint);word-break:break-all">${escapeHtml(subUrl)}</div>
           </div>
           <button class="btn btn-sm btn-blue" style="white-space:nowrap" onclick="copySubUrl('${subUrl}', '${escapeHtml(name)}')">复制订阅</button>
         </div>
@@ -1223,9 +1223,9 @@ function renderVpsDetailContent(v) {
       <span class="k">SSH 凭证与端点</span>
       <span class="v mono">${escapeHtml(v.ssh_username)}@${escapeHtml(v.ip)}:${v.ssh_port}</span>
     </div>
-    <div class="detail-grid-item" style="grid-column: 1 / -1; display:flex; justify-content:space-between; align-items:center; background:#0d1527; padding:10px 14px; border:1px solid #1f2c47; border-radius:6px">
+    <div class="detail-grid-item" style="grid-column: 1 / -1; display:flex; justify-content:space-between; align-items:center; background:var(--bg-2); padding:10px 14px; border:1px solid var(--line); border-radius:6px">
       <div>
-        <div style="font-weight:600; font-size:13px; color:#e2e8f0; margin-bottom:4px">
+        <div style="font-weight:600; font-size:13px; color:var(--text); margin-bottom:4px">
           🛡️ 出口 IP 纯净度评测: 
           <span style="color:${(v.purity_score >= 90) ? 'var(--green)' : ((v.purity_score >= 40) ? 'var(--blue)' : 'var(--amber)')}; font-size:15px; font-weight:700">
             ${(v.purity_score !== undefined && v.purity_score !== null && v.purity_score > 0) ? (v.purity_score + ' 分') : (v.last_purity_probe_at ? (v.purity_score + ' 分') : '待打靶 (Google/CF)')}
@@ -1235,7 +1235,7 @@ function renderVpsDetailContent(v) {
           <span>Google: <b style="color:${v.google_clean ? 'var(--green)' : 'var(--amber)'}">${v.google_clean ? '🟢 畅通 (+60分)' : '🔴 拦截/未测'}</b></span>
           <span>Cloudflare: <b style="color:${v.cf_clean ? 'var(--green)' : 'var(--amber)'}">${v.cf_clean ? '🟢 畅通 (+40分)' : '🔴 拦截/未测'}</b></span>
           <span>AI 平台: <b style="color:${!v.ai_blocked ? 'var(--green)' : 'var(--red)'}">${!v.ai_blocked ? '🟢 未封锁' : '🔴 触发拦截'}</b></span>
-          <span>出口状态: <b style="color:#94a3b8">${v.is_warp_egress ? 'WARP 外挂' : '双栈原生出口'}</b></span>
+          <span>出口状态: <b style="color:var(--muted)">${v.is_warp_egress ? 'WARP 外挂' : '双栈原生出口'}</b></span>
         </div>
       </div>
       <button class="btn btn-sm btn-blue" id="btnDetailPurityProbe" onclick="probeVpsPurityDetail(${v.id})" style="white-space:nowrap">
@@ -1774,11 +1774,11 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
 
     if (noticeBox) {
       noticeBox.style.display = 'block';
-      noticeBox.style.background = 'rgba(239, 68, 68, 0.12)';
-      noticeBox.style.border = '1px solid rgba(239, 68, 68, 0.35)';
-      noticeBox.style.color = '#fca5a5';
+      noticeBox.style.background = 'var(--red-soft)';
+      noticeBox.style.border = '1px solid var(--red-line)';
+      noticeBox.style.color = 'var(--red)';
       noticeBox.innerHTML = `
-        <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:#ef4444">
+        <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:var(--red)">
           <span>⚠️</span> 危险操作执行警告（彻底清理与注销节点）：
         </div>
         <div style="font-size:12px;line-height:1.6">
@@ -1791,7 +1791,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
     }
 
     if (tipEl) {
-      tipEl.innerHTML = `<span style="color:#ef4444;font-weight:700">高危警告：</span> 卸载将停止服务并删除所有二进制与配置，不可逆！`;
+      tipEl.innerHTML = `<span style="color:var(--red);font-weight:700">高危警告：</span> 卸载将停止服务并删除所有二进制与配置，不可逆！`;
     }
     if (confirmBtn) {
       confirmBtn.className = 'btn btn-sm btn-danger';
@@ -1844,11 +1844,11 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
 
       if (noticeBox) {
         noticeBox.style.display = 'block';
-        noticeBox.style.background = 'rgba(245, 158, 11, 0.12)';
-        noticeBox.style.border = '1px solid rgba(245, 158, 11, 0.35)';
-        noticeBox.style.color = '#fcd34d';
+        noticeBox.style.background = 'var(--amber-soft)';
+        noticeBox.style.border = '1px solid var(--amber-line)';
+        noticeBox.style.color = 'var(--amber)';
         noticeBox.innerHTML = `
-          <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:#f59e0b">
+          <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:var(--amber)">
             <span>💡</span> 节点已安装检测提醒（无需重复安装）：
           </div>
           <div style="font-size:12px;line-height:1.6">
@@ -1860,7 +1860,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
       }
 
       if (tipEl) {
-        tipEl.innerHTML = `<span style="color:#f59e0b;font-weight:700">检测提醒：</span> 该节点已正常运行，建议直接使用，请勿重复安装。`;
+        tipEl.innerHTML = `<span style="color:var(--amber);font-weight:700">检测提醒：</span> 该节点已正常运行，建议直接使用，请勿重复安装。`;
       }
       if (confirmBtn) {
         confirmBtn.className = 'btn btn-sm btn-amber';
@@ -1898,11 +1898,11 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
 
       if (noticeBox) {
         noticeBox.style.display = 'block';
-        noticeBox.style.background = 'rgba(16, 185, 129, 0.12)';
-        noticeBox.style.border = '1px solid rgba(16, 185, 129, 0.35)';
-        noticeBox.style.color = '#6ee7b7';
+        noticeBox.style.background = 'var(--mint-soft)';
+        noticeBox.style.border = '1px solid var(--mint-line)';
+        noticeBox.style.color = 'var(--mint)';
         noticeBox.innerHTML = `
-          <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:#10b981">
+          <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:var(--mint)">
             <span>🚀</span> 官方源最新版本升级检测：
           </div>
           <div style="font-size:12px;line-height:1.6">
@@ -1914,7 +1914,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
       }
 
       if (tipEl) {
-        tipEl.innerHTML = `<span style="color:#10b981;font-weight:700">可升级：</span> 官方源有新版本 (${releaseTag})，是否立即执行无感热升级？`;
+        tipEl.innerHTML = `<span style="color:var(--mint);font-weight:700">可升级：</span> 官方源有新版本 (${releaseTag})，是否立即执行无感热升级？`;
       }
       if (confirmBtn) {
         confirmBtn.className = 'btn btn-sm btn-green';
@@ -1952,11 +1952,11 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
 
       if (noticeBox) {
         noticeBox.style.display = 'block';
-        noticeBox.style.background = 'rgba(59, 130, 246, 0.12)';
-        noticeBox.style.border = '1px solid rgba(59, 130, 246, 0.35)';
-        noticeBox.style.color = '#93c5fd';
+        noticeBox.style.background = 'var(--mint-soft)';
+        noticeBox.style.border = '1px solid var(--mint-line)';
+        noticeBox.style.color = 'var(--mint)';
         noticeBox.innerHTML = `
-          <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:#3b82f6">
+          <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:var(--mint)">
             <span>📦</span> 官方源极速安装流水线：
           </div>
           <div style="font-size:12px;line-height:1.6">
@@ -1969,7 +1969,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
       }
 
       if (tipEl) {
-        tipEl.innerHTML = `<span style="color:#3b82f6;font-weight:700">部署前置确认：</span> 目标主机待部署，是否确认开始官方源极速安装？`;
+        tipEl.innerHTML = `<span style="color:var(--mint);font-weight:700">部署前置确认：</span> 目标主机待部署，是否确认开始官方源极速安装？`;
       }
       if (confirmBtn) {
         confirmBtn.className = 'btn btn-sm btn-blue';
@@ -2028,11 +2028,11 @@ function openAeroTaskDrawer(taskId, action = 'task') {
   if (noticeBox) {
     if (action === 'uninstall') {
       noticeBox.style.display = 'block';
-      noticeBox.style.background = 'rgba(239, 68, 68, 0.12)';
-      noticeBox.style.border = '1px solid rgba(239, 68, 68, 0.35)';
-      noticeBox.style.color = '#fca5a5';
+      noticeBox.style.background = 'var(--red-soft)';
+      noticeBox.style.border = '1px solid var(--red-line)';
+      noticeBox.style.color = 'var(--red)';
       noticeBox.innerHTML = `
-        <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:#ef4444">
+        <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:var(--red)">
           <span>⚠️</span> 危险操作执行警告（彻底清理与注销节点）：
         </div>
         <div style="font-size:12px;line-height:1.6">
@@ -2044,11 +2044,11 @@ function openAeroTaskDrawer(taskId, action = 'task') {
       `;
     } else if (action === 'install') {
       noticeBox.style.display = 'block';
-      noticeBox.style.background = 'rgba(59, 130, 246, 0.12)';
-      noticeBox.style.border = '1px solid rgba(59, 130, 246, 0.35)';
-      noticeBox.style.color = '#93c5fd';
+      noticeBox.style.background = 'var(--mint-soft)';
+      noticeBox.style.border = '1px solid var(--mint-line)';
+      noticeBox.style.color = 'var(--mint)';
       noticeBox.innerHTML = `
-        <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:#3b82f6">
+        <div style="font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px;color:var(--mint)">
           <span>🚀</span> 官方源极速流水线（最新版本校验中）：
         </div>
         <div style="font-size:12px;line-height:1.6">

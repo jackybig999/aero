@@ -91,7 +91,7 @@ func TestConsoleAuth_InvalidKey_CamouflageDecoy(t *testing.T) {
 
 	body := rec.Body.String()
 	// Must NOT contain console SPA content
-	if strings.Contains(body, "AERO Edge Console") {
+	if strings.Contains(body, "AERO 节点控制台") {
 		t.Errorf("unauthorized response leaked Web Console content!")
 	}
 	// Must contain cover HTML content
@@ -116,7 +116,7 @@ func TestConsoleAuth_NoKey_CamouflageDecoy(t *testing.T) {
 	}
 
 	body := rec.Body.String()
-	if strings.Contains(body, "AERO Edge Console") {
+	if strings.Contains(body, "AERO 节点控制台") {
 		t.Errorf("unauthorized response leaked Web Console content!")
 	}
 }
@@ -371,15 +371,19 @@ func TestWebAssets_EmbeddingAndGzipSize(t *testing.T) {
 	if len(consoleCSS) == 0 {
 		t.Fatal("consoleCSS is empty")
 	}
+	if len(consoleAeroUICSS) == 0 {
+		t.Fatal("consoleAeroUICSS is empty")
+	}
 	if len(consoleJS) == 0 {
 		t.Fatal("consoleJS is empty")
 	}
 
-	// Gzip all three assets together
+	// Gzip all embedded console assets together
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	_, _ = gw.Write(consoleHTML)
 	_, _ = gw.Write(consoleCSS)
+	_, _ = gw.Write(consoleAeroUICSS)
 	_, _ = gw.Write(consoleJS)
 	if err := gw.Close(); err != nil {
 		t.Fatalf("gzip close: %v", err)
@@ -564,7 +568,7 @@ func TestLegacyAdminShortOrEmptyKeyDisabled(t *testing.T) {
 				rec := httptest.NewRecorder()
 				srv.ServeHTTP(rec, legacyReq(http.MethodGet, p, key, "127.0.0.1:1234"))
 				body := rec.Body.String()
-				if rec.Code != http.StatusOK || strings.Contains(body, "AERO Edge Console") || strings.Contains(body, "uptime_sec") || strings.Contains(body, "subs") {
+				if rec.Code != http.StatusOK || strings.Contains(body, "AERO 节点控制台") || strings.Contains(body, "uptime_sec") || strings.Contains(body, "subs") {
 					t.Fatalf("%s should serve cover page, got %d %.80s", p, rec.Code, body)
 				}
 			}
@@ -578,7 +582,7 @@ func TestLegacyAdminQueryKeyRejected(t *testing.T) {
 	for _, p := range []string{"/console?key=", "/console?admin_key=", "/admin/subs?key=", "/admin/subs?admin_key=", "/health?admin_key=", "/console/api/status?key="} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, legacyReq(http.MethodGet, p+testConsoleKey, "", "198.51.100.7:1"))
-		if strings.Contains(rec.Body.String(), "AERO Edge Console") || strings.Contains(rec.Body.String(), "uptime_sec") || strings.Contains(rec.Body.String(), `"subs"`) {
+		if strings.Contains(rec.Body.String(), "AERO 节点控制台") || strings.Contains(rec.Body.String(), "uptime_sec") || strings.Contains(rec.Body.String(), `"subs"`) {
 			t.Fatalf("%s accepted query key", p)
 		}
 	}
@@ -645,7 +649,7 @@ func TestConsoleShellHiddenPath(t *testing.T) {
 		t.Fatalf("unexpected shell path %q", shell)
 	}
 	// 合法路径：无需任何凭据，返回外壳与静态资源，且不下发 Cookie
-	for p, want := range map[string]string{shell: "AERO Edge Console", shell + "console.js": "fetch", shell + "console.css": "{"} {
+	for p, want := range map[string]string{shell: "AERO 节点控制台", shell + "console.js": "fetch", shell + "console.css": "{", shell + "aero-ui.css": "--mint"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, legacyReq(http.MethodGet, p, "", "198.51.100.20:1"))
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
@@ -653,6 +657,14 @@ func TestConsoleShellHiddenPath(t *testing.T) {
 		}
 		if len(rec.Result().Cookies()) != 0 {
 			t.Fatalf("%s must not set cookies", p)
+		}
+		if strings.HasSuffix(p, ".css") {
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/css") {
+				t.Fatalf("%s Content-Type = %q, want text/css", p, ct)
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("%s Cache-Control = %q, want no-store", p, cc)
+			}
 		}
 	}
 	// 外壳页面里的资源是相对路径，位于隐藏路径之下
@@ -662,12 +674,24 @@ func TestConsoleShellHiddenPath(t *testing.T) {
 		t.Fatal("shell still references absolute /console/web/ assets")
 	}
 	// 错误 h、旧路径、未知资源：伪装站
-	for _, p := range []string{"/console/0123456789abcdef/", "/console", "/console/", "/console/web/console.js", shell + "nope", "/console/" + shell[len("/console/"):len(shell)-1]} {
+	for _, p := range []string{"/console/0123456789abcdef/", "/console/0123456789abcdef/aero-ui.css", "/console", "/console/", "/console/web/console.js", shell + "nope", "/console/" + shell[len("/console/"):len(shell)-1]} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, legacyReq(http.MethodGet, p, "", "198.51.100.21:1"))
-		if strings.Contains(rec.Body.String(), "AERO Edge Console") {
-			t.Fatalf("%s leaked console shell", p)
+		if strings.Contains(rec.Body.String(), "AERO 节点控制台") || strings.Contains(rec.Body.String(), "--mint:") {
+			t.Fatalf("%s leaked console shell or css", p)
 		}
+	}
+	// 已封禁 IP 请求 aero-ui.css：回落伪装站
+	for i := 0; i < 6; i++ {
+		srv.quicServer.AuthJail().RecordFailure("198.51.100.22")
+	}
+	if !srv.quicServer.AuthJail().IsBanned("198.51.100.22") {
+		t.Fatal("expected test IP to be banned")
+	}
+	bannedRec := httptest.NewRecorder()
+	srv.ServeHTTP(bannedRec, legacyReq(http.MethodGet, shell+"aero-ui.css", "", "198.51.100.22:1"))
+	if strings.Contains(bannedRec.Body.String(), "--mint:") {
+		t.Fatal("banned IP leaked aero-ui.css")
 	}
 }
 
@@ -676,7 +700,7 @@ func TestConsoleShellAbsentWithShortKey(t *testing.T) {
 	defer srv.Close()
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, legacyReq(http.MethodGet, ConsoleShellPath("short_key_123"), "", ""))
-	if strings.Contains(rec.Body.String(), "AERO Edge Console") {
+	if strings.Contains(rec.Body.String(), "AERO 节点控制台") {
 		t.Fatal("shell must not exist for short admin key")
 	}
 }

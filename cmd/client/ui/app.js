@@ -85,10 +85,10 @@ function applyProbe(p) {
   }
   if (p.ok) {
     el.textContent = t('okNet') + (p.ms != null ? ' ' + p.ms + 'ms' : '')
-    el.style.color = '#3ddc97'
+    el.style.color = 'var(--mint)'
   } else {
     el.textContent = t('badNet')
-    el.style.color = '#ff6b6b'
+    el.style.color = 'var(--red)'
   }
 }
 

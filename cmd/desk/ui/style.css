@@ -522,3 +522,15 @@
 .store-grid .sum { border-top: 1px solid var(--line); padding-top: 6px; color: var(--text); }
 
 .store-grid .sum b { color: var(--mint); }
+
+/* 节点时延徽章 */
+
+.lat-badge { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line); }
+
+.lat-ok { background: var(--mint-soft); color: var(--mint); border-color: var(--mint-line); }
+
+.lat-warn { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-line); }
+
+.lat-bad { background: var(--red-soft); color: var(--red); border-color: var(--red-line); }
+
+.lat-timeout { background: var(--bg-2); color: var(--muted); border-color: var(--line); }
