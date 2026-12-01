@@ -32,6 +32,9 @@ var consoleHTML []byte
 //go:embed web/console.css
 var consoleCSS []byte
 
+//go:embed web/aero-ui.css
+var consoleAeroUICSS []byte
+
 //go:embed web/console.js
 var consoleJS []byte
 
@@ -172,6 +175,10 @@ func (h *ConsoleHandler) serveShell(w http.ResponseWriter, r *http.Request) bool
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		_, _ = w.Write(consoleHTML)
+	case "aero-ui.css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(consoleAeroUICSS)
 	case "console.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
