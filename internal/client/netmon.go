@@ -57,7 +57,8 @@ func (w *debounceWatcher) start(onChange func(newGW, ifName string)) {
 
 	// 初始指纹采样，防止启动阶段无意义自触发；先失效缓存，避免以过期网关作基线
 	invalidateGatewayCache()
-	if gw, ifName, err := PhysicalDefaultGateway(); err == nil && gw != "" {
+	// 点对点链路（PPPoE）默认路由无 via，网关为空但网卡有效，同样作为基线
+	if gw, ifName, err := PhysicalDefaultGateway(); err == nil && ifName != "" {
 		w.lastFingerprint = gw + "@" + ifName
 	}
 	w.mu.Unlock()
@@ -124,7 +125,8 @@ func (w *debounceWatcher) evaluate() {
 	// 指纹不变且之后不再有事件，这次切换就永久漏检。读取前必须先失效缓存。
 	invalidateGatewayCache()
 	gw, ifName, err := PhysicalDefaultGateway()
-	if err != nil || gw == "" {
+	// 网关可以为空（PPPoE 等点对点链路无 via），只要有物理网卡就比对指纹；下游 onNetworkChange 只把网关写进日志
+	if err != nil || ifName == "" {
 		return
 	}
 	// 严格阻断针对虚拟网卡自身的路由/接口变动自触发循环
