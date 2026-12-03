@@ -710,12 +710,30 @@ func (a *AeroDB) CreateSubscription(sub *Subscription) error {
 		sw = "on"
 	}
 
-	_, err := a.db.Exec(`INSERT OR REPLACE INTO subscription 
+	// 纯 INSERT：sub_id 或 slug 撞库时报错（调用方换 slug 重试），不再静默替换并删掉另一条订阅。
+	_, err := a.db.Exec(`INSERT INTO subscription 
 		(sub_id, user_id, user_uuid, sub_slug, sub_token, sub_ticket_seed, plan_id, plan_name, assigned_nodes_json, limit_bytes, used_bytes, expire_at, switch_status, status, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sub.SubID, sub.UserID, sub.UserUUID, sub.SubSlug, sub.SubToken, sub.SubTicketSeed,
 		sub.PlanName, string(nodesJSON), sub.LimitBytes, sub.UsedBytes, expStr, sw, statusInt, nowStr, nowStr)
 	return err
+}
+
+// UpdateSubscriptionExpiry 只改一条订阅的启用状态与到期时间，保留 plan_id、created_at 等其余列。
+func (a *AeroDB) UpdateSubscriptionExpiry(subID string, status bool, expireAt time.Time) error {
+	statusInt := 0
+	if status {
+		statusInt = 1
+	}
+	res, err := a.db.Exec(`UPDATE subscription SET status = ?, expire_at = ?, updated_at = ? WHERE sub_id = ?`,
+		statusInt, expireAt.Format(time.RFC3339), time.Now().Format(time.RFC3339), subID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("subscription not found")
+	}
+	return nil
 }
 
 func (a *AeroDB) GetSubscription(subID string) (*Subscription, error) {
