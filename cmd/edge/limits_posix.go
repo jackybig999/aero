@@ -6,14 +6,17 @@
 package main
 
 import (
+	"log"
 	"syscall"
 )
 
 func raiseFileLimits() {
 	var rLimit syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rLimit); err == nil {
-		raiseNofile(rLimit, func(r *syscall.Rlimit) error { return syscall.Setrlimit(syscall.RLIMIT_NOFILE, r) })
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rLimit); err != nil {
+		log.Printf("[LIMITS] [WARN] getrlimit nofile failed: %v", err)
+		return
 	}
+	raiseNofile(rLimit, func(r *syscall.Rlimit) error { return syscall.Setrlimit(syscall.RLIMIT_NOFILE, r) })
 }
 
 // raiseNofile 把文件描述符上限提到 1048576；硬上限提不上去（非 root 或容器限制）时，
@@ -27,12 +30,17 @@ func raiseNofile(cur syscall.Rlimit, set func(*syscall.Rlimit) error) {
 	if want.Max < 1048576 {
 		want.Max = 1048576
 	}
-	if set(&want) == nil {
+	err := set(&want)
+	if err == nil {
 		return
 	}
 	if cur.Max > cur.Cur {
 		fallback := cur
 		fallback.Cur = cur.Max
-		_ = set(&fallback)
+		if ferr := set(&fallback); ferr != nil {
+			log.Printf("[LIMITS] [WARN] raise nofile to %d failed: %v; fallback to hard limit %d failed: %v", want.Cur, err, cur.Max, ferr)
+		}
+		return
 	}
+	log.Printf("[LIMITS] [WARN] raise nofile to %d failed: %v; keeping %d", want.Cur, err, cur.Cur)
 }

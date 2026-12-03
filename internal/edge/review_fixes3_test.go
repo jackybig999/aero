@@ -43,6 +43,10 @@ func TestBandwidthLimiterBucketCap(t *testing.T) {
 	if n > 16 {
 		t.Fatalf("buckets = %d, exceeds cap 16", n)
 	}
+	// 表满时新 token 照样拿到突发额度：保护性上限只淘汰旧桶，不得拒绝或卡住合法 token
+	if wait := l.tryTake("tok-new-at-cap", 1000); wait != 0 {
+		t.Fatalf("new token at capacity waited %v, want immediate", wait)
+	}
 }
 
 // 回归（E1 建议 3）：WARP 拨号同样受全局信号量约束（原先绕过上限）。
