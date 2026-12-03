@@ -12,6 +12,21 @@ common=$(git -C "$wt" rev-parse --git-common-dir)
 main_root=$(cd "$(dirname "$(cd "$wt" && cd "$common" && pwd)")" && pwd)
 card="$main_root/tmp/team/$id/card.md"
 [ -f "$card" ] || { echo "找不到任务卡: $card"; exit 2; }
+# 指纹核对：规则文件内容与本卡 ALLOW 行不得被执行者改动（它们是软链回主仓的被忽略文件，git diff 看不到）
+guard="$main_root/tmp/team/.guard-$(basename "$wt").sha256"
+if [ -f "$guard" ]; then
+  while read -r key want; do
+    case "$key" in
+      rule:*) f="$main_root/${key#rule:}"; got=$( [ -e "$f" ] && sha256sum < "$f" | cut -d" " -f1 || echo missing ) ;;
+      allow:"$id") got=$(grep -m1 "^ALLOW:" "$card" | sha256sum | cut -d" " -f1) ;;
+      *) continue ;;
+    esac
+    [ "$got" = "$want" ] || { echo "G0 FAIL：${key} 与建 worktree/建卡时的指纹不一致（规则文件或本卡 ALLOW 行被改动；调度改卡后请运行 bash tools/team-guard.sh $(basename "$wt")）"; exit 1; }
+  done < "$guard"
+  grep -q "^allow:$id " "$guard" || echo "提示：$guard 里没有本卡 ALLOW 行指纹（卡在建 worktree 之后写的）；调度运行 bash tools/team-guard.sh $(basename "$wt") 登记"
+else
+  echo "提示：没有指纹快照 $guard（旧 worktree）；规则文件与任务卡改动不会被发现"
+fi
 python3 -I - "$card" "$wt" <<'PY'
 import fnmatch, os, subprocess, sys, re
 card, wt = sys.argv[1], sys.argv[2]

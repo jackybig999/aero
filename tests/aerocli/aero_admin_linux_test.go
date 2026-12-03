@@ -44,6 +44,16 @@ func TestAeroAdminPasswdAndUnknownSubcommand(t *testing.T) {
 	}
 }
 
+// passwd --stdin 成功时节点不输出新密码；aero 仍必须以 0 退出（修前 set -e 下因最后一条 [[ ]] && echo 返回 1）。
+func TestAeroAdminPasswdStdinSuccessExitsZero(t *testing.T) {
+	h := newHarness(t)
+	h.run(nil, "admin", "init")
+	out, rc := h.run(nil, "admin", "passwd", "--stdin")
+	if rc != 0 || !strings.Contains(out, "已重置") || strings.Contains(out, "pw-") {
+		t.Fatalf("rc=%d out=%q", rc, out)
+	}
+}
+
 func TestAeroInfoShowsAdminUsernameButNeverPassword(t *testing.T) {
 	h := newHarness(t)
 	out, _ := h.run(nil, "info")

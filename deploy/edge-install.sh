@@ -69,8 +69,12 @@ GOT=$("$TMP/edge_linux_${ARCH}" -version | awk '{print $2}')
 [[ "$GOT" == "$VERSION" ]] || die "程序版本 $GOT 与 $VERSION 不一致"
 
 echo "[2/3] 安装程序..."
+# UPGRADE=1：已安装且已有配置（含服务暂时停止或在自动重启中的节点）→ 升级路径：检查、失败回滚、补管理员账号；
+# ACTIVE=1：服务正在运行才在检查通过后重启；停止的服务保持停止。
 UPGRADE=0
-systemctl is-active --quiet aero-edge 2>/dev/null && UPGRADE=1
+ACTIVE=0
+systemctl is-active --quiet aero-edge 2>/dev/null && ACTIVE=1
+[[ -f "$BIN" && -f "$CONFIG" ]] && UPGRADE=1
 install -d -m 0755 "$LIBDIR"
 if [[ -f "$BIN" ]]; then   # 先保存旧文件，失败时还原
   for f in "$BIN" "$CLI" "$LIBDIR/edge-uninstall.sh" "$UNIT"; do
@@ -116,16 +120,22 @@ if [[ $UPGRADE -eq 1 ]]; then
         echo "      请稍后执行 aero admin init。" >&2
       fi
     fi
-    if ! systemctl restart aero-edge; then
-      restore_prev
+    if [[ $ACTIVE -eq 1 ]]; then
+      if ! systemctl restart aero-edge; then
+        restore_prev
+        INSTALL_DONE=1
+        systemctl restart aero-edge >/dev/null 2>&1 || true   # 尽力用还原后的旧版本重新拉起
+        echo "重启服务失败，已还原旧版本的 aero-edge、aero、卸载脚本与服务单元。请查看: journalctl -u aero-edge -n 30" >&2
+        exit 1
+      fi
       INSTALL_DONE=1
-      systemctl restart aero-edge >/dev/null 2>&1 || true   # 尽力用还原后的旧版本重新拉起
-      echo "重启服务失败，已还原旧版本的 aero-edge、aero、卸载脚本与服务单元。请查看: journalctl -u aero-edge -n 30" >&2
-      exit 1
+      rm -f "$BIN.prev" "$CLI.prev" "$LIBDIR/edge-uninstall.sh.prev" "$UNIT.prev"
+      echo "已升级到 v${VERSION} 并重启服务。"
+    else
+      INSTALL_DONE=1
+      rm -f "$BIN.prev" "$CLI.prev" "$LIBDIR/edge-uninstall.sh.prev" "$UNIT.prev"
+      echo "已升级到 v${VERSION}（服务当前未运行，保持停止；需要时执行: aero start）。"
     fi
-    INSTALL_DONE=1
-    rm -f "$BIN.prev" "$CLI.prev" "$LIBDIR/edge-uninstall.sh.prev" "$UNIT.prev"
-    echo "已升级到 v${VERSION} 并重启服务。"
     echo "提示：往返长、有随机丢包的链路上网页/下载/AI 很慢时，执行 aero cc lossy 开启对随机丢包不敏感的拥塞控制；aero cc cubic 回退。"
   else
     restore_prev

@@ -29,7 +29,9 @@ case "$1" in
       show) u=$(grep '^admin_user=' "$state" | cut -d= -f2-); [[ -n "$u" ]] || { echo "未初始化" >&2; exit 1; }; echo "ADMIN_USERNAME=$u" ;;
       init) if grep -q '^admin_user=' "$state"; then echo "已初始化" >&2; exit 1; fi
             echo "admin_user=abcd1234" >> "$state"; echo "ADMIN_USERNAME=abcd1234"; echo "ADMIN_PASSWORD=pw-from-init" ;;
-      passwd) grep -q '^admin_user=' "$state" || { echo "未初始化" >&2; exit 1; }; echo "ADMIN_PASSWORD=pw-random" ;;
+      passwd) grep -q '^admin_user=' "$state" || { echo "未初始化" >&2; exit 1; }
+              if [[ "$1" == -stdin ]]; then read -r _ || true; exit 0; fi   # -stdin：密码由调用者给，不输出 ADMIN_PASSWORD
+              echo "ADMIN_PASSWORD=pw-random" ;;
     esac ;;
   config)
     shift; [[ "$1" == -config ]] && shift 2

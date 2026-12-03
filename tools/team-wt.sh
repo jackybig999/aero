@@ -15,6 +15,7 @@ for f in AGENTS.md CLAUDE.md GEMINI.md PROJECT_RULES.md GLOBAL_ENGINEERING_RULES
 done
 mkdir -p "$wt/tmp" "$main/tmp/team/$id"
 ln -s "$main/tmp/team" "$wt/tmp/team"
+bash "$main/tools/team-guard.sh" "$id" >/dev/null
 echo "worktree: $wt（分支 team/$id，基线 $(git -C "$main" rev-parse --short "$base")）"
 echo "任务卡:   $main/tmp/team/$id/card.md"
 echo "验收:     cd $wt && bash tools/check-scope.sh $id && bash tools/gate.sh"

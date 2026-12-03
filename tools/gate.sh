@@ -12,13 +12,13 @@ echo "[gate] root=$root head=$(git rev-parse --short HEAD)"
 
 fmt=$(gofmt -l cmd internal tools 2>/dev/null || true)
 if [ -n "$fmt" ]; then echo "gofmt: $fmt"; exit 1; fi
-bash tools/check-imports.sh >/dev/null
-bash tools/check-version.sh >/dev/null
-bash tools/check-licenses.sh >/dev/null
-bash tools/sync-ui.sh check >/dev/null
-bash tools/check-ui-colors.sh >/dev/null
-bash tools/check-ui-vars.sh >/dev/null
-for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh; do bash -n "$f"; done
+bash tools/check-imports.sh >/dev/null || { echo "check-imports.sh FAILED"; bash tools/check-imports.sh | tail -5; exit 1; }
+bash tools/check-version.sh >/dev/null || { echo "check-version.sh FAILED"; bash tools/check-version.sh | tail -5; exit 1; }
+bash tools/check-licenses.sh >/dev/null || { echo "check-licenses.sh FAILED"; bash tools/check-licenses.sh | tail -5; exit 1; }
+bash tools/sync-ui.sh check || exit 1
+bash tools/check-ui-colors.sh >/dev/null || { bash tools/check-ui-colors.sh | head -12; exit 1; }
+bash tools/check-ui-vars.sh || exit 1
+for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n "$f" || { echo "bash -n $f FAILED"; exit 1; }; done
 
 # 两个 fork 有独立的 go.mod，主模块的 ./... 不包含它们（CI 同款）
 (cd third_party/connect-ip-go && go vet ./... && go test -count=1 -race -shuffle=on ./... >/dev/null) \

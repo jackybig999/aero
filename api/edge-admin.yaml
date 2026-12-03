@@ -243,5 +243,5 @@ components:
         bw_bps: { type: integer, minimum: 0, description: "1.1.0 追加；默认 0（不限）" }
 x-aero-decisions:
   - 1.1.1（2026-12-01，ADR-0021）：仅修订说明文字——管理员订阅 URL 形式改为 /sub/{管理员用户名}{3位随机码}、控制台改用会话 token；无字段或路径变化，非破坏性。
-  - 控制台 /console/api/* 与本接口共用同一实现（两个入口，一套逻辑）；控制台入口改用用户名密码登录的会话 token（api/edge-console.md，ADR-0021），本接口仍以本机 unix socket 权限鉴权。
+  - 控制台 /console/api/* 与本接口共用同一实现（两个入口，一套逻辑）；控制台入口改用用户名密码登录的会话 token（api/edge-console.yaml，ADR-0021），本接口仍以本机 unix socket 权限鉴权。
   - C3 上线后，本地用户的 token 由 edge 本地签发（iss=edge）。
