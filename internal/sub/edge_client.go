@@ -89,6 +89,9 @@ func edgeDo(ctx context.Context, host, ip string, port int, method, path, key st
 
 // ---- C13 远程管理接口（api/edge-remote.yaml）----
 
+// errEdgeUnreachable：没拿到任何 HTTP 响应（连接被拒、超时、TLS 失败等）。
+var errEdgeUnreachable = errors.New("节点不可达")
+
 // errEdgeAPIUnavailable：节点返回伪装站（未开启 remote_admin_v1 或管理密钥不匹配）。
 var errEdgeAPIUnavailable = errors.New("节点管理接口不可用：未开启 remote_admin_v1 或管理密钥不匹配")
 
@@ -307,7 +310,7 @@ func edgeAPI(ctx context.Context, ep EndpointInfo, method, path string, in, out 
 	resp, err := edgeDo(ctx, ep.Host, ep.IP, ep.Port, method, path, ep.AdminKey, body, 8*time.Second)
 	if err != nil {
 		edgeAuthRelease(ep.VPSID, ep.Port, ep.AdminKey, edgeAuthNeutral)
-		return err
+		return fmt.Errorf("%w: %w", errEdgeUnreachable, err)
 	}
 	defer resp.Body.Close()
 	outcome := edgeAuthClassify(resp, path)
@@ -366,6 +369,15 @@ func portsFrom(first int) []int {
 	return out
 }
 
+// preferEdgeErr 在轮试端口时挑选要报告的错误：节点给出的应答（密钥被拒、伪装站、HTTP 错误码、熔断暂停等）
+// 比“连不上”更有诊断价值，先出现的应答类错误不被后续端口的连接失败覆盖。
+func preferEdgeErr(prev, next error) error {
+	if prev != nil && !errors.Is(prev, errEdgeUnreachable) {
+		return prev // 已有应答类错误：保留最先（登记端口）的那个
+	}
+	return next
+}
+
 // RefreshEndpoint 经 C13 刷新节点登记（端口、版本、计量密钥）：依次尝试登记端口与候选端口
 // （edge 遇端口被占用时会改用候选端口）。不登录节点、不读取节点文件；需要中台安装时登记的管理密钥。
 func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*EndpointInfo, error) {
@@ -385,10 +397,7 @@ func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*Endpoi
 		err := edgeAPI(attempt, try, http.MethodGet, "/admin/v1/status", nil, &st)
 		cancel()
 		if err != nil {
-			// 保留“密钥被拒/已暂停/接口不可用”这类有诊断价值的原因，不被最后一个端口的“连接拒绝”覆盖
-			if lastErr == nil || errors.Is(err, errEdgeAuthSuspended) || errors.Is(err, errEdgeAPIUnavailable) || !(errors.Is(lastErr, errEdgeAuthSuspended) || errors.Is(lastErr, errEdgeAPIUnavailable)) {
-				lastErr = err
-			}
+			lastErr = preferEdgeErr(lastErr, err)
 			continue
 		}
 		ep.Port, ep.Version, ep.Installed = p, st.Version, true

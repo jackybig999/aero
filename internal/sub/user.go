@@ -174,7 +174,7 @@ func ValidatePassword(p string) error {
 	return nil
 }
 
-func GenerateUserSlug(username string) string {
+func GenerateUserSlug(username string) (string, error) {
 	clean := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
 			return r
@@ -184,21 +184,39 @@ func GenerateUserSlug(username string) string {
 	if clean == "" {
 		clean = "user"
 	}
-	b := make([]byte, 3)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("%s%06x", clean, b)
+	b, err := randomBytes(3)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s%06x", clean, b), nil
 }
 
-func GenerateUserToken() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+// randReader 是订阅 slug/token/种子的熵源；测试可替换它来注入读取失败。
+var randReader io.Reader = rand.Reader
+
+// randomBytes 读取 n 个随机字节；读取失败时返回错误，绝不返回全零或部分填充的值。
+func randomBytes(n int) ([]byte, error) {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(randReader, b); err != nil {
+		return nil, fmt.Errorf("read random bytes: %w", err)
+	}
+	return b, nil
 }
 
-func GenerateTicketSeed() string {
-	b := make([]byte, 24)
-	_, _ = rand.Read(b)
-	return "sec_" + hex.EncodeToString(b)
+func GenerateUserToken() (string, error) {
+	b, err := randomBytes(16)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func GenerateTicketSeed() (string, error) {
+	b, err := randomBytes(24)
+	if err != nil {
+		return "", err
+	}
+	return "sec_" + hex.EncodeToString(b), nil
 }
 
 func DeriveNodeToken(seed, domain string) string {
@@ -210,10 +228,12 @@ func DeriveNodeToken(seed, domain string) string {
 	return "tok_" + hex.EncodeToString(h.Sum(nil))[:24]
 }
 
-func GenerateShortUUID() string {
-	b := make([]byte, 3)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("u_%06x", b)
+func GenerateShortUUID() (string, error) {
+	b, err := randomBytes(3)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("u_%06x", b), nil
 }
 
 // ----------------------------------------------------------------------
@@ -247,8 +267,9 @@ type UserStore interface {
 	UpdateSubscription(subID string, status bool, assignedNodes []string) error
 	UpdateSubscriptionSwitch(subID string, switchStatus string) error
 	UpdateSubscriptionSlug(subID, slug string) error
-	// UpdateSubscriptionExpiry 只改这一条订阅的启用状态与到期时间（退款吊销用），不重写整行。
-	UpdateSubscriptionExpiry(subID string, status bool, expireAt time.Time) error
+	// RevokeSubscriptionForOrder 因订单退款把该订阅到期回退 months 个月（回退到 now 之前则停用），
+	// 并在同一事务记下“该订单已扣”：同一订单重复调用返回 applied=false 且不再扣减。不重写整行。
+	RevokeSubscriptionForOrder(orderNo, subID string, months int32, now time.Time) (applied bool, err error)
 	DeleteSubscription(subID string) error
 }
 
@@ -262,6 +283,7 @@ type MemoryUserStore struct {
 	orders        map[string]*Order
 	traffic       map[uint64]*TrafficStats
 	subscriptions map[string]*Subscription
+	revokedOrders map[string]bool // 已因退款扣过到期的订单号
 	nextID        uint64
 }
 
@@ -271,6 +293,7 @@ func NewMemoryUserStore() *MemoryUserStore {
 		orders:        make(map[string]*Order),
 		traffic:       make(map[uint64]*TrafficStats),
 		subscriptions: make(map[string]*Subscription),
+		revokedOrders: make(map[string]bool),
 		nextID:        1,
 	}
 }
@@ -661,17 +684,29 @@ func (m *MemoryUserStore) UpdateSubscriptionSwitch(subID string, switchStatus st
 	return nil
 }
 
-func (m *MemoryUserStore) UpdateSubscriptionExpiry(subID string, status bool, expireAt time.Time) error {
+func (m *MemoryUserStore) RevokeSubscriptionForOrder(orderNo, subID string, months int32, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.revokedOrders[orderNo] {
+		return false, nil
+	}
 	sub, ok := m.subscriptions[subID]
 	if !ok {
-		return errors.New("subscription not found")
+		return false, errors.New("subscription not found")
 	}
-	sub.Status = status
-	sub.ExpireAt = expireAt
-	sub.UpdatedAt = time.Now()
-	return nil
+	sub.Status, sub.ExpireAt = revokedExpiry(sub.ExpireAt, months, now)
+	sub.UpdatedAt = now
+	m.revokedOrders[orderNo] = true
+	return true, nil
+}
+
+// revokedExpiry 计算退款回退后的到期：回退 months 个月，若已不晚于 now 则停用并到期于 now。
+func revokedExpiry(exp time.Time, months int32, now time.Time) (bool, time.Time) {
+	newExp := exp.AddDate(0, -int(months), 0)
+	if !newExp.After(now) {
+		return false, now
+	}
+	return true, newExp
 }
 
 func (m *MemoryUserStore) DeleteSubscription(subID string) error {
@@ -723,8 +758,22 @@ func (s *UserService) Register(params CreateUserParams) (*User, error) {
 		}
 	}
 
-	slug := GenerateUserSlug(params.Username)
-	token := GenerateUserToken()
+	slug, err := GenerateUserSlug(params.Username)
+	if err != nil {
+		return nil, err
+	}
+	token, err := GenerateUserToken()
+	if err != nil {
+		return nil, err
+	}
+	uuid, err := GenerateShortUUID()
+	if err != nil {
+		return nil, err
+	}
+	seed, err := GenerateTicketSeed()
+	if err != nil {
+		return nil, err
+	}
 
 	var expire time.Time
 	planName := strings.TrimSpace(params.PlanName)
@@ -740,7 +789,7 @@ func (s *UserService) Register(params CreateUserParams) (*User, error) {
 	}
 
 	u := &User{
-		UUID:          GenerateShortUUID(),
+		UUID:          uuid,
 		Username:      params.Username,
 		PasswordHash:  HashPassword(params.Password),
 		Phone:         params.Phone,
@@ -752,7 +801,7 @@ func (s *UserService) Register(params CreateUserParams) (*User, error) {
 		PriceCents:    priceCents,
 		SubSlug:       slug,
 		SubToken:      token,
-		SubTicketSeed: GenerateTicketSeed(),
+		SubTicketSeed: seed,
 		AssignedNodes: []string{},
 		ExpireAt:      expire,
 	}
@@ -838,9 +887,20 @@ func (s *UserService) VerifyToken(token string) (uint64, bool, error) {
 		return 0, false, errors.New("token expired")
 	}
 
-	uid, _ := strconv.ParseUint(parts[0], 10, 64)
-	isStaff := parts[1] == "true"
-	return uid, isStaff, nil
+	uid, err := strconv.ParseUint(parts[0], 10, 64)
+	if err != nil || uid == 0 {
+		return 0, false, errors.New("malformed token")
+	}
+	// 令牌里的 is_staff 只是签发时的快照：权限与账号状态一律以库中当前值为准，
+	// 用户被降权、禁用或删除后，已签发的会话立即失去对应权限（不再等 7 天过期）。
+	u, err := s.store.GetUser(uid)
+	if err != nil || u == nil {
+		return 0, false, errors.New("token user not found")
+	}
+	if !u.Status {
+		return 0, false, errors.New("user disabled")
+	}
+	return uid, u.IsStaff, nil
 }
 
 func (s *UserService) RenewUser(id uint64, planName string, months int32, priceCents int64) (*User, error) {
@@ -852,7 +912,10 @@ func (s *UserService) ResetSlug(id uint64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	newSlug := GenerateUserSlug(u.Username)
+	newSlug, err := GenerateUserSlug(u.Username)
+	if err != nil {
+		return "", err
+	}
 	if err := s.store.UpdateSubSlug(id, newSlug); err != nil {
 		return "", err
 	}
@@ -1365,7 +1428,21 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 
 	now := time.Now()
 	exp := now.AddDate(0, int(req.DurationMonth), 0)
-	slug := GenerateUserSlug(u.Username)
+	slug, err := GenerateUserSlug(u.Username)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+		return
+	}
+	subToken, err := GenerateUserToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+		return
+	}
+	seed, err := GenerateTicketSeed()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+		return
+	}
 	subID := fmt.Sprintf("sub_%s", slug)
 
 	sub := &Subscription{
@@ -1373,8 +1450,8 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 		UserID:        u.ID,
 		UserUUID:      u.UUID,
 		SubSlug:       slug,
-		SubToken:      GenerateUserToken(),
-		SubTicketSeed: GenerateTicketSeed(),
+		SubToken:      subToken,
+		SubTicketSeed: seed,
 		PlanName:      req.PlanName,
 		AssignedNodes: req.AssignedNodes,
 		LimitBytes:    req.LimitBytes,

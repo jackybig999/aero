@@ -113,6 +113,12 @@ func NewAeroDB(dbPath string, payDB *AeroPayDB) (*AeroDB, error) {
 		updated_at TEXT NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_sub_slug ON subscription(sub_slug);
+
+	CREATE TABLE IF NOT EXISTS subscription_revocation (
+		order_no TEXT PRIMARY KEY,
+		sub_id TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);
 	CREATE INDEX IF NOT EXISTS idx_sub_user ON subscription(user_id);
 
 	CREATE TABLE IF NOT EXISTS order_record (
@@ -558,7 +564,11 @@ func (a *AeroDB) UpdateUser(id uint64, params UpdateUserParams) error {
 			}
 			oldSlug := u.SubSlug
 			u.Username = newUsername
-			u.SubSlug = GenerateUserSlug(newUsername)
+			newSlug, err := GenerateUserSlug(newUsername)
+			if err != nil {
+				return err
+			}
+			u.SubSlug = newSlug
 			if oldSlug != "" {
 				_, _ = a.db.Exec(`UPDATE subscription SET sub_slug = ? WHERE sub_slug = ?`, u.SubSlug, oldSlug)
 			}
@@ -719,21 +729,49 @@ func (a *AeroDB) CreateSubscription(sub *Subscription) error {
 	return err
 }
 
-// UpdateSubscriptionExpiry 只改一条订阅的启用状态与到期时间，保留 plan_id、created_at 等其余列。
-func (a *AeroDB) UpdateSubscriptionExpiry(subID string, status bool, expireAt time.Time) error {
+// RevokeSubscriptionForOrder 在一个事务里：登记“订单 orderNo 已扣”标记（重复则不再扣，返回 false），
+// 读取订阅当前到期并回退 months 个月，只改 status/expire_at/updated_at，保留其余列。
+func (a *AeroDB) RevokeSubscriptionForOrder(orderNo, subID string, months int32, now time.Time) (bool, error) {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := now.Format(time.RFC3339)
+	res, err := tx.Exec(`INSERT OR IGNORE INTO subscription_revocation (order_no, sub_id, created_at) VALUES (?, ?, ?)`, orderNo, subID, nowStr)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return false, err
+	} else if n == 0 {
+		return false, nil
+	}
+	var expStr string
+	if err := tx.QueryRow(`SELECT expire_at FROM subscription WHERE sub_id = ?`, subID).Scan(&expStr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, errors.New("subscription not found")
+		}
+		return false, err
+	}
+	exp, err := time.Parse(time.RFC3339, expStr)
+	if err != nil {
+		return false, fmt.Errorf("parse subscription expiry: %w", err)
+	}
+	active, newExp := revokedExpiry(exp, months, now)
 	statusInt := 0
-	if status {
+	if active {
 		statusInt = 1
 	}
-	res, err := a.db.Exec(`UPDATE subscription SET status = ?, expire_at = ?, updated_at = ? WHERE sub_id = ?`,
-		statusInt, expireAt.Format(time.RFC3339), time.Now().Format(time.RFC3339), subID)
-	if err != nil {
-		return err
+	if _, err := tx.Exec(`UPDATE subscription SET status = ?, expire_at = ?, updated_at = ? WHERE sub_id = ?`,
+		statusInt, newExp.Format(time.RFC3339), nowStr, subID); err != nil {
+		return false, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return errors.New("subscription not found")
+	if err := tx.Commit(); err != nil {
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 func (a *AeroDB) GetSubscription(subID string) (*Subscription, error) {
@@ -898,7 +936,8 @@ func (a *AeroDB) CreateOrder(order *Order) error {
 		paidStr = &p
 	}
 
-	_, err := a.db.Exec(`INSERT OR REPLACE INTO order_record 
+	// 纯 INSERT：订单号撞库时报错，不静默覆盖已有订单（含其状态）。
+	_, err := a.db.Exec(`INSERT INTO order_record 
 		(order_no, user_id, plan_id, plan_name, assigned_nodes_json, amount_cents, pay_channel, status, created_at, paid_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		order.OrderNo, order.UserID, order.PlanID, order.PlanName, string(nodesJSON), order.AmountCents, order.PayChannel, order.Status, now, paidStr)
@@ -906,9 +945,16 @@ func (a *AeroDB) CreateOrder(order *Order) error {
 		return err
 	}
 
-	// Synchronize to aeropay.db
+	// 同步到 aeropay.db：入账记录是 webhook 找订单的依据，失败必须报给调用方，
+	// 并删掉刚写入的订单，避免留下永远无法支付的孤儿订单。
 	if a.payDB != nil {
-		_ = a.payDB.RecordIncome(order)
+		if err := a.payDB.RecordIncome(order); err != nil {
+			err = fmt.Errorf("record income: %w", err)
+			if _, derr := a.db.Exec(`DELETE FROM order_record WHERE order_no = ?`, order.OrderNo); derr != nil {
+				err = errors.Join(err, fmt.Errorf("remove orphan order: %w", derr))
+			}
+			return err
+		}
 	}
 	return nil
 }
