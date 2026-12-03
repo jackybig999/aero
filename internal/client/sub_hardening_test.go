@@ -627,6 +627,26 @@ func TestFetchSubscription_PrimaryRevokedStatusClearsCacheWithoutLadder(t *testi
 	}
 }
 
+// 不做故障漂移（契约 C5 §1.1）：显式端口订阅 URL 失败后只回落本地缓存，
+// 不把订阅路径发往缓存订阅里的其他节点地址（这里是 fb.aero.test:443）。
+func TestFetchSubscription_NoFailoverToOtherNodeAddresses(t *testing.T) {
+	srv := newToggleServer("fb.aero.test", "tok_live")
+	useSubHTTPS(t, srv)
+	const u = "https://fb.aero.test:8443/sub/a"
+	if _, err := FetchSubscription(context.Background(), u, SubFetchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	srv.offline.Store(true)
+	before := srv.hits.Load()
+	sub, err := FetchSubscription(context.Background(), u, SubFetchOptions{})
+	if err != nil || !sub.FromCache {
+		t.Fatalf("want cache fallback: err=%v sub=%+v", err, sub)
+	}
+	if n := srv.hits.Load() - before; n != 1 {
+		t.Errorf("server saw %d requests, want 1 (no failover to other node addresses)", n)
+	}
+}
+
 // 启动时订阅服务不可达：仍能用缓存应用订阅并连上节点
 func TestEngineStartupUsesCacheWhenOffline(t *testing.T) {
 	srv := newToggleServer("fb.aero.test", "tok_start")

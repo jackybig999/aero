@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 提交前门禁（可在任意 git worktree 里运行）：任一步失败即非零退出，全部通过输出 GATE PASS。
 # 与 CI（.github/workflows/ci.yml）对齐：gofmt、组件隔离、版本一致、依赖许可证、两个 fork 的 vet 与测试、
-# 四平台 vet、全量 go test -race。注意：根目录由 git 决定（不再写死路径），所以在 worktree 里跑的是 worktree 的代码。
+# 四平台 vet、全量 go test -race、核心包覆盖率。注意：根目录由 git 决定（不再写死路径），所以在 worktree 里跑的是 worktree 的代码。
 # 离线：默认 GOPROXY=off；新依赖需先由调度联网预拉（见 tmp/team-protocol.md）。
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
@@ -29,6 +29,8 @@ for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-
 for t in linux/amd64 windows/amd64 darwin/arm64 android/arm64; do
   GOOS=${t%/*} GOARCH=${t#*/} go vet ./... >/dev/null
 done
-go test -count=1 -race -shuffle=on ./... > tmp/gate-test.log 2>&1 || {
+go test -count=1 -race -shuffle=on -cover ./... > tmp/gate-test.log 2>&1 || {
   echo "tests FAILED (tmp/gate-test.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-test.log | head -20; exit 1; }
+# 核心业务包覆盖率（L0 §13.1）：≥70% 且不比 tools/coverage-baseline.txt 下降超过 2 个百分点
+bash tools/check-coverage.sh tmp/gate-test.log || exit 1
 echo "GATE PASS"

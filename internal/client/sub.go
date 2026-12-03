@@ -822,26 +822,8 @@ func FetchSubscription(ctx context.Context, rawURL string, opt SubFetchOptions) 
 		return nil, fmt.Errorf("subscription revoked or expired: %w", err)
 	}
 
-	// 主 URL 失败时，尝试故障漂移
-	if parseErr == nil && u.Path != "" && strings.HasPrefix(u.Path, "/sub/") {
-		if cached := LoadLastBody(rawURL); len(cached) > 0 {
-			if lastSub, perr := ParseSubscriptionBytes(cached); perr == nil && len(lastSub.Servers) > 0 {
-				scheme := "https"
-				for _, srv := range lastSub.Servers {
-					altAddr := srv.Address
-					if altAddr == "" || altAddr == u.Host {
-						continue
-					}
-					altURL := fmt.Sprintf("%s://%s%s", scheme, altAddr, u.Path)
-					if altSub, altBody, altErr := fetchSingleSubURL(ctx, altURL, opt); altErr == nil && altSub != nil {
-						SaveLastBody(rawURL, altBody)
-						return altSub, nil
-					}
-				}
-			}
-		}
-	}
-
+	// 不做“故障漂移”（用缓存订阅里其他节点地址重取订阅）：会把含订阅标识的路径发给别的主机；
+	// 多节点取订阅留待中台与节点数据对齐时再设计（2026-12-03 用户裁决，契约 C5 §1.1）。
 	if !opt.DisableCache {
 		if lastSub := cachedSubscription(rawURL, err); lastSub != nil {
 			return lastSub, nil

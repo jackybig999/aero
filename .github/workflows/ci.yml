@@ -45,7 +45,7 @@ jobs:
           bash tools/check-ui-vars.sh
 
       - name: Deploy Script Syntax
-        run: for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n ""; done
+        run: for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n "$f"; done
 
       - name: Forked Library Tests (third_party/connect-ip-go, ADR-0017)
         # fork 目录有独立的 go.mod，主模块的 ./... 不包含它
@@ -71,11 +71,13 @@ jobs:
         run: |
           go vet ./internal/edge ./cmd/edge ./internal/sub ./cmd/sub ./internal/client ./cmd/client ./internal/desk ./cmd/desk ./tools/... ./tests/...
           set +e
-          go test -json -race -shuffle=on ./internal/edge ./cmd/edge ./internal/sub ./cmd/sub ./internal/client ./cmd/client ./cmd/desk ./tools/... ./tests/... > test.json 2>&1
+          go test -json -race -shuffle=on -cover ./internal/edge ./cmd/edge ./internal/sub ./cmd/sub ./internal/client ./cmd/client ./cmd/desk ./tools/... ./tests/... > test.json 2>&1
           rc=$?
           # 输出完整文本日志；仅失败测试自身的输出写成 ::error:: 注解（公开可读）
           python3 tools/ci-test-report.py test.json
-          exit $rc
+          [ "$rc" = 0 ] || exit $rc
+          # 核心业务包覆盖率（L0 §13.1）：≥70% 且不比 tools/coverage-baseline.txt 下降超过 2 个百分点
+          bash tools/check-coverage.sh test.json
 
       - name: Build Edge Server (linux/amd64 & linux/arm64)
         run: |

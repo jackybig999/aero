@@ -1,0 +1,6 @@
+# 核心业务包覆盖率基线（L0 §13.1；包清单与本机 PROJECT_RULES.md“核心业务包”一致）。
+# 格式：<包路径> <基线百分比>。门禁要求：每个包 ≥70%，且不比基线低 2 个百分点以上。
+# 覆盖率上升后可运行 `bash tools/check-coverage.sh update <go test 输出文件>` 抬高基线，随改动一起提交。
+# internal/egress（M5 新建）建包后再加入。
+internal/edge 79.1
+internal/client 78.6
