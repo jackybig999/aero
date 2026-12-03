@@ -155,6 +155,25 @@ function sanitizeLoginUser(u) {
     .map((x) => ({ sub_slug: x.sub_slug, plan_name: x.plan_name }))
   return out
 }
+
+// migrateSavedLogin 读取保存的登录信息并就地净化：旧版把整个登录响应（含 token）存进了 localStorage，
+// 这里按 sanitizeLoginUser 重写，只留界面要显示的字段；解析失败或已不可用（缺用户、非 https）的记录直接删除。
+// 返回可用于渲染的 { server, user }，没有则返回 null。
+function migrateSavedLogin(storage) {
+  const KEY = 'aero_client_user'
+  const raw = storage.getItem(KEY)
+  if (!raw) return null
+  let saved
+  try { saved = JSON.parse(raw) } catch { saved = null }
+  if (!saved || typeof saved !== 'object' || !saved.user || typeof saved.user !== 'object' || !isHttpsServer(saved.server)) {
+    storage.removeItem(KEY)
+    return null
+  }
+  const user = sanitizeLoginUser(saved.user)
+  const username = typeof saved.username === 'string' ? saved.username : user.username
+  storage.setItem(KEY, JSON.stringify({ server: saved.server, username, user }))
+  return { server: saved.server, user }
+}
 // <testable:end>
 
 // 页面从本机 HTTP 服务加载时用 fetch：它在 Go 的 HTTP 协程里执行，不占窗口的 UI 线程，也不依赖线程消息派发；
@@ -1311,11 +1330,8 @@ function init() {
   try {
     const savedServer = localStorage.getItem('aero_mid_server')
     if (savedServer && $('loginServer')) $('loginServer').value = savedServer
-    const savedUser = localStorage.getItem('aero_client_user')
-    if (savedUser) {
-      const { server, user } = JSON.parse(savedUser)
-      if (server && user && isHttpsServer(server)) renderLoggedInUser(server, sanitizeLoginUser(user))
-    }
+    const saved = migrateSavedLogin(localStorage)
+    if (saved) renderLoggedInUser(saved.server, saved.user)
   } catch {}
 
   // 旧版本保存过模式选择：已取消，清掉

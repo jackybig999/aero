@@ -66,7 +66,8 @@ func TestStateChangingRoutesArePostOnly(t *testing.T) {
 	}
 }
 
-// 中台登录：只接受 https:// 地址；写入 localStorage 的用户对象不含会话 token / sub_token；不再回落 /sub/superadmin。
+// 中台登录：只接受 https:// 地址；写入 localStorage 的用户对象不含会话 token / sub_token；不再回落 /sub/superadmin；
+// 恢复时旧版记录被重写为净化后的字段，解析失败或不可用的记录被删除。
 // 与 TestUIPollHelpers 一样，用 node 执行 app.js 里 testable 区块的真实代码；没有 node 时只做源码检查。
 func TestUILoginHelpers(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join("ui", "app.js"))
@@ -79,6 +80,9 @@ func TestUILoginHelpers(t *testing.T) {
 	}
 	if !strings.Contains(s, "if (!isHttpsServer(server))") {
 		t.Error("doClientLogin does not require https")
+	}
+	if !strings.Contains(s, "migrateSavedLogin(localStorage)") {
+		t.Error("restoring the saved login does not rewrite it through migrateSavedLogin")
 	}
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -99,6 +103,24 @@ assert.ok(!/SESSION|SUBTOK|T1|secret|access/.test(text), text)
 assert.deepStrictEqual(u.subscriptions, [{ sub_slug: 's1', plan_name: 'P1' }])
 assert.strictEqual(u.username, 'a')
 assert.deepStrictEqual(sanitizeLoginUser(null).subscriptions, [])
+// 旧版存下的整个登录响应：恢复时就地重写为净化后的字段，token 等不再留在 localStorage
+const mem = () => { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v) }, removeItem: (k) => { delete m[k] } } }
+const st = mem()
+st.setItem('aero_client_user', JSON.stringify({ server: 'https://portal.example.com', username: 'a', token: 'TOPTOK',
+  user: { username: 'a', token: 'SESSION', sub_token: 'SUBTOK', subscriptions: [{ sub_slug: 's1', plan_name: 'P1', sub_token: 'T1' }] } }))
+const restored = migrateSavedLogin(st)
+assert.strictEqual(restored.server, 'https://portal.example.com')
+assert.deepStrictEqual(restored.user.subscriptions, [{ sub_slug: 's1', plan_name: 'P1' }])
+const kept = st.getItem('aero_client_user')
+assert.ok(kept && !/TOPTOK|SESSION|SUBTOK|T1/.test(kept), String(kept))
+assert.strictEqual(JSON.parse(kept).username, 'a')
+// 解析失败或不可用（非 https、缺用户）的记录直接删除
+for (const bad of ['{not json', 'null', '"str"', JSON.stringify({ server: 'http://portal.example.com', user: { username: 'a', token: 'X' } }), JSON.stringify({ server: 'https://p.example.com' })]) {
+  const b = mem(); b.setItem('aero_client_user', bad)
+  assert.strictEqual(migrateSavedLogin(b), null, bad)
+  assert.strictEqual(b.getItem('aero_client_user'), null, bad)
+}
+assert.strictEqual(migrateSavedLogin(mem()), null)
 console.log('ui login helpers ok')
 `
 	tmp := filepath.Join(t.TempDir(), "login_test.js")

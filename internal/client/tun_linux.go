@@ -108,22 +108,51 @@ func isLinuxVirtualDev(dev string) bool {
 	return false
 }
 
-// PhysicalDefaultGateway 获取物理默认网关与网卡名（严格跳过虚拟/TUN网卡）
+// physicalRouteCmdTimeout 是查询路由表的 ip 命令时限：命令卡住时不能拖住拨号路径（§8.1）。
+var physicalRouteCmdTimeout = 3 * time.Second
+
+// PhysicalDefaultGateway 获取物理默认网关与网卡名（严格跳过虚拟/TUN网卡）。
+// 点对点链路（PPPoE 等）的默认路由没有 via，形如 `default dev ppp0 scope link`：
+// 这时网关返回空串、网卡照常返回，调用方仍能把直连流量绑到物理网卡上。
 func PhysicalDefaultGateway() (gw, ifIndex string, err error) {
 	gwCacheMu.RLock()
-	if lastGW.gw != "" && time.Since(lastGW.updated) < 15*time.Second {
+	if lastGW.ifIndex != "" && time.Since(lastGW.updated) < 15*time.Second {
 		cachedGW, cachedIdx := lastGW.gw, lastGW.ifIndex
 		gwCacheMu.RUnlock()
 		return cachedGW, cachedIdx, nil
 	}
 	gwCacheMu.RUnlock()
 
-	out, e := exec.Command("ip", "-4", "route", "show", "default").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), physicalRouteCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ip", "-4", "route", "show", "default")
+	// 子进程若把输出管道传给了孙进程，超时杀掉子进程后也不再等管道关闭
+	cmd.WaitDelay = time.Second
+	out, e := cmd.CombinedOutput()
 	if e != nil {
+		if ctx.Err() != nil {
+			return "", "", fmt.Errorf("ip route show default: %w", ctx.Err())
+		}
 		return "", "", e
 	}
-	lines := strings.Split(string(out), "\n")
-	for _, l := range lines {
+	candidateGW, candidateDev, ok := parseLinuxDefaultRoute(string(out))
+	if !ok {
+		return "", "", fmt.Errorf("no physical default gateway")
+	}
+	gwCacheMu.Lock()
+	lastGW = cachedGateway{
+		gw:      candidateGW,
+		ifIndex: candidateDev,
+		updated: time.Now(),
+	}
+	gwCacheMu.Unlock()
+	return candidateGW, candidateDev, nil
+}
+
+// parseLinuxDefaultRoute 按 `ip route show default` 的输出顺序取第一条非虚拟网卡的默认路由。
+// 有 via 时返回网关，没有 via（点对点链路）时网关为空；没有 dev 的行跳过。
+func parseLinuxDefaultRoute(out string) (gw, dev string, ok bool) {
+	for _, l := range strings.Split(out, "\n") {
 		fields := strings.Fields(l)
 		candidateGW := ""
 		candidateDev := ""
@@ -135,22 +164,13 @@ func PhysicalDefaultGateway() (gw, ifIndex string, err error) {
 				candidateDev = fields[i+1]
 			}
 		}
-		// 跳过虚拟设备以防将 SO_BINDTODEVICE 绑定至第三方 VPN 隧道
-		if candidateDev != "" && isLinuxVirtualDev(candidateDev) {
+		// 跳过虚拟设备以防将 SO_BINDTODEVICE 绑定至第三方 VPN 隧道；本机 aero 网卡同样不是物理出口
+		if candidateDev == "" || isLinuxVirtualDev(candidateDev) || strings.Contains(strings.ToLower(candidateDev), "aero") {
 			continue
 		}
-		if candidateGW != "" && candidateDev != "" {
-			gwCacheMu.Lock()
-			lastGW = cachedGateway{
-				gw:      candidateGW,
-				ifIndex: candidateDev,
-				updated: time.Now(),
-			}
-			gwCacheMu.Unlock()
-			return candidateGW, candidateDev, nil
-		}
+		return candidateGW, candidateDev, true
 	}
-	return "", "", fmt.Errorf("no physical default gateway")
+	return "", "", false
 }
 
 // DialPhysicalDirect 绑定 Linux 物理网卡直连 (SO_BINDTODEVICE)
