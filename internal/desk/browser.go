@@ -566,11 +566,6 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		return nil, fmt.Errorf("启动 Chrome 进程失败: %w", err)
 	}
 
-	time.Sleep(60 * time.Millisecond)
-	if cmd.Process == nil {
-		return nil, errors.New("Chrome 进程启动后异常退出")
-	}
-
 	inst := &ChromeInstance{
 		ProfileID:   profileID,
 		PID:         cmd.Process.Pid,
@@ -1204,17 +1199,21 @@ func LaunchSafari(safariPath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	activeSafari[profileID] = inst
 	activeSafariMu.Unlock()
 
-	go func() {
-		<-cInst.ExitChan
-		close(inst.ExitChan)
-		activeSafariMu.Lock()
-		if activeSafari[profileID] == inst { // 只删自己：登记表里可能已是同一环境重新启动的新实例
-			delete(activeSafari, profileID)
-		}
-		activeSafariMu.Unlock()
-	}()
+	go watchSafariExit(profileID, inst, cInst.ExitChan)
 
 	return inst, nil
+}
+
+// watchSafariExit 等拟态内核退出后关闭 inst.ExitChan 并注销登记。
+// 只删自己：登记表里可能已是同一环境重新启动的新实例，不能把它一并删掉。
+func watchSafariExit(profileID int64, inst *SafariInstance, kernelExit <-chan struct{}) {
+	<-kernelExit
+	close(inst.ExitChan)
+	activeSafariMu.Lock()
+	if activeSafari[profileID] == inst {
+		delete(activeSafari, profileID)
+	}
+	activeSafariMu.Unlock()
 }
 
 // IsRunning 检查 Safari 是否在运行

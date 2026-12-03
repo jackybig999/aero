@@ -21,19 +21,18 @@ type IPCBinder interface {
 
 // IPCDependencies 桌面端 IPC 依赖注入总表
 type IPCDependencies struct {
-	AppService   *AppService
-	DataDir      string
-	AppDB        *sql.DB
-	NetBridge    *ClientBridge
-	NetDaemon    *ClientDaemon
-	AIScanner    *Scanner
-	AIExecutor   *Executor
-	AIToolStore  *ToolStore
-	APIVault     *APIVault
-	APITester    *Tester
-	HistoryStore *HistoryStore
-	Detector     SysProxyDetector
-	DirSelector  func() string
+	AppService  *AppService
+	DataDir     string
+	AppDB       *sql.DB
+	NetBridge   *ClientBridge
+	NetDaemon   *ClientDaemon
+	AIScanner   *Scanner
+	AIExecutor  *Executor
+	AIToolStore *ToolStore
+	APIVault    *APIVault
+	APITester   *Tester
+	Detector    SysProxyDetector
+	DirSelector func() string
 }
 
 // RegisterAll binds all domain handlers to the native WebView instance
@@ -51,7 +50,7 @@ func RegisterAll(w IPCBinder, deps *IPCDependencies) {
 	RegisterAPIHandlers(w, deps.APIVault, deps.APITester)
 
 	// 5. Audit & Log IPC
-	RegisterAuditHandlers(w, deps.HistoryStore)
+	RegisterAuditHandlers(w)
 }
 
 // RegisterFingerprintHandlers registers all fingerprint, browser, and kernel IPC handlers
@@ -556,7 +555,7 @@ func RegisterAPIHandlers(w IPCBinder, vault *APIVault, tester *Tester) {
 	})
 }
 
-func RegisterAuditHandlers(w IPCBinder, history *HistoryStore) {
+func RegisterAuditHandlers(w IPCBinder) {
 	w.Bind("goGetLogs", func() []LogEntry {
 		return GlobalLogger.GetLogs()
 	})
@@ -570,20 +569,6 @@ func RegisterAuditHandlers(w IPCBinder, history *HistoryStore) {
 		err := GlobalLogger.ExportToFile(customPath)
 		if err != nil {
 			return map[string]interface{}{"status": "error", "error": err.Error()}
-		}
-		return map[string]interface{}{"status": "ok"}
-	})
-
-	w.Bind("goGetHistory", func() []HistoryItem {
-		if history == nil {
-			return nil
-		}
-		return history.GetItems()
-	})
-
-	w.Bind("goClearHistory", func() map[string]interface{} {
-		if history != nil {
-			history.Clear()
 		}
 		return map[string]interface{}{"status": "ok"}
 	})

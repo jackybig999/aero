@@ -105,6 +105,9 @@ type notifyIconDataW struct {
 	HBalloonIcon      uintptr
 }
 
+// desktopSupported：Windows 有界面入口（见 runDesktopWindow）。
+const desktopSupported = true
+
 func ensureSingleInstance() bool {
 	name, err := syscall.UTF16PtrFromString(mutexName)
 	if err != nil {

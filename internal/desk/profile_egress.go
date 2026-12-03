@@ -95,6 +95,10 @@ func (s *AppService) saveProxyConfig(userID int64, cfg *ProxyConfig) (int64, err
 			break
 		}
 	}
+	if err := rows.Err(); err != nil { // 迭代中途出错：不能当成“没有可复用的行”而重复插入
+		_ = rows.Close() // 已在报错路径
+		return 0, err
+	}
 	if err := rows.Close(); err != nil {
 		return 0, err
 	}

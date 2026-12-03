@@ -431,7 +431,6 @@ type CreateProfileRequest struct {
 	WebGLRenderer string `json:"webgl_renderer"`
 	CanvasNoise   bool   `json:"canvas_noise"`
 	AudioNoise    bool   `json:"audio_noise"`
-	WebRTCBlock   bool   `json:"webrtc_block"`   // 当前未生效：只保存，启动时不读取（保留以兼容界面与存量配置）
 	GeoFollow     bool   `json:"geo_follow"`     // 启动时按出口 IP 更新国家、时区与语言
 	ProxyViaAero  bool   `json:"proxy_via_aero"` // 旧字段：等价于 ProxyChain="aero"
 	ProxyChain    string `json:"proxy_chain"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | ""
@@ -510,7 +509,6 @@ func (s *AppService) CreateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	if !req.AudioNoise {
 		fp.AudioNoise = 0
 	}
-	fp.WebRTCBlock = req.WebRTCBlock
 	fp.GeoFollow = req.GeoFollow
 	fp.Normalize()
 
@@ -655,7 +653,6 @@ func (s *AppService) UpdateProfileAdvanced(req *CreateProfileRequest) (*Profile,
 	} else if fp.AudioNoise == 0 {
 		fp.AudioNoise = 0.0001
 	}
-	fp.WebRTCBlock = req.WebRTCBlock
 	fp.GeoFollow = req.GeoFollow
 	fp.Normalize()
 
@@ -762,6 +759,10 @@ func (s *AppService) ListProfiles(userIDs ...int64) ([]*Profile, error) {
 			continue
 		}
 		list = append(list, &p)
+	}
+	if err := rows.Err(); err != nil { // 迭代中途出错：不把残缺列表当成完整结果
+		_ = rows.Close() // 已在报错路径
+		return nil, fmt.Errorf("读取环境列表失败: %w", err)
 	}
 	_ = rows.Close()
 

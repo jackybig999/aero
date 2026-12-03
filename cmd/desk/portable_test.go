@@ -6,6 +6,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -32,5 +33,29 @@ func TestUsePortableDirsRespectsExplicitDataDir(t *testing.T) {
 	usePortableDirs(data)
 	if got := os.Getenv("AERO_DATA_DIR"); got != explicit {
 		t.Errorf("显式设置的 AERO_DATA_DIR 不应被覆盖: %q", got)
+	}
+}
+
+// 数据目录只给当前用户：新建为 0700，旧版本留下的 0755 也要收紧。
+func TestEnsureDataDirIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 上权限位无效果")
+	}
+	fresh := filepath.Join(t.TempDir(), "data")
+	old := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{fresh, old} {
+		if err := ensureDataDir(d); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Errorf("%s 权限 %o，期望 700", d, fi.Mode().Perm())
+		}
 	}
 }

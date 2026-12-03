@@ -145,7 +145,7 @@ func TestLaunchFirefoxProfilePerms(t *testing.T) {
 	}
 }
 
-// D1：Safari 退出协程只删自己登记的实例（这里直接验证 FindFreePort 的成功路径，错误路径见返回值约定）。
+// D1：FindFreePort 成功时返回可用端口（找不到时返回错误而不是 basePort，见函数末尾）。
 func TestFindFreePortReturnsUsablePort(t *testing.T) {
 	p, err := FindFreePort(9222)
 	if err != nil || p <= 0 {
