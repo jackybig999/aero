@@ -103,3 +103,6 @@ func GetHostSystemLocale() string {
 func hideProcessWindow(cmd *exec.Cmd) {}
 
 func setSysProcAttr(cmd *exec.Cmd) {}
+
+// setConsoleCmdLine 只在 Windows 上生效（新控制台窗口 + 原样命令行）；其他平台不会走到这里。
+func setConsoleCmdLine(cmd *exec.Cmd, cmdLine string) {}

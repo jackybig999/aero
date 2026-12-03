@@ -25,6 +25,10 @@ const (
 	adminUsernameAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 	adminPasswordAlphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	edgeArgonMemKiB       = 19 * 1024
+	// adminAccountLockFile 是账号写操作的跨进程锁文件（与实例锁 edge.lock 分开：服务进程整个生命周期都持有实例锁）。
+	adminAccountLockFile = "admin_account.lock"
+	// defaultAdminAccountLockTimeout 是获取跨进程锁的最长等待；持锁区间只有读、改、写文件，正常远小于它。
+	defaultAdminAccountLockTimeout = 10 * time.Second
 )
 
 var (
@@ -36,10 +40,12 @@ var (
 	ErrAdminAccountExists = errors.New("admin account already exists")
 	// ErrAdminAccountChanged 表示改密码期间账号文件被别的进程改动，已放弃写入。
 	ErrAdminAccountChanged = errors.New("admin account changed concurrently")
-	adminUserRx            = regexp.MustCompile(`^[a-z0-9]{3,32}$`)
-	edgeArgonParams        = fmt.Sprintf("v=%d$m=%d,t=2,p=1", argon2.Version, edgeArgonMemKiB)
-	dummyAdminOnce         sync.Once
-	dummyAdminHash         string
+	// ErrAdminAccountLockTimeout 表示在超时内没拿到账号文件的跨进程锁（另一个进程正在写）。
+	ErrAdminAccountLockTimeout = errors.New("admin account lock timeout")
+	adminUserRx                = regexp.MustCompile(`^[a-z0-9]{3,32}$`)
+	edgeArgonParams            = fmt.Sprintf("v=%d$m=%d,t=2,p=1", argon2.Version, edgeArgonMemKiB)
+	dummyAdminOnce             sync.Once
+	dummyAdminHash             string
 )
 
 // AdminAccount 为不含口令哈希的只读管理员账号元数据。
@@ -69,13 +75,32 @@ type AdminAccountStore interface {
 }
 
 type fileAdminAccountStore struct {
-	mu  sync.Mutex
-	dir string
+	mu          sync.Mutex // 进程内串行；跨进程由 lockAdminAccountFile 的文件锁保证
+	dir         string
+	lockTimeout time.Duration
 }
 
 // OpenAdminAccountStore 打开基于数据目录文件的管理员账号库。
 func OpenAdminAccountStore(dataDir string) AdminAccountStore {
-	return &fileAdminAccountStore{dir: dataDir}
+	return &fileAdminAccountStore{dir: dataDir, lockTimeout: defaultAdminAccountLockTimeout}
+}
+
+// lock 先取进程内锁，再取跨进程文件锁；返回的 unlock 按相反顺序释放。
+// 命令行 `aero-edge admin passwd` 与服务进程各自打开账号库，只有文件锁能让两者的读-改-写互斥。
+func (s *fileAdminAccountStore) lock() (func(), error) {
+	if s.dir == "" {
+		return nil, errors.New("empty data dir")
+	}
+	s.mu.Lock()
+	unlockFile, err := lockAdminAccountFile(filepath.Join(s.dir, adminAccountLockFile), s.lockTimeout)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		s.mu.Unlock()
+	}, nil
 }
 
 func (s *fileAdminAccountStore) path() string { return filepath.Join(s.dir, adminAccountFile) }
@@ -207,6 +232,11 @@ func (s *fileAdminAccountStore) Init() (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("marshal admin account: %w", err)
 	}
+	unlock, err := s.lock()
+	if err != nil {
+		return "", "", err
+	}
+	defer unlock()
 	if err := writeFileExclusive(s.path(), data, 0o600); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return "", "", ErrAdminAccountExists
@@ -220,17 +250,27 @@ func (s *fileAdminAccountStore) SetPassword(password string) (int64, error) {
 	if len(password) < 10 || len(password) > 128 {
 		return 0, ErrAdminPasswordInvalid
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// 进程内锁挡不住命令行（aero admin）与服务进程并发改密码：写入前重读并比较 epoch，
-	// 不一致说明期间有别的写入者，基于最新记录重算一次；仍不一致则报错，不覆盖对方的修改。
+	// 账号未初始化（或数据目录不存在）时直接返回原错误，不创建锁文件。
+	if _, err := s.readRecord(); err != nil {
+		return 0, err
+	}
+	// argon2 计算较慢且与账号记录无关，放在锁外，缩短持锁时间。
+	hash := hashEdgePassword(password)
+	unlock, err := s.lock()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	// 读-改-写全程持跨进程文件锁（命令行 aero admin 与服务进程互斥）。没有文件锁的平台只剩进程内锁，
+	// 仍保留写入前重读并比较 epoch 的兜底：不一致说明期间有别的写入者，基于最新记录重算一次；
+	// 仍不一致则报错，不覆盖对方的修改。
 	for attempt := 0; attempt < 2; attempt++ {
 		rec, err := s.readRecord()
 		if err != nil {
 			return 0, err
 		}
 		base := rec.Epoch
-		rec.PasswordHash, rec.Epoch, rec.UpdatedAt = hashEdgePassword(password), base+1, time.Now().Unix()
+		rec.PasswordHash, rec.Epoch, rec.UpdatedAt = hash, base+1, time.Now().Unix()
 		data, err := json.MarshalIndent(rec, "", "  ")
 		if err != nil {
 			return 0, fmt.Errorf("marshal admin account: %w", err)

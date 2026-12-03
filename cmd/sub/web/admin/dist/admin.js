@@ -383,10 +383,6 @@ function initEvents() {
   $('btnSaveUser')?.addEventListener('click', saveUser);
   $('btnRefreshUsers')?.addEventListener('click', () => loadUsers());
 
-  // Admin Multi-Sub Modal
-  $('btnCloseAdminMultiSubModal')?.addEventListener('click', () => $('adminMultiSubModal')?.classList.remove('active'));
-  $('btnConfirmAdminMultiSubModal')?.addEventListener('click', () => $('adminMultiSubModal')?.classList.remove('active'));
-
   // Broadcast Subs
   $('btnBroadcastSubs')?.addEventListener('click', broadcastAllSubs);
 
@@ -645,8 +641,8 @@ async function loadUsers() {
 
 function renderUsers() {
   const staff = cachedUserList.filter(u => u.is_staff).sort((a, b) => {
-    if (a.username === 'superadmin' || a.id === 1) return -1;
-    if (b.username === 'superadmin' || b.id === 1) return 1;
+    if (a.id === 1) return -1;
+    if (b.id === 1) return 1;
     return a.id - b.id;
   });
   const sub = cachedUserList.filter(u => !u.is_staff);
@@ -673,74 +669,14 @@ function renderUsers() {
         : `<span class="tag tag-green">${u.expire_at ? fmtDate(u.expire_at).slice(0, 10) : '长期有效'}</span>`);
 
     let subColHtml = '';
-    const isSuperAdmin = u.username === 'superadmin' || u.id === 1;
 
     if (u.is_staff) {
-      if (!isSuperAdmin) {
-        subColHtml = `
-          <td>
-            <span class="tag tag-muted" style="font-size:11px;color:var(--muted)">共享 superadmin 管理订阅</span>
-          </td>
-        `;
-      } else {
-        const onlineVpsList = (cachedVpsList && cachedVpsList.filter(v => (v.status === 'online' || v.status === true || v.status === 1) && (v.domain || v.ip))) || [];
-        const liveCount = onlineVpsList.length;
-
-        if (liveCount === 0) {
-          const anyVps = (cachedVpsList && cachedVpsList.filter(v => v.domain || v.ip)) || [];
-          if (anyVps.length === 0) {
-            subColHtml = `
-              <td>
-                <span class="tag tag-amber" style="font-size:11px">⚠️ 暂无就绪节点</span>
-              </td>
-            `;
-          } else if (anyVps.length === 1) {
-            const vHost0 = anyVps[0].domain || anyVps[0].ip;
-            const subUrl = `https://${vHost0}/sub/superadmin`;
-            subColHtml = `
-              <td>
-                <div style="display:flex;align-items:center;gap:6px">
-                  <span class="mono" style="font-size:11px;color:var(--text);font-weight:600">${subUrl}</span>
-                  <button class="btn btn-sm btn-blue" onclick="copySubUrl('${subUrl}', 'superadmin')">复制</button>
-                  <span class="tag tag-green" style="white-space:nowrap;font-size:10px">全协议无限制</span>
-                </div>
-              </td>
-            `;
-          } else {
-            subColHtml = `
-              <td>
-                <div style="display:flex;align-items:center;gap:6px">
-                  <span class="tag tag-green" style="font-size:11px">已就绪 ${anyVps.length} 个节点</span>
-                  <button class="btn btn-sm btn-blue" onclick="openAdminMultiSubModal()">详细订阅</button>
-                  <span class="tag tag-amber" style="white-space:nowrap;font-size:10px">全协议无限制</span>
-                </div>
-              </td>
-            `;
-          }
-        } else if (liveCount === 1) {
-          const vHost1 = onlineVpsList[0].domain || onlineVpsList[0].ip;
-          const subUrl = `https://${vHost1}/sub/superadmin`;
-          subColHtml = `
-            <td>
-              <div style="display:flex;align-items:center;gap:6px">
-                <span class="mono" style="font-size:11px;color:var(--text);font-weight:600">${subUrl}</span>
-                <button class="btn btn-sm btn-blue" onclick="copySubUrl('${subUrl}', 'superadmin')">复制</button>
-                <span class="tag tag-green" style="white-space:nowrap;font-size:10px">全协议无限制</span>
-              </div>
-            </td>
-          `;
-        } else {
-          subColHtml = `
-            <td>
-              <div style="display:flex;align-items:center;gap:6px">
-                <span class="tag tag-green" style="font-size:11px">已就绪 ${liveCount} 个节点</span>
-                <button class="btn btn-sm btn-blue" onclick="openAdminMultiSubModal()">详细订阅</button>
-                <span class="tag tag-amber" style="white-space:nowrap;font-size:10px">全协议无限制</span>
-              </div>
-            </td>
-          `;
-        }
-      }
+      // ADR-0021：中台不知道节点管理员订阅 slug，管理员订阅只在节点上用 aero info 查看
+      subColHtml = `
+        <td>
+          <span class="tag tag-muted" style="font-size:11px;color:var(--muted)">节点管理员订阅：在节点上运行 aero info 查看</span>
+        </td>
+      `;
     } else if (u.subscriptions && u.subscriptions.length > 0) {
       const subItems = u.subscriptions.map((s, idx) => {
         const url = subURL(s.sub_slug);
@@ -802,7 +738,7 @@ function renderUsers() {
       <td>
         ${!u.is_staff ? `<button class="btn btn-sm" style="color:var(--green);border-color:var(--green)" onclick="openRenewModal(${u.id}, '${escapeHtml(u.username)}')">续费</button>` : ''}
         <button class="btn btn-sm" onclick="editUser(${u.id})">编辑</button>
-        ${!isSuperAdmin ? `<button class="btn btn-sm btn-danger" onclick="delUser(${u.id})">删除</button>` : `<button class="btn btn-sm" disabled style="opacity:0.35;cursor:not-allowed" title="内置超级管理员禁止删除">内置</button>`}
+        ${(u.id !== 1 && u.username !== 'admin') ? `<button class="btn btn-sm btn-danger" onclick="delUser(${u.id})">删除</button>` : `<button class="btn btn-sm" disabled style="opacity:0.35;cursor:not-allowed" title="内置超级管理员禁止删除">内置</button>`}
       </td>
     `;
     tbody.appendChild(tr);
@@ -923,41 +859,6 @@ window.delUser = async (id) => {
   } catch (e) {
     alert(`删除失败: ${e.message}`);
   }
-};
-
-window.openAdminMultiSubModal = () => {
-  const modal = $('adminMultiSubModal');
-  const listEl = $('adminMultiSubList');
-  if (!modal || !listEl) return;
-
-  const onlineVpsList = (cachedVpsList && cachedVpsList.filter(v => (v.status === 'online' || v.status === true || v.status === 1) && (v.domain || v.ip))) || [];
-  const displayList = onlineVpsList.length ? onlineVpsList : ((cachedVpsList && cachedVpsList.filter(v => v.domain || v.ip)) || []);
-
-  if (displayList.length === 0) {
-    listEl.innerHTML = '<div style="color:var(--muted);text-align:center;padding:20px">暂无就绪节点</div>';
-  } else {
-    listEl.innerHTML = displayList.map((v, idx) => {
-      const host = v.domain || v.ip;
-      const subUrl = `https://${host}/sub/superadmin`;
-      const name = v.name || `节点 ${idx + 1}`;
-      const isOnline = v.status === 'online' || v.status === true || v.status === 1;
-      return `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:var(--bg-2);border:1px solid var(--line);border-radius:6px">
-          <div style="flex:1;min-width:0">
-            <div style="display:flex;align-items:center;gap:6px;margin-bottom:3px">
-              <span class="tag ${isOnline ? 'tag-green' : 'tag-amber'}" style="font-size:10px">${isOnline ? '在线' : '就绪'}</span>
-              <span style="font-weight:600;font-size:12px">${escapeHtml(name)}</span>
-              <span style="font-size:11px;color:var(--muted)">(${escapeHtml(host)})</span>
-            </div>
-            <div class="mono" style="font-size:11px;color:var(--mint);word-break:break-all">${escapeHtml(subUrl)}</div>
-          </div>
-          <button class="btn btn-sm btn-blue" style="white-space:nowrap" onclick="copySubUrl('${subUrl}', '${escapeHtml(name)}')">复制订阅</button>
-        </div>
-      `;
-    }).join('');
-  }
-
-  modal.classList.add('active');
 };
 
 async function broadcastAllSubs() {
@@ -1585,14 +1486,10 @@ async function loadAeroDiagnose(vpsId, force = false) {
       logBox.textContent = diag.log_tail || '暂无内核输出';
     }
 
-    // 8. Sub Box
-    const vpsHost = diag.domain || diag.ip || getPrimaryVpsDomain();
-    const subUrl = `https://${vpsHost}/sub/superadmin`;
-    $('aeroSubUrlBox').textContent = subUrl;
+    // 8. Sub Box（ADR-0021：节点管理员订阅只在节点上用 aero info 查看，中台不显示地址）
     $('aeroSubAdminKeyStatus').textContent = sub.admin_key_set === true ? '已登记' : '未登记';
     $('aeroSubLocalStatus').innerHTML = `<span class="tag ${sub.local_ok ? 'tag-green' : 'tag-amber'}">${sub.local_ok ? 'OK' : 'FAIL'}</span>`;
     $('aeroSubPublicStatus').innerHTML = `<span class="tag ${sub.public_ok ? 'tag-green' : 'tag-amber'}">${sub.public_ok ? 'OK (直连畅通)' : '不可达'}</span>`;
-    $('aeroSubPreview').textContent = subUrl;
 
     // 9. IP Purity & WARP Protection
     renderPurityInfo(diag.purity);
@@ -2242,13 +2139,6 @@ function initAeroEvents() {
     if (aeroTaskPollTimer) {
       clearInterval(aeroTaskPollTimer);
       aeroTaskPollTimer = null;
-    }
-  });
-
-  $('btnCopyAeroSub')?.addEventListener('click', () => {
-    const url = $('aeroSubUrlBox').textContent.trim();
-    if (url && !url.includes('请选择')) {
-      copySubUrl(url, 'AERO_Superadmin');
     }
   });
 }

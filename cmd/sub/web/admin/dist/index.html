@@ -389,17 +389,15 @@
         <div class="card" style="margin-top:12px">
           <div class="card-title">
             <span>📡 客户端专属订阅服务</span>
-            <button class="btn btn-sm btn-blue" id="btnCopyAeroSub">复制订阅链接</button>
           </div>
           <div style="display:flex;flex-direction:column;gap:10px">
-            <div id="aeroSubUrlBox" class="mono" style="padding:10px 12px;background:var(--console-bg);border:1px solid var(--line);border-radius:var(--radius-sm);word-break:break-all;font-size:12px">
-              （请选择 VPS 节点以生成专属订阅链接）
+            <div id="aeroSubUrlBox" style="padding:10px 12px;background:var(--console-bg);border:1px solid var(--line);border-radius:var(--radius-sm);font-size:12px;color:var(--muted)">
+              节点管理员订阅：在节点上运行 aero info 查看
             </div>
             <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px">
               <div><span style="color:var(--muted)">节点管理密钥（中台登记）:</span> <span id="aeroSubAdminKeyStatus" style="font-weight:600">—</span></div>
               <div><span style="color:var(--muted)">VPS 本机拉取:</span> <span id="aeroSubLocalStatus"><span class="tag tag-green">OK</span></span></div>
               <div><span style="color:var(--muted)">中台公网拉取:</span> <span id="aeroSubPublicStatus"><span class="tag tag-green">OK (直连畅通)</span></span></div>
-              <div><span style="color:var(--muted)">内容预览:</span> <span class="mono" id="aeroSubPreview" style="color:var(--blue)">—</span></div>
             </div>
           </div>
         </div>
@@ -901,26 +899,6 @@
 
       <div style="font-size:11px;color:var(--muted);margin:8px 0 4px">实时执行日志:</div>
       <div class="log-box" id="aeroTaskLogBox" style="font-family:var(--font-mono);font-size:11px;background:var(--console-bg);padding:10px;border-radius:var(--radius-sm);border:1px solid var(--line);max-height:180px;height:180px;overflow-y:auto;white-space:pre-wrap;color:var(--muted)">正在等待远端输出...</div>
-    </div>
-  </div>
-
-  <!-- Modal: 超级管理员全节点详细订阅 -->
-  <div class="modal-backdrop" id="adminMultiSubModal">
-    <div class="modal-content" style="max-width:580px;width:90%">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;border-bottom:1px solid var(--line);padding-bottom:10px">
-        <h3 style="font-size:14px;font-weight:700;display:flex;align-items:center;gap:6px">
-          <span>🚀</span>
-          <span>超级管理员全节点专属订阅 (无限制)</span>
-        </h3>
-        <button class="btn btn-sm" id="btnCloseAdminMultiSubModal">✕</button>
-      </div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:12px">
-        每个已联通节点均拥有独立合法的原生订阅端点，客户端可直接导入任意节点：
-      </div>
-      <div id="adminMultiSubList" style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto"></div>
-      <div style="display:flex;justify-content:flex-end;margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
-        <button class="btn btn-sm" id="btnConfirmAdminMultiSubModal">关闭</button>
-      </div>
     </div>
   </div>
 

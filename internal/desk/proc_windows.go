@@ -154,3 +154,14 @@ func setSysProcAttr(cmd *exec.Cmd) {
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000200} // CREATE_NEW_PROCESS_GROUP
 }
+
+// setConsoleCmdLine 让 cmd 在新的控制台窗口里运行，命令行原样使用 cmdLine（见 buildConsoleCmdLine）。
+func setConsoleCmdLine(cmd *exec.Cmd, cmdLine string) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine:       cmdLine,
+		CreationFlags: 0x00000010, // CREATE_NEW_CONSOLE（不带 CREATE_NEW_PROCESS_GROUP：它会禁用新窗口里的 Ctrl+C）
+	}
+}
