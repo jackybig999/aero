@@ -283,7 +283,9 @@ func (h *ConsoleHandler) serveLogin(w http.ResponseWriter, r *http.Request) bool
 	}
 	tok, exp, err := h.sessions.Issue(acct)
 	if err != nil {
+		log.Printf("[CONSOLE] [ERROR] login: issue session: %v", err)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"ok":false,"error":"session issue failed"}`))
 		return true
@@ -313,7 +315,8 @@ func (h *ConsoleHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	if st != sessionValid {
 		// 与旧管理面一致（BASELINE #9）：未鉴权一律返回伪装站，不暴露 /console/api 的存在；
 		// 带了 Bearer 却校验失败的计入封禁表（伪造或无效 token；封禁中的 IP 不再计数）。
-		if st == sessionInvalid && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && (h.server == nil || !h.server.isIPBanned(r)) {
+		// 会话签名器未初始化（console_session.key 损坏等自身故障）时无从判断 token 真伪，不计封禁。
+		if st == sessionInvalid && h.sessions != nil && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && (h.server == nil || !h.server.isIPBanned(r)) {
 			h.recordAuthFailure(r)
 		}
 		// 唯一例外：持有本节点签名的过期/失效 token（曾经登录过，改了密码或超过有效期），
@@ -435,7 +438,16 @@ func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.
 		return
 	}
 	ok, _, err := h.accounts.Verify(acct.Username, req.OldPassword)
-	if err != nil || !ok {
+	if err != nil {
+		// 账号文件读不出来是服务端自身故障，不是旧密码错误：返回 500 并记日志，不计入封禁表
+		log.Printf("[CONSOLE] [ERROR] change password: verify old password: %v", err)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"account store unavailable"}`))
+		return
+	}
+	if !ok {
 		h.recordAuthFailure(r)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusForbidden)

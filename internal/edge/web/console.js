@@ -65,7 +65,8 @@
       headers: { ...(opts.headers || {}), ...(sentToken ? { Authorization: `Bearer ${sentToken}` } : {}) },
     });
     const renewed = res.headers.get('X-Aero-Session');
-    if (renewed) {
+    // 只接受当前 token 的续期：改密前发出的旧请求晚到时带回旧 epoch 的续期 token，不能覆盖新 token
+    if (renewed && sentToken === sessionToken) {
       sessionToken = renewed;
       localStorage.setItem(SESSION_KEY, renewed);
     }
