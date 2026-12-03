@@ -683,6 +683,7 @@ func TestPayInHandler_ChannelsAndCheckout(t *testing.T) {
 	bodyJSON := `{"plan_id": 1, "channel": "creem", "assigned_nodes": ["HK-Node-01"]}`
 	reqCheckout := httptest.NewRequest(http.MethodPost, "/api/v1/orders/checkout/", bytes.NewReader([]byte(bodyJSON)))
 	reqCheckout.Header.Set("Authorization", "Bearer "+token)
+	reqCheckout = reqCheckout.WithContext(WithUser(reqCheckout, user.ID, false)) // 身份由 Gate 写入上下文
 	reqCheckout.Header.Set("Content-Type", "application/json")
 	recCheckout := httptest.NewRecorder()
 	payInHandler.Checkout(recCheckout, reqCheckout)
@@ -865,6 +866,7 @@ func TestOrderNo_CSPRNGCollisionFree(t *testing.T) {
 			reqBody := `{"plan_id": 1, "channel": "creem", "assigned_nodes": ["HK-Node-01"]}`
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/orders/checkout/", bytes.NewReader([]byte(reqBody)))
 			req.Header.Set("Authorization", "Bearer "+token)
+			req = req.WithContext(WithUser(req, u.ID, false)) // 身份由 Gate 写入上下文
 			req.Header.Set("Content-Type", "application/json")
 
 			w := httptest.NewRecorder()

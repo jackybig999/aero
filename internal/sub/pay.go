@@ -322,6 +322,9 @@ func (p *AeroPayDB) SavePayChannelConfig(cfg *PayChannelConfig) error {
 	return err
 }
 
+// RecordPaymentEvent 登记一条支付事件，返回是否需要处理。
+// 事件先以 received 入库；只有 MarkPaymentEventProcessed 之后才算真正处理完。
+// 上次处理中途失败（仍是 received）的重投事件会再次返回 true，由条件状态迁移保证不会重复履约。
 func (p *AeroPayDB) RecordPaymentEvent(event *WebhookEvent) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -329,13 +332,172 @@ func (p *AeroPayDB) RecordPaymentEvent(event *WebhookEvent) (bool, error) {
 	nowStr := time.Now().Format(time.RFC3339)
 	res, err := p.db.Exec(`INSERT OR IGNORE INTO payment_events 
 		(channel, event_id, event_type, order_no, amount_cents, payload, status, processed_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 'processed', ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, 'received', ?, ?)`,
 		event.Provider, event.EventID, event.EventType, event.OrderNo, event.AmountCents, event.RawPayload, nowStr, nowStr)
 	if err != nil {
 		return false, err
 	}
-	affected, _ := res.RowsAffected()
-	return affected > 0, nil
+	if affected, _ := res.RowsAffected(); affected > 0 {
+		return true, nil
+	}
+	var status string
+	if err := p.db.QueryRow(`SELECT status FROM payment_events WHERE channel = ? AND event_id = ?`,
+		event.Provider, event.EventID).Scan(&status); err != nil {
+		return false, err
+	}
+	return status != "processed", nil
+}
+
+// MarkPaymentEventProcessed 在事件处理成功（或确定无需处理）之后才调用。
+func (p *AeroPayDB) MarkPaymentEventProcessed(provider, eventID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, err := p.db.Exec(`UPDATE payment_events SET status = 'processed', processed_at = ? WHERE channel = ? AND event_id = ?`,
+		time.Now().Format(time.RFC3339), provider, eventID)
+	return err
+}
+
+// newLedgerNo 生成账本号：时间戳 + 32 位随机，避免同一纳秒窗口内撞 UNIQUE。
+func newLedgerNo(now time.Time, tag string) string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		binary.BigEndian.PutUint32(b[:], uint32(now.UnixNano()))
+	}
+	if tag != "" {
+		tag += "-"
+	}
+	return fmt.Sprintf("LDG-%s-%s%s", now.Format("20060102150405"), tag, hex.EncodeToString(b[:]))
+}
+
+func isUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE")
+}
+
+// insertLedgerTx 在事务内写一条账本；账本号撞 UNIQUE 时换号重试，其他错误原样返回（不丢弃）。
+func insertLedgerTx(tx *sql.Tx, e LedgerEntry, tag string, now time.Time) error {
+	nowStr := now.Format(time.RFC3339)
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		no := e.LedgerNo
+		if no == "" || attempt > 0 {
+			no = newLedgerNo(now, tag)
+		}
+		_, err = tx.Exec(`INSERT INTO double_entry_ledger
+			(ledger_no, user_id, amount_cents, direction, channel, channel_ref, settled, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+			no, e.UserID, e.AmountCents, e.Direction, e.Channel, e.ChannelRef, nowStr)
+		if err == nil || !isUniqueViolation(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// CompleteIncome 把订单从 pending 原子迁移到 completed，并在同一事务写入 IN 账本。
+// 只有抢到迁移的调用方得到 won=true（才负责履约）；并发重复事件得到 false。
+func (p *AeroPayDB) CompleteIncome(orderNo, tradeNo string, paidAt time.Time) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	tx, err := p.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`UPDATE income SET status = 'completed',
+		channel_trade_no = CASE WHEN ? != '' THEN ? ELSE channel_trade_no END,
+		paid_at = ?
+		WHERE order_no = ? AND status = 'pending'`, tradeNo, tradeNo, paidAt.Format(time.RFC3339), orderNo)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil
+	}
+	var e LedgerEntry
+	if err := tx.QueryRow(`SELECT user_id, amount_cents, pay_channel FROM income WHERE order_no = ?`, orderNo).
+		Scan(&e.UserID, &e.AmountCents, &e.Channel); err != nil {
+		return false, err
+	}
+	e.Direction, e.ChannelRef = "IN", orderNo
+	if err := insertLedgerTx(tx, e, "", paidAt); err != nil {
+		return false, fmt.Errorf("insert IN ledger: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RefundIncome 把订单从 completed 原子迁移到 refunded，并在同一事务写入 OUT 账本。
+func (p *AeroPayDB) RefundIncome(orderNo, tradeNo string) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	tx, err := p.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`UPDATE income SET status = 'refunded',
+		channel_trade_no = CASE WHEN ? != '' THEN ? ELSE channel_trade_no END
+		WHERE order_no = ? AND status = 'completed'`, tradeNo, tradeNo, orderNo)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil
+	}
+	var e LedgerEntry
+	if err := tx.QueryRow(`SELECT user_id, amount_cents, pay_channel FROM income WHERE order_no = ?`, orderNo).
+		Scan(&e.UserID, &e.AmountCents, &e.Channel); err != nil {
+		return false, err
+	}
+	e.Direction, e.ChannelRef = "OUT", "REFUND-"+orderNo
+	if err := insertLedgerTx(tx, e, "REF", time.Now()); err != nil {
+		return false, fmt.Errorf("insert OUT ledger: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RecordPartialRefund 只记一条 OUT 账（部分退款/金额不符的退款），不改订单状态。
+func (p *AeroPayDB) RecordPartialRefund(inc *IncomeRecord, amountCents int64, ref string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	tx, err := p.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	e := LedgerEntry{UserID: inc.UserID, AmountCents: amountCents, Direction: "OUT",
+		Channel: inc.PayChannel, ChannelRef: "REFUND-PARTIAL-" + inc.OrderNo + "-" + ref}
+	if err := insertLedgerTx(tx, e, "REFP", time.Now()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// FlagIncomeFraud 把仍处于 pending 的订单标记为 fraud_alert（条件更新，不覆盖已完成/已退款）。
+func (p *AeroPayDB) FlagIncomeFraud(orderNo, tradeNo string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, err := p.db.Exec(`UPDATE income SET status = 'fraud_alert',
+		channel_trade_no = CASE WHEN ? != '' THEN ? ELSE channel_trade_no END
+		WHERE order_no = ? AND status = 'pending'`, tradeNo, tradeNo, orderNo)
+	return err
+}
+
+// SetIncomeSubID 记录该订单开通/续期的订阅，退款时据此只吊销对应订阅。
+func (p *AeroPayDB) SetIncomeSubID(orderNo, subID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, err := p.db.Exec(`UPDATE income SET sub_id = ? WHERE order_no = ?`, subID, orderNo)
+	return err
 }
 
 func (p *AeroPayDB) GetIncomeByOrderNo(orderNo string) (*IncomeRecord, error) {
@@ -407,21 +569,22 @@ func (p *AeroPayDB) RecordIncome(order *Order) error {
 		paidStr = &p
 	}
 
-	_, err = tx.Exec(`INSERT OR REPLACE INTO income 
+	// 已存在的订单不得被覆盖（否则已完成/已退款的状态会被重置为 pending，重复记账）。
+	res, err := tx.Exec(`INSERT OR IGNORE INTO income 
 		(order_no, user_id, sub_id, plan_id, plan_name, amount_cents, pay_channel, channel_trade_no, status, settled, created_at, paid_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
 		order.OrderNo, order.UserID, "", order.PlanID, order.PlanName, order.AmountCents, order.PayChannel, "", order.Status, nowStr, paidStr)
 	if err != nil {
 		return fmt.Errorf("insert income: %w", err)
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
 
 	if order.Status == "completed" {
-		ledgerNo := fmt.Sprintf("LDG-%s-%04d", now.Format("20060102150405"), now.Nanosecond()%10000)
-		_, err = tx.Exec(`INSERT INTO double_entry_ledger
-			(ledger_no, user_id, amount_cents, direction, channel, channel_ref, settled, created_at)
-			VALUES (?, ?, ?, 'IN', ?, ?, 0, ?)`,
-			ledgerNo, order.UserID, order.AmountCents, order.PayChannel, order.OrderNo, nowStr)
-		if err != nil {
+		e := LedgerEntry{UserID: order.UserID, AmountCents: order.AmountCents, Direction: "IN",
+			Channel: order.PayChannel, ChannelRef: order.OrderNo}
+		if err := insertLedgerTx(tx, e, "", now); err != nil {
 			return fmt.Errorf("insert double entry: %w", err)
 		}
 	}
@@ -560,10 +723,26 @@ func (p *AeroPayDB) Append(e *LedgerEntry) (uint64, error) {
 	if e.CreatedAt.IsZero() {
 		nowStr = time.Now().Format(time.RFC3339)
 	}
-	res, err := p.db.Exec(`INSERT INTO double_entry_ledger
-		(ledger_no, user_id, amount_cents, direction, channel, channel_ref, settled, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
-		e.LedgerNo, e.UserID, e.AmountCents, e.Direction, e.Channel, e.ChannelRef, nowStr)
+	var res sql.Result
+	var err error
+	baseNo := e.LedgerNo
+	for attempt := 0; attempt < 5; attempt++ {
+		// 账本号撞 UNIQUE（或没给号）时换号重试，错误不丢弃
+		if baseNo == "" {
+			e.LedgerNo = newLedgerNo(time.Now(), "")
+		} else if attempt > 0 {
+			var b [3]byte
+			_, _ = rand.Read(b[:])
+			e.LedgerNo = baseNo + "-" + hex.EncodeToString(b[:])
+		}
+		res, err = p.db.Exec(`INSERT INTO double_entry_ledger
+			(ledger_no, user_id, amount_cents, direction, channel, channel_ref, settled, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+			e.LedgerNo, e.UserID, e.AmountCents, e.Direction, e.Channel, e.ChannelRef, nowStr)
+		if err == nil || !isUniqueViolation(err) {
+			break
+		}
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1343,6 +1522,15 @@ func (s *PayInService) SetOnOrderSuccess(fn func(userID uint64, amountCents int6
 	s.onOrderSuccess = fn
 }
 
+// ApplyOrderSuccess 按已记账的订单为用户续期；只在管理员显式要求时由处理器调用，
+// CreateOrder 本身不再无条件续期。
+func (s *PayInService) ApplyOrderSuccess(userID uint64, amountCents int64) {
+	if s.onOrderSuccess != nil && userID > 0 {
+		s.onOrderSuccess(userID, amountCents)
+	}
+}
+
+// CreateOrder 记录一笔入账订单（管理员手工入账用）；不触发续期。
 func (s *PayInService) CreateOrder(userID uint64, channel string, amountCents int64) (*PayInOrder, error) {
 	if channel == "" {
 		channel = "alipay"
@@ -1350,13 +1538,16 @@ func (s *PayInService) CreateOrder(userID uint64, channel string, amountCents in
 	if amountCents <= 0 {
 		return nil, fmt.Errorf("invalid amount_cents: %d", amountCents)
 	}
+	if userID == 0 {
+		return nil, errors.New("invalid user_id")
+	}
 
 	now := time.Now()
 	orderNo := fmt.Sprintf("ORD-%s-%d", now.Format("20060102"), now.UnixNano()%1000000)
 	ledgerNo := fmt.Sprintf("LED-%s-IN-%s", now.Format("20060102"), orderNo[len(orderNo)-6:])
 
 	if s.ledgerSvc != nil {
-		_, _ = s.ledgerSvc.RecordEntry(&LedgerEntry{
+		if _, err := s.ledgerSvc.RecordEntry(&LedgerEntry{
 			LedgerNo:    ledgerNo,
 			UserID:      userID,
 			Direction:   "IN",
@@ -1364,7 +1555,9 @@ func (s *PayInService) CreateOrder(userID uint64, channel string, amountCents in
 			Channel:     channel,
 			ChannelRef:  orderNo,
 			CreatedAt:   now,
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("record ledger entry: %w", err)
+		}
 	} else if s.ledgerURL != "" {
 		body, _ := json.Marshal(map[string]any{
 			"user_id":      userID,
@@ -1379,10 +1572,6 @@ func (s *PayInService) CreateOrder(userID uint64, channel string, amountCents in
 				_ = resp.Body.Close()
 			}
 		}()
-	}
-
-	if s.onOrderSuccess != nil && userID > 0 {
-		s.onOrderSuccess(userID, amountCents)
 	}
 
 	return &PayInOrder{
@@ -1431,14 +1620,7 @@ func (h *PayInHandler) RegisterRoutes(mux *http.ServeMux) {
 }
 
 func (h *PayInHandler) ListUserSubscriptions(w http.ResponseWriter, r *http.Request) {
-	var uid uint64
-	authHeader := r.Header.Get("Authorization")
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-	if token != "" && h.usersSvc != nil {
-		if id, _, err := h.usersSvc.VerifyToken(token); err == nil {
-			uid = id
-		}
-	}
+	uid, _ := ctxUser(r) // 身份只信 Gate 写入的上下文（Bearer / Token 两种头都由 Gate 处理）
 	if uid == 0 {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 1003, "message": "unauthorized"})
 		return
@@ -1454,20 +1636,36 @@ func (h *PayInHandler) ListUserSubscriptions(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": subs})
 }
 
+// CreateOrder 是管理员手工入账接口：客户端指定 user_id/amount_cents，因此只允许 staff，
+// 且默认只记账；只有显式 apply=true 才给用户续期。
 func (h *PayInHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
+	if _, staff := ctxUser(r); !staff {
+		writeJSON(w, http.StatusForbidden, errResp(1003, "admin privilege required"))
+		return
+	}
 	var req struct {
 		UserID      uint64 `json:"user_id"`
 		Channel     string `json:"channel"`
 		AmountCents int64  `json:"amount_cents"`
+		Apply       bool   `json:"apply"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": "invalid request body"})
 		return
 	}
+	if h.userStore != nil {
+		if u, err := h.userStore.GetUser(req.UserID); err != nil || u == nil {
+			writeJSON(w, http.StatusNotFound, errResp(1001, "user not found"))
+			return
+		}
+	}
 	order, err := h.svc.CreateOrder(req.UserID, req.Channel, req.AmountCents)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": err.Error()})
 		return
+	}
+	if req.Apply {
+		h.svc.ApplyOrderSuccess(req.UserID, req.AmountCents)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"code": 0, "data": order})
 }
@@ -1501,19 +1699,10 @@ func (h *PayInHandler) Channels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *PayInHandler) ListOrders(w http.ResponseWriter, r *http.Request) {
-	var uid uint64
-	authHeader := r.Header.Get("Authorization")
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-	if token != "" && h.usersSvc != nil {
-		if id, _, err := h.usersSvc.VerifyToken(token); err == nil {
-			uid = id
-		}
-	}
+	uid, _ := ctxUser(r) // 身份只信 Gate 写入的上下文（Bearer / Token 两种头都由 Gate 处理）
 	if uid == 0 {
-		qUID := r.URL.Query().Get("user_id")
-		if qUID != "" {
-			uid, _ = strconv.ParseUint(qUID, 10, 64)
-		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 1003, "message": "unauthorized"})
+		return
 	}
 	if h.userStore == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{"results": []Order{}}})
@@ -1542,14 +1731,7 @@ func (h *PayInHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var uid uint64
-	authHeader := r.Header.Get("Authorization")
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-	if token != "" && h.usersSvc != nil {
-		if id, _, err := h.usersSvc.VerifyToken(token); err == nil {
-			uid = id
-		}
-	}
+	uid, _ := ctxUser(r) // 身份只信 Gate 写入的上下文（Bearer / Token 两种头都由 Gate 处理）
 	if uid == 0 {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 1003, "message": "unauthorized"})
 		return

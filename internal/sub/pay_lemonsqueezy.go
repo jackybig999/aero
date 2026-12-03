@@ -167,8 +167,11 @@ func (g *LemonSqueezyGateway) VerifyAndParseWebhook(r *http.Request) (*WebhookEv
 		return nil, fmt.Errorf("read ls webhook body: %w", err)
 	}
 
-	// Validate HMAC-SHA256 if webhookSecret is configured
-	if g.webhookSecret != "" {
+	// 密钥为空 fail-closed：未配置密钥的通道不接受任何回调（否则任何人都能伪造支付成功）。
+	if g.webhookSecret == "" {
+		return nil, ErrWebhookSecretMissing
+	}
+	{
 		if sigHeader == "" {
 			return nil, fmt.Errorf("missing x-signature header")
 		}

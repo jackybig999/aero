@@ -6,10 +6,12 @@ package sub
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"net/http"
 	"strconv"
@@ -51,10 +53,6 @@ func (h *PayWebhookHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/webhooks/lemonsqueezy", h.HandleLemonSqueezyWebhook)
 	mux.HandleFunc("POST /api/v1/webhooks/lemonsqueezy/", h.HandleLemonSqueezyWebhook)
 
-	// Sandbox / Mock test helpers (for local and transitional verification)
-	mux.HandleFunc("GET /api/v1/payments/mock/checkout", h.HandleMockCheckoutPage)
-	mux.HandleFunc("POST /api/v1/payments/mock/complete", h.HandleMockComplete)
-
 	// Admin-only Payment Channel Account Maintenance
 	mux.HandleFunc("GET /api/v1/payment/accounts", h.ListAccounts)
 	mux.HandleFunc("GET /api/v1/payment/accounts/", h.ListAccounts)
@@ -81,6 +79,13 @@ func (h *PayWebhookHandler) handleWebhook(w http.ResponseWriter, r *http.Request
 
 	event, err := gw.VerifyAndParseWebhook(r)
 	if err != nil {
+		if errors.Is(err, ErrWebhookSecretMissing) {
+			// 通道未配置 webhook 密钥：fail-closed，拒绝一切回调并留日志，让管理员补配置。
+			log.Printf("[PAY_WEBHOOK_REJECT] %s webhook rejected: signing secret not configured", provider)
+			writeJSON(w, http.StatusServiceUnavailable, errResp(1006, "webhook secret not configured for "+provider))
+			return
+		}
+		log.Printf("[PAY_WEBHOOK_REJECT] %s signature/parse failed: %v", provider, err)
 		writeJSON(w, http.StatusUnauthorized, errResp(1003, "webhook signature verification failed: "+err.Error()))
 		return
 	}
@@ -90,102 +95,154 @@ func (h *PayWebhookHandler) handleWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 1. Database idempotency check (Anti-Replay)
-	isNew, err := h.payDB.RecordPaymentEvent(event)
+	code, body := h.dispatchEvent(event)
+	writeJSON(w, code, body)
+}
+
+// dispatchEvent 是 webhook 与沙盒共用的事件入口：登记 → 处理 → 处理成功后才标记 processed。
+// 处理中途出错返回 5xx 且不标记，让 provider 重投；状态迁移是条件更新，重投不会重复履约。
+func (h *PayWebhookHandler) dispatchEvent(event *WebhookEvent) (int, map[string]any) {
+	needProcess, err := h.payDB.RecordPaymentEvent(event)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, errResp(1006, "record event failed: "+err.Error()))
-		return
+		return http.StatusInternalServerError, errResp(1006, "record event failed: "+err.Error())
 	}
-	if !isNew {
-		// Already processed earlier, return 200 OK immediately
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "event already processed (idempotent)"})
-		return
+	if !needProcess {
+		return http.StatusOK, map[string]any{"code": 0, "message": "event already processed (idempotent)"}
+	}
+	code, body, done := h.processEvent(event)
+	if done {
+		if err := h.payDB.MarkPaymentEventProcessed(event.Provider, event.EventID); err != nil {
+			log.Printf("[PAY_EVENT_ALERT] mark event %s/%s processed: %v", event.Provider, event.EventID, err)
+		}
+	}
+	return code, body
+}
+
+// processEvent 按状态机 pending→completed→refunded 处理事件。
+// done=false 表示处理失败、事件应保持未处理以便重试。
+func (h *PayWebhookHandler) processEvent(event *WebhookEvent) (code int, body map[string]any, done bool) {
+	okResp := func(msg string) (int, map[string]any, bool) {
+		return http.StatusOK, map[string]any{"code": 0, "message": msg}, true
+	}
+	fail := func(msg string, err error) (int, map[string]any, bool) {
+		log.Printf("[PAY_EVENT_ALERT] %s event %s order %s: %s: %v", event.Provider, event.EventID, event.OrderNo, msg, err)
+		return http.StatusInternalServerError, errResp(1006, msg), false
 	}
 
 	if event.OrderNo == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "event ignored: no order_no"})
-		return
+		return okResp("event ignored: no order_no")
 	}
-
-	// 2. Fetch local income record
 	income, err := h.payDB.GetIncomeByOrderNo(event.OrderNo)
+	if errors.Is(err, sql.ErrNoRows) {
+		return okResp("order not found locally")
+	}
 	if err != nil || income == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "order not found locally"})
-		return
+		return fail("load income failed", err)
+	}
+	if income.PayChannel != "" && income.PayChannel != event.Provider {
+		log.Printf("[PAY_EVENT_ALERT] channel mismatch: order %s is %s but event from %s", income.OrderNo, income.PayChannel, event.Provider)
+		return http.StatusBadRequest, errResp(1002, "channel mismatch"), true
 	}
 
-	now := time.Now()
-
-	// 3. Handle Payment Success
-	if event.EventType == "payment.success" {
-		if income.Status == "completed" {
-			writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "order already completed"})
-			return
-		}
-
-		// Amount verification: prevent 1-cent fraud
-		if event.AmountCents < income.AmountCents {
-			_ = h.payDB.UpdateIncomeStatus(event.OrderNo, "fraud_alert", event.ChannelTradeNo, "", nil)
-			writeJSON(w, http.StatusBadRequest, errResp(1002, fmt.Sprintf("amount mismatch: expected %d, got %d", income.AmountCents, event.AmountCents)))
-			return
-		}
-
-		// Transition income state to completed
-		_ = h.payDB.UpdateIncomeStatus(event.OrderNo, "completed", event.ChannelTradeNo, "", &now)
-
-		// Record in double-entry ledger (direction = IN)
-		ledgerNo := fmt.Sprintf("LDG-%s-%04d", now.Format("20060102150405"), now.Nanosecond()%10000)
-		_, _ = h.payDB.Append(&LedgerEntry{
-			LedgerNo:    ledgerNo,
-			UserID:      income.UserID,
-			AmountCents: income.AmountCents,
-			Direction:   "IN",
-			Channel:     income.PayChannel,
-			ChannelRef:  income.OrderNo,
-			CreatedAt:   now,
-		})
-
-		// Fulfill user subscription in aero.db
-		h.fulfillSubscription(income)
-
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "payment fulfilled successfully"})
-		return
+	switch event.EventType {
+	case "payment.success":
+		return h.handlePaymentSuccess(event, income)
+	case "payment.refunded":
+		return h.handlePaymentRefunded(event, income)
 	}
-
-	// 4. Handle Refund or Dispute (Reverse Circuit Breaker)
-	if event.EventType == "payment.refunded" {
-		if income.Status != "refunded" {
-			_ = h.payDB.UpdateIncomeStatus(event.OrderNo, "refunded", event.ChannelTradeNo, "", nil)
-
-			// Record OUT entry in double_entry_ledger
-			ledgerNo := fmt.Sprintf("LDG-%s-REF-%04d", now.Format("20060102150405"), now.Nanosecond()%10000)
-			_, _ = h.payDB.Append(&LedgerEntry{
-				LedgerNo:    ledgerNo,
-				UserID:      income.UserID,
-				AmountCents: income.AmountCents,
-				Direction:   "OUT",
-				Channel:     income.PayChannel,
-				ChannelRef:  "REFUND-" + income.OrderNo,
-				CreatedAt:   now,
-			})
-
-			// Deactivate subscription
-			h.revokeSubscription(income)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "refund processed and subscription revoked"})
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "event acknowledged"})
+	return okResp("event acknowledged")
 }
 
-// fulfillSubscription activates or renews the user's subscription and syncs to edge VPS.
-func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) {
-	if h.userStore == nil {
-		return
+func (h *PayWebhookHandler) handlePaymentSuccess(event *WebhookEvent, income *IncomeRecord) (int, map[string]any, bool) {
+	switch income.Status {
+	case "pending":
+	case "completed":
+		return http.StatusOK, map[string]any{"code": 0, "message": "order already completed"}, true
+	default:
+		// refunded / fraud_alert 等终态：成功事件不得让订单“复活”重新开通。
+		log.Printf("[PAY_EVENT_ALERT] success event %s ignored: order %s is %s", event.EventID, income.OrderNo, income.Status)
+		return http.StatusOK, map[string]any{"code": 0, "message": "order is " + income.Status + "; success event ignored"}, true
 	}
 
-	plan, _ := h.billing.GetPlan(int32(income.PlanID))
+	if event.Currency != "" && !strings.EqualFold(event.Currency, orderCurrency) {
+		log.Printf("[PAY_EVENT_ALERT] currency mismatch on order %s: expected %s, got %s", income.OrderNo, orderCurrency, event.Currency)
+		return http.StatusBadRequest, errResp(1002, fmt.Sprintf("currency mismatch: expected %s, got %s", orderCurrency, event.Currency)), true
+	}
+	// 金额校验：防 1 分钱欺诈
+	if event.AmountCents < income.AmountCents {
+		if err := h.payDB.FlagIncomeFraud(event.OrderNo, event.ChannelTradeNo); err != nil {
+			log.Printf("[PAY_EVENT_ALERT] flag fraud for %s: %v", event.OrderNo, err)
+			return http.StatusInternalServerError, errResp(1006, "flag fraud failed"), false
+		}
+		return http.StatusBadRequest, errResp(1002, fmt.Sprintf("amount mismatch: expected %d, got %d", income.AmountCents, event.AmountCents)), true
+	}
+
+	// 条件更新抢占 pending→completed（同事务写 IN 账本）；输的一方不履约。
+	won, err := h.payDB.CompleteIncome(event.OrderNo, event.ChannelTradeNo, time.Now())
+	if err != nil {
+		log.Printf("[PAY_EVENT_ALERT] complete income %s: %v", event.OrderNo, err)
+		return http.StatusInternalServerError, errResp(1006, "complete income failed"), false
+	}
+	if !won {
+		return http.StatusOK, map[string]any{"code": 0, "message": "order already completed"}, true
+	}
+	if err := h.fulfillSubscription(income); err != nil {
+		// 入账已提交；履约失败由对账循环补齐，同时返回 5xx 让 provider 重投。
+		log.Printf("[PAY_EVENT_ALERT] fulfill order %s failed (reconcile will retry): %v", income.OrderNo, err)
+		return http.StatusInternalServerError, errResp(1006, "fulfill failed, will be reconciled"), false
+	}
+	return http.StatusOK, map[string]any{"code": 0, "message": "payment fulfilled successfully"}, true
+}
+
+func (h *PayWebhookHandler) handlePaymentRefunded(event *WebhookEvent, income *IncomeRecord) (int, map[string]any, bool) {
+	switch income.Status {
+	case "completed":
+	case "refunded":
+		return http.StatusOK, map[string]any{"code": 0, "message": "order already refunded"}, true
+	default:
+		log.Printf("[PAY_EVENT_ALERT] refund event %s ignored: order %s is %s", event.EventID, income.OrderNo, income.Status)
+		return http.StatusOK, map[string]any{"code": 0, "message": "refund ignored: order is " + income.Status}, true
+	}
+
+	// 退款金额与订单金额不符（部分退款/未给金额）：只记 OUT 账，不吊销订阅，返回可识别结果。
+	if event.AmountCents != income.AmountCents {
+		if event.AmountCents > 0 {
+			if err := h.payDB.RecordPartialRefund(income, event.AmountCents, event.EventID); err != nil {
+				log.Printf("[PAY_EVENT_ALERT] record partial refund %s: %v", income.OrderNo, err)
+				return http.StatusInternalServerError, errResp(1006, "record partial refund failed"), false
+			}
+		}
+		log.Printf("[PAY_EVENT_ALERT] partial/unknown refund on order %s: refund %d vs order %d; subscription kept", income.OrderNo, event.AmountCents, income.AmountCents)
+		return http.StatusOK, map[string]any{"code": 0, "result": "partial_refund_recorded",
+			"message": "refund amount differs from order amount; ledger recorded, subscription kept"}, true
+	}
+
+	won, err := h.payDB.RefundIncome(event.OrderNo, event.ChannelTradeNo)
+	if err != nil {
+		log.Printf("[PAY_EVENT_ALERT] refund income %s: %v", event.OrderNo, err)
+		return http.StatusInternalServerError, errResp(1006, "refund income failed"), false
+	}
+	if !won {
+		return http.StatusOK, map[string]any{"code": 0, "message": "order already refunded"}, true
+	}
+	if err := h.revokeSubscription(income); err != nil {
+		log.Printf("[PAY_EVENT_ALERT] revoke subscription for %s failed: %v", income.OrderNo, err)
+		return http.StatusInternalServerError, errResp(1006, "revoke failed"), false
+	}
+	return http.StatusOK, map[string]any{"code": 0, "message": "refund processed and subscription revoked"}, true
+}
+
+// orderCurrency 是本平台订单的唯一计价币种。
+const orderCurrency = "USD"
+
+// fulfillSubscription activates or renews the user's subscription and syncs to edge VPS.
+// 成功后把订阅号记到 income.sub_id（退款只吊销该订阅），最后才把订单标为 completed。
+func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
+	if h.userStore == nil {
+		return nil
+	}
+
+	plan, _ := h.planFor(income.PlanID)
 	durationMonths := int32(1)
 	planName := income.PlanName
 	var trafficBytes int64 = 100 * 1024 * 1024 * 1024
@@ -199,7 +256,7 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) {
 
 	u, err := h.userStore.GetUser(income.UserID)
 	if err != nil || u == nil {
-		return
+		return fmt.Errorf("load user %d: %v", income.UserID, err)
 	}
 
 	now := time.Now()
@@ -217,122 +274,189 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) {
 	}
 
 	if targetSub == nil {
-		newSlug := GenerateUserSlug(u.Username)
-		seedRaw := make([]byte, 24)
-		_, _ = rand.Read(seedRaw)
-		tokRaw := make([]byte, 16)
-		_, _ = rand.Read(tokRaw)
-
 		baseExp := now.AddDate(0, int(durationMonths), 0)
-		newSub := &Subscription{
-			SubID:         fmt.Sprintf("sub_%s", newSlug),
-			UserID:        u.ID,
-			UserUUID:      u.UUID,
-			SubSlug:       newSlug,
-			SubToken:      hex.EncodeToString(tokRaw),
-			SubTicketSeed: "sec_" + hex.EncodeToString(seedRaw),
-			PlanName:      planName,
-			AssignedNodes: u.AssignedNodes,
-			LimitBytes:    trafficBytes,
-			UsedBytes:     0,
-			ExpireAt:      baseExp,
-			Status:        true,
-			CreatedAt:     now,
-			UpdatedAt:     now,
+		var createErr error
+		// slug/sub_id 撞唯一约束时换 slug 重试，不再静默覆盖别人的订阅行
+		for attempt := 0; attempt < 5; attempt++ {
+			newSlug := GenerateUserSlug(u.Username)
+			seedRaw := make([]byte, 24)
+			_, _ = rand.Read(seedRaw)
+			tokRaw := make([]byte, 16)
+			_, _ = rand.Read(tokRaw)
+			newSub := &Subscription{
+				SubID:         fmt.Sprintf("sub_%s", newSlug),
+				UserID:        u.ID,
+				UserUUID:      u.UUID,
+				SubSlug:       newSlug,
+				SubToken:      hex.EncodeToString(tokRaw),
+				SubTicketSeed: "sec_" + hex.EncodeToString(seedRaw),
+				PlanName:      planName,
+				AssignedNodes: u.AssignedNodes,
+				LimitBytes:    trafficBytes,
+				UsedBytes:     0,
+				ExpireAt:      baseExp,
+				SwitchStatus:  "on",
+				Status:        true,
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			}
+			if createErr = h.userStore.CreateSubscription(newSub); createErr == nil {
+				targetSub = newSub
+				break
+			}
 		}
-		_ = h.userStore.CreateSubscription(newSub)
-		targetSub = newSub
-
-		_ = h.userStore.UpdateUser(u.ID, UpdateUserParams{
+		if targetSub == nil {
+			return fmt.Errorf("create subscription: %w", createErr)
+		}
+		if err := h.userStore.UpdateUser(u.ID, UpdateUserParams{
 			PlanName:   &planName,
 			PlanMonths: &durationMonths,
 			PriceCents: &income.AmountCents,
 			ExpireAt:   &baseExp,
-		})
-		_ = h.userStore.UpdateTraffic(u.ID, -1, trafficBytes)
+		}); err != nil {
+			return fmt.Errorf("update user plan: %w", err)
+		}
+		if err := h.userStore.UpdateTraffic(u.ID, -1, trafficBytes); err != nil {
+			return fmt.Errorf("update traffic: %w", err)
+		}
+	} else if targetSub.ExpireAt.After(u.ExpireAt) {
+		// 续期路径同样要把用户侧到期时间推后，ServePrivateSub/边缘同步才认
+		exp := targetSub.ExpireAt
+		if err := h.userStore.UpdateUser(u.ID, UpdateUserParams{PlanName: &planName, ExpireAt: &exp}); err != nil {
+			return fmt.Errorf("update user expiry: %w", err)
+		}
 	}
 
-	// Update userStore orders list
-	_ = h.userStore.UpdateOrderStatus(income.OrderNo, "completed")
-
-	// Trigger asynchronous edge node sync with safeGo and error logging/retry
-	if h.vpsSvc != nil && targetSub != nil {
-		safeGo("webhook-vps-sync-fulfill", func() {
-			usr, err := h.userStore.GetUser(targetSub.UserID)
-			if err != nil || usr == nil {
-				log.Printf("[VPS_SYNC_ALERT] cannot load user %d: %v", targetSub.UserID, err)
-				return
-			}
-			if h.vpsSvc.eps == nil {
-				return
-			}
-			for _, ep := range h.vpsSvc.eps.List() {
-				if !ep.Installed || ep.Host == "" {
-					continue
-				}
-				matched := len(targetSub.AssignedNodes) == 0
-				for _, nodeName := range targetSub.AssignedNodes {
-					if ep.Name == nodeName || ep.Host == nodeName {
-						matched = true
-						break
-					}
-				}
-				if matched {
-					var syncErr error
-					for attempt := 0; attempt < 3; attempt++ {
-						if syncErr = h.vpsSvc.SyncUsersToEdge(ep.VPSID, []*User{usr}); syncErr == nil {
-							break
-						}
-						time.Sleep(time.Duration(1<<attempt) * 200 * time.Millisecond)
-					}
-					if syncErr != nil {
-						log.Printf("[VPS_SYNC_ALERT] Failed to sync active user %s to edge VPS %s (%s) after 3 attempts: %v",
-							usr.Username, ep.Name, ep.Host, syncErr)
-					}
-				}
-			}
-		})
+	if err := h.payDB.SetIncomeSubID(income.OrderNo, targetSub.SubID); err != nil {
+		return fmt.Errorf("record income sub_id: %w", err)
 	}
+	if err := h.userStore.UpdateOrderStatus(income.OrderNo, "completed"); err != nil {
+		return fmt.Errorf("update order status: %w", err)
+	}
+
+	h.syncUserToEdges("webhook-vps-sync-fulfill", "VPS_SYNC_ALERT", targetSub.UserID, targetSub.AssignedNodes)
+	return nil
 }
 
-// revokeSubscription deactivates the subscription on refund/chargeback.
-func (h *PayWebhookHandler) revokeSubscription(income *IncomeRecord) {
-	if h.userStore == nil {
+// planFor 容忍 billing 未注入的场景。
+func (h *PayWebhookHandler) planFor(planID uint64) (*BillingPlan, error) {
+	if h.billing == nil {
+		return nil, errors.New("billing service unavailable")
+	}
+	return h.billing.GetPlan(int32(planID))
+}
+
+// syncUserToEdges 异步把用户推送到匹配的边缘节点（assigned 为空表示全部已安装节点）。
+func (h *PayWebhookHandler) syncUserToEdges(name, alertTag string, userID uint64, assigned []string) {
+	if h.vpsSvc == nil || h.userStore == nil {
 		return
 	}
-	subs, _ := h.userStore.ListSubscriptions(income.UserID)
-	for _, s := range subs {
-		s.Status = false
-		_ = h.userStore.CreateSubscription(s) // overwrite with status=false
-	}
-	_ = h.userStore.UpdateOrderStatus(income.OrderNo, "refunded")
-
-	if h.vpsSvc != nil {
-		safeGo("webhook-vps-sync-revoke", func() {
-			usr, err := h.userStore.GetUser(income.UserID)
-			if err != nil || usr == nil {
-				return
+	safeGo(name, func() {
+		usr, err := h.userStore.GetUser(userID)
+		if err != nil || usr == nil {
+			log.Printf("[%s] cannot load user %d: %v", alertTag, userID, err)
+			return
+		}
+		if h.vpsSvc.eps == nil {
+			return
+		}
+		for _, ep := range h.vpsSvc.eps.List() {
+			if !ep.Installed || ep.Host == "" {
+				continue
 			}
-			if h.vpsSvc.eps == nil {
-				return
-			}
-			for _, ep := range h.vpsSvc.eps.List() {
-				if ep.Installed {
-					var syncErr error
-					for attempt := 0; attempt < 3; attempt++ {
-						if syncErr = h.vpsSvc.SyncUsersToEdge(ep.VPSID, []*User{usr}); syncErr == nil {
-							break
-						}
-						time.Sleep(time.Duration(1<<attempt) * 200 * time.Millisecond)
-					}
-					if syncErr != nil {
-						log.Printf("[VPS_REVOKE_ALERT] Failed to sync revoked user %s to edge VPS %s (%s): %v",
-							usr.Username, ep.Name, ep.Host, syncErr)
-					}
+			matched := len(assigned) == 0
+			for _, nodeName := range assigned {
+				if ep.Name == nodeName || ep.Host == nodeName {
+					matched = true
+					break
 				}
 			}
-		})
+			if !matched {
+				continue
+			}
+			var syncErr error
+			for attempt := 0; attempt < 3; attempt++ {
+				if syncErr = h.vpsSvc.SyncUsersToEdge(ep.VPSID, []*User{usr}); syncErr == nil {
+					break
+				}
+				time.Sleep(time.Duration(1<<attempt) * 200 * time.Millisecond)
+			}
+			if syncErr != nil {
+				log.Printf("[%s] Failed to sync user %s to edge VPS %s (%s) after 3 attempts: %v",
+					alertTag, usr.Username, ep.Name, ep.Host, syncErr)
+			}
+		}
+	})
+}
+
+// revokeSubscription 退款后只回收本订单对应的订阅（按套餐时长扣减到期时间，扣到过期即停用），
+// 并把用户侧到期时间同步为其余有效订阅的最晚到期，使 ServePrivateSub 与边缘同步不再放行。
+// 不再用整行覆盖写入，保留 plan_id、created_at 等列。
+func (h *PayWebhookHandler) revokeSubscription(income *IncomeRecord) error {
+	if h.userStore == nil {
+		return nil
 	}
+	now := time.Now()
+	subs, err := h.userStore.ListSubscriptions(income.UserID)
+	if err != nil {
+		return fmt.Errorf("list subscriptions: %w", err)
+	}
+
+	var target *Subscription
+	if income.SubID != "" {
+		for _, s := range subs {
+			if s.SubID == income.SubID {
+				target = s
+				break
+			}
+		}
+	} else {
+		// 老订单没记 sub_id：只有用户恰好一条有效订阅时才能确定是它
+		var active []*Subscription
+		for _, s := range subs {
+			if s.Status && s.ExpireAt.After(now) {
+				active = append(active, s)
+			}
+		}
+		if len(active) == 1 {
+			target = active[0]
+		}
+	}
+
+	if target == nil {
+		log.Printf("[PAY_REFUND_ALERT] order %s refunded but no matching subscription found (sub_id=%q); manual check needed", income.OrderNo, income.SubID)
+	} else {
+		months := int32(1)
+		if plan, _ := h.planFor(income.PlanID); plan != nil && plan.DurationMonths > 0 {
+			months = plan.DurationMonths
+		}
+		newExp := target.ExpireAt.AddDate(0, -int(months), 0)
+		active := newExp.After(now)
+		if !active {
+			newExp = now
+		}
+		if err := h.userStore.UpdateSubscriptionExpiry(target.SubID, active, newExp); err != nil {
+			return fmt.Errorf("update subscription %s: %w", target.SubID, err)
+		}
+		target.Status, target.ExpireAt = active, newExp
+	}
+
+	// 用户侧到期 = 其余仍有效订阅的最晚到期，没有则立即到期
+	latest := now
+	for _, s := range subs {
+		if s.Status && s.SwitchStatus != "off" && s.ExpireAt.After(latest) {
+			latest = s.ExpireAt
+		}
+	}
+	if err := h.userStore.UpdateUser(income.UserID, UpdateUserParams{ExpireAt: &latest}); err != nil {
+		return fmt.Errorf("sync user expiry: %w", err)
+	}
+	if err := h.userStore.UpdateOrderStatus(income.OrderNo, "refunded"); err != nil {
+		return fmt.Errorf("update order status: %w", err)
+	}
+
+	h.syncUserToEdges("webhook-vps-sync-revoke", "VPS_REVOKE_ALERT", income.UserID, nil)
+	return nil
 }
 
 // ReconcileUnfulfilledOrders inspects recent completed income in aeropay.db
@@ -363,8 +487,20 @@ func (h *PayWebhookHandler) ReconcileUnfulfilledOrders() (int, error) {
 		if ord.Status != "completed" {
 			log.Printf("[RECONCILE] Recovering unfulfilled order %s (user %d, plan %d, amount %d cents)",
 				inc.OrderNo, inc.UserID, inc.PlanID, inc.AmountCents)
+			if inc.SubID != "" {
+				// 订阅已开通/续期并记了 sub_id，只差订单状态：补标即可，避免重复续期
+				if err := h.userStore.UpdateOrderStatus(inc.OrderNo, "completed"); err != nil {
+					log.Printf("[RECONCILE_ALERT] mark order %s completed: %v", inc.OrderNo, err)
+					continue
+				}
+				reconciled++
+				continue
+			}
 			incomeCopy := inc
-			h.fulfillSubscription(&incomeCopy)
+			if err := h.fulfillSubscription(&incomeCopy); err != nil {
+				log.Printf("[RECONCILE_ALERT] fulfill order %s: %v", inc.OrderNo, err)
+				continue
+			}
 			reconciled++
 		}
 	}
@@ -395,8 +531,14 @@ func (h *PayWebhookHandler) StartReconciliationLoop(ctx context.Context, interva
 }
 
 // ----------------------------------------------------------------------
-// Sandbox / Mock Test Simulation Helpers
+// Sandbox / Mock Test Simulation Helpers（默认不注册，见 RegisterMockRoutes）
 // ----------------------------------------------------------------------
+
+// RegisterMockRoutes 注册沙盒收银台。生产默认不调用；由 cmd/sub 在 AERO_PAY_MOCK=1 时显式开启。
+func (h *PayWebhookHandler) RegisterMockRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/payments/mock/checkout", h.HandleMockCheckoutPage)
+	mux.HandleFunc("POST /api/v1/payments/mock/complete", h.HandleMockComplete)
+}
 
 func (h *PayWebhookHandler) HandleMockCheckoutPage(w http.ResponseWriter, r *http.Request) {
 	orderNo := r.URL.Query().Get("order_no")
@@ -404,7 +546,11 @@ func (h *PayWebhookHandler) HandleMockCheckoutPage(w http.ResponseWriter, r *htt
 	provider := r.URL.Query().Get("provider")
 	amountCents, _ := strconv.ParseInt(amountStr, 10, 64)
 
-	html := fmt.Sprintf(`<!DOCTYPE html>
+	// 反射内容必须按上下文转义：HTML 文本用 html.EscapeString，脚本里用 JSON 字符串（Go 的编码器会转义 < > &）。
+	jsOrder, _ := json.Marshal(orderNo)
+	jsProvider, _ := json.Marshal(provider)
+
+	page := fmt.Sprintf(`<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -418,6 +564,7 @@ h2 { margin-top: 0; color: #38bdf8; }
 .btn-pay { background: #22c55e; color: #fff; }
 .btn-refund { background: #ef4444; color: #fff; }
 .btn-back { background: #334155; color: #cbd5e1; }
+input { width: 100%%; box-sizing: border-box; padding: 8px; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -427,38 +574,42 @@ h2 { margin-top: 0; color: #38bdf8; }
     <p><b>当前通道:</b> %s (MoR 托管)</p>
     <p><b>测试订单:</b> <code>%s</code></p>
     <p><b>应付金额:</b> $%.2f USD</p>
-    <p style="color:#94a3b8;font-size:12px;">注：当前海外对公账户处于办理中，系统启用了合规沙盒模拟链路，可直接点击下方按钮触发全链路回调履约测试。</p>
+    <p style="color:#94a3b8;font-size:12px;">沙盒仅限管理员：请粘贴管理员会话令牌后再触发回调履约测试。</p>
+    <input id="tok" type="password" placeholder="管理员会话令牌" autocomplete="off">
   </div>
   <button class="btn btn-pay" onclick="simulate('pay')">模拟支付成功 (触发 Webhook)</button>
   <button class="btn btn-refund" onclick="simulate('refund')">模拟退款 (触发熔断测试)</button>
   <a class="btn btn-back" href="/">返回控制台</a>
 </div>
 <script>
+var ORDER_NO = %s, PROVIDER = %s, AMOUNT = %d;
 function simulate(action) {
   fetch('/api/v1/payments/mock/complete', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      order_no: '%s',
-      provider: '%s',
-      amount_cents: %d,
-      action: action
-    })
-  }).then(res => res.json()).then(data => {
+    headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + document.getElementById('tok').value},
+    body: JSON.stringify({order_no: ORDER_NO, provider: PROVIDER, amount_cents: AMOUNT, action: action})
+  }).then(function (res) { return res.json(); }).then(function (data) {
     alert(data.message || '操作成功');
-    window.location.href = '/';
-  }).catch(err => alert('错误: ' + err));
+  }).catch(function (err) { alert('错误: ' + err); });
 }
 </script>
 </body>
-</html>`, provider, orderNo, float64(amountCents)/100.0, orderNo, provider, amountCents)
+</html>`, html.EscapeString(provider), html.EscapeString(orderNo), float64(amountCents)/100.0, jsOrder, jsProvider, amountCents)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(html))
+	_, _ = w.Write([]byte(page))
 }
 
+// HandleMockComplete 在沙盒里模拟支付/退款：必须是管理员，且金额与通道必须与订单一致，
+// 之后走与真实 webhook 完全相同的状态机（dispatchEvent）。
 func (h *PayWebhookHandler) HandleMockComplete(w http.ResponseWriter, r *http.Request) {
+	if _, staff := ctxUser(r); !staff {
+		writeJSON(w, http.StatusForbidden, errResp(1003, "admin privilege required"))
+		return
+	}
 	var req struct {
 		OrderNo     string `json:"order_no"`
 		Provider    string `json:"provider"`
@@ -469,69 +620,42 @@ func (h *PayWebhookHandler) HandleMockComplete(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusBadRequest, errResp(1002, "invalid json body: "+err.Error()))
 		return
 	}
+	if req.Action != "pay" && req.Action != "refund" {
+		writeJSON(w, http.StatusBadRequest, errResp(1002, "action must be pay or refund"))
+		return
+	}
+	income, err := h.payDB.GetIncomeByOrderNo(req.OrderNo)
+	if err != nil || income == nil {
+		writeJSON(w, http.StatusBadRequest, errResp(1001, "order not found"))
+		return
+	}
+	if req.Provider != income.PayChannel {
+		writeJSON(w, http.StatusBadRequest, errResp(1002, "provider does not match order channel"))
+		return
+	}
+	if req.AmountCents != income.AmountCents {
+		writeJSON(w, http.StatusBadRequest, errResp(1002, fmt.Sprintf("amount mismatch: order is %d cents", income.AmountCents)))
+		return
+	}
 
 	eventType := "payment.success"
 	if req.Action == "refund" {
 		eventType = "payment.refunded"
 	}
-
+	var rb [8]byte
+	_, _ = rand.Read(rb[:])
 	event := &WebhookEvent{
-		EventID:        fmt.Sprintf("mock_evt_%d", time.Now().UnixNano()),
-		Provider:       req.Provider,
+		EventID:        "mock_evt_" + hex.EncodeToString(rb[:]),
+		Provider:       income.PayChannel,
 		EventType:      eventType,
-		OrderNo:        req.OrderNo,
-		AmountCents:    req.AmountCents,
-		Currency:       "USD",
-		ChannelTradeNo: fmt.Sprintf("MOCK-TRD-%d", time.Now().UnixNano()%1000000),
+		OrderNo:        income.OrderNo,
+		AmountCents:    income.AmountCents,
+		Currency:       orderCurrency,
+		ChannelTradeNo: "MOCK-TRD-" + hex.EncodeToString(rb[:4]),
 		RawPayload:     "mock_payload",
 	}
-
-	isNew, err := h.payDB.RecordPaymentEvent(event)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
-		return
-	}
-	if !isNew {
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "event already processed"})
-		return
-	}
-
-	income, err := h.payDB.GetIncomeByOrderNo(event.OrderNo)
-	if err != nil || income == nil {
-		writeJSON(w, http.StatusBadRequest, errResp(1001, "order not found"))
-		return
-	}
-
-	now := time.Now()
-	if req.Action == "pay" {
-		_ = h.payDB.UpdateIncomeStatus(event.OrderNo, "completed", event.ChannelTradeNo, "", &now)
-		ledgerNo := fmt.Sprintf("LDG-%s-%04d", now.Format("20060102150405"), now.Nanosecond()%10000)
-		_, _ = h.payDB.Append(&LedgerEntry{
-			LedgerNo:    ledgerNo,
-			UserID:      income.UserID,
-			AmountCents: income.AmountCents,
-			Direction:   "IN",
-			Channel:     income.PayChannel,
-			ChannelRef:  income.OrderNo,
-			CreatedAt:   now,
-		})
-		h.fulfillSubscription(income)
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "沙盒支付完成，节点订阅已自动开通！"})
-	} else {
-		_ = h.payDB.UpdateIncomeStatus(event.OrderNo, "refunded", event.ChannelTradeNo, "", nil)
-		ledgerNo := fmt.Sprintf("LDG-%s-REF-%04d", now.Format("20060102150405"), now.Nanosecond()%10000)
-		_, _ = h.payDB.Append(&LedgerEntry{
-			LedgerNo:    ledgerNo,
-			UserID:      income.UserID,
-			AmountCents: income.AmountCents,
-			Direction:   "OUT",
-			Channel:     income.PayChannel,
-			ChannelRef:  "REFUND-" + income.OrderNo,
-			CreatedAt:   now,
-		})
-		h.revokeSubscription(income)
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "沙盒退款完成，节点订阅已即时熔断！"})
-	}
+	code, body := h.dispatchEvent(event)
+	writeJSON(w, code, body)
 }
 
 // ----------------------------------------------------------------------

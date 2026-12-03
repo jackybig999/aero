@@ -322,6 +322,11 @@ func main() {
 	_ = gatewayRegistry.Reload()
 	payWebhookHandler := sub.NewPayWebhookHandler(gatewayRegistry, payDB, userDB, billingSvc, userSvc, vpsSvc, box)
 	payWebhookHandler.RegisterRoutes(api)
+	// 沙盒收银台默认不注册；只有显式 AERO_PAY_MOCK=1 才开启（开启后 complete 仍要求管理员令牌）。
+	if os.Getenv("AERO_PAY_MOCK") == "1" {
+		log.Printf("[PAY] AERO_PAY_MOCK=1: sandbox checkout routes enabled (admin-only complete); do NOT use in production")
+		payWebhookHandler.RegisterMockRoutes(api)
+	}
 
 	// Issue #9: Cross-database reconciliation for completed income with unfulfilled orders
 	if n, err := payWebhookHandler.ReconcileUnfulfilledOrders(); err != nil {

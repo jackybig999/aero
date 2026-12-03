@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// ErrWebhookSecretMissing 表示通道没有配置 webhook 密钥；此时一律拒绝回调（fail-closed）。
+var ErrWebhookSecretMissing = errors.New("webhook secret not configured")
+
 // CheckoutSessionReq represents an authoritative request to create a payment checkout session.
 type CheckoutSessionReq struct {
 	OrderNo     string // Authoritative local order number: ORD-20261005-XXXXXX

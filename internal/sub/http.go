@@ -101,8 +101,14 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Public APIs do not require credentials
+	// 公开接口不要求凭据；但带了有效令牌就“软鉴权”写入上下文（无令牌或无效按匿名放行），
+	// 让 CreateUser 之类的公开入口能区分管理员与匿名调用方。
 	if isPublicAPI(method, path) {
+		if tok := ExtractToken(r); tok != "" {
+			if uid, staff, err := g.Verify(tok); err == nil {
+				r = r.WithContext(WithUser(r, uid, staff))
+			}
+		}
 		g.Next.ServeHTTP(w, r)
 		return
 	}
@@ -152,7 +158,8 @@ func isPublicAPI(method, path string) bool {
 	if method == http.MethodPost && strings.HasPrefix(path, "/api/v1/webhooks/") {
 		return true
 	}
-	if strings.HasPrefix(path, "/api/v1/payments/mock/") {
+	// 沙盒收银台页面只是静态页（浏览器跳转无法带令牌），完成动作 POST /mock/complete 必须是管理员。
+	if method == http.MethodGet && path == "/api/v1/payments/mock/checkout" {
 		return true
 	}
 	return false
@@ -180,9 +187,6 @@ func isUserOpenAPI(method, path string) bool {
 		if rest != "" && !strings.Contains(strings.Trim(rest, "/"), "/") {
 			return true
 		}
-	}
-	if method == http.MethodPost && path == "/api/v1/payments/in/orders/" {
-		return true
 	}
 	return false
 }

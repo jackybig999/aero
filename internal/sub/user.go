@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -246,6 +247,8 @@ type UserStore interface {
 	UpdateSubscription(subID string, status bool, assignedNodes []string) error
 	UpdateSubscriptionSwitch(subID string, switchStatus string) error
 	UpdateSubscriptionSlug(subID, slug string) error
+	// UpdateSubscriptionExpiry 只改这一条订阅的启用状态与到期时间（退款吊销用），不重写整行。
+	UpdateSubscriptionExpiry(subID string, status bool, expireAt time.Time) error
 	DeleteSubscription(subID string) error
 }
 
@@ -548,6 +551,11 @@ func (m *MemoryUserStore) UpdateTraffic(id uint64, usedBytes, limitBytes int64) 
 func (m *MemoryUserStore) CreateSubscription(sub *Subscription) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for id, other := range m.subscriptions {
+		if id == sub.SubID || other.SubSlug == sub.SubSlug {
+			return errors.New("subscription id or slug already in use")
+		}
+	}
 	m.subscriptions[sub.SubID] = sub
 	return nil
 }
@@ -649,6 +657,19 @@ func (m *MemoryUserStore) UpdateSubscriptionSwitch(subID string, switchStatus st
 		return errors.New("subscription not found")
 	}
 	sub.SwitchStatus = switchStatus
+	sub.UpdatedAt = time.Now()
+	return nil
+}
+
+func (m *MemoryUserStore) UpdateSubscriptionExpiry(subID string, status bool, expireAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sub, ok := m.subscriptions[subID]
+	if !ok {
+		return errors.New("subscription not found")
+	}
+	sub.Status = status
+	sub.ExpireAt = expireAt
 	sub.UpdatedAt = time.Now()
 	return nil
 }
@@ -909,6 +930,111 @@ func (h *UserHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/subscriptions/{id}/renew/", h.RenewSubscription)
 }
 
+// ctxUser 取出 Gate 写入请求上下文的用户身份（未登录时 uid=0）。
+func ctxUser(r *http.Request) (uid uint64, staff bool) {
+	uid, _ = r.Context().Value(CtxUserID).(uint64)
+	staff, _ = r.Context().Value(CtxIsStaff).(bool)
+	return uid, staff
+}
+
+// selfOrStaff 判断调用方是否为目标用户本人或管理员；uid=0（未登录）永远不通过。
+func selfOrStaff(r *http.Request, targetID uint64) bool {
+	uid, staff := ctxUser(r)
+	if uid == 0 {
+		return false
+	}
+	return staff || (targetID != 0 && uid == targetID)
+}
+
+// ----------------------------------------------------------------------
+// 登录失败限速（按 来源IP+用户名，内存有界）
+// ----------------------------------------------------------------------
+
+const (
+	loginMaxFails   = 8                // 窗口内允许的失败次数
+	loginFailWindow = 15 * time.Minute // 失败计数窗口，也是锁定时长
+	loginMaxEntries = 10000            // 记录表容量上限，满了先清过期再淘汰最旧
+)
+
+type loginAttempt struct {
+	fails int
+	first time.Time
+}
+
+type loginRateLimiter struct {
+	mu sync.Mutex
+	m  map[string]*loginAttempt
+}
+
+var loginLimiter = &loginRateLimiter{m: make(map[string]*loginAttempt)}
+
+func loginLimitKey(r *http.Request, username string) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return host + "|" + strings.ToLower(strings.TrimSpace(username))
+}
+
+// blocked 返回仍需等待的时间；0 表示放行。
+func (l *loginRateLimiter) blocked(key string, now time.Time) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a, ok := l.m[key]
+	if !ok {
+		return 0
+	}
+	if now.Sub(a.first) >= loginFailWindow {
+		delete(l.m, key)
+		return 0
+	}
+	if a.fails >= loginMaxFails {
+		return a.first.Add(loginFailWindow).Sub(now)
+	}
+	return 0
+}
+
+func (l *loginRateLimiter) fail(key string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a, ok := l.m[key]
+	if ok && now.Sub(a.first) >= loginFailWindow {
+		ok = false
+	}
+	if !ok {
+		if len(l.m) >= loginMaxEntries {
+			l.evictLocked(now)
+		}
+		l.m[key] = &loginAttempt{fails: 1, first: now}
+		return
+	}
+	a.fails++
+}
+
+func (l *loginRateLimiter) reset(key string) {
+	l.mu.Lock()
+	delete(l.m, key)
+	l.mu.Unlock()
+}
+
+// evictLocked 先清过期项；仍满则淘汰窗口起点最早的一项，保证表有界。
+func (l *loginRateLimiter) evictLocked(now time.Time) {
+	var oldestKey string
+	var oldest time.Time
+	for k, a := range l.m {
+		if now.Sub(a.first) >= loginFailWindow {
+			delete(l.m, k)
+			continue
+		}
+		if oldestKey == "" || a.first.Before(oldest) {
+			oldestKey, oldest = k, a.first
+		}
+	}
+	if len(l.m) >= loginMaxEntries && oldestKey != "" {
+		delete(l.m, oldestKey)
+	}
+}
+
 func (h *UserHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username   string `json:"username"`
@@ -923,6 +1049,14 @@ func (h *UserHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": "invalid body"})
 		return
+	}
+	// 公开注册只收用户名/邮箱/密码/手机；is_staff 与套餐字段仅管理员（Gate 软鉴权写入上下文）可用，
+	// 匿名或普通用户带这些字段一律忽略，防止自助开通管理员或任意时长的订阅。
+	if _, staff := ctxUser(r); !staff {
+		req.IsStaff = false
+		req.PlanName = ""
+		req.PlanMonths = 0
+		req.PriceCents = 0
 	}
 	u, err := h.svc.Register(CreateUserParams{
 		Username:   req.Username,
@@ -953,11 +1087,19 @@ func (h *UserHandler) Login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	limitKey := loginLimitKey(r, req.Username)
+	if retry := loginLimiter.blocked(limitKey, time.Now()); retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": 1003, "message": "too many failed logins, try again later"})
+		return
+	}
 	token, user, err := h.svc.Login(req.Username, req.Password)
 	if err != nil {
+		loginLimiter.fail(limitKey, time.Now())
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 1003, "message": "invalid credentials"})
 		return
 	}
+	loginLimiter.reset(limitKey)
 	if req.Portal == "user" && user.IsStaff {
 		writeJSON(w, http.StatusForbidden, map[string]any{"code": 1003, "message": "管理员账号禁止在普通用户端登录"})
 		return
@@ -1062,6 +1204,10 @@ func (h *UserHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 
 func (h *UserHandler) GetUser(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if !selfOrStaff(r, id) {
+		writeJSON(w, http.StatusForbidden, errResp(1003, "forbidden: not your account"))
+		return
+	}
 	u, err := h.svc.GetUser(id)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"code": 1001, "message": "not found"})
@@ -1160,6 +1306,10 @@ func (h *UserHandler) ResetSlug(w http.ResponseWriter, r *http.Request) {
 
 func (h *UserHandler) GetTraffic(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if !selfOrStaff(r, id) {
+		writeJSON(w, http.StatusForbidden, errResp(1003, "forbidden: not your account"))
+		return
+	}
 	ts, _ := h.svc.GetTraffic(id)
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": ts})
 }
