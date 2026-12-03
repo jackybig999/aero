@@ -200,6 +200,35 @@ func (e *Executor) BuildProxyEnv() []string {
 	return filtered
 }
 
+// cmdTitleUnsafe 是 cmd 解析命令行时有特殊含义的字符；窗口标题只用于显示，遇到就替换成 '_'。
+const cmdTitleUnsafe = "&|<>^\"%!()"
+
+// buildConsoleCmdLine 拼出 Windows 新控制台窗口里 cmd 的完整命令行（供 SysProcAttr.CmdLine 原样使用），
+// 形如 cmd.exe /d /v:off /s /k "title <标题> && "<path>""。
+// /s 让 cmd 只去掉 /k 后整段的首尾两个引号，剩下的 `title ... && "path"` 由新窗口里的 cmd 执行；
+// 不再经过 `cmd /c start`，&& 不会被外层 cmd 解释。/d 跳过 AutoRun；/v:off 关闭延迟展开（注册表开启时 ! 会被展开）。
+// 标题处在引号外，其中的 cmd 元字符与控制字符一律替换为 '_'（标题含代理地址，来源不完全可控）。
+// path 放在引号内，空格、&、^、( ) 都是字面量；含 '"'、'%'（引号内仍会做变量展开）或换行时拒绝。
+// path 为空时只设置标题（终端）。
+func buildConsoleCmdLine(title, path string) (string, error) {
+	var t strings.Builder
+	for _, r := range title {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(cmdTitleUnsafe, r) {
+			t.WriteByte('_')
+			continue
+		}
+		t.WriteRune(r)
+	}
+	inner := "title " + t.String()
+	if path != "" {
+		if strings.ContainsAny(path, "\"%\r\n") {
+			return "", fmt.Errorf("程序路径含有 cmd 无法安全引用的字符（\" 或 %% 或换行）：%q", path)
+		}
+		inner += ` && "` + path + `"`
+	}
+	return `cmd.exe /d /v:off /s /k "` + inner + `"`, nil
+}
+
 func (e *Executor) Launch(toolKey, cwdOverride string) (string, error) {
 	path, installed := e.scanner.findExecutable(toolKey)
 	if !installed || path == "" {
@@ -220,12 +249,17 @@ func (e *Executor) Launch(toolKey, cwdOverride string) (string, error) {
 	if runtime.GOOS == "windows" {
 		if toolKey == "claude" || toolKey == "terminal" {
 			title := strings.ToUpper(toolKey[:1]) + toolKey[1:] + " [AERO OS Proxy: " + e.currentProxy() + "]"
-			args := []string{"/c", "start", title, "cmd", "/k", "title " + title}
+			runPath := ""
 			if toolKey == "claude" {
-				args = append(args, "&&", path)
+				runPath = path
 			}
-			cmd = exec.Command("cmd.exe", args...)
-			setSysProcAttr(cmd)
+			cmdLine, err := buildConsoleCmdLine(title, runPath)
+			if err != nil {
+				return "", err
+			}
+			// 命令行经 SysProcAttr.CmdLine 原样交给 CreateProcess，不经 Go 的参数转义
+			cmd = exec.Command("cmd.exe")
+			setConsoleCmdLine(cmd, cmdLine)
 		} else {
 			cmd = exec.Command(path)
 			setSysProcAttr(cmd)
@@ -245,6 +279,12 @@ func (e *Executor) Launch(toolKey, cwdOverride string) (string, error) {
 		GlobalLogger.Log("ERROR", "AITOOLS", fmt.Sprintf("启动 %s 失败: %v", toolKey, err))
 		return "", fmt.Errorf("启动失败: %w", err)
 	}
+	// 回收子进程：否则每次启动都留下一个进程句柄（Unix 上是僵尸进程）。退出码只记日志。
+	go func(name string) {
+		if err := cmd.Wait(); err != nil {
+			GlobalLogger.Log("INFO", "AITOOLS", fmt.Sprintf("%s 进程已退出: %v", name, err))
+		}
+	}(toolKey)
 
 	msg := fmt.Sprintf("已成功启动 %s (已自动注入高速代理 %s, 工作目录: %s)", toolKey, e.currentProxy(), cwd)
 	GlobalLogger.Log("INFO", "AITOOLS", msg)
