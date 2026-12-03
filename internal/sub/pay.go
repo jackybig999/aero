@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -108,6 +109,9 @@ func NewAeroPayDB(dbPath string) (*AeroPayDB, error) {
 		channel_trade_no TEXT DEFAULT '',
 		external_id TEXT DEFAULT '',
 		status TEXT NOT NULL,
+		refunded_cents INTEGER NOT NULL DEFAULT 0,
+		revoke_state TEXT NOT NULL DEFAULT '',
+		revoke_attempts INTEGER NOT NULL DEFAULT 0,
 		settled INTEGER NOT NULL DEFAULT 0,
 		settled_batch_no TEXT DEFAULT '',
 		paid_at TEXT,
@@ -176,6 +180,15 @@ func NewAeroPayDB(dbPath string) (*AeroPayDB, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_payment_events_order ON payment_events(order_no);
 
+	CREATE TABLE IF NOT EXISTS refund_event (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		order_no TEXT NOT NULL,
+		event_id TEXT NOT NULL,
+		amount_cents INTEGER NOT NULL,
+		created_at TEXT NOT NULL,
+		UNIQUE(order_no, event_id)
+	);
+
 	CREATE TABLE IF NOT EXISTS pay_channel_config (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		channel TEXT UNIQUE NOT NULL,
@@ -195,12 +208,56 @@ func NewAeroPayDB(dbPath string) (*AeroPayDB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init aeropay schema: %w", err)
 	}
-	_, _ = db.Exec(`ALTER TABLE income ADD COLUMN external_id TEXT DEFAULT ''`)
+	if err := addMissingColumns(db, "income", incomeColumnMigrations); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate aeropay schema: %w", err)
+	}
 
 	p := &AeroPayDB{db: db}
 	p.ensureDefaultTarget()
 	p.ensureDefaultChannels()
 	return p, nil
+}
+
+// incomeColumnMigrations 是 income 表后加的列：老库缺列时按此补齐（新库由 CREATE TABLE 直接带上）。
+var incomeColumnMigrations = [][2]string{
+	{"external_id", "TEXT DEFAULT ''"},
+	{"refunded_cents", "INTEGER NOT NULL DEFAULT 0"},
+	{"revoke_state", "TEXT NOT NULL DEFAULT ''"},
+	{"revoke_attempts", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// addMissingColumns 给 table 补上缺少的列；读取表结构或 ALTER 失败都如实返回，不再吞错。
+func addMissingColumns(db *sql.DB, table string, cols [][2]string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return fmt.Errorf("read %s columns: %w", table, err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan %s columns: %w", table, err)
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("read %s columns: %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, c := range cols {
+		if have[c[0]] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + c[0] + ` ` + c[1]); err != nil {
+			return fmt.Errorf("add column %s.%s: %w", table, c[0], err)
+		}
+	}
+	return nil
 }
 
 func (p *AeroPayDB) Close() error {
@@ -348,6 +405,18 @@ func (p *AeroPayDB) RecordPaymentEvent(event *WebhookEvent) (bool, error) {
 	return status != "processed", nil
 }
 
+// paymentEventManualReview 标记需要人工核对的事件（如币种不符）；重投时会再次被判定并保持此状态。
+const paymentEventManualReview = "manual_review"
+
+// MarkPaymentEventStatus 把事件标记为指定状态（如 manual_review），作为待人工处理的持久记录。
+func (p *AeroPayDB) MarkPaymentEventStatus(provider, eventID, status string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, err := p.db.Exec(`UPDATE payment_events SET status = ?, processed_at = ? WHERE channel = ? AND event_id = ?`,
+		status, time.Now().Format(time.RFC3339), provider, eventID)
+	return err
+}
+
 // MarkPaymentEventProcessed 在事件处理成功（或确定无需处理）之后才调用。
 func (p *AeroPayDB) MarkPaymentEventProcessed(provider, eventID string) error {
 	p.mu.Lock()
@@ -430,56 +499,144 @@ func (p *AeroPayDB) CompleteIncome(orderNo, tradeNo string, paidAt time.Time) (b
 	return true, nil
 }
 
-// RefundIncome 把订单从 completed 原子迁移到 refunded，并在同一事务写入 OUT 账本。
-func (p *AeroPayDB) RefundIncome(orderNo, tradeNo string) (bool, error) {
+// refundOutcome 是一次退款事件入账后的结果。
+type refundOutcome int
+
+const (
+	refundNotApplied refundOutcome = iota // 订单已不是 completed（并发或重复事件），未记账
+	refundPartial                         // 已记 OUT 账，累计退款仍小于实付额，订阅保留
+	refundFull                            // 累计退款达到实付额：订单转 refunded，吊销进入待办
+)
+
+// 吊销待办状态（income.revoke_state）：订单转 refunded 时置 pending；全部完成置 done；
+// 超过重试上限置 gave_up 并告警，转人工。订阅到期只扣一次由 aero.db 的 subscription_revocation 保证。
+const (
+	revokePending = "pending"
+	revokeDone    = "done"
+	revokeGaveUp  = "gave_up"
+)
+
+// RecordRefund 在同一事务内记一条 OUT 账并累加订单已退金额；累计退款额 ≥ 实付额时
+// 把订单从 completed 迁移为 refunded 并登记吊销待办（部分退款累计到全额与一次全额退款同等处理）。
+// 只对 completed 订单生效（条件更新）；同一 (订单, 事件号) 只入账一次（refund_event 唯一约束，
+// 退款明细表），并发或重投的重复事件得到 refundNotApplied 且不记账。
+func (p *AeroPayDB) RecordRefund(orderNo, tradeNo string, amountCents int64, eventID string) (refundOutcome, error) {
+	if eventID == "" {
+		return refundNotApplied, errors.New("refund event id required")
+	}
+	if amountCents <= 0 {
+		return refundNotApplied, fmt.Errorf("refund amount must be positive: %d", amountCents)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	tx, err := p.db.Begin()
 	if err != nil {
-		return false, err
+		return refundNotApplied, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.Exec(`UPDATE income SET status = 'refunded',
-		channel_trade_no = CASE WHEN ? != '' THEN ? ELSE channel_trade_no END
-		WHERE order_no = ? AND status = 'completed'`, tradeNo, tradeNo, orderNo)
+	res, err := tx.Exec(`UPDATE income SET refunded_cents = refunded_cents + ?
+		WHERE order_no = ? AND status = 'completed'`, amountCents, orderNo)
 	if err != nil {
-		return false, err
+		return refundNotApplied, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return false, nil
+	if n, err := res.RowsAffected(); err != nil {
+		return refundNotApplied, err
+	} else if n == 0 {
+		return refundNotApplied, nil
+	}
+	res, err = tx.Exec(`INSERT OR IGNORE INTO refund_event (order_no, event_id, amount_cents, created_at) VALUES (?, ?, ?, ?)`,
+		orderNo, eventID, amountCents, time.Now().Format(time.RFC3339))
+	if err != nil {
+		return refundNotApplied, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return refundNotApplied, err
+	} else if n == 0 {
+		return refundNotApplied, nil // 重复事件：事务回滚上面的累加，不记账
 	}
 	var e LedgerEntry
-	if err := tx.QueryRow(`SELECT user_id, amount_cents, pay_channel FROM income WHERE order_no = ?`, orderNo).
-		Scan(&e.UserID, &e.AmountCents, &e.Channel); err != nil {
-		return false, err
+	var orderCents, refunded int64
+	if err := tx.QueryRow(`SELECT user_id, amount_cents, pay_channel, refunded_cents FROM income WHERE order_no = ?`, orderNo).
+		Scan(&e.UserID, &orderCents, &e.Channel, &refunded); err != nil {
+		return refundNotApplied, err
 	}
-	e.Direction, e.ChannelRef = "OUT", "REFUND-"+orderNo
-	if err := insertLedgerTx(tx, e, "REF", time.Now()); err != nil {
-		return false, fmt.Errorf("insert OUT ledger: %w", err)
+	e.Direction, e.AmountCents = "OUT", amountCents
+	tag := "REF"
+	if amountCents == orderCents && refunded == orderCents {
+		e.ChannelRef = "REFUND-" + orderNo
+	} else {
+		e.ChannelRef, tag = "REFUND-PARTIAL-"+orderNo+"-"+eventID, "REFP"
+	}
+	if err := insertLedgerTx(tx, e, tag, time.Now()); err != nil {
+		return refundNotApplied, fmt.Errorf("insert OUT ledger: %w", err)
+	}
+	outcome := refundPartial
+	if refunded >= orderCents {
+		if _, err := tx.Exec(`UPDATE income SET status = 'refunded', revoke_state = ?, revoke_attempts = 0,
+			channel_trade_no = CASE WHEN ? != '' THEN ? ELSE channel_trade_no END
+			WHERE order_no = ?`, revokePending, tradeNo, tradeNo, orderNo); err != nil {
+			return refundNotApplied, err
+		}
+		outcome = refundFull
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return refundNotApplied, err
 	}
-	return true, nil
+	return outcome, nil
 }
 
-// RecordPartialRefund 只记一条 OUT 账（部分退款/金额不符的退款），不改订单状态。
-func (p *AeroPayDB) RecordPartialRefund(inc *IncomeRecord, amountCents int64, ref string) error {
+// GetRevokeState 返回订单的吊销待办状态与已失败次数。
+func (p *AeroPayDB) GetRevokeState(orderNo string) (string, int, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var state string
+	var attempts int
+	err := p.db.QueryRow(`SELECT revoke_state, revoke_attempts FROM income WHERE order_no = ?`, orderNo).Scan(&state, &attempts)
+	return state, attempts, err
+}
+
+// SetRevokeState 更新订单的吊销待办状态。
+func (p *AeroPayDB) SetRevokeState(orderNo, state string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	tx, err := p.db.Begin()
+	_, err := p.db.Exec(`UPDATE income SET revoke_state = ? WHERE order_no = ?`, state, orderNo)
+	return err
+}
+
+// AddRevokeAttempt 记一次吊销失败，返回累计失败次数。
+func (p *AeroPayDB) AddRevokeAttempt(orderNo string) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var n int
+	err := p.db.QueryRow(`UPDATE income SET revoke_attempts = revoke_attempts + 1 WHERE order_no = ? RETURNING revoke_attempts`, orderNo).Scan(&n)
+	return n, err
+}
+
+// ListPendingRevocations 返回仍待吊销的订单号，最多 limit 条；失败次数少的先处理，
+// 避免少数一直失败的订单占满每轮名额。
+func (p *AeroPayDB) ListPendingRevocations(limit int) ([]string, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := p.db.Query(`SELECT order_no FROM income WHERE status = 'refunded' AND revoke_state = ?
+		ORDER BY revoke_attempts ASC, id ASC LIMIT ?`, revokePending, limit)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	e := LedgerEntry{UserID: inc.UserID, AmountCents: amountCents, Direction: "OUT",
-		Channel: inc.PayChannel, ChannelRef: "REFUND-PARTIAL-" + inc.OrderNo + "-" + ref}
-	if err := insertLedgerTx(tx, e, "REFP", time.Now()); err != nil {
-		return err
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var no string
+		if err := rows.Scan(&no); err != nil {
+			return nil, err
+		}
+		out = append(out, no)
 	}
-	return tx.Commit()
+	return out, rows.Err()
 }
 
 // FlagIncomeFraud 把仍处于 pending 的订单标记为 fraud_alert（条件更新，不覆盖已完成/已退款）。
@@ -731,9 +888,11 @@ func (p *AeroPayDB) Append(e *LedgerEntry) (uint64, error) {
 		if baseNo == "" {
 			e.LedgerNo = newLedgerNo(time.Now(), "")
 		} else if attempt > 0 {
-			var b [3]byte
-			_, _ = rand.Read(b[:])
-			e.LedgerNo = baseNo + "-" + hex.EncodeToString(b[:])
+			b, rerr := randomBytes(3)
+			if rerr != nil {
+				return 0, rerr
+			}
+			e.LedgerNo = baseNo + "-" + hex.EncodeToString(b)
 		}
 		res, err = p.db.Exec(`INSERT INTO double_entry_ledger
 			(ledger_no, user_id, amount_cents, direction, channel, channel_ref, settled, created_at)
@@ -912,21 +1071,32 @@ func (p *AeroPayDB) SettleBatch(channel, targetRef string) (*LedgerEntry, int, e
 	var totalAmount int64
 	now := time.Now()
 	nowStr := now.Format(time.RFC3339)
-	settlementNo := fmt.Sprintf("STL-%s-%04d", now.Format("20060102150405"), now.Nanosecond()%10000)
+	// 结算号同时作 ledger_no 与 expense_no（都有 UNIQUE）：用时间戳+32 位随机，任何一步失败整批回滚并返回错误。
+	rb, err := randomBytes(4)
+	if err != nil {
+		return nil, 0, err
+	}
+	settlementNo := fmt.Sprintf("STL-%s-%s", now.Format("20060102150405"), hex.EncodeToString(rb))
 
 	for _, e := range unsettled {
 		totalAmount += e.AmountCents
-		_, _ = tx.Exec(`UPDATE double_entry_ledger SET settled = 1, settled_at = ?, settlement_no = ? WHERE id = ?`,
-			nowStr, settlementNo, e.ID)
-		_, _ = tx.Exec(`UPDATE income SET settled = 1, settled_batch_no = ? WHERE order_no = ?`,
-			settlementNo, e.ChannelRef)
+		if _, err := tx.Exec(`UPDATE double_entry_ledger SET settled = 1, settled_at = ?, settlement_no = ? WHERE id = ?`,
+			nowStr, settlementNo, e.ID); err != nil {
+			return nil, 0, fmt.Errorf("mark ledger %d settled: %w", e.ID, err)
+		}
+		if _, err := tx.Exec(`UPDATE income SET settled = 1, settled_batch_no = ? WHERE order_no = ?`,
+			settlementNo, e.ChannelRef); err != nil {
+			return nil, 0, fmt.Errorf("mark income %s settled: %w", e.ChannelRef, err)
+		}
 	}
 
 	// Record Expense entry
-	_, _ = tx.Exec(`INSERT INTO expense 
+	if _, err := tx.Exec(`INSERT INTO expense 
 		(expense_no, expense_type, target_id, target_account_type, target_account_title, amount_cents, fee_cents, status, operator, remark, completed_at, created_at)
 		VALUES (?, 'settlement', 1, 'bank', '默认银行账户归集', ?, 0, 'completed', 'system', ?, ?, ?)`,
-		settlementNo, totalAmount, "一键收益归集结算", nowStr, nowStr)
+		settlementNo, totalAmount, "一键收益归集结算", nowStr, nowStr); err != nil {
+		return nil, 0, fmt.Errorf("insert settlement expense: %w", err)
+	}
 
 	// Create settlement double-entry credit
 	res, err := tx.Exec(`INSERT INTO double_entry_ledger 
@@ -937,11 +1107,13 @@ func (p *AeroPayDB) SettleBatch(channel, targetRef string) (*LedgerEntry, int, e
 		return nil, 0, err
 	}
 
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, 0, err
 	}
-
-	id, _ := res.LastInsertId()
 	return &LedgerEntry{
 		ID:           uint64(id),
 		LedgerNo:     settlementNo,
@@ -1787,8 +1959,11 @@ func (h *PayInHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     now,
 	}
 
-	if h.userStore != nil {
-		_ = h.userStore.CreateOrder(order)
+	// 订单与入账记录必须落库成功：否则用户付款后 webhook 找不到订单，钱收了却开不了通。
+	if err := h.userStore.CreateOrder(order); err != nil {
+		log.Printf("[PAY_ORDER_ALERT] create order %s: %v", orderNo, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"code": 1006, "message": "create order failed"})
+		return
 	}
 
 	var checkoutURL string
@@ -1867,7 +2042,8 @@ func NewPayOutService(ledgerSvc *LedgerService) *PayOutService {
 	return &PayOutService{ledgerSvc: ledgerSvc}
 }
 
-func (s *PayOutService) Settle(req SettlementRequest) SettlementResult {
+// Settle 记一条出账（OUT）账本；记账失败如实返回错误，不再报“已发起”。
+func (s *PayOutService) Settle(req SettlementRequest) (SettlementResult, error) {
 	if req.Channel == "" {
 		req.Channel = "pingpong"
 	}
@@ -1878,15 +2054,17 @@ func (s *PayOutService) Settle(req SettlementRequest) SettlementResult {
 	}
 
 	if s.ledgerSvc != nil && req.AmountCents > 0 {
-		_, _ = s.ledgerSvc.RecordEntry(&LedgerEntry{
-			LedgerNo:    fmt.Sprintf("LED-%s-OUT-%s", now.Format("20060102"), settleNo[len(settleNo)-6:]),
+		// 账本号留空由存储生成（时间戳+随机，撞号换号重试），不再从结算号截取后 6 位（易撞 UNIQUE）。
+		if _, err := s.ledgerSvc.RecordEntry(&LedgerEntry{
 			UserID:      0,
 			Direction:   "OUT",
 			AmountCents: req.AmountCents,
 			Channel:     req.Channel,
 			ChannelRef:  settleNo,
 			CreatedAt:   now,
-		})
+		}); err != nil {
+			return SettlementResult{}, fmt.Errorf("record settlement ledger: %w", err)
+		}
 	}
 
 	return SettlementResult{
@@ -1894,7 +2072,7 @@ func (s *PayOutService) Settle(req SettlementRequest) SettlementResult {
 		Channel:      req.Channel,
 		Status:       "pending",
 		Message:      req.Channel + " payout initiated",
-	}
+	}, nil
 }
 
 func (s *PayOutService) RunDailySettlement(date time.Time) (*SettlementResult, error) {
@@ -1938,7 +2116,11 @@ func (h *PayOutHandler) Settle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": "invalid request body"})
 		return
 	}
-	res := h.svc.Settle(req)
+	res, err := h.svc.Settle(req)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"code": 1006, "message": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": res})
 }
 

@@ -668,10 +668,12 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 
 	// 0. 中台安装状态前置门禁：若该节点尚未安装或已被卸载，直接返回未安装状态，杜绝外部其他进程端口误报
 	isInstalled := false
+	adminKeySet := false // 中台是否登记了该节点的管理密钥（ADR-0021：admin_key 只供机器调用 C13）
 	targetPort := 443
 	if s.eps != nil {
 		if ep, ok := s.eps.Get(id); ok {
 			isInstalled = ep.Installed
+			adminKeySet = ep.AdminKey != ""
 			if ep.Port > 0 {
 				targetPort = ep.Port
 			}
@@ -699,7 +701,7 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 				"dir":        "",
 				"detail":     "待安装：尚未部署 AERO Edge 组件，请点击上方【安装/升级】",
 			},
-			"subscription": map[string]any{"secret_set": "no", "local_ok": false, "public_ok": false},
+			"subscription": map[string]any{"admin_key_set": adminKeySet, "local_ok": false, "public_ok": false},
 			"nodes": []map[string]any{
 				{
 					"name":   "AERO HTTP/3 QUIC",
@@ -744,7 +746,7 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 			"service":      map[string]any{"status": map[bool]string{true: "active", false: "draining"}[st.Ready], "active": st.Ready, "version": st.Version},
 			"ports":        ports,
 			"cert":         certMapFromEdge(st.Cert),
-			"subscription": map[string]any{"secret_set": "yes", "local_ok": st.Ready, "public_ok": st.Ready},
+			"subscription": map[string]any{"admin_key_set": adminKeySet, "local_ok": st.Ready, "public_ok": st.Ready},
 			"nodes":        node(st.Ready, "HTTP/3 QUIC (原生单栈)"),
 			"warp":         st.Warp,
 			"log_tail": fmt.Sprintf("[Edge 诊断] %s · 运行 %d 秒 · 在线连接 %d · 活动隧道 %d · 监听端口 %v · 计量接口 %v · WARP %v",
@@ -761,7 +763,7 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 			"service":      map[string]any{"status": "unknown", "active": certOK},
 			"ports":        []map[string]any{{"port": targetPort, "proto": "tcp/udp", "role": "https/quic/aero", "listen": certOK}},
 			"cert":         certMap,
-			"subscription": map[string]any{"secret_set": "yes", "local_ok": false, "public_ok": certOK},
+			"subscription": map[string]any{"admin_key_set": adminKeySet, "local_ok": false, "public_ok": certOK},
 			"nodes":        node(certOK, "管理接口不可用"),
 			"log_tail":     "[Edge 诊断] 管理接口不可用：" + apiErr.Error(),
 		}

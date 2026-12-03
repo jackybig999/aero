@@ -1589,7 +1589,7 @@ async function loadAeroDiagnose(vpsId, force = false) {
     const vpsHost = diag.domain || diag.ip || getPrimaryVpsDomain();
     const subUrl = `https://${vpsHost}/sub/superadmin`;
     $('aeroSubUrlBox').textContent = subUrl;
-    $('aeroSubSecretStatus').textContent = sub.secret_set === 'yes' ? '已配置就绪' : '未配置';
+    $('aeroSubAdminKeyStatus').textContent = sub.admin_key_set === true ? '已登记' : '未登记';
     $('aeroSubLocalStatus').innerHTML = `<span class="tag ${sub.local_ok ? 'tag-green' : 'tag-amber'}">${sub.local_ok ? 'OK' : 'FAIL'}</span>`;
     $('aeroSubPublicStatus').innerHTML = `<span class="tag ${sub.public_ok ? 'tag-green' : 'tag-amber'}">${sub.public_ok ? 'OK (直连畅通)' : '不可达'}</span>`;
     $('aeroSubPreview').textContent = subUrl;

@@ -75,7 +75,11 @@ func TestNodeLifecycleSyncOnUninstall(t *testing.T) {
 // 管理员只能通过自身随机 slug 取订阅，且该订阅不限期、标记 unrestricted。
 func TestSubAdminOnlyViaOwnSlug(t *testing.T) {
 	uDB := NewMemoryUserStore()
-	adminSlug := "admin" + GenerateUserToken()
+	adminTok, err := GenerateUserToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSlug := "admin" + adminTok
 	if _, err := uDB.CreateUser(&User{ID: 1, Username: "admin", SubSlug: adminSlug, SubToken: "token-admin", Status: true, IsStaff: true}); err != nil {
 		t.Fatal(err)
 	}

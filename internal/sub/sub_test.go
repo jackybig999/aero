@@ -408,7 +408,10 @@ func TestGenerateUserSlug_NormalizedAndHexSuffix(t *testing.T) {
 		{"___", "user"},
 		{"jacky", "jacky"},
 	} {
-		slug := GenerateUserSlug(tc.user)
+		slug, err := GenerateUserSlug(tc.user)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if !strings.HasPrefix(slug, tc.prefix) || len(slug) != len(tc.prefix)+6 {
 			t.Fatalf("GenerateUserSlug(%q) = %q, want prefix %q + 6 hex", tc.user, slug, tc.prefix)
 		}

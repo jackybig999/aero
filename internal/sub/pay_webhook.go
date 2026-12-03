@@ -5,7 +5,6 @@ package sub
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -30,6 +29,7 @@ type PayWebhookHandler struct {
 	vpsSvc      *VPSService
 	box         *SecretBox
 	reconcileMu sync.Mutex
+	revokeMu    sync.Mutex // 串行化吊销（webhook 与对账循环），防止同一订单重复扣减
 }
 
 // NewPayWebhookHandler constructs a new PayWebhookHandler.
@@ -164,9 +164,11 @@ func (h *PayWebhookHandler) handlePaymentSuccess(event *WebhookEvent, income *In
 		return http.StatusOK, map[string]any{"code": 0, "message": "order is " + income.Status + "; success event ignored"}, true
 	}
 
-	if event.Currency != "" && !strings.EqualFold(event.Currency, orderCurrency) {
-		log.Printf("[PAY_EVENT_ALERT] currency mismatch on order %s: expected %s, got %s", income.OrderNo, orderCurrency, event.Currency)
-		return http.StatusBadRequest, errResp(1002, fmt.Sprintf("currency mismatch: expected %s, got %s", orderCurrency, event.Currency)), true
+	// 币种必须明确且与订单一致：缺失币种时金额无法比较，同样拒绝（fail-closed，转人工核对）。
+	if !strings.EqualFold(event.Currency, orderCurrency) {
+		log.Printf("[PAY_EVENT_ALERT] currency mismatch on order %s: expected %s, got %q; event marked for manual review", income.OrderNo, orderCurrency, event.Currency)
+		h.markManualReview(event)
+		return http.StatusBadRequest, errResp(1002, fmt.Sprintf("currency mismatch: expected %s, got %q", orderCurrency, event.Currency)), false
 	}
 	// 金额校验：防 1 分钱欺诈
 	if event.AmountCents < income.AmountCents {
@@ -198,38 +200,111 @@ func (h *PayWebhookHandler) handlePaymentRefunded(event *WebhookEvent, income *I
 	switch income.Status {
 	case "completed":
 	case "refunded":
+		// 订单已退款：上次吊销若失败（只留了待办），重投事件时顺带补做；补做失败返回 5xx 让 provider 继续重投。
+		if err := h.finishRevocation(income.OrderNo); err != nil {
+			return http.StatusInternalServerError, errResp(1006, "revoke failed, will be retried"), false
+		}
 		return http.StatusOK, map[string]any{"code": 0, "message": "order already refunded"}, true
 	default:
 		log.Printf("[PAY_EVENT_ALERT] refund event %s ignored: order %s is %s", event.EventID, income.OrderNo, income.Status)
 		return http.StatusOK, map[string]any{"code": 0, "message": "refund ignored: order is " + income.Status}, true
 	}
 
-	// 退款金额与订单金额不符（部分退款/未给金额）：只记 OUT 账，不吊销订阅，返回可识别结果。
-	if event.AmountCents != income.AmountCents {
-		if event.AmountCents > 0 {
-			if err := h.payDB.RecordPartialRefund(income, event.AmountCents, event.EventID); err != nil {
-				log.Printf("[PAY_EVENT_ALERT] record partial refund %s: %v", income.OrderNo, err)
-				return http.StatusInternalServerError, errResp(1006, "record partial refund failed"), false
-			}
-		}
-		log.Printf("[PAY_EVENT_ALERT] partial/unknown refund on order %s: refund %d vs order %d; subscription kept", income.OrderNo, event.AmountCents, income.AmountCents)
+	if !strings.EqualFold(event.Currency, orderCurrency) {
+		// 退款币种与订单不一致（或缺失）：金额无法与实付额比较，不记账、不吊销，转人工核对。
+		log.Printf("[PAY_REFUND_ALERT] refund currency mismatch on order %s: expected %s, got %q; event marked for manual review", income.OrderNo, orderCurrency, event.Currency)
+		h.markManualReview(event)
+		return http.StatusBadRequest, errResp(1002, fmt.Sprintf("refund currency mismatch: expected %s, got %q", orderCurrency, event.Currency)), false
+	}
+	if event.AmountCents <= 0 {
+		log.Printf("[PAY_EVENT_ALERT] refund without amount on order %s; subscription kept, manual check needed", income.OrderNo)
 		return http.StatusOK, map[string]any{"code": 0, "result": "partial_refund_recorded",
-			"message": "refund amount differs from order amount; ledger recorded, subscription kept"}, true
+			"message": "refund amount unknown; subscription kept"}, true
 	}
 
-	won, err := h.payDB.RefundIncome(event.OrderNo, event.ChannelTradeNo)
+	// 每次退款记一条 OUT 账并累加；累计退款额达到实付额时按全额退款处理（订单转 refunded、吊销订阅）。
+	outcome, err := h.payDB.RecordRefund(event.OrderNo, event.ChannelTradeNo, event.AmountCents, event.EventID)
 	if err != nil {
-		log.Printf("[PAY_EVENT_ALERT] refund income %s: %v", event.OrderNo, err)
-		return http.StatusInternalServerError, errResp(1006, "refund income failed"), false
+		log.Printf("[PAY_EVENT_ALERT] record refund %s: %v", income.OrderNo, err)
+		return http.StatusInternalServerError, errResp(1006, "record refund failed"), false
 	}
-	if !won {
-		return http.StatusOK, map[string]any{"code": 0, "message": "order already refunded"}, true
+	switch outcome {
+	case refundNotApplied:
+		return http.StatusOK, map[string]any{"code": 0, "message": "refund already recorded or order already refunded"}, true
+	case refundPartial:
+		log.Printf("[PAY_EVENT_ALERT] partial refund on order %s: refund %d vs order %d; subscription kept", income.OrderNo, event.AmountCents, income.AmountCents)
+		return http.StatusOK, map[string]any{"code": 0, "result": "partial_refund_recorded",
+			"message": "partial refund recorded; cumulative refund below order amount, subscription kept"}, true
 	}
-	if err := h.revokeSubscription(income); err != nil {
-		log.Printf("[PAY_EVENT_ALERT] revoke subscription for %s failed: %v", income.OrderNo, err)
-		return http.StatusInternalServerError, errResp(1006, "revoke failed"), false
+	if err := h.finishRevocation(income.OrderNo); err != nil {
+		return http.StatusInternalServerError, errResp(1006, "revoke failed, will be retried"), false
 	}
 	return http.StatusOK, map[string]any{"code": 0, "message": "refund processed and subscription revoked"}, true
+}
+
+// markManualReview 把事件留作待人工处理（payment_events.status=manual_review）；
+// 调用方返回 done=false，dispatchEvent 不会再把它改成 processed。
+func (h *PayWebhookHandler) markManualReview(event *WebhookEvent) {
+	if err := h.payDB.MarkPaymentEventStatus(event.Provider, event.EventID, paymentEventManualReview); err != nil {
+		log.Printf("[PAY_EVENT_ALERT] mark event %s/%s for manual review: %v", event.Provider, event.EventID, err)
+	}
+}
+
+// revokeMaxAttempts 是单个订单吊销的失败次数上限：超过后置 gave_up 并告警，转人工处理，不再自动重试。
+const revokeMaxAttempts = 100
+
+// finishRevocation 执行（或续做）订单的吊销待办。webhook 与对账循环都走这里；
+// revokeMu 串行化并在锁内重读状态，保证同一订单的订阅到期只回收一次。
+func (h *PayWebhookHandler) finishRevocation(orderNo string) error {
+	h.revokeMu.Lock()
+	defer h.revokeMu.Unlock()
+
+	state, _, err := h.payDB.GetRevokeState(orderNo)
+	if err != nil {
+		log.Printf("[PAY_REFUND_ALERT] load revoke state for %s: %v", orderNo, err)
+		return err
+	}
+	if state != revokePending {
+		return nil
+	}
+	income, err := h.payDB.GetIncomeByOrderNo(orderNo)
+	if err == nil {
+		err = h.revokeSubscription(income)
+	}
+	if err == nil {
+		if err = h.payDB.SetRevokeState(orderNo, revokeDone); err == nil {
+			return nil
+		}
+	}
+	log.Printf("[PAY_REFUND_ALERT] revoke subscription for refunded order %s failed (will retry): %v", orderNo, err)
+	n, aerr := h.payDB.AddRevokeAttempt(orderNo)
+	if aerr != nil {
+		log.Printf("[PAY_REFUND_ALERT] record revoke attempt for %s: %v", orderNo, aerr)
+	} else if n >= revokeMaxAttempts {
+		if serr := h.payDB.SetRevokeState(orderNo, revokeGaveUp); serr != nil {
+			log.Printf("[PAY_REFUND_ALERT] mark revoke gave_up for %s: %v", orderNo, serr)
+		}
+		log.Printf("[PAY_REFUND_ALERT] order %s: revoke failed %d times, automatic retry stopped; manual action required", orderNo, n)
+	}
+	return err
+}
+
+// ReconcilePendingRevocations 补做退款后未完成的吊销（每轮最多 100 单），返回本轮完成数。
+func (h *PayWebhookHandler) ReconcilePendingRevocations() (int, error) {
+	if h.payDB == nil || h.userStore == nil {
+		return 0, nil
+	}
+	pending, err := h.payDB.ListPendingRevocations(100)
+	if err != nil {
+		return 0, fmt.Errorf("list pending revocations: %w", err)
+	}
+	done := 0
+	for _, orderNo := range pending {
+		if err := h.finishRevocation(orderNo); err == nil {
+			done++
+		}
+	}
+	return done, nil
 }
 
 // orderCurrency 是本平台订单的唯一计价币种。
@@ -278,18 +353,25 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 		var createErr error
 		// slug/sub_id 撞唯一约束时换 slug 重试，不再静默覆盖别人的订阅行
 		for attempt := 0; attempt < 5; attempt++ {
-			newSlug := GenerateUserSlug(u.Username)
-			seedRaw := make([]byte, 24)
-			_, _ = rand.Read(seedRaw)
-			tokRaw := make([]byte, 16)
-			_, _ = rand.Read(tokRaw)
+			newSlug, err := GenerateUserSlug(u.Username)
+			if err != nil {
+				return err
+			}
+			subToken, err := GenerateUserToken()
+			if err != nil {
+				return err
+			}
+			seed, err := GenerateTicketSeed()
+			if err != nil {
+				return err
+			}
 			newSub := &Subscription{
 				SubID:         fmt.Sprintf("sub_%s", newSlug),
 				UserID:        u.ID,
 				UserUUID:      u.UUID,
 				SubSlug:       newSlug,
-				SubToken:      hex.EncodeToString(tokRaw),
-				SubTicketSeed: "sec_" + hex.EncodeToString(seedRaw),
+				SubToken:      subToken,
+				SubTicketSeed: seed,
 				PlanName:      planName,
 				AssignedNodes: u.AssignedNodes,
 				LimitBytes:    trafficBytes,
@@ -392,6 +474,8 @@ func (h *PayWebhookHandler) syncUserToEdges(name, alertTag string, userID uint64
 // revokeSubscription 退款后只回收本订单对应的订阅（按套餐时长扣减到期时间，扣到过期即停用），
 // 并把用户侧到期时间同步为其余有效订阅的最晚到期，使 ServePrivateSub 与边缘同步不再放行。
 // 不再用整行覆盖写入，保留 plan_id、created_at 等列。
+// 每一步都可重试：订阅到期的扣减与“本订单已扣”标记在 aero.db 同一事务里（RevokeSubscriptionForOrder），
+// 之后的步骤失败重来时不会再扣一次。
 func (h *PayWebhookHandler) revokeSubscription(income *IncomeRecord) error {
 	if h.userStore == nil {
 		return nil
@@ -430,15 +514,13 @@ func (h *PayWebhookHandler) revokeSubscription(income *IncomeRecord) error {
 		if plan, _ := h.planFor(income.PlanID); plan != nil && plan.DurationMonths > 0 {
 			months = plan.DurationMonths
 		}
-		newExp := target.ExpireAt.AddDate(0, -int(months), 0)
-		active := newExp.After(now)
-		if !active {
-			newExp = now
+		if _, err := h.userStore.RevokeSubscriptionForOrder(income.OrderNo, target.SubID, months, now); err != nil {
+			return fmt.Errorf("revoke subscription %s: %w", target.SubID, err)
 		}
-		if err := h.userStore.UpdateSubscriptionExpiry(target.SubID, active, newExp); err != nil {
-			return fmt.Errorf("update subscription %s: %w", target.SubID, err)
+		// 重新读取，用库中的最新到期计算用户侧到期
+		if subs, err = h.userStore.ListSubscriptions(income.UserID); err != nil {
+			return fmt.Errorf("reload subscriptions: %w", err)
 		}
-		target.Status, target.ExpireAt = active, newExp
 	}
 
 	// 用户侧到期 = 其余仍有效订阅的最晚到期，没有则立即到期
@@ -507,7 +589,8 @@ func (h *PayWebhookHandler) ReconcileUnfulfilledOrders() (int, error) {
 	return reconciled, nil
 }
 
-// StartReconciliationLoop begins a background periodic reconciliation routine.
+// StartReconciliationLoop 启动后台对账协程（单个协程，ctx 结束即退出）：按 interval 补齐未履约订单，
+// 并重试退款后未完成的吊销（每轮有条数上限，单订单有失败次数上限）。
 func (h *PayWebhookHandler) StartReconciliationLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Minute
@@ -524,6 +607,11 @@ func (h *PayWebhookHandler) StartReconciliationLoop(ctx context.Context, interva
 					log.Printf("[RECONCILE_ALERT] periodic reconciliation error: %v", err)
 				} else if n > 0 {
 					log.Printf("[RECONCILE] periodic loop successfully healed %d orders", n)
+				}
+				if n, err := h.ReconcilePendingRevocations(); err != nil {
+					log.Printf("[PAY_REFUND_ALERT] periodic revocation retry error: %v", err)
+				} else if n > 0 {
+					log.Printf("[RECONCILE] periodic loop completed %d pending revocations", n)
 				}
 			}
 		}
@@ -642,10 +730,13 @@ func (h *PayWebhookHandler) HandleMockComplete(w http.ResponseWriter, r *http.Re
 	if req.Action == "refund" {
 		eventType = "payment.refunded"
 	}
-	var rb [8]byte
-	_, _ = rand.Read(rb[:])
+	rb, err := randomBytes(8)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+		return
+	}
 	event := &WebhookEvent{
-		EventID:        "mock_evt_" + hex.EncodeToString(rb[:]),
+		EventID:        "mock_evt_" + hex.EncodeToString(rb),
 		Provider:       income.PayChannel,
 		EventType:      eventType,
 		OrderNo:        income.OrderNo,

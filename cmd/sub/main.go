@@ -334,6 +334,12 @@ func main() {
 	} else if n > 0 {
 		log.Printf("[RECONCILE] Startup successfully healed %d unfulfilled orders", n)
 	}
+	// 退款后吊销失败的订单在 aeropay.db 里留有待办：启动时先补做一轮，之后由对账循环定期重试。
+	if n, err := payWebhookHandler.ReconcilePendingRevocations(); err != nil {
+		log.Printf("[PAY_REFUND_ALERT] Startup revocation retry error: %v", err)
+	} else if n > 0 {
+		log.Printf("[RECONCILE] Startup completed %d pending revocations", n)
+	}
 	payWebhookHandler.StartReconciliationLoop(context.Background(), 5*time.Minute)
 
 	payInHandler := sub.NewPayInHandler(payInSvc)
