@@ -113,7 +113,7 @@ func TestTunHostWindowsLifecycle(t *testing.T) {
 	if err := h.ApplyRoutes(RoutePlan{IPv4: mustPrefixes(next)}); err != nil {
 		t.Fatalf("ApplyRoutes: %v", err)
 	}
-	if !hasRoute(h.luid, next) || hasRoute(h.luid, gone) || !hasRoute(h.luid, "10.88.0.0/16") {
+	if !hasRoute(h.luid, next) || hasRoute(h.luid, gone) || !hasRoute(h.luid, "10.88.0.1/32") {
 		t.Fatal("incremental route update not applied")
 	}
 	if err := h.SetIPv4(netip.MustParsePrefix("10.88.5.9/16")); err != nil {

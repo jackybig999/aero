@@ -140,6 +140,21 @@ function apiTimeoutMs(path) {
   if (/\/(connect|disconnect|mode|cancel)(\?|$)|\/nodes\/select/.test(path)) return 15000
   return 6000
 }
+
+// 中台登录只发往 https:// 地址：密码与响应里的凭据不得走明文。
+function isHttpsServer(server) {
+  return /^https:\/\/[^/\s]+/i.test(server || '')
+}
+
+// 登录响应里只保留界面要显示的字段（用户名、套餐名、订阅列表）；会话 token、sub_token 等凭据一律不落 localStorage。
+function sanitizeLoginUser(u) {
+  const o = u || {}
+  const out = { username: o.username, is_staff: !!o.is_staff, plan_name: o.plan_name, sub_slug: o.sub_slug }
+  out.subscriptions = (Array.isArray(o.subscriptions) ? o.subscriptions : [])
+    .filter((x) => x && x.sub_slug)
+    .map((x) => ({ sub_slug: x.sub_slug, plan_name: x.plan_name }))
+  return out
+}
 // <testable:end>
 
 // 页面从本机 HTTP 服务加载时用 fetch：它在 Go 的 HTTP 协程里执行，不占窗口的 UI 线程，也不依赖线程消息派发；
@@ -801,6 +816,10 @@ async function doClientLogin() {
     msg(t('loginMissingCreds'), 'err')
     return
   }
+  if (!isHttpsServer(server)) {
+    msg(t('loginNeedHttps'), 'err')
+    return
+  }
   msg(t('loginLoggingIn'), 'wait')
   try {
     try { localStorage.setItem('aero_mid_server', server) } catch {}
@@ -813,7 +832,7 @@ async function doClientLogin() {
     if (!res.ok || data.code !== 0) {
       throw new Error(data.message || t('loginAuthFailed'))
     }
-    const u = data.data || data
+    const u = sanitizeLoginUser(data.data || data)
     try {
       localStorage.setItem('aero_client_user', JSON.stringify({ server, username, user: u }))
     } catch {}
@@ -840,11 +859,13 @@ function renderLoggedInUser(server, user) {
 
   const subs = user.subscriptions || []
   if (subs.length === 0) {
-    const slug = user.sub_slug || 'superadmin'
-    const opt = document.createElement('option')
-    opt.value = `${server}/sub/${slug}`
-    opt.textContent = `${t('defaultSub')} (${slug})`
-    sel.appendChild(opt)
+    // 没有订阅列表时只用中台返回的 sub_slug；没有就不给选项（不再回落到固定的默认订阅名）
+    if (user.sub_slug) {
+      const opt = document.createElement('option')
+      opt.value = `${server}/sub/${user.sub_slug}`
+      opt.textContent = `${t('defaultSub')} (${user.sub_slug})`
+      sel.appendChild(opt)
+    }
   } else {
     subs.forEach((s) => {
       const opt = document.createElement('option')
@@ -1293,7 +1314,7 @@ function init() {
     const savedUser = localStorage.getItem('aero_client_user')
     if (savedUser) {
       const { server, user } = JSON.parse(savedUser)
-      if (server && user) renderLoggedInUser(server, user)
+      if (server && user && isHttpsServer(server)) renderLoggedInUser(server, sanitizeLoginUser(user))
     }
   } catch {}
 

@@ -190,6 +190,35 @@ func (s *Session) DialTCP(ctx context.Context, target string) (net.Conn, error) 
 	return newH3StreamConn(str, target), nil
 }
 
+// dialWithCtx 让不看 ctx 的库级拨号（masque-go / connect-ip-go 的 ReadResponse）受 ctx 控制：
+// ctx 先结束就立即返回 ctx 的错误，库调用留在后台协程里；它之后若成功，结果由 cleanup 关闭，
+// 若一直阻塞则随会话（QUIC 连接）关闭而返回。否则节点不回应时调用方（8 秒重连时限、aiDialTimeout、
+// SOCKS UDP 主循环）会被卡死。
+func dialWithCtx[T any](ctx context.Context, dial func() (T, *http.Response, error), cleanup func(T)) (T, *http.Response, error) {
+	type result struct {
+		conn T
+		resp *http.Response
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		c, r, err := dial()
+		ch <- result{c, r, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.conn, r.resp, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-ch; r.err == nil {
+				cleanup(r.conn)
+			}
+		}()
+		var zero T
+		return zero, nil, fmt.Errorf("dial aborted: %w", context.Cause(ctx))
+	}
+}
+
 // DialMASQUE dials a CONNECT-UDP proxied UDP connection using masque-go.
 func (s *Session) DialMASQUE(ctx context.Context, target string) (*masque.Conn, error) {
 	if s.closed.Load() {
@@ -206,7 +235,9 @@ func (s *Session) DialMASQUE(ctx context.Context, target string) (*masque.Conn, 
 	}
 	s.setAuthHeaders(mreq.Header())
 
-	mconn, resp, err := s.masqueConn.Dial(mreq)
+	mconn, resp, err := dialWithCtx(ctx, func() (*masque.Conn, *http.Response, error) {
+		return s.masqueConn.Dial(mreq)
+	}, func(c *masque.Conn) { _ = c.Close() })
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusOK { // 库在非 2xx 时返回响应与错误：保留拒绝原因
 			return nil, s.noteRejection(rejectionFrom("connect-udp", resp))
@@ -274,7 +305,9 @@ func (s *Session) dialIPClass(ctx context.Context, class string) (*connectip.Con
 		ipReq.Header().Set(headerClassName, class)
 	}
 
-	ipConn, resp, err := s.connectIPConn.DialWithMode(ipReq, mode)
+	ipConn, resp, err := dialWithCtx(ctx, func() (*connectip.Conn, *http.Response, error) {
+		return s.connectIPConn.DialWithMode(ipReq, mode)
+	}, func(c *connectip.Conn) { _ = c.Close() })
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusOK { // 库在非 2xx 时返回响应与错误：保留拒绝原因
 			return nil, nil, s.noteRejection(rejectionFrom("connect-ip", resp))
@@ -743,6 +776,13 @@ func (m *SessionManager) Reset() {
 // IMPORTANT: Locks are NOT held during session Close()!
 func (m *SessionManager) Drain(drainTimeout time.Duration) *Session {
 	m.mu.Lock()
+	// 在途拨号拨的是切换前的节点：与 Reset 一样放弃它（结果被关闭、不采用），
+	// 否则拨号完成后旧节点会话会被装成 currentSession，切换形同未发生。等待方得到 errSessionDialAbandoned 后重试。
+	if d := m.dial; d != nil {
+		d.abandoned = true
+		d.cancel()
+		m.finishDialLocked(d, nil, errSessionDialAbandoned)
+	}
 	oldSess := m.currentSession
 	m.currentSession = nil
 	m.mu.Unlock()

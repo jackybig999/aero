@@ -99,9 +99,12 @@ func hostAddr(p netip.Prefix) netip.Prefix {
 	return netip.PrefixFrom(p.Addr(), p.Addr().BitLen())
 }
 
-// tunRoutes 是网卡上应有的全部路由：地址池网段（隧道内互访与虚拟网关）加规划路由。
+// tunRoutes 是网卡上应有的全部路由：虚拟网关（/32，本网卡 DNS 所在，本机地址是 /32 故需要显式路由）加规划路由。
+// 不下发整个地址池网段（/16）：宿主上可能已有同前缀的路由（如容器网桥的 10.88.0.0/16），
+// 覆盖或在销毁后丢失它会改坏宿主网络（ADR-0013）；隧道内只需要到网关，其余池内地址不会从本机发出。
 func tunRoutes(ipv4 netip.Prefix, plan RoutePlan) []netip.Prefix {
-	return append([]netip.Prefix{ipv4.Masked()}, planPrefixes(plan)...)
+	gw := tunGateway(ipv4)
+	return append([]netip.Prefix{netip.PrefixFrom(gw, gw.BitLen())}, planPrefixes(plan)...)
 }
 
 // uniqueAddrs 原地去重并保持顺序。

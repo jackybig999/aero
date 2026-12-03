@@ -105,13 +105,28 @@ func (h *windowsTunHost) configure(cfg tunHostConfig) error {
 	if err := h.setInterface(windows.AF_INET, cfg.MTU); err != nil {
 		return fmt.Errorf("IPv4 interface: %w", err)
 	}
-	// IPv6：宿主或网卡禁用 IPv6 时接口不存在，此时宿主也不会发出 IPv6，跳过即可。
-	switch err := h.setInterface(windows.AF_INET6, max(cfg.MTU, minIPv6MTU)); {
-	case err == nil:
+	// IPv6：网卡刚创建时 IPv6 接口可能稍后才出现，先重试一次。仍不存在（IPv6 协议未绑定到本网卡）时，
+	// ADR-0013 禁止用 netsh/注册表去改绑定，因此不能强行启用；此时若其他网卡带全局 IPv6 地址，
+	// 应用的 v6 流量会绕过隧道直接发出（PROJECT_RULES:70），拒绝启动（fail-closed）；
+	// 宿主确实没有任何 IPv6 时才跳过 v6 路由。
+	var v6err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(300 * time.Millisecond)
+		}
+		if v6err = h.setInterface(windows.AF_INET6, max(cfg.MTU, minIPv6MTU)); v6err == nil || !errors.Is(v6err, windows.ERROR_NOT_FOUND) {
+			break
+		}
+	}
+	switch {
+	case v6err == nil:
 		h.ipv6 = true
-	case errors.Is(err, windows.ERROR_NOT_FOUND):
+	case errors.Is(v6err, windows.ERROR_NOT_FOUND):
+		if other, ok := otherUpGlobalIPv6(h.luid); ok {
+			return fmt.Errorf("%w: %s has no IPv6 but adapter %s carries a global IPv6 address", errIPv6Leak, cfg.Name, other)
+		}
 	default:
-		return fmt.Errorf("IPv6 interface: %w", err)
+		return fmt.Errorf("IPv6 interface: %w", v6err)
 	}
 	if err := h.luid.AddIPAddress(hostAddr(cfg.IPv4)); err != nil {
 		return fmt.Errorf("add address %s: %w", hostAddr(cfg.IPv4), err)
@@ -132,6 +147,29 @@ func (h *windowsTunHost) configure(cfg tunHostConfig) error {
 	}
 	h.guard = guard
 	return nil
+}
+
+// errIPv6Leak 表示无法在 TUN 上承载 IPv6，而宿主有其他网卡带全局 IPv6 地址：继续会让 v6 流量漏出隧道。
+var errIPv6Leak = errors.New("IPv6 would leak outside the tunnel")
+
+// otherUpGlobalIPv6 找出除 skip 以外处于工作状态且带全局（非链路本地、非 ULA、非回环）IPv6 地址的网卡名（可替换：测试用）。
+var otherUpGlobalIPv6 = func(skip winipcfg.LUID) (string, bool) {
+	adapters, err := winipcfg.GetAdaptersAddresses(windows.AF_INET6,
+		winipcfg.GAAFlagSkipAnycast|winipcfg.GAAFlagSkipMulticast|winipcfg.GAAFlagSkipDNSServer)
+	if err != nil {
+		return "", false
+	}
+	for _, a := range adapters {
+		if a.LUID == skip || a.OperStatus != winipcfg.IfOperStatusUp || a.IfType == winipcfg.IfTypeSoftwareLoopback {
+			continue
+		}
+		for u := a.FirstUnicastAddress; u != nil; u = u.Next {
+			if addr, ok := netip.AddrFromSlice(u.Address.IP()); ok && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
+				return a.FriendlyName(), true
+			}
+		}
+	}
+	return "", false
 }
 
 func (h *windowsTunHost) setInterface(family winipcfg.AddressFamily, mtu int) error {

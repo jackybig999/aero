@@ -21,7 +21,7 @@ import (
 //   - retx up/down：本机发出的重传 / 节点转来的重传。down 多说明下行路径丢了包（内层 TCP 在补）。
 //   - path：D 数据报；R 可靠会话（ADR-0017）；AI 是 AI 域名的连接。
 // 本机代理（55555 的 SOCKS/HTTP CONNECT）不经过 TUN，由 relayTraffic 另行记 [PROXY]。
-// AERO_FLOWLOG=0 关闭。
+// 默认关闭（日志含远端地址/域名，与 dns.go “域名不记录”口径一致）；AERO_FLOWLOG=1 才开启。
 
 const (
 	flowMeterMaxFlows  = 4096
@@ -32,8 +32,8 @@ const (
 	flowMeterProgBytes = 256 * 1024
 )
 
-// flowLogEnabled 由环境变量控制，默认开启。
-func flowLogEnabled() bool { return os.Getenv("AERO_FLOWLOG") != "0" }
+// flowLogEnabled 由环境变量控制，默认关闭：[FLOW]/[PROXY] 会把大连接的域名与远端地址写进 client.log。
+func flowLogEnabled() bool { return os.Getenv("AERO_FLOWLOG") == "1" }
 
 type flowKey struct {
 	proto  uint8

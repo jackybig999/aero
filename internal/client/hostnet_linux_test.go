@@ -205,7 +205,7 @@ func TestTunHostLinuxRollbackOnFailure(t *testing.T) {
 	orig := ipBatch
 	defer func() { ipBatch = orig }()
 	ipBatch = func(ctx context.Context, lines []string) error {
-		return orig(ctx, append(lines, "route replace not-a-prefix dev aero0"))
+		return orig(ctx, append(lines, "route add not-a-prefix dev aero0"))
 	}
 	if _, err := openTunHost(tunHostConfig{Name: "aero0", MTU: 1224, IPv4: netip.MustParsePrefix("10.88.0.2/16"), DNS: netip.MustParseAddr("10.88.0.1"), Plan: testPlan(t)}); err == nil {
 		t.Fatal("openTunHost succeeded with a failing batch")
