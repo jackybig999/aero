@@ -147,10 +147,27 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// 信任边界：slug / 用户名只允许安全字符，整批先校验，避免部分写入
+	for _, item := range toProcess {
+		if item.Slug == "" {
+			continue
+		}
+		if !validSubSlug(item.Slug) || (item.Username != "" && !validUsernameRegex.MatchString(item.Username)) {
+			http.Error(w, "invalid slug or username", http.StatusBadRequest)
+			return
+		}
+	}
+
 	synced := 0
 	for _, item := range toProcess {
 		if item.Slug == "" {
 			continue
+		}
+		// 同 slug 换 token 是合法的（中台续费/重置）；记下旧 token，新订阅落盘并挂载成功后撤销，
+		// 否则旧 token 在界面删不掉且长期有效。
+		oldToken := ""
+		if prev, ok := h.subStore.GetUserSub(item.Slug); ok {
+			oldToken = prev.Token
 		}
 		if err := h.subStore.UpsertUserSub(item); err != nil {
 			http.Error(w, "upsert failed: "+err.Error(), http.StatusInternalServerError)
@@ -162,6 +179,12 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 			if err := h.mountSubToken(item); err != nil {
 				http.Error(w, "mount token failed: "+err.Error(), http.StatusInternalServerError)
 				return
+			}
+			if oldToken != "" && oldToken != item.Token {
+				if err := h.revokeToken(oldToken); err != nil {
+					http.Error(w, "revoke old token failed: "+err.Error(), http.StatusInternalServerError)
+					return
+				}
 			}
 		}
 		synced++
@@ -200,6 +223,17 @@ func (h *AdminHandler) mountSubToken(item UserSub) error {
 	return nil
 }
 
+// revokeToken 撤销 token：优先走持久化存储（写盘失败返回错误且内存已回滚），否则只改内存校验器。
+func (h *AdminHandler) revokeToken(token string) error {
+	if h.tokenStore != nil {
+		return h.tokenStore.Remove(token)
+	}
+	if h.validator != nil {
+		h.validator.RemoveToken(token)
+	}
+	return nil
+}
+
 func (h *AdminHandler) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
 	if h.subStore == nil {
 		http.Error(w, "subscription store unavailable", http.StatusServiceUnavailable)
@@ -211,10 +245,10 @@ func (h *AdminHandler) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sub, ok := h.subStore.GetUserSub(slug); ok && sub.Token != "" {
-		if h.tokenStore != nil {
-			_ = h.tokenStore.Remove(sub.Token)
-		} else if h.validator != nil {
-			h.validator.RemoveToken(sub.Token)
+		// token 撤销失败（落盘错误）时不删订阅，否则重启后被删 token 复活
+		if err := h.revokeToken(sub.Token); err != nil {
+			http.Error(w, "revoke token failed: "+err.Error(), http.StatusInternalServerError)
+			return
 		}
 	}
 	if err := h.subStore.DeleteUserSub(slug); err != nil {

@@ -521,8 +521,18 @@ func (s *SubStore) UpsertUserSub(sub UserSub) error {
 	}
 
 	sub.Signature = "" // 已废弃（C5 §5）
+	// 落盘失败必须回滚内存，否则之后一次成功写盘会把这条失败的记录一并写进去（重启后复活）
+	prev, hadPrev := s.meta.UserSubs[sub.Slug]
 	s.meta.UserSubs[sub.Slug] = sub
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		if hadPrev {
+			s.meta.UserSubs[sub.Slug] = prev
+		} else {
+			delete(s.meta.UserSubs, sub.Slug)
+		}
+		return err
+	}
+	return nil
 }
 
 // RecordTraffic adds used bytes to a user subscription's TrafficUsedBytes
@@ -591,8 +601,16 @@ func (s *SubStore) DeleteUserSub(slug string) error {
 	if s.meta.UserSubs == nil {
 		return nil
 	}
+	prev, hadPrev := s.meta.UserSubs[slug]
 	delete(s.meta.UserSubs, slug)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		// 落盘失败回滚内存，保持与磁盘一致
+		if hadPrev {
+			s.meta.UserSubs[slug] = prev
+		}
+		return err
+	}
+	return nil
 }
 
 // UserDocumentJSON formats a UserSub into subscription JSON

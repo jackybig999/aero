@@ -34,10 +34,12 @@ var (
 	ErrAdminPasswordInvalid = errors.New("password length must be 10..128 bytes")
 	// ErrAdminAccountExists 表示节点管理员账号已存在，拒绝覆盖。
 	ErrAdminAccountExists = errors.New("admin account already exists")
-	adminUserRx           = regexp.MustCompile(`^[a-z0-9]{3,32}$`)
-	edgeArgonParams       = fmt.Sprintf("v=%d$m=%d,t=2,p=1", argon2.Version, edgeArgonMemKiB)
-	dummyAdminOnce        sync.Once
-	dummyAdminHash        string
+	// ErrAdminAccountChanged 表示改密码期间账号文件被别的进程改动，已放弃写入。
+	ErrAdminAccountChanged = errors.New("admin account changed concurrently")
+	adminUserRx            = regexp.MustCompile(`^[a-z0-9]{3,32}$`)
+	edgeArgonParams        = fmt.Sprintf("v=%d$m=%d,t=2,p=1", argon2.Version, edgeArgonMemKiB)
+	dummyAdminOnce         sync.Once
+	dummyAdminHash         string
 )
 
 // AdminAccount 为不含口令哈希的只读管理员账号元数据。
@@ -220,19 +222,32 @@ func (s *fileAdminAccountStore) SetPassword(password string) (int64, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, err := s.readRecord()
-	if err != nil {
-		return 0, err
+	// 进程内锁挡不住命令行（aero admin）与服务进程并发改密码：写入前重读并比较 epoch，
+	// 不一致说明期间有别的写入者，基于最新记录重算一次；仍不一致则报错，不覆盖对方的修改。
+	for attempt := 0; attempt < 2; attempt++ {
+		rec, err := s.readRecord()
+		if err != nil {
+			return 0, err
+		}
+		base := rec.Epoch
+		rec.PasswordHash, rec.Epoch, rec.UpdatedAt = hashEdgePassword(password), base+1, time.Now().Unix()
+		data, err := json.MarshalIndent(rec, "", "  ")
+		if err != nil {
+			return 0, fmt.Errorf("marshal admin account: %w", err)
+		}
+		cur, err := s.readRecord()
+		if err != nil {
+			return 0, err
+		}
+		if cur.Epoch != base {
+			continue
+		}
+		if err := writeFileAtomic(s.path(), data, 0o600); err != nil {
+			return 0, fmt.Errorf("write admin account: %w", err)
+		}
+		return rec.Epoch, nil
 	}
-	rec.PasswordHash, rec.Epoch, rec.UpdatedAt = hashEdgePassword(password), rec.Epoch+1, time.Now().Unix()
-	data, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return 0, fmt.Errorf("marshal admin account: %w", err)
-	}
-	if err := writeFileAtomic(s.path(), data, 0o600); err != nil {
-		return 0, fmt.Errorf("write admin account: %w", err)
-	}
-	return rec.Epoch, nil
+	return 0, ErrAdminAccountChanged
 }
 
 func (s *fileAdminAccountStore) Verify(username, password string) (bool, int64, error) {

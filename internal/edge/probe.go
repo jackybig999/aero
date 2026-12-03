@@ -15,6 +15,11 @@ func ProbeHostPublicIPv6() (netip.Prefix, error) {
 	if err != nil {
 		return netip.Prefix{}, err
 	}
+	return pickPublicIPv6(addrs)
+}
+
+// pickPublicIPv6 从网卡地址列表里挑出第一个公网可路由 IPv6 前缀（纯函数，便于不依赖宿主网络地测试）。
+func pickPublicIPv6(addrs []net.Addr) (netip.Prefix, error) {
 	for _, a := range addrs {
 		if ipNet, ok := a.(*net.IPNet); ok && !ipNet.IP.IsLoopback() {
 			if ipNet.IP.To4() == nil {

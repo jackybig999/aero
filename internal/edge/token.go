@@ -124,7 +124,7 @@ func claimsWellFormed(c *TokenClaims) bool {
 	if c.V != 1 || (c.Iss != "sub" && c.Iss != "edge") || !kidPattern.MatchString(c.Kid) ||
 		!uidPattern.MatchString(c.UID) || !jtiPattern.MatchString(c.JTI) || !tierPattern.MatchString(c.Tier) ||
 		c.MaxDevices < 1 || c.MaxDevices > 64 || c.QuotaBytes < 0 || c.BWBps < 0 ||
-		c.Iat < 0 || c.Exp <= c.Iat || time.Duration(c.Exp-c.Iat)*time.Second > tokenMaxLifetime {
+		c.Iat < 0 || c.Exp <= c.Iat || c.Exp-c.Iat > int64(tokenMaxLifetime/time.Second) { // 整数比较，避免 Duration 乘法溢出绕过上限
 		return false
 	}
 	if len(c.Classes) == 0 {

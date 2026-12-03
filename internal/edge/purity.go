@@ -233,8 +233,12 @@ func (e *PurityEngine) Probe(ctx context.Context, force bool) (*PurityReport, er
 	report := e.executeProbe(ctx)
 
 	e.mu.Lock()
-	e.cachedReport = report
-	e.cachedAt = time.Now()
+	// 请求 ctx 已取消/超时时各项探测多半是被中断而失败，这样的报告不缓存，
+	// 否则后续请求会在整个 TTL 内读到“全部失败”的假结果。
+	if ctx.Err() == nil {
+		e.cachedReport = report
+		e.cachedAt = time.Now()
+	}
 	res := *report
 	e.mu.Unlock()
 

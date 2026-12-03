@@ -100,6 +100,11 @@ func TestTokenVerifyRejections(t *testing.T) {
 		{"zero devices", sign(priv, func(c *TokenClaims) { c.MaxDevices = 0 }), ErrTokenInvalid},
 		{"pii-like uid", sign(priv, func(c *TokenClaims) { c.UID = "alice@example.com" }), ErrTokenInvalid},
 		{"lifetime over 7 days", sign(priv, func(c *TokenClaims) { c.Exp = c.Iat + 8*86400 }), ErrTokenInvalid},
+		// 回归（E2-1）：exp-iat=9223372037 秒乘以 1e9 会让 Duration 溢出为负，曾绕过 7 天上限
+		{"lifetime overflow", sign(priv, func(c *TokenClaims) { c.Iat = 0; c.Exp = 9223372037 }), ErrTokenInvalid},
+		{"lifetime overflow max", sign(priv, func(c *TokenClaims) { c.Iat = 0; c.Exp = 1<<63 - 1 }), ErrTokenInvalid},
+		{"negative iat", sign(priv, func(c *TokenClaims) { c.Iat = -1; c.Exp = 100 }), ErrTokenInvalid},
+		{"exp before iat", sign(priv, func(c *TokenClaims) { c.Exp = c.Iat - 1 }), ErrTokenInvalid},
 		{"expired", sign(priv, func(c *TokenClaims) { c.Iat = now.Add(-48 * time.Hour).Unix(); c.Exp = now.Add(-time.Second).Unix() }), ErrTokenExpired},
 		{"issued in the future", sign(priv, func(c *TokenClaims) { c.Iat = now.Add(10 * time.Minute).Unix(); c.Exp = now.Add(24 * time.Hour).Unix() }), ErrTokenExpired},
 	}

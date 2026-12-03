@@ -58,9 +58,11 @@
   let authResetting = false;
   // 在本作用域内遮蔽 fetch：自动携带会话 Bearer 头、处理滑动续期与 401/403 退回登录页。
   const fetch = async (url, opts = {}) => {
+    // 记下发起请求时用的 token：改密后旧轮询请求带旧 token 得到 401，不能把新 token 清掉
+    const sentToken = sessionToken;
     const res = await window.fetch(url, {
       ...opts,
-      headers: { ...(opts.headers || {}), ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}) },
+      headers: { ...(opts.headers || {}), ...(sentToken ? { Authorization: `Bearer ${sentToken}` } : {}) },
     });
     const renewed = res.headers.get('X-Aero-Session');
     if (renewed) {
@@ -69,7 +71,7 @@
     }
     // 401/403，或收到伪装站网页（令牌无效时服务端不暴露接口）：回到登录页
     const ct = res.headers.get('Content-Type') || '';
-    if ((res.status === 401 || res.status === 403 || ct.startsWith('text/html')) && !authResetting) {
+    if ((res.status === 401 || res.status === 403 || ct.startsWith('text/html')) && !authResetting && sentToken === sessionToken) {
       authResetting = true;
       localStorage.removeItem(SESSION_KEY);
       window.location.reload();
@@ -413,11 +415,11 @@
           </td>
           <td>
             <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-              <button class="btn btn-secondary btn-sm" onclick="window.AeroCopy('${escapeHtml(u.sub_url)}')">复制零端口链接</button>
+              <button class="btn btn-secondary btn-sm" data-act="copy" data-url="${escapeHtml(u.sub_url)}">复制零端口链接</button>
             </div>
           </td>
           <td>
-            <button class="btn btn-danger btn-sm" onclick="window.AeroDeleteUser('${escapeHtml(u.slug)}')">删除</button>
+            <button class="btn btn-danger btn-sm" data-act="delete" data-slug="${escapeHtml(u.slug)}">删除</button>
           </td>
         </tr>
       `;
@@ -426,7 +428,17 @@
 
   function escapeHtml(str) {
     if (!str) return '';
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  // 用户表按钮用 data-* + 事件委托，不再把 slug / 链接拼进 onclick 字符串
+  if (el.usersTableBody) {
+    el.usersTableBody.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-act]');
+      if (!btn) return;
+      if (btn.dataset.act === 'copy') window.AeroCopy(btn.dataset.url || '');
+      else if (btn.dataset.act === 'delete') window.AeroDeleteUser(btn.dataset.slug || '');
+    });
   }
 
   // 4. Actions

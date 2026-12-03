@@ -1884,11 +1884,11 @@ func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	str := streamer.HTTPStream()
-	defer str.Close()
-
+	// 先设响应头并写 200，再取 HTTPStream：取流会立即发出响应头，之后才设的头发不出去。
 	w.Header().Set("Capsule-Protocol", "?1")
 	w.WriteHeader(http.StatusOK)
+	str := streamer.HTTPStream()
+	defer str.Close()
 
 	// WebRTC ICE Candidate detection: target port 3478, 19302, 5349 or STUN Magic Cookie
 	var isSTUN atomic.Bool

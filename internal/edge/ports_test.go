@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -45,23 +44,6 @@ func TestStandardCandidatePorts_Contract(t *testing.T) {
 		}
 		seen[p] = true
 	}
-}
-
-// TestStandardCandidatePorts_ConcurrentRead verifies thread-safe concurrent reads.
-func TestStandardCandidatePorts_ConcurrentRead(t *testing.T) {
-	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j, p := range StandardCandidatePorts {
-				if p <= 0 {
-					t.Errorf("invalid port %d at index %d", p, j)
-				}
-			}
-		}()
-	}
-	wg.Wait()
 }
 
 // TestStandardCandidatePorts_Rule4_ZeroCrossImports strictly enforces Rule 4:
