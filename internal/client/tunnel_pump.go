@@ -38,6 +38,8 @@ type IPDataPump struct {
 	closed         atomic.Bool
 	disconnectOnce sync.Once
 	onDisconnect   atomic.Pointer[func(error)]
+	discMu         sync.Mutex // 串行化“回调为空时记错误”与“注册回调时补发”
+	pendingDisc    error
 	killSwitch     *atomic.Bool
 	dnsHandler     *DNSHandler
 	bytesIn        atomic.Uint64
@@ -97,29 +99,62 @@ func (p *IPDataPump) handleDNSAsync(query []byte, clientIP, resolverIP net.IP, c
 func cloneIP(ip net.IP) net.IP { return append(net.IP(nil), ip...) }
 
 // SetOnDisconnect registers the single asynchronous disconnect callback.
+// 若在注册之前泵已经断线（回调当时为空，错误被记下），注册非空回调时立即补发一次，
+// 保证 Start 与注册之间的断线不会被吞掉（否则 TUN 仍接管全机流量却不再重连）。
 func (p *IPDataPump) SetOnDisconnect(callback func(error)) {
+	p.discMu.Lock()
 	if callback == nil {
 		p.onDisconnect.Store(nil)
+		p.discMu.Unlock()
 		return
 	}
 	p.onDisconnect.Store(&callback)
+	pending := p.pendingDisc
+	p.pendingDisc = nil
+	p.discMu.Unlock()
+	if pending != nil {
+		p.fireDisconnect(callback, pending)
+	}
+}
+
+func (p *IPDataPump) fireDisconnect(callback func(error), err error) {
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				log.Printf("[PUMP] disconnect callback panic: %v", recovered)
+			}
+		}()
+		callback(err)
+	}()
 }
 
 func (p *IPDataPump) notifyDisconnect(err error) {
 	p.disconnectOnce.Do(func() {
+		p.discMu.Lock()
 		callback := p.onDisconnect.Load()
 		if callback == nil || *callback == nil {
+			// 回调还没注册：记下错误，等注册时补发。泵已被主动关闭（含重连时先清回调再关旧泵）则无需补发。
+			if !p.closed.Load() {
+				p.pendingDisc = err
+			}
+			p.discMu.Unlock()
 			return
 		}
-		go func() {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					log.Printf("[PUMP] disconnect callback panic: %v", recovered)
-				}
-			}()
-			(*callback)(err)
-		}()
+		p.discMu.Unlock()
+		p.fireDisconnect(*callback, err)
 	})
+}
+
+// ctxReader 由能响应取消的网卡读取器实现（见 tunReader）：旧泵关闭后其读协程立即退出，不会吞掉新泵的包。
+type ctxReader interface {
+	ReadContext(ctx context.Context, b []byte) (int, error)
+}
+
+func (p *IPDataPump) readDev(buf []byte) (int, error) {
+	if r, ok := p.dev.(ctxReader); ok {
+		return r.ReadContext(p.ctx, buf)
+	}
+	return p.dev.Read(buf)
 }
 
 // NewIPDataPump 创建数据泵实例
@@ -179,7 +214,7 @@ func (p *IPDataPump) pumpTunToRemote() {
 			return
 		}
 
-		n, err := p.dev.Read(buf)
+		n, err := p.readDev(buf)
 		if err != nil {
 			if !p.closed.Load() && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				log.Printf("[PUMP] read tun error: %v", err)

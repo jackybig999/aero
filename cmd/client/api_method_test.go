@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright 2026 Aero AI System
+
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+// 改变状态的接口只接受 POST：GET/HEAD/PUT 返回 405 且不执行处理器。
+func TestPostOnly(t *testing.T) {
+	called := 0
+	h := postOnly(func(w http.ResponseWriter, r *http.Request) { called++; w.WriteHeader(http.StatusOK) })
+	for _, m := range []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete} {
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest(m, "/api/v1/connect", nil))
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s: code %d, want 405", m, rec.Code)
+		}
+		if rec.Header().Get("Allow") != http.MethodPost {
+			t.Errorf("%s: Allow = %q", m, rec.Header().Get("Allow"))
+		}
+	}
+	if called != 0 {
+		t.Fatalf("handler ran %d times for non-POST requests", called)
+	}
+	rec := httptest.NewRecorder()
+	h(rec, httptest.NewRequest(http.MethodPost, "/api/v1/connect", nil))
+	if rec.Code != http.StatusOK || called != 1 {
+		t.Fatalf("POST: code %d, called %d", rec.Code, called)
+	}
+}
+
+// 四个会改变状态的接口必须经 postOnly 注册，且界面（app.js）本来就用 POST 调用它们。
+func TestStateChangingRoutesArePostOnly(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := os.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"/api/v1/connect", "/api/v1/cancel", "/api/v1/disconnect", "/api/v1/nodes/probe"} {
+		if !strings.Contains(string(src), `mux.HandleFunc("`+route+`", postOnly(`) {
+			t.Errorf("%s is not registered through postOnly", route)
+		}
+		if regexp.MustCompile(`api\('GET',\s*'` + regexp.QuoteMeta(route) + `'`).Match(js) {
+			t.Errorf("app.js calls %s with GET", route)
+		}
+		if !strings.Contains(string(js), "api('POST', '"+route+"'") {
+			t.Errorf("app.js has no POST call for %s", route)
+		}
+	}
+	if !strings.Contains(string(src), "ReadHeaderTimeout") || !strings.Contains(string(src), "http.MaxBytesHandler(mux") {
+		t.Error("apiServer lacks ReadHeaderTimeout or the request body limit")
+	}
+}
+
+// 中台登录：只接受 https:// 地址；写入 localStorage 的用户对象不含会话 token / sub_token；不再回落 /sub/superadmin。
+// 与 TestUIPollHelpers 一样，用 node 执行 app.js 里 testable 区块的真实代码；没有 node 时只做源码检查。
+func TestUILoginHelpers(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("ui", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	if strings.Contains(s, "superadmin") {
+		t.Error("app.js still falls back to /sub/superadmin")
+	}
+	if !strings.Contains(s, "if (!isHttpsServer(server))") {
+		t.Error("doClientLogin does not require https")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	i, j := strings.Index(s, "// <testable:begin>"), strings.Index(s, "// <testable:end>")
+	if i < 0 || j < i {
+		t.Fatal("app.js 里找不到 <testable:begin>/<testable:end> 区块")
+	}
+	script := s[i:j] + `
+const assert = require('assert')
+assert.ok(isHttpsServer('https://portal.example.com'))
+for (const bad of ['http://portal.example.com', 'portal.example.com', 'ftp://x', '', 'https://', null]) assert.ok(!isHttpsServer(bad), String(bad))
+const u = sanitizeLoginUser({ username: 'a', token: 'SESSION', sub_token: 'SUBTOK', is_staff: 1, plan_name: 'p', access: 'x',
+  subscriptions: [{ sub_slug: 's1', plan_name: 'P1', sub_token: 'T1', secret: 'z' }, { plan_name: 'no slug' }] })
+const text = JSON.stringify(u)
+assert.ok(!/SESSION|SUBTOK|T1|secret|access/.test(text), text)
+assert.deepStrictEqual(u.subscriptions, [{ sub_slug: 's1', plan_name: 'P1' }])
+assert.strictEqual(u.username, 'a')
+assert.deepStrictEqual(sanitizeLoginUser(null).subscriptions, [])
+console.log('ui login helpers ok')
+`
+	tmp := filepath.Join(t.TempDir(), "login_test.js")
+	if err := os.WriteFile(tmp, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, tmp).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "ui login helpers ok") {
+		t.Fatalf("node 测试失败: %v\n%s", err, out)
+	}
+}

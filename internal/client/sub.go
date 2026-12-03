@@ -788,6 +788,14 @@ func FetchSubscription(ctx context.Context, rawURL string, opt SubFetchOptions) 
 			log.Printf("[SUB] primary 443 ok in %v", time.Since(tPrimary).Round(time.Millisecond))
 			return sub, nil
 		}
+		// 主端口明确回 403：订阅已被吊销或超额（与显式端口分支一致）。清理缓存并直接返回，
+		// 不再跑端口阶梯，也不回落缓存。404 不在这里短路：443 可能被别的服务占用（端口阶梯正是为此而设，
+		// ADR-0005），其 404 不代表订阅被删；改在阶梯也失败之后判定（见下面第 4 步）。
+		if err != nil && strings.Contains(err.Error(), "HTTP 403") {
+			log.Printf("[SUB] primary 443 answered %s: subscription revoked or expired", subErrKind(err))
+			ClearLastBody(rawURL)
+			return nil, fmt.Errorf("subscription revoked or expired: %w", err)
+		}
 		log.Printf("[SUB] primary 443 failed after %v (%s), trying candidate ports", time.Since(tPrimary).Round(time.Millisecond), subErrKind(err))
 
 		// 3. 主端口 443 遇阻，启动 RFC 8305 阶梯并发探测 StandardCandidatePorts
@@ -801,8 +809,9 @@ func FetchSubscription(ctx context.Context, rawURL string, opt SubFetchOptions) 
 		}
 		log.Printf("[SUB] candidate ports failed after %v (%s), total %v", time.Since(tLadder).Round(time.Millisecond), subErrKind(ladderErr), time.Since(t0).Round(time.Millisecond))
 
-		// 4. 判定致命状态：403 明确拒绝（到期或超额）清理缓存
-		if err != nil && strings.Contains(err.Error(), "HTTP 403") {
+		// 4. 判定致命状态：403 明确拒绝（到期或超额）清理缓存；
+		// 443 回 404 且阶梯上也没有任何端口给出订阅：用户已被删除，同样按吊销处理，不得回落到缓存继续使用。
+		if err != nil && (strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 404")) {
 			ClearLastBody(rawURL)
 			return nil, fmt.Errorf("subscription revoked or expired: %w", err)
 		}
@@ -878,7 +887,8 @@ func cachedSubscription(rawURL string, cause error) *Subscription {
 		return nil
 	}
 	lastSub.FromCache = true
-	log.Printf("[SUB] subscription fetch failed (%v); using the locally cached copy", cause)
+	// 不直接打印 cause：net/url 的错误带完整订阅 URL（含订阅标识）。
+	log.Printf("[SUB] subscription fetch failed (%s); using the locally cached copy", subErrKind(cause))
 	return lastSub
 }
 

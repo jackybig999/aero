@@ -32,6 +32,7 @@ type StackEngine struct {
 	device             TunDevice
 	conn               IPPacketConn
 	pump               *IPDataPump
+	reader             *tunReader // 数据泵共用的网卡读取器（常驻读协程，换泵不丢包）；由 pumpDevice 惰性创建
 	dialer             *TunnelClient
 	dns                *DNSHandler
 	gatewayIP          net.IP
@@ -98,7 +99,7 @@ func (e *StackEngine) RestartWithConn(newConn IPPacketConn) error {
 	if e.device == nil {
 		return errors.New("restart data pump: no TUN device")
 	}
-	e.pump = NewIPDataPump(e.ctx, e.device, e.conn, &e.killSwitch, e.dns)
+	e.pump = NewIPDataPump(e.ctx, e.pumpDevice(), e.conn, &e.killSwitch, e.dns)
 	e.pump.SetIPv6Blackhole(true) // 客户端 TUN 不配内层 IPv6：IPv6 一律本地回 ICMPv6 不可达，应用快速回落 IPv4
 	e.pump.SetWebRTCActive(e.webrtcRelayEnabled.Load())
 	if e.onDisconnect != nil {
@@ -106,6 +107,14 @@ func (e *StackEngine) RestartWithConn(newConn IPPacketConn) error {
 	}
 	e.pump.Start()
 	return nil
+}
+
+// pumpDevice 返回交给数据泵的网卡：共用同一个 tunReader，旧泵取消即退出、不吞新泵的包。调用方持有 e.mu。
+func (e *StackEngine) pumpDevice() TunDevice {
+	if e.reader == nil || e.reader.dev != e.device {
+		e.reader = newTunReader(e.device)
+	}
+	return e.reader
 }
 
 // currentConn 返回数据泵当前使用的 CONNECT-IP 连接（测试与诊断用）。
@@ -120,7 +129,7 @@ func (e *StackEngine) Start() error {
 	defer e.mu.Unlock()
 
 	if e.conn != nil && e.device != nil {
-		e.pump = NewIPDataPump(e.ctx, e.device, e.conn, &e.killSwitch, e.dns)
+		e.pump = NewIPDataPump(e.ctx, e.pumpDevice(), e.conn, &e.killSwitch, e.dns)
 		e.pump.SetIPv6Blackhole(true) // 同上；重连新建的泵也必须开启
 		e.pump.SetWebRTCActive(e.webrtcRelayEnabled.Load())
 		if e.onDisconnect != nil {
@@ -148,6 +157,9 @@ func (e *StackEngine) Stop() {
 	if e.pump != nil {
 		_ = e.pump.Close()
 		e.pump = nil
+	}
+	if e.reader != nil {
+		e.reader.shutdown()
 	}
 	if e.closeDevice && e.device != nil {
 		_ = e.device.Close()

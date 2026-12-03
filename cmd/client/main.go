@@ -93,9 +93,9 @@ func main() {
 
 	if *subURL != "" {
 		if _, err := eng.LoadAndApplySubscription(*subURL); err != nil {
-			log.Printf("[CLIENT] initial subscription load failed: %v", err)
+			log.Printf("[CLIENT] initial subscription load failed (see the [SUB] log for the cause)")
 		} else {
-			log.Printf("[CLIENT] initial subscription loaded from %s", *subURL)
+			log.Printf("[CLIENT] initial subscription loaded")
 		}
 	}
 
@@ -353,7 +353,7 @@ func main() {
 	})
 
 	// 5. 启动隧道连接 (非阻塞异步启动，彻底保障 Win32 UI 消息泵 0ms 阻塞)
-	mux.HandleFunc("/api/v1/connect", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/connect", postOnly(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !connectLimiter.Allow() {
 			http.Error(w, `{"status":"error","code":"RATE_LIMITED","msg":"too many requests"}`, http.StatusTooManyRequests)
@@ -409,10 +409,10 @@ func main() {
 			curSt := eng.GetState()
 			UpdateTrayIcon(curSt.Mode, curSt.Connected)
 		}()
-	})
+	}))
 
 	// 5b. 中断/取消正在进行的启动流程
-	mux.HandleFunc("/api/v1/cancel", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/cancel", postOnly(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		wasActive := eng.BeginStop()
 		if wasActive || eng.IsStopping() {
@@ -428,10 +428,10 @@ func main() {
 			}()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "state": "stopping"})
-	})
+	}))
 
 	// 6. 断开隧道连接 (非阻塞异步停止，Win32 UI 消息泵 0ms 阻塞)
-	mux.HandleFunc("/api/v1/disconnect", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/disconnect", postOnly(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !connectLimiter.Allow() {
 			http.Error(w, `{"status":"error","code":"RATE_LIMITED","msg":"too many requests"}`, http.StatusTooManyRequests)
@@ -451,7 +451,7 @@ func main() {
 			}()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "state": "stopping"})
-	})
+	}))
 
 	// 7. 快速连通性探针 (真实度量，消灭假数据)
 	mux.HandleFunc("/api/v1/probe", func(w http.ResponseWriter, r *http.Request) {
@@ -529,7 +529,7 @@ func main() {
 	})
 
 	// 11. 供应商线路并发测速
-	mux.HandleFunc("/api/v1/nodes/probe", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/nodes/probe", postOnly(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if !probeLimiter.Allow() {
 			http.Error(w, `{"status":"error","code":"RATE_LIMITED","msg":"too many requests"}`, http.StatusTooManyRequests)
@@ -545,7 +545,7 @@ func main() {
 			"status": "ok",
 			"nodes":  nodes,
 		})
-	})
+	}))
 
 	// 12. 切换激活节点 (无感热切线)
 	mux.HandleFunc("/api/v1/nodes/select", func(w http.ResponseWriter, r *http.Request) {
@@ -640,11 +640,13 @@ func main() {
 	// 13. 嵌入 Web 前端静态资源
 	mux.Handle("/", http.FileServer(http.FS(uiFS)))
 
-	apiHandler := uiNonceMiddleware(csrfProtectMiddleware(sessionToken, mux))
+	// 全部接口的请求体上限 1 MiB（chain/config、import 等会解析 JSON 体），防止超大请求耗尽内存。
+	apiHandler := uiNonceMiddleware(csrfProtectMiddleware(sessionToken, http.MaxBytesHandler(mux, apiMaxBodyBytes)))
 
 	apiServer := &http.Server{
-		Addr:    *apiAddr,
-		Handler: apiHandler,
+		Addr:              *apiAddr,
+		Handler:           apiHandler,
+		ReadHeaderTimeout: apiReadHeaderTimeout,
 	}
 
 	go func() {
@@ -670,6 +672,25 @@ func main() {
 		runHeadless(shutdown)
 	} else {
 		runClientWindow(htmlUI, uiURLFor(*apiAddr), apiHandler, shutdown)
+	}
+}
+
+const (
+	apiMaxBodyBytes      = 1 << 20          // 本机 API 请求体上限
+	apiReadHeaderTimeout = 10 * time.Second // 读请求头时限，防慢速连接占住本机 API
+)
+
+// postOnly 只放行 POST，其余方法返回 405 且不执行处理器。
+// 改变状态的接口（连接、取消、断开、测速）若接受 GET，页面里的一个 <img src> 就能触发，csrfProtectMiddleware 只校验 POST/PUT/DELETE。
+func postOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		h(w, r)
 	}
 }
 

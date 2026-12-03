@@ -136,8 +136,3 @@ func DetectThirdPartyTUN() (bool, string, error) {
 	}
 	return false, "", nil
 }
-
-// SetCmdExecutorForTest 移动端占位
-func SetCmdExecutorForTest(f func(name string, args ...string) error) func() {
-	return func() {}
-}

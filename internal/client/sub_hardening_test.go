@@ -600,6 +600,33 @@ func TestFetchSubscription_403ClearsCache(t *testing.T) {
 	}
 }
 
+// 无端口订阅 URL 在 443 收到 403/404：按吊销处理（清缓存、返回错误），不回落缓存；403 还不跑端口阶梯。
+func TestFetchSubscription_PrimaryRevokedStatusClearsCacheWithoutLadder(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			srv := newToggleServer("fb.aero.test", "tok_live")
+			useSubHTTPS(t, srv)
+			const u = "https://fb.aero.test/sub/a"
+			if _, err := FetchSubscription(context.Background(), u, SubFetchOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			srv.status.Store(int32(code))
+			srv.offline.Store(true)
+			before := srv.hits.Load()
+			if _, err := FetchSubscription(context.Background(), u, SubFetchOptions{}); err == nil || !strings.Contains(err.Error(), "revoked") {
+				t.Fatalf("err = %v, want revoked", err)
+			}
+			if LoadLastBody(u) != nil {
+				t.Errorf("cache must be cleared after %d", code)
+			}
+			// 403 直接返回，不跑端口阶梯；404 要等阶梯也没找到订阅才判定（443 可能被别的服务占用）。
+			if n := srv.hits.Load() - before; code == http.StatusForbidden && n != 1 {
+				t.Errorf("server saw %d requests after the 403, want 1 (no port ladder)", n)
+			}
+		})
+	}
+}
+
 // 启动时订阅服务不可达：仍能用缓存应用订阅并连上节点
 func TestEngineStartupUsesCacheWhenOffline(t *testing.T) {
 	srv := newToggleServer("fb.aero.test", "tok_start")

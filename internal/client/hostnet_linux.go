@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -23,6 +25,11 @@ import (
 // 进程退出或被强杀都不会留下残留。所有修改经 `ip -batch`，每条命令都限定 `dev <tun>`。
 
 const ipBatchTimeout = 30 * time.Second
+
+// tunRouteMetric 是本网卡所有路由的专用 metric：用 `route add`（而不是 replace）增加路由，
+// 宿主已有的同前缀路由（不同 metric 或不同网卡）不会被改写；删除时带同一 metric，只删自己的。
+// 取值很小，使同前缀时本网卡路由优先，保证 fail-closed 捕获。
+const tunRouteMetric = 5
 
 type linuxTunHost struct {
 	mu     sync.Mutex
@@ -61,7 +68,22 @@ func openTunHost(cfg tunHostConfig) (tunHost, error) {
 		return nil, err
 	}
 	h := &linuxTunHost{dev: d.(*linuxDevice), name: d.Name(), v4MTU: cfg.MTU}
-	h.ipv6 = ipv6EnabledOn(h.name) // 须在设置 MTU 前读取：MTU < 1280 时内核撤掉网卡的 IPv6
+	// 须在设置 MTU 前读取：MTU < 1280 时内核撤掉网卡的 IPv6。
+	// 宿主默认 disable_ipv6=1 时新网卡也继承禁用：先尝试只对本网卡开启（属于自有网卡状态，不动宿主其他配置）。
+	h.ipv6 = ipv6EnabledOn(h.name)
+	if !h.ipv6 {
+		if err := enableIPv6On(h.name); err != nil {
+			log.Printf("[HOSTNET] enable IPv6 on %s: %v", h.name, err)
+		}
+		h.ipv6 = ipv6EnabledOn(h.name)
+	}
+	if !h.ipv6 {
+		// 本网卡仍没有 IPv6：v6 路由无处可下发。物理网卡若有全局 IPv6 地址，应用的 v6 流量会绕过隧道直接发出
+		// （PROJECT_RULES:70），此时拒绝启动（fail-closed）而不是静默放行。
+		if other, ok := otherUpGlobalIPv6(h.name); ok {
+			return nil, errors.Join(fmt.Errorf("%w: %s has no IPv6 but %s carries a global IPv6 address", errIPv6Leak, h.name, other), h.dev.Close())
+		}
+	}
 	devMTU := cfg.MTU
 	if h.ipv6 {
 		devMTU = max(devMTU, minIPv6MTU)
@@ -154,7 +176,7 @@ func (h *linuxTunHost) SetIPv4(p netip.Prefix) error {
 		lines = append(lines, h.routeLine(r))
 	}
 	for _, r := range del {
-		lines = append(lines, fmt.Sprintf("route del %s dev %s", r, h.name))
+		lines = append(lines, h.routeDelLine(r))
 	}
 	if err := h.run(lines); err != nil {
 		h.broken = true
@@ -177,7 +199,7 @@ func (h *linuxTunHost) ApplyRoutes(plan RoutePlan) error {
 		lines = append(lines, h.routeLine(p))
 	}
 	for _, p := range del {
-		lines = append(lines, fmt.Sprintf("route del %s dev %s", p, h.name))
+		lines = append(lines, h.routeDelLine(p))
 	}
 	if err := h.run(lines); err != nil {
 		h.broken = true
@@ -201,9 +223,14 @@ func (h *linuxTunHost) Close() error {
 // 使内核与 TCP MSS 仍按隧道可承载的 IPv4 MTU 计算。
 func (h *linuxTunHost) routeLine(p netip.Prefix) string {
 	if p.Addr().Is4() && h.v4MTU < h.devMTU {
-		return fmt.Sprintf("route replace %s dev %s mtu %d", p, h.name, h.v4MTU)
+		return fmt.Sprintf("route add %s dev %s metric %d mtu %d", p, h.name, tunRouteMetric, h.v4MTU)
 	}
-	return fmt.Sprintf("route replace %s dev %s", p, h.name)
+	return fmt.Sprintf("route add %s dev %s metric %d", p, h.name, tunRouteMetric)
+}
+
+// routeDelLine 生成删除本网卡路由的命令；带同一 metric，只删自己下发的那一条。
+func (h *linuxTunHost) routeDelLine(p netip.Prefix) string {
+	return fmt.Sprintf("route del %s dev %s metric %d", p, h.name, tunRouteMetric)
 }
 
 func (h *linuxTunHost) usable() error {
@@ -233,6 +260,41 @@ func (h *linuxTunHost) filterFamily(ps []netip.Prefix) []netip.Prefix {
 		}
 	}
 	return out
+}
+
+// errIPv6Leak 表示无法在 TUN 上承载 IPv6，而宿主有其他网卡带全局 IPv6 地址：继续会让 v6 流量漏出隧道。
+var errIPv6Leak = errors.New("IPv6 would leak outside the tunnel")
+
+// enableIPv6On 对指定网卡写 disable_ipv6=0（可替换：测试用）。
+var enableIPv6On = func(dev string) error {
+	return os.WriteFile("/proc/sys/net/ipv6/conf/"+dev+"/disable_ipv6", []byte("0"), 0)
+}
+
+// otherUpGlobalIPv6 找出除 skip 以外处于 UP 状态且带全局（非链路本地、非 ULA、非回环）IPv6 地址的网卡（可替换：测试用）。
+var otherUpGlobalIPv6 = func(skip string) (string, bool) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return "", false
+	}
+	for _, ifi := range ifs {
+		if ifi.Name == skip || ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP.To4() != nil {
+				continue
+			}
+			if ip, ok := netip.AddrFromSlice(ipn.IP); ok && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				return ifi.Name, true
+			}
+		}
+	}
+	return "", false
 }
 
 func ipv6EnabledOn(dev string) bool {

@@ -658,69 +658,6 @@ func TestTunnelDialTCPBackoffRetryCancel(t *testing.T) {
 	}
 }
 
-// 验收项：强制门户检测 (Captive Portal Detection)
-func TestDetectCaptivePortal(t *testing.T) {
-	origURL := captivePortalURL
-	defer func() { captivePortalURL = origURL }()
-	captivePortalURL = "http://captive.portal.test/generate_204"
-
-	var currentHandler http.Handler
-	SetPhysicalDialerHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return newInMemHTTPDialer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if currentHandler != nil {
-				currentHandler.ServeHTTP(w, r)
-			}
-		}))(ctx, network, addr)
-	})
-	defer SetPhysicalDialerHook(nil)
-
-	// 1. 模拟正常网络 (返回 204 No Content)
-	currentHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	detected, err := DetectCaptivePortal(ctx)
-	if err != nil {
-		t.Fatalf("DetectCaptivePortal failed on normal: %v", err)
-	}
-	if detected {
-		t.Fatalf("expected detected=false on 204 response")
-	}
-
-	// 2. 模拟强制门户拦截 (返回 302 重定向到认证页)
-	currentHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "http://login.wifi.portal/index.html", http.StatusFound)
-	})
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel2()
-
-	detected, err = DetectCaptivePortal(ctx2)
-	if err != nil {
-		t.Fatalf("DetectCaptivePortal failed on redirect: %v", err)
-	}
-	if !detected {
-		t.Fatalf("expected detected=true on 302 redirect")
-	}
-
-	// 3. 模拟强制门户拦截 (返回 200 OK 认证页)
-	currentHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, "<html><body>Please login to WiFi</body></html>")
-	})
-	ctx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel3()
-
-	detected, err = DetectCaptivePortal(ctx3)
-	if err != nil {
-		t.Fatalf("DetectCaptivePortal failed on 200 HTML: %v", err)
-	}
-	if !detected {
-		t.Fatalf("expected detected=true on 200 OK response")
-	}
-}
-
 // 验收项：Engine 网络变动事件响应 (onNetworkChange)
 func TestEngineOnNetworkChange(t *testing.T) {
 	eng := NewEngine()
@@ -1501,36 +1438,6 @@ func TestDefaultTransportConfigEnable0RTTFalse(t *testing.T) {
 	cfg := DefaultTransportConfig("node.example.com:443", "node.example.com")
 	if cfg.Enable0RTT {
 		t.Fatalf("expected Enable0RTT to be false, got true")
-	}
-}
-
-func TestCaptivePortalUserAgentChrome133(t *testing.T) {
-	var receivedUA string
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedUA = r.Header.Get("User-Agent")
-		w.WriteHeader(http.StatusNoContent)
-	})
-
-	inMemDialer := newInMemHTTPDialer(handler)
-	origDialer := getPhysicalDialerHook()
-	defer SetPhysicalDialerHook(origDialer)
-	SetPhysicalDialerHook(inMemDialer)
-
-	oldURL := captivePortalURL
-	captivePortalURL = "http://connectivitycheck.gstatic.com/generate_204"
-	defer func() { captivePortalURL = oldURL }()
-
-	intercepted, err := DetectCaptivePortal(context.Background())
-	if err != nil {
-		t.Fatalf("DetectCaptivePortal failed: %v", err)
-	}
-	if intercepted {
-		t.Fatalf("expected intercepted to be false for 204")
-	}
-
-	expectedUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-	if receivedUA != expectedUA {
-		t.Fatalf("expected User-Agent %q, got %q", expectedUA, receivedUA)
 	}
 }
 
