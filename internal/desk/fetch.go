@@ -192,6 +192,11 @@ var (
 	}
 )
 
+var (
+	kernelVersionRe  = regexp.MustCompile(`^\d+(\.\d+){1,3}$`) // 内核版本号，如 158.0.8127.88、158.0
+	kernelRevisionRe = regexp.MustCompile(`^\d+$`)             // Playwright 构建修订号
+)
+
 type firefoxBuild struct{ Version, Revision string }
 
 // recentFirefoxBuilds 返回最新的 n 个已知构建（按版本从新到旧）。
@@ -206,7 +211,8 @@ func recentFirefoxBuilds(n int) []firefoxBuild {
 
 // noteFirefoxBuild 登记一个构建（运行时从 Playwright 取到更新的版本时），保持从新到旧且不重复。
 func noteFirefoxBuild(version, revision string) {
-	if version == "" || revision == "" {
+	// 版本号与修订号来自外部 JSON，会进入下载地址与界面：先卡格式，不合格直接丢弃。
+	if !kernelVersionRe.MatchString(version) || !kernelRevisionRe.MatchString(revision) {
 		return
 	}
 	firefoxBuildsMu.Lock()
@@ -440,6 +446,9 @@ func fetchChromeCfTVersions(ctx context.Context, client *http.Client) ([]KernelV
 		return nil, err
 	}
 	cur := good.Channels.Stable.Version
+	if !kernelVersionRe.MatchString(cur) {
+		return nil, fmt.Errorf("稳定版版本号格式异常: %q", cur)
+	}
 	curMajor, err := strconv.Atoi(strings.Split(cur, ".")[0])
 	if err != nil || curMajor < 100 {
 		return nil, fmt.Errorf("稳定版版本号异常: %q", cur)
@@ -455,7 +464,7 @@ func fetchChromeCfTVersions(ctx context.Context, client *http.Client) ([]KernelV
 		return res, nil // 只拿到当前稳定版也可用；上一代由调用方用兜底补
 	}
 	prevKey := strconv.Itoa(curMajor - 1)
-	if m, ok := per.Milestones[prevKey]; ok && m.Version != "" {
+	if m, ok := per.Milestones[prevKey]; ok && kernelVersionRe.MatchString(m.Version) {
 		res = append(res, KernelVersionInfo{Type: "chrome", Version: m.Version, Milestone: prevKey, DownloadURL: getChromeCfTDownloadURL(m.Version)})
 	}
 	return res, nil
@@ -565,6 +574,12 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 	maxRetries := singleStreamMaxRetries
 	var lastErr error
 	useProxy := false
+	var singleClients []*http.Client // 单流下载每次尝试新建传输层，结束时统一关闭空闲连接
+	defer func() {
+		for _, c := range singleClients {
+			c.CloseIdleConnections()
+		}
+	}()
 
 	// 先走多线路并行下载（测速选线、分块并行、慢线路自动让位）；成功则跳过下面的单流循环，
 	// 服务器不支持 Range 或所有线路试读失败时才退回单流。
@@ -630,6 +645,7 @@ func DownloadAndExtractKernel(ctx context.Context, dlURL, targetDir string, prog
 		}
 
 		client := createKernelHTTPClient(useProxy)
+		singleClients = append(singleClients, client)
 		resp, err := client.Do(req)
 		if err != nil {
 			reqCancel()

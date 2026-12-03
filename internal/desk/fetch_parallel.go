@@ -154,7 +154,18 @@ func downloadParallelLazy(ctx context.Context, url, dest string, progress func(p
 		ok = append(ok, r)
 		total = t
 	}
-	for _, r := range kdlRoutesFn() {
+	routes := kdlRoutesFn()
+	var routesMu sync.Mutex
+	defer func() { // 下载结束（无论成败）关闭各线路传输层的空闲连接，不留后台连接
+		routesMu.Lock()
+		defer routesMu.Unlock()
+		for _, r := range routes {
+			if r != nil && r.client != nil {
+				r.client.CloseIdleConnections()
+			}
+		}
+	}()
+	for _, r := range routes {
 		wg.Add(1)
 		go probe(r)
 	}
@@ -162,7 +173,11 @@ func downloadParallelLazy(ctx context.Context, url, dest string, progress func(p
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for _, r := range extraFn() {
+			extra := extraFn()
+			routesMu.Lock()
+			routes = append(routes, extra...)
+			routesMu.Unlock()
+			for _, r := range extra {
 				wg.Add(1) // 此时 wg 计数还含着本协程，Wait 不会提前返回
 				go probe(r)
 			}

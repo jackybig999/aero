@@ -32,9 +32,9 @@ type FingerprintConfig struct {
 	CanvasNoise         float64  `json:"canvas_noise"`
 	AudioNoise          float64  `json:"audio_noise"`
 	SchemaVersion       int      `json:"schema_version,omitempty"`
-	Preset              string   `json:"preset,omitempty"`  // win | mac | linux
-	Country             string   `json:"country,omitempty"` // ISO 国家码
-	WebRTCBlock         bool     `json:"webrtc_block,omitempty"`
+	Preset              string   `json:"preset,omitempty"`         // win | mac | linux
+	Country             string   `json:"country,omitempty"`        // ISO 国家码
+	WebRTCBlock         bool     `json:"webrtc_block,omitempty"`   // 当前未生效：只保存界面勾选值，启动时不读取（保留字段以兼容界面与存量配置）
 	GeoFollow           bool     `json:"geo_follow,omitempty"`     // 启动时按出口 IP 更新国家、时区与语言
 	ProxyViaAero        bool     `json:"proxy_via_aero,omitempty"` // 旧字段：住宅代理经 Aero 串联；只读兼容，新数据写 ProxyChain
 	ProxyChain          string   `json:"proxy_chain,omitempty"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | "local:<url>" | ""（直连住宅代理）

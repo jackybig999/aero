@@ -89,7 +89,14 @@ function initNetworkCenter() {
       const stPill = $('stState');
       if (stPill) stPill.textContent = targetOn ? '连接中...' : '断开中...';
       if (typeof window.goToggleNetPower === 'function') {
-        await window.goToggleNetPower(targetOn);
+        try {
+          const res = await window.goToggleNetPower(targetOn);
+          if (res && res.status === 'error') {
+            alert((targetOn ? '连接失败：' : '断开失败：') + (res.error || '未知错误'));
+          }
+        } catch (e) {
+          alert((targetOn ? '连接失败：' : '断开失败：') + (e.message || String(e)));
+        }
       }
       setTimeout(refreshNetStatus, 600);
     });
@@ -132,7 +139,14 @@ function initNetworkCenter() {
       if (!val) return;
       applyBtn.textContent = '同步中...';
       if (typeof window.goApplyNetSub === 'function') {
-        await window.goApplyNetSub(val);
+        try {
+          const res = await window.goApplyNetSub(val);
+          if (res && res.status === 'error') {
+            alert('导入订阅失败：' + (res.error || '未知错误'));
+          }
+        } catch (e) {
+          alert('导入订阅失败：' + (e.message || String(e)));
+        }
       }
       applyBtn.textContent = '同步';
       refreshNetStatus();
@@ -549,8 +563,12 @@ window.saveAPIKey = async (id) => {
   const key = $(`key_${id}`)?.value.trim();
   const url = $(`url_${id}`)?.value.trim();
   if (typeof window.goSaveAPI === 'function') {
-    await window.goSaveAPI(id, key, url);
-    alert('API 配置已加密保存');
+    const res = await window.goSaveAPI(id, key, url);
+    if (res && res.status === 'error') {
+      alert('保存失败：' + (res.error || '未知错误'));
+      return;
+    }
+    alert('API 配置已保存到本机');
   }
 };
 
@@ -993,7 +1011,7 @@ function escapeHtml(str) {
         function profileActionIcons(id, name) {
             return '<button class="icon-btn" onclick="openEditProfileModal(' + id + ')" title="编辑环境">' + pfIcon('edit') + '</button>' +
                 '<button class="icon-btn" onclick="cloneProfile(' + id + ')" title="克隆环境">' + pfIcon('copy') + '</button>' +
-                '<button class="icon-btn danger" onclick="deleteProfile(' + id + ', \'' + escapeQuotes(name) + '\')" title="删除环境">' + pfIcon('del') + '</button>';
+                '<button class="icon-btn danger" data-pname="' + escapeHTML(name) + '" onclick="deleteProfile(' + id + ', this.dataset.pname)" title="删除环境">' + pfIcon('del') + '</button>';
         }
 
         function renderTableView() {
@@ -2183,8 +2201,10 @@ function escapeHtml(str) {
             const progId = 'prog_' + key;
             const typeName = k.type === 'firefox' ? 'Firefox' : (k.type === 'safari' ? 'Safari 拟态' : 'Chromium');
             const tagCls = k.type === 'firefox' ? 'tag-firefox' : (k.type === 'safari' ? 'tag-safari' : 'tag-chrome');
-            const dlArgs = "'" + k.type + "', '" + k.milestone + "', '" + k.download_url + "'";
-            const delBtn = '<button class="icon-btn danger" title="清理内核，释放磁盘空间" onclick="deleteKernel(\'' + k.type + '\', \'' + k.milestone + '\')">' + pfIcon('del') + '</button>';
+            // 内核类型/版本/下载地址来自后端数据：放进 data-* 属性（已转义），点击时从 dataset 读取，不拼进 JS 字符串
+            const kAttr = ' data-ktype="' + escapeHTML(k.type) + '" data-kms="' + escapeHTML(k.milestone) + '" data-kurl="' + escapeHTML(k.download_url || '') + '"';
+            const dlClick = 'onclick="downloadKernel(this.dataset.ktype, this.dataset.kms, this.dataset.kurl)"';
+            const delBtn = '<button class="icon-btn danger" title="清理内核，释放磁盘空间"' + kAttr + ' onclick="deleteKernel(this.dataset.ktype, this.dataset.kms)">' + pfIcon('del') + '</button>';
             const size = (k.size_mb && k.size_mb > 0) ? ' · ' + k.size_mb.toFixed(0) + ' MB' : '';
             const prog = '<div id="' + progId + '" class="kern-progress" style="display:none;"></div>';
 
@@ -2195,13 +2215,13 @@ function escapeHtml(str) {
                 state = '<span id="kstate_' + key + '" class="kern-state ' + (k.is_installed ? 'ok' : 'warn') + '">' + escapeHTML(k.status_msg || 'WebKit 拟态') + '</span>';
             } else if (status === 'ready') {
                 state = '<span id="kstate_' + key + '" class="kern-state ok">已就绪' + size + '</span>' + prog;
-                action = (k.download_url ? '<button class="btn btn-outline btn-sm" id="' + btnId + '" onclick="downloadKernel(' + dlArgs + ')">重新下载</button>' : '') + delBtn;
+                action = (k.download_url ? '<button class="btn btn-outline btn-sm" id="' + btnId + '"' + kAttr + ' ' + dlClick + '>重新下载</button>' : '') + delBtn;
             } else if (status === 'corrupted') {
                 state = '<span id="kstate_' + key + '" class="kern-state bad">文件残缺' + (size ? '（残留' + size.slice(2) + '）' : '') + '</span>' + prog;
-                action = (k.download_url ? '<button class="btn btn-warning btn-sm" id="' + btnId + '" onclick="downloadKernel(' + dlArgs + ')">修复下载</button>' : '') + delBtn;
+                action = (k.download_url ? '<button class="btn btn-warning btn-sm" id="' + btnId + '"' + kAttr + ' ' + dlClick + '>修复下载</button>' : '') + delBtn;
             } else {
                 state = '<span id="kstate_' + key + '" class="kern-state idle">未下载</span>' + prog;
-                action = '<button class="btn btn-blue btn-sm" id="' + btnId + '" onclick="downloadKernel(' + dlArgs + ')">' + pfIcon('dl', 14) + '<span>下载</span></button>';
+                action = '<button class="btn btn-blue btn-sm" id="' + btnId + '"' + kAttr + ' ' + dlClick + '>' + pfIcon('dl', 14) + '<span>下载</span></button>';
             }
 
             const ms = /^\d+$/.test(String(k.milestone)) ? '<em>M' + k.milestone + '</em>' : '';
@@ -2340,11 +2360,6 @@ function escapeHtml(str) {
         function escapeHTML(str) {
             if (str === null || str === undefined) return '';
             return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-        }
-
-        function escapeQuotes(str) {
-            if (!str) return '';
-            return str.replace(/'/g, "\\'").replace(/"/g, '&quot;');
         }
 
         // 跨平台客户端保证全面触发自检与数据载入 (兼容 DOMContentLoaded 与已完成阶段)

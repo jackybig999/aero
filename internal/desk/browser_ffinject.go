@@ -233,3 +233,11 @@ func browserWriteFirefoxInject(appDir string, profileID int64, script string) er
 	}
 	return os.WriteFile(filepath.Join(dir, fmt.Sprintf("env-%d.sys.mjs", profileID)), []byte(mod), 0o644)
 }
+
+// browserRemoveFirefoxInject 删除一个环境的注入模块 env-<id>.sys.mjs（环境被删除时调用）；文件不存在是正常情况。
+func browserRemoveFirefoxInject(appDir string, profileID int64) {
+	if appDir == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(appDir, browserFFModuleDir, fmt.Sprintf("env-%d.sys.mjs", profileID)))
+}

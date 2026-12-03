@@ -291,6 +291,11 @@ func StopProfileInstance(profileID int64) error {
 	return nil
 }
 
+// chromeNeedsNoSandbox 只在 Linux 且 euid==0 时返回 true：此时 Chrome 拒绝在沙箱里启动。
+func chromeNeedsNoSandbox() bool {
+	return runtime.GOOS == "linux" && os.Geteuid() == 0
+}
+
 // FindFreePort 瞬间获取系统分配的空闲可用端口
 func FindFreePort(basePort int) (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -305,7 +310,7 @@ func FindFreePort(basePort int) (int, error) {
 			return port, nil
 		}
 	}
-	return basePort, nil
+	return 0, fmt.Errorf("没有可用的本机空闲端口（已尝试系统分配与 %d–%d）", basePort, basePort+99)
 }
 
 func configureChromeUserDataLocale(userDataDir string, fpCfg *FingerprintConfig) (string, string) {
@@ -389,11 +394,11 @@ func configureChromeUserDataLocale(userDataDir string, fpCfg *FingerprintConfig)
 	intlMap["selected_languages"] = acceptLangs
 	localState["intl"] = intlMap
 	if b, err := json.MarshalIndent(localState, "", "  "); err == nil {
-		_ = os.WriteFile(localStatePath, b, 0644)
+		_ = os.WriteFile(localStatePath, b, 0600)
 	}
 
 	defaultDir := filepath.Join(userDataDir, "Default")
-	_ = os.MkdirAll(defaultDir, 0755)
+	_ = os.MkdirAll(defaultDir, 0700)
 
 	return appLocale, acceptLangs
 }
@@ -465,9 +470,10 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	}
 
 	profileUserData := filepath.Join(dataDir, "profiles", strconv.FormatInt(profileID, 10), "userdata")
-	if err := os.MkdirAll(profileUserData, 0755); err != nil {
+	if err := os.MkdirAll(profileUserData, 0700); err != nil { // 环境数据含 Cookie 与登录态，只允许本用户访问
 		return nil, fmt.Errorf("创建 UserData 目录失败: %w", err)
 	}
+	_ = os.Chmod(profileUserData, 0700) // 旧版本建成的目录是 0755，顺手收紧（Windows 上无效果）
 
 	_ = os.Remove(filepath.Join(profileUserData, "SingletonLock"))
 	_ = os.Remove(filepath.Join(profileUserData, "lockfile"))
@@ -475,7 +481,6 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	appLocale, acceptLang := configureChromeUserDataLocale(profileUserData, fpCfg)
 
 	args := []string{
-		"--no-sandbox",
 		fmt.Sprintf("--user-data-dir=%s", profileUserData),
 		fmt.Sprintf("--lang=%s", appLocale),
 		fmt.Sprintf("--accept-lang=%s", acceptLang),
@@ -502,6 +507,12 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	if runtime.GOOS == "darwin" {
 		// 不读写 macOS 系统钥匙串（Chrome Safe Storage 条目会留在宿主上，且会弹授权框）；数据加密只在环境目录内。
 		args = append(args, "--use-mock-keychain")
+	}
+
+	// 沙箱默认保持开启；只有 Linux 上以 root（euid==0）运行时 Chrome 无法启用沙箱，才不得不关掉。
+	if chromeNeedsNoSandbox() {
+		args = append(args, "--no-sandbox")
+		log.Printf("[BROWSER] 环境 #%d：当前以 root 运行，Chrome 沙箱无法启用，已追加 --no-sandbox（建议改用普通用户运行）", profileID)
 	}
 
 	var fpScript string
@@ -592,13 +603,7 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		inj.AcceptLanguage = acceptLang
 		h, err := StartBrowserInjection(cdpPort, inj, log.Printf)
 		if err != nil {
-			_ = cmd.Process.Kill() // 浏览器没有注入保护，不保留；Wait 的 goroutine 会清理登记
-			go func() { _ = cmd.Wait() }()
-			activeInstancesMu.Lock()
-			if activeInstances[profileID] == inst {
-				delete(activeInstances, profileID)
-			}
-			activeInstancesMu.Unlock()
+			abortChromeAfterInjectFail(cmd, inst) // 浏览器没有注入保护，不保留
 			return nil, fmt.Errorf("指纹注入未能建立，已终止浏览器: %w", err)
 		}
 		inst.Injection = h
@@ -618,6 +623,21 @@ func LaunchChrome(chromePath, dataDir string, profileID int64, proxyCfg *ProxyCo
 	}()
 
 	return inst, nil
+}
+
+// abortChromeAfterInjectFail 注入没建立时杀掉浏览器、撤销登记，并在 Wait 回收之后关闭 ExitChan，
+// 让品牌窗口协程等监听者退出（不关闭就会泄漏协程）。
+func abortChromeAfterInjectFail(cmd *exec.Cmd, inst *ChromeInstance) {
+	_ = cmd.Process.Kill()
+	go func() {
+		_ = cmd.Wait()
+		close(inst.ExitChan)
+	}()
+	activeInstancesMu.Lock()
+	if activeInstances[inst.ProfileID] == inst {
+		delete(activeInstances, inst.ProfileID)
+	}
+	activeInstancesMu.Unlock()
 }
 
 // IsRunning 检查实例是否仍在运行
@@ -831,9 +851,10 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 	}
 
 	profileDir := filepath.Join(dataDir, "profiles", strconv.FormatInt(profileID, 10), "firefox_profile")
-	if err := os.MkdirAll(profileDir, 0755); err != nil {
+	if err := os.MkdirAll(profileDir, 0700); err != nil {
 		return nil, fmt.Errorf("创建 Firefox profile 目录失败: %w", err)
 	}
+	_ = os.Chmod(profileDir, 0700)
 
 	_ = os.Remove(filepath.Join(profileDir, "parent.lock"))
 	_ = os.Remove(filepath.Join(profileDir, "lock"))
@@ -855,12 +876,12 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 		}
 	}
 	userJsPath := filepath.Join(profileDir, "user.js")
-	if err := os.WriteFile(userJsPath, []byte(prefsContent), 0644); err != nil {
+	if err := os.WriteFile(userJsPath, []byte(prefsContent), 0600); err != nil {
 		return nil, fmt.Errorf("写入 user.js 失败: %w", err)
 	}
 
 	prefsJsPath := filepath.Join(profileDir, "prefs.js")
-	if err := os.WriteFile(prefsJsPath, []byte(prefsContent), 0644); err != nil {
+	if err := os.WriteFile(prefsJsPath, []byte(prefsContent), 0600); err != nil {
 		return nil, fmt.Errorf("挂载 prefs.js 失败: %w", err)
 	}
 
@@ -933,6 +954,13 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 		go BrowserBrandWindows(inst.PID, brand, inst.ExitChan)
 	}
 
+	// 启动器子进程必须 Wait 回收：否则它退出后成为僵尸，Signal(0) 仍然成功，监视协程永不退出。
+	launcherDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(launcherDone)
+	}()
+
 	go func() {
 		defer func() {
 			close(inst.ExitChan)
@@ -943,6 +971,12 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 			activeFirefoxMu.Unlock()
 			TrimProfileCaches(dataDir, profileID)
 		}()
+		// 非 Windows：启动器就是浏览器进程本身（脚本包装器也是 exec 过去），Wait 返回即退出。
+		if runtime.GOOS != "windows" {
+			<-launcherDone
+			return
+		}
+		// Windows：启动器可能先退出，真正的浏览器是它派生的子进程，按子进程轮询。
 		parentPID := cmd.Process.Pid
 		actualPID := parentPID
 		for {
@@ -1174,7 +1208,9 @@ func LaunchSafari(safariPath, dataDir string, profileID int64, proxyCfg *ProxyCo
 		<-cInst.ExitChan
 		close(inst.ExitChan)
 		activeSafariMu.Lock()
-		delete(activeSafari, profileID)
+		if activeSafari[profileID] == inst { // 只删自己：登记表里可能已是同一环境重新启动的新实例
+			delete(activeSafari, profileID)
+		}
 		activeSafariMu.Unlock()
 	}()
 

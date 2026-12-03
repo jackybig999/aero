@@ -7,6 +7,7 @@ package desk
 
 import (
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -99,55 +100,82 @@ func browserBrandWindows(rootPID int, b BrowserBrand, done <-chan struct{}) {
 			}
 		}
 	}()
-	iconed := map[uintptr]bool{}
+	st := &brandEnumState{prefix: prefix, big: big, small: small, iconed: map[uintptr]bool{}}
 	ticker := time.NewTicker(700 * time.Millisecond)
 	defer ticker.Stop()
-	// syscall.NewCallback 创建的回调不会被回收（总数有上限），所以只建一次，每轮只更新它读取的 pids。
-	var pids map[uint32]bool
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		var pid uint32
-		procGetWindowThreadProcID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if !pids[pid] {
-			return 1
-		}
-		if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
-			return 1
-		}
-		if owner, _, _ := procGetWindow.Call(hwnd, gwOwner); owner != 0 {
-			return 1
-		}
-		cls := make([]uint16, 64)
-		procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&cls[0])), 64)
-		if c := syscall.UTF16ToString(cls); c != "Chrome_WidgetWin_1" && c != "MozillaWindowClass" {
-			return 1
-		}
-		if !iconed[hwnd] {
-			if small != 0 {
-				procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, small)
-			}
-			if big != 0 {
-				procSendMessageW.Call(hwnd, wmSetIcon, iconBig, big)
-			}
-			iconed[hwnd] = true
-		}
-		text := brandWindowText(hwnd)
-		if text == "" || strings.HasPrefix(text, prefix) {
-			return 1
-		}
-		text = strings.TrimSuffix(text, titleSuffix)
-		text = strings.TrimSuffix(text, " - Chromium")
-		if p, err := syscall.UTF16PtrFromString(prefix + text); err == nil {
-			procSetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(p)))
-		}
-		return 1
-	})
 	for {
-		pids = browserDescendantPIDs(uint32(rootPID))
-		procEnumWindows.Call(cb, 0)
+		st.pids = browserDescendantPIDs(uint32(rootPID))
+		brandEnumOnce(st)
 		select {
 		case <-done:
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+// brandEnumState 是一轮 EnumWindows 要读写的状态；回调只通过包级指针拿到它。
+type brandEnumState struct {
+	prefix     string
+	big, small uintptr
+	pids       map[uint32]bool
+	iconed     map[uintptr]bool
+}
+
+var (
+	brandEnumMu  sync.Mutex      // 同一时刻只让一个环境的轮询占用回调
+	brandEnumCur *brandEnumState // 持有 brandEnumMu 时才可读写
+	// syscall.NewCallback 创建的回调不会被回收（总数有上限）：整个进程只建一次，每个环境共用。
+	brandEnumCB = syscall.NewCallback(brandEnumProc)
+)
+
+// brandEnumOnce 对 st 做一轮窗口枚举。
+func brandEnumOnce(st *brandEnumState) {
+	brandEnumMu.Lock()
+	brandEnumCur = st
+	procEnumWindows.Call(brandEnumCB, 0)
+	brandEnumCur = nil
+	brandEnumMu.Unlock()
+}
+
+func brandEnumProc(hwnd uintptr, _ uintptr) uintptr {
+	st := brandEnumCur
+	if st == nil {
+		return 0
+	}
+	var pid uint32
+	procGetWindowThreadProcID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if !st.pids[pid] {
+		return 1
+	}
+	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+		return 1
+	}
+	if owner, _, _ := procGetWindow.Call(hwnd, gwOwner); owner != 0 {
+		return 1
+	}
+	cls := make([]uint16, 64)
+	procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&cls[0])), 64)
+	if c := syscall.UTF16ToString(cls); c != "Chrome_WidgetWin_1" && c != "MozillaWindowClass" {
+		return 1
+	}
+	if !st.iconed[hwnd] {
+		if st.small != 0 {
+			procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, st.small)
+		}
+		if st.big != 0 {
+			procSendMessageW.Call(hwnd, wmSetIcon, iconBig, st.big)
+		}
+		st.iconed[hwnd] = true
+	}
+	text := brandWindowText(hwnd)
+	if text == "" || strings.HasPrefix(text, st.prefix) {
+		return 1
+	}
+	text = strings.TrimSuffix(text, titleSuffix)
+	text = strings.TrimSuffix(text, " - Chromium")
+	if p, err := syscall.UTF16PtrFromString(st.prefix + text); err == nil {
+		procSetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(p)))
+	}
+	return 1
 }

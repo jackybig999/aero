@@ -5,8 +5,8 @@ package desk
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -82,22 +82,32 @@ func (v *APIVault) getAllLocked() []*APIProviderConfig {
 	return res
 }
 
+// GetAll 返回所有提供商配置的拷贝：调用方在锁外读写它们，不会与 SaveKey/UpdateStatus 竞争。
 func (v *APIVault) GetAll() []*APIProviderConfig {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	return v.getAllLocked()
+	src := v.getAllLocked()
+	res := make([]*APIProviderConfig, len(src))
+	for i, p := range src {
+		cp := *p
+		res[i] = &cp
+	}
+	return res
 }
 
-func (v *APIVault) SaveKey(id, key, baseURL string) {
+// SaveKey 保存某个提供商的 Key 与 Base URL；写盘失败时回滚内存并返回错误，不假装成功。
+func (v *APIVault) SaveKey(id, key, baseURL string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if p, ok := v.providers[id]; ok {
-		p.APIKey = key
+	old, existed := v.providers[id]
+	var backup APIProviderConfig
+	if existed {
+		backup = *old
+		old.APIKey = key
 		if baseURL != "" {
-			p.BaseURL = baseURL
+			old.BaseURL = baseURL
 		}
-		v.saveLocked()
 	} else {
 		v.providers[id] = &APIProviderConfig{
 			ID:      id,
@@ -106,8 +116,16 @@ func (v *APIVault) SaveKey(id, key, baseURL string) {
 			BaseURL: baseURL,
 			Status:  "untested",
 		}
-		v.saveLocked()
 	}
+	if err := v.saveLocked(); err != nil {
+		if existed {
+			*old = backup
+		} else {
+			delete(v.providers, id)
+		}
+		return fmt.Errorf("保存 API 配置失败: %w", err)
+	}
+	return nil
 }
 
 func (v *APIVault) UpdateStatus(id, status string, latency int64, checkedAt string) {
@@ -118,13 +136,16 @@ func (v *APIVault) UpdateStatus(id, status string, latency int64, checkedAt stri
 		p.Status = status
 		p.LatencyMS = latency
 		p.LastChecked = checkedAt
-		v.saveLocked()
+		if err := v.saveLocked(); err != nil {
+			GlobalLogger.Log("WARN", "APIMATRIX", fmt.Sprintf("[%s] 状态写盘失败: %v", id, err))
+		}
 	}
 }
 
 func (v *APIVault) load() {
 	b, err := os.ReadFile(v.filePath)
 	if err == nil {
+		_ = os.Chmod(v.filePath, 0600) // 旧版本以 0644 写入；含明文 Key，顺手收紧（Windows 上无效果）
 		var list []*APIProviderConfig
 		if err := json.Unmarshal(b, &list); err == nil {
 			for _, item := range list {
@@ -146,13 +167,40 @@ func (v *APIVault) load() {
 	}
 }
 
-func (v *APIVault) saveLocked() {
-	list := v.getAllLocked()
-	b, err := json.MarshalIndent(list, "", "  ")
-	if err == nil {
-		_ = os.MkdirAll(filepath.Dir(v.filePath), 0755)
-		_ = os.WriteFile(v.filePath, b, 0644)
+// saveLocked 原子写盘：同目录临时文件（0600）写完并 fsync 后再 rename，崩溃或写满磁盘时不会留下半截文件。
+func (v *APIVault) saveLocked() error {
+	b, err := json.MarshalIndent(v.getAllLocked(), "", "  ")
+	if err != nil {
+		return err
 	}
+	dir := filepath.Dir(v.filePath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".apimatrix-*.tmp") // CreateTemp 创建的文件权限为 0600
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, v.filePath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 type Tester struct {
@@ -206,27 +254,9 @@ func (t *Tester) TestProvider(id string) (string, int64, error) {
 		return "untested", 0, fmt.Errorf("未配置 API Key")
 	}
 
-	var client *http.Client
-	if t.client != nil {
-		client = t.client
-	} else {
-		transport := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			DialContext: (&net.Dialer{
-				Timeout: 5 * time.Second,
-			}).DialContext,
-		}
-
-		if addr := t.currentProxy(); addr != "" {
-			if proxyURL, err := url.Parse("http://" + addr); err == nil {
-				transport.Proxy = http.ProxyURL(proxyURL)
-			}
-		}
-
-		client = &http.Client{
-			Transport: transport,
-			Timeout:   8 * time.Second,
-		}
+	client := t.newClient()
+	if t.client == nil {
+		defer client.CloseIdleConnections() // 每次测试新建传输层，用完关掉空闲连接
 	}
 
 	start := time.Now()
@@ -235,23 +265,14 @@ func (t *Tester) TestProvider(id string) (string, int64, error) {
 		testURL = target.DefaultURL
 	}
 
-	if id == "gemini" && target.APIKey != "" {
-		if parsedURL, err := url.Parse(testURL); err == nil {
-			q := parsedURL.Query()
-			if q.Get("key") == "" {
-				q.Set("key", target.APIKey)
-				parsedURL.RawQuery = q.Encode()
-				testURL = parsedURL.String()
-			}
-		}
-	}
+	// Gemini 的 Key 只放在 x-goog-api-key 头里，不拼进查询串：URL 会随错误写进日志与界面。
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, "GET", testURL, nil)
 	if err != nil {
-		return "error", 0, err
+		return "error", 0, errors.New("Base URL 无效") // 不回传原错误：url.Error 会带出完整 URL
 	}
 
 	req.Header.Set("User-Agent", "AERO-OS-KeyMatrix/2.0")
@@ -270,6 +291,7 @@ func (t *Tester) TestProvider(id string) (string, int64, error) {
 	status := "error"
 	if err != nil {
 		status = "error"
+		err = sanitizeRequestError(err) // 去掉 url.Error 里的完整 URL（Base URL 里可能带有 key 等参数）
 		GlobalLogger.Log("WARN", "APIMATRIX", fmt.Sprintf("[%s] 连通性测试异常 (%dms): %v", target.Name, latency, err))
 	} else {
 		defer resp.Body.Close()
@@ -286,4 +308,35 @@ func (t *Tester) TestProvider(id string) (string, int64, error) {
 	nowStr := time.Now().Format("15:04:05")
 	t.vault.UpdateStatus(id, status, latency, nowStr)
 	return status, latency, err
+}
+
+// sanitizeRequestError 去掉 *url.Error 携带的请求 URL，只留底层错误：URL 可能含有用户填写的凭据。
+func sanitizeRequestError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return fmt.Errorf("请求失败: %w", ue.Err)
+	}
+	return err
+}
+
+// newClient 返回测试用的 HTTP 客户端：注入的客户端优先，否则用默认 TLS 校验的传输层（经本地代理时走代理）。
+func (t *Tester) newClient() *http.Client {
+	if t.client != nil {
+		return t.client
+	}
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 5 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}
+	if addr := t.currentProxy(); addr != "" {
+		if proxyURL, err := url.Parse("http://" + addr); err == nil {
+			transport.Proxy = http.ProxyURL(proxyURL)
+		}
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   8 * time.Second,
+	}
 }

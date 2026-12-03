@@ -431,7 +431,7 @@ type CreateProfileRequest struct {
 	WebGLRenderer string `json:"webgl_renderer"`
 	CanvasNoise   bool   `json:"canvas_noise"`
 	AudioNoise    bool   `json:"audio_noise"`
-	WebRTCBlock   bool   `json:"webrtc_block"`
+	WebRTCBlock   bool   `json:"webrtc_block"`   // 当前未生效：只保存，启动时不读取（保留以兼容界面与存量配置）
 	GeoFollow     bool   `json:"geo_follow"`     // 启动时按出口 IP 更新国家、时区与语言
 	ProxyViaAero  bool   `json:"proxy_via_aero"` // 旧字段：等价于 ProxyChain="aero"
 	ProxyChain    string `json:"proxy_chain"`    // 住宅 IP（custom）的链式上一跳："aero" | "system" | ""
@@ -887,8 +887,31 @@ func (s *AppService) DeleteProfile(id int64) error {
 		return fmt.Errorf("删除环境数据库记录失败: %w", err)
 	}
 	profileDir := filepath.Join(s.DataDir, "profiles", strconv.FormatInt(id, 10))
-	_ = os.RemoveAll(profileDir)
+	removeFirefoxInjectModules(s.DataDir, id) // 注入脚本含该环境的指纹参数，随环境一并清掉
+	if err := os.RemoveAll(profileDir); err != nil {
+		// 数据库记录已删除，目录没删干净：把错误交给调用方，不假装成功。
+		return fmt.Errorf("环境记录已删除，但清理数据目录失败（可稍后手动删除 %s）: %w", profileDir, err)
+	}
 	return nil
+}
+
+// removeFirefoxInjectModules 删除本程序下载的各 Firefox 内核里属于该环境的注入模块 env-<id>.sys.mjs。
+func removeFirefoxInjectModules(dataDir string, id int64) {
+	kernelsDir := filepath.Join(dataDir, "kernels")
+	entries, err := os.ReadDir(kernelsDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "firefox") {
+			continue
+		}
+		bin := LocateDownloadedKernel(filepath.Join(kernelsDir, e.Name()), "firefox")
+		if bin == "" {
+			continue
+		}
+		BrowserRemoveFirefoxInject(filepath.Dir(bin), id)
+	}
 }
 
 // CloneProfile 克隆复制一个既有环境并生成独立微调指纹

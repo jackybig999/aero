@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -169,6 +170,39 @@ func (b *ClientBridge) SyncGeoData() (map[string]interface{}, error) {
 	return out, nil
 }
 
+// checkClientReply 检查客户端对“动作类”接口的应答：HTTP 状态码非 2xx（含 429），
+// 或应答体是 {"status":"error"}（客户端失败时返回 200 + 该体），都要作为错误交给调用方。
+func checkClientReply(resp *http.Response, what string) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var res struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &res) // 不是 JSON 时留空，下面按状态码处理
+
+	if res.Status == "error" {
+		msg := res.Error
+		if msg == "" {
+			msg = "未说明原因"
+		}
+		return fmt.Errorf("%s失败: %s", what, msg)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		msg := res.Error
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+			if r := []rune(msg); len(r) > 200 {
+				msg = string(r[:200])
+			}
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return fmt.Errorf("%s失败: 操作过于频繁，请稍后再试 (%d) %s", what, resp.StatusCode, msg)
+		}
+		return fmt.Errorf("%s失败 (HTTP %d): %s", what, resp.StatusCode, msg)
+	}
+	return nil
+}
+
 // Connect triggers network proxy/VPN connection
 func (b *ClientBridge) Connect() error {
 	resp, err := b.client.Post(b.endpoint+"/api/v1/connect", "application/json", nil)
@@ -176,7 +210,7 @@ func (b *ClientBridge) Connect() error {
 		return fmt.Errorf("connect request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	return nil
+	return checkClientReply(resp, "连接")
 }
 
 // Disconnect releases proxy/VPN session
@@ -186,7 +220,7 @@ func (b *ClientBridge) Disconnect() error {
 		return fmt.Errorf("disconnect request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	return nil
+	return checkClientReply(resp, "断开")
 }
 
 // SetMode sets proxy mode ("sysproxy" or "tun")
@@ -197,7 +231,7 @@ func (b *ClientBridge) SetMode(mode string) error {
 		return fmt.Errorf("set mode request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	return nil
+	return checkClientReply(resp, "切换模式")
 }
 
 // ImportSub imports a subscription URL into the client
@@ -208,7 +242,7 @@ func (b *ClientBridge) ImportSub(subURL string) error {
 		return fmt.Errorf("import subscription failed: %w", err)
 	}
 	defer resp.Body.Close()
-	return nil
+	return checkClientReply(resp, "导入订阅")
 }
 
 // Probe runs live latency probe
@@ -337,6 +371,7 @@ func (b *ClientBridge) SelectNode(address string) error {
 type ClientDaemon struct {
 	bridge      *ClientBridge
 	cmd         *exec.Cmd
+	done        chan struct{} // cmd.Wait 返回后关闭
 	startedByMe bool
 	mu          sync.Mutex
 }
@@ -374,6 +409,12 @@ func (d *ClientDaemon) EnsureRunning() error {
 
 	d.cmd = cmd
 	d.startedByMe = true
+	done := make(chan struct{})
+	d.done = done
+	go func() { // 守护进程自己退出时也要回收，不留僵尸
+		_ = cmd.Wait()
+		close(done)
+	}()
 
 	for i := 0; i < 25; i++ {
 		time.Sleep(200 * time.Millisecond)
@@ -394,8 +435,15 @@ func (d *ClientDaemon) Stop() {
 	if d.startedByMe && d.cmd != nil && d.cmd.Process != nil {
 		_ = d.bridge.Disconnect()
 		_ = d.cmd.Process.Kill()
+		if d.done != nil {
+			select { // Kill 之后等 Wait 回收，设上限避免卡住退出流程
+			case <-d.done:
+			case <-time.After(3 * time.Second):
+			}
+		}
 		log.Printf("[NETCORE] Stopped client daemon pid=%d", d.cmd.Process.Pid)
 		d.cmd = nil
+		d.done = nil
 		d.startedByMe = false
 	}
 }
@@ -414,18 +462,9 @@ func (d *ClientDaemon) findClientBinary() string {
 			filepath.Join(dir, "aero-client.exe"),
 			filepath.Join(dir, "aero-client-cli.exe"),
 			filepath.Join(dir, "aero-client"),
-			filepath.Join(dir, "..", "dist", "win", "aero-client.exe"),
-			filepath.Join(dir, "..", "..", "dist", "win", "aero-client.exe"),
 		)
 	}
-
-	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(cwd, "aero-client.exe"),
-			filepath.Join(cwd, "aero-client"),
-			filepath.Join(cwd, "dist", "win", "aero-client.exe"),
-		)
-	}
+	// 只认可执行文件同目录：不再从当前工作目录或上级目录查找，避免被放在那里的同名程序劫持。
 
 	for _, p := range candidates {
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {

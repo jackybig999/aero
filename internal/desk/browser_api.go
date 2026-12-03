@@ -416,6 +416,11 @@ func BrowserWriteFirefoxInject(appDir string, profileID int64, script string) er
 	return browserWriteFirefoxInject(appDir, profileID, script)
 }
 
+// BrowserRemoveFirefoxInject 删除一个环境在指定内核目录里的注入模块；appDir 为内核可执行文件所在目录。
+func BrowserRemoveFirefoxInject(appDir string, profileID int64) {
+	browserRemoveFirefoxInject(appDir, profileID)
+}
+
 // BrowserWriteFirefoxBrand 写 Firefox 的 Aero 样式：profile 里的 userChrome，appDir 非空时再写内核目录里的 autoconfig。
 func BrowserWriteFirefoxBrand(profileDir, appDir string, b BrowserBrand) error {
 	return browserWriteFirefoxBrand(profileDir, appDir, b)
