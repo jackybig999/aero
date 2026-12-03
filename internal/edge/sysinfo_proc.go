@@ -168,7 +168,8 @@ func collectLinuxMetricsFrom(procDir, rootDir string, prev *rawMetricsSample) (*
 		nextRaw.rxBytes = totalRx
 		nextRaw.txBytes = totalTx
 
-		if prev != nil && prev.rxBytes > 0 && totalRx >= prev.rxBytes && prev.sampleAt.Before(now) {
+		if prev != nil && prev.rxBytes > 0 && totalRx >= prev.rxBytes && totalTx >= prev.txBytes && prev.sampleAt.Before(now) {
+			// tx 同样不能回退（网卡重置/热插拔），否则无符号相减会下溢成天文数字
 			elapsed := now.Sub(prev.sampleAt).Seconds()
 			if elapsed > 0 {
 				m.NetRxRateKBps = round2(float64(totalRx-prev.rxBytes) / (1024.0 * elapsed))

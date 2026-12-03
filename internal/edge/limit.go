@@ -123,7 +123,15 @@ type BandwidthLimiter struct {
 	rate    float64 // bytes per second
 	burst   float64
 	buckets map[string]*bandwidthBucket
+	// lastSweep / maxBuckets：token 24h 轮换，桶表以完整 token 为键，必须定期清扫并设容量上限（持 mu）
+	lastSweep  time.Time
+	maxBuckets int
 }
+
+const (
+	defaultMaxBandwidthBuckets = 65536
+	bandwidthSweepInterval     = 30 * time.Second
+)
 
 type bandwidthBucket struct {
 	tokens float64
@@ -133,13 +141,15 @@ type bandwidthBucket struct {
 // NewBandwidthLimiter creates a BandwidthLimiter; bytesPerSec <= 0 disables limiting.
 func NewBandwidthLimiter(bytesPerSec int) *BandwidthLimiter {
 	if bytesPerSec <= 0 {
-		return &BandwidthLimiter{rate: 0, buckets: make(map[string]*bandwidthBucket)}
+		return &BandwidthLimiter{rate: 0, buckets: make(map[string]*bandwidthBucket), maxBuckets: defaultMaxBandwidthBuckets}
 	}
 	r := float64(bytesPerSec)
 	return &BandwidthLimiter{
 		rate:    r,
 		burst:   r * 2, // 2s burst capacity
 		buckets: make(map[string]*bandwidthBucket),
+
+		maxBuckets: defaultMaxBandwidthBuckets,
 	}
 }
 
@@ -177,6 +187,7 @@ func (l *BandwidthLimiter) tryTake(token string, n int) time.Duration {
 	now := time.Now()
 	b, ok := l.buckets[token]
 	if !ok {
+		l.sweepLocked(now)
 		b = &bandwidthBucket{tokens: l.burst, last: now}
 		l.buckets[token] = b
 	}
@@ -198,6 +209,35 @@ func (l *BandwidthLimiter) tryTake(token string, n int) time.Duration {
 		sec = 0.001
 	}
 	return time.Duration(sec * float64(time.Second))
+}
+
+// sweepLocked 清理桶表（持 mu）：空闲超过“补满时间 + 余量”的桶与新建桶等价，删除无损；
+// 仍超过容量上限（大量并发活跃 token）时淘汰最久未用的桶，宁可让其重新得到一次突发额度，也不让表无限增长。
+func (l *BandwidthLimiter) sweepLocked(now time.Time) {
+	maxB := l.maxBuckets
+	if maxB <= 0 {
+		maxB = defaultMaxBandwidthBuckets
+	}
+	if len(l.buckets) < maxB && now.Sub(l.lastSweep) < bandwidthSweepInterval {
+		return
+	}
+	l.lastSweep = now
+	idle := time.Duration(l.burst/l.rate*float64(time.Second)) + 5*time.Second
+	for k, b := range l.buckets {
+		if now.Sub(b.last) > idle {
+			delete(l.buckets, k)
+		}
+	}
+	for len(l.buckets) >= maxB {
+		var oldKey string
+		var oldAt time.Time
+		for k, b := range l.buckets {
+			if oldKey == "" || b.last.Before(oldAt) {
+				oldKey, oldAt = k, b.last
+			}
+		}
+		delete(l.buckets, oldKey)
+	}
 }
 
 // ==========================================
@@ -377,6 +417,18 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 		dialFn = net.DialTimeout
 	}
 
+	// 全局拨号信号量：WARP 通道与直连一样受并发上限约束，避免经 WARP 的拨号绕过上限耗尽资源。
+	if g != nil && g.sem != nil {
+		t := time.NewTimer(timeout)
+		select {
+		case g.sem <- struct{}{}:
+			t.Stop()
+			defer func() { <-g.sem }()
+		case <-t.C:
+			return nil, errDialQueueFull
+		}
+	}
+
 	var warpCfg *WarpRouteConfig
 	if g != nil {
 		warpCfg = g.warpCfg.Load()
@@ -385,6 +437,7 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 
 	// WARP 出站通道：当配置远端 VPS 运行了 Cloudflare WARP SOCKS5 代理时，
 	// 若开启 warpAll 或目标属于 AI 域名，经由 WARP 出口转发，消灭数据中心 IP 标记。
+	// 进入此分支的目标一律 fail-closed：WARP 不可用时拒绝，不回落直连。
 	if g != nil && hasWarp && (warpCfg.WarpAll || isTargetAIDomain(address)) {
 		if err := g.checkWarpTarget(address, timeout); err != nil {
 			return nil, err
@@ -401,23 +454,9 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 			}
 			log.Printf("[WARP-CIRCUIT-OPEN] Upstream WARP dial failed for %s (%v). Circuit tripped.", address, err)
 		}
-
-		if warpCfg.WarpAll || isTargetAIDomain(address) {
-			return nil, fmt.Errorf("%w: direct dial refused to prevent AI region leak (target: %s)", errWarpFailClosed, address)
-		}
-
-		log.Printf("[WARP-FALLBACK] Target %s dial via direct due to open circuit.", address)
+		return nil, fmt.Errorf("%w: direct dial refused to prevent AI region leak (target: %s)", errWarpFailClosed, address)
 	}
 
-	if g == nil || g.sem == nil {
-		return dialFn(network, address, timeout)
-	}
-	select {
-	case g.sem <- struct{}{}:
-		defer func() { <-g.sem }()
-	case <-time.After(timeout):
-		return nil, errDialQueueFull
-	}
 	return dialFn(network, address, timeout)
 }
 
@@ -897,10 +936,17 @@ func dialUDPViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.
 				relayIP = net.IPv4(127, 0, 0, 1)
 			}
 		} else {
-			ips, err := net.LookupIP(domain)
-			if err != nil || len(ips) == 0 {
+			// 解析 BND 域名必须有超时：上游 DNS 卡住时不能让拨号一直挂着
+			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			addrs, err := net.DefaultResolver.LookupIPAddr(rctx, domain)
+			rcancel()
+			if err != nil || len(addrs) == 0 {
 				_ = tcpConn.Close()
-				return nil, fmt.Errorf("socks5 resolve bnd domain %s failed: %w", domain, err)
+				return nil, fmt.Errorf("socks5 resolve bnd domain %s failed: %v", domain, err)
+			}
+			ips := make([]net.IP, 0, len(addrs))
+			for _, a := range addrs {
+				ips = append(ips, a.IP)
 			}
 			for _, ip := range ips {
 				if ip4 := ip.To4(); ip4 != nil {

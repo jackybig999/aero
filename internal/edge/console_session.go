@@ -26,6 +26,8 @@ const (
 	loginRateMax          = 10
 	loginRateWindow       = time.Minute
 	loginRateCap          = 4096
+	// consoleSessionSkew 是 iat 落在未来、exp 超过 TTL 时允许的时钟误差；超出视为异常 token。
+	consoleSessionSkew = 5 * time.Minute
 )
 
 type consoleSessionPayload struct {
@@ -151,6 +153,10 @@ func (s *ConsoleSessions) check(token string) (AdminAccount, string, sessionStat
 	}
 	now := s.now().UTC()
 	if now.Unix() >= p.Exp {
+		return AdminAccount{}, "", sessionStale
+	}
+	// 本节点签名但时间字段异常（时钟回拨、签发逻辑缺陷）：iat 在未来或 exp 远超 TTL 都不接受，要求重新登录
+	if p.Iat > now.Add(consoleSessionSkew).Unix() || p.Exp > now.Add(consoleSessionTTL+consoleSessionSkew).Unix() {
 		return AdminAccount{}, "", sessionStale
 	}
 	acct, err := s.accounts.Load()

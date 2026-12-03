@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"strconv"
 	"strings"
@@ -129,12 +130,18 @@ func (m *UsageMeter) Run(stop <-chan struct{}) {
 	for {
 		select {
 		case <-stop:
-			_ = m.Flush()
+			if err := m.Flush(); err != nil {
+				log.Printf("[USAGE] [WARN] final flush failed: %v", err)
+			}
 			return
 		case <-ticker.C:
-			_ = m.Flush()
+			if err := m.Flush(); err != nil {
+				log.Printf("[USAGE] [WARN] flush failed: %v", err)
+			}
 			if now := m.now(); now.Sub(lastPrune) > 24*time.Hour {
-				_ = m.store.prune(now.Add(-usageRetention).Unix())
+				if err := m.store.prune(now.Add(-usageRetention).Unix()); err != nil {
+					log.Printf("[USAGE] [WARN] prune failed: %v", err)
+				}
 				lastPrune = now
 			}
 		}

@@ -71,6 +71,28 @@ func (v *Validator) RemoveToken(token string) {
 	delete(v.tokens, token)
 }
 
+// snapshotToken 返回某个 token 当前登记的副本（不存在返回 nil），供落盘失败时回滚。
+func (v *Validator) snapshotToken(token string) *TokenInfo {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if info, ok := v.tokens[token]; ok {
+		cp := *info
+		return &cp
+	}
+	return nil
+}
+
+// restoreToken 把 token 恢复为 prev；prev 为 nil 表示原来不存在，需删除。
+func (v *Validator) restoreToken(token string, prev *TokenInfo) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if prev == nil {
+		delete(v.tokens, token)
+		return
+	}
+	v.tokens[token] = prev
+}
+
 // replaceTokens 原子替换全部 token（Reload 使用）。
 func (v *Validator) replaceTokens(tokens map[string]*TokenInfo) {
 	v.mu.Lock()
@@ -239,10 +261,15 @@ func (s *TokenStore) saveLocked() error {
 func (s *TokenStore) Ensure(token, label string, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.v.snapshotToken(token)
 	if !s.v.Validate(token) {
 		s.v.AddToken(token, label, ttl)
 	}
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.v.restoreToken(token, prev) // 落盘失败回滚内存，避免内存与磁盘分叉
+		return err
+	}
+	return nil
 }
 
 // Add adds a new token and persists it to disk
@@ -262,8 +289,13 @@ func (s *TokenStore) Add(token, label string, ttl time.Duration) error {
 	if label == "" {
 		label = "user"
 	}
+	prev := s.v.snapshotToken(token)
 	s.v.AddToken(token, label, ttl)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.v.restoreToken(token, prev) // 落盘失败回滚内存，避免内存与磁盘分叉
+		return err
+	}
+	return nil
 }
 
 // AddReturn adds a new token and returns the token string
@@ -285,8 +317,13 @@ func (s *TokenStore) AddReturn(token, label string, ttl time.Duration) (string, 
 func (s *TokenStore) Remove(token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.v.snapshotToken(token)
 	s.v.RemoveToken(token)
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.v.restoreToken(token, prev) // 落盘失败回滚：token 仍然有效且与磁盘一致，调用方据错误决定是否继续
+		return err
+	}
+	return nil
 }
 
 // List returns all persisted tokens

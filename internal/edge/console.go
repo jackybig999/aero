@@ -41,6 +41,11 @@ var consoleJS []byte
 var validUsernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_@.-]{2,64}$`)
 var validCodeRegex = regexp.MustCompile(`^[a-z0-9]{6}$`)
 
+// validSubSlugRegex 约束订阅 slug（用户名最长 64 + 6 位随机码）；不允许引号、反斜杠、尖括号与空白。
+var validSubSlugRegex = regexp.MustCompile(`^[a-zA-Z0-9_@.-]{2,72}$`)
+
+func validSubSlug(s string) bool { return validSubSlugRegex.MatchString(s) }
+
 // ConsoleHandler provides the embedded Web Console routes, authentication, and REST APIs.
 type ConsoleHandler struct {
 	adminKey         string
@@ -239,8 +244,17 @@ func (h *ConsoleHandler) serveLogin(w http.ResponseWriter, r *http.Request) bool
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid credentials"}`))
 	}
+	// 存储/密钥自身故障（账号文件损坏、会话签名器不可用）不是凭据错误：返回 500 并记日志，
+	// 不计入共用封禁表，免得管理员被自己的坏文件锁在外面。
+	unavailable := func(why string, err error) {
+		log.Printf("[CONSOLE] [ERROR] login unavailable: %s: %v", why, err)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"login unavailable"}`))
+	}
 	if h.accounts == nil || h.sessions == nil {
-		writeInvalid()
+		unavailable("session store not initialized", errors.New("accounts or sessions nil"))
 		return true
 	}
 	if _, lerr := h.accounts.Load(); errors.Is(lerr, ErrAdminAccountNotFound) {
@@ -248,16 +262,23 @@ func (h *ConsoleHandler) serveLogin(w http.ResponseWriter, r *http.Request) bool
 			log.Printf("[CONSOLE] admin account not initialized: run `aero admin init`")
 		})
 	}
-	verified, _, verr := h.accounts.Verify(req.Username, req.Password)
-	if verr != nil || !verified {
+	verified, epoch, verr := h.accounts.Verify(req.Username, req.Password)
+	if verr != nil {
+		unavailable("verify", verr)
+		return true
+	}
+	if !verified {
 		writeInvalid()
 		return true
 	}
 	acct, err := h.accounts.Load()
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"account unavailable"}`))
+		unavailable("load account", err)
+		return true
+	}
+	// Verify 与 Load 之间若改过密码，epoch 会不同：旧密码不能换到新 epoch 的会话。
+	if acct.Epoch != epoch || subtle.ConstantTimeCompare([]byte(acct.Username), []byte(req.Username)) != 1 {
+		writeInvalid()
 		return true
 	}
 	tok, exp, err := h.sessions.Issue(acct)
@@ -836,6 +857,14 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 
 	slug := req.Username + code
 
+	// 同 slug 已存在：拒绝（否则旧 token 失去订阅引用却仍有效，界面也删不掉）
+	if _, exists := h.subStore.GetUserSub(slug); exists {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"user already exists"}`))
+		return
+	}
+
 	// Calculate token TTL (default 100 years for permanent valid subscriptions)
 	ttl := 100 * 365 * 24 * time.Hour
 	if req.ExpireAt > 0 {
@@ -987,8 +1016,15 @@ func (h *ConsoleHandler) handleAPIDeleteUser(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Purge token
+	// 撤销失败时不删订阅（否则重启后 token 复活且无处可删）
 	if foundSub.Token != "" && h.tokenStore != nil {
-		_ = h.tokenStore.Remove(foundSub.Token)
+		if err := h.tokenStore.Remove(foundSub.Token); err != nil {
+			log.Printf("[CONSOLE] [WARN] revoke token failed: %v", err)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"revoke token failed"}`))
+			return
+		}
 	}
 	// Delete sub
 	if err := h.subStore.DeleteUserSub(targetSlug); err != nil {
