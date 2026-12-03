@@ -127,49 +127,56 @@ func (s *NodeService) GetNode(id uint64) (*Node, error) {
 	return nil, errors.New("node not found")
 }
 
-func (s *NodeService) ListAll() ([]Node, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// needsRegion 判断节点的 Region 是否还是占位值，需要经外网解析。
+func needsRegion(region string) bool {
+	return region == "" || region == "node" || region == "edge" || strings.HasPrefix(region, "VPS") || !strings.Contains(region, "AS")
+}
+
+// listNodes 返回节点快照：外网解析区域（ResolveIPRegion 最多 3 秒）放在锁外，避免被无关请求拖住全部节点操作。
+func (s *NodeService) listNodes(onlyAvailable bool) []Node {
+	type pending struct {
+		idx int
+		id  uint64
+		ip  string
+	}
 	var list []Node
+	var todo []pending
+	s.mu.RLock()
 	for _, n := range s.nodes {
+		if onlyAvailable && !n.Status {
+			continue
+		}
 		item := *n
-		if item.Region == "" || item.Region == "node" || item.Region == "edge" || strings.HasPrefix(item.Region, "VPS") || !strings.Contains(item.Region, "AS") {
-			targetIP := item.IP
-			if targetIP == "" {
-				targetIP = item.Address
+		if needsRegion(item.Region) {
+			ip := item.IP
+			if ip == "" {
+				ip = item.Address
 			}
-			if targetIP != "" {
-				item.Region = ResolveIPRegion(targetIP)
-				n.Region = item.Region
+			if ip != "" {
+				todo = append(todo, pending{idx: len(list), id: n.ID, ip: ip})
 			}
 		}
 		list = append(list, item)
 	}
-	return list, nil
+	s.mu.RUnlock()
+	for _, p := range todo {
+		list[p.idx].Region = ResolveIPRegion(p.ip)
+	}
+	if len(todo) > 0 {
+		s.mu.Lock()
+		for _, p := range todo {
+			if n, ok := s.nodes[p.id]; ok && needsRegion(n.Region) {
+				n.Region = list[p.idx].Region
+			}
+		}
+		s.mu.Unlock()
+	}
+	return list
 }
 
-func (s *NodeService) ListAvailable() ([]Node, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var list []Node
-	for _, n := range s.nodes {
-		if n.Status {
-			item := *n
-			if item.Region == "" || item.Region == "node" || item.Region == "edge" || strings.HasPrefix(item.Region, "VPS") || !strings.Contains(item.Region, "AS") {
-				targetIP := item.IP
-				if targetIP == "" {
-					targetIP = item.Address
-				}
-				if targetIP != "" {
-					item.Region = ResolveIPRegion(targetIP)
-					n.Region = item.Region
-				}
-			}
-			list = append(list, item)
-		}
-	}
-	return list, nil
-}
+func (s *NodeService) ListAll() ([]Node, error) { return s.listNodes(false), nil }
+
+func (s *NodeService) ListAvailable() ([]Node, error) { return s.listNodes(true), nil }
 
 func (s *NodeService) Heartbeat(id uint64, version string) error {
 	s.mu.Lock()
@@ -186,41 +193,51 @@ func (s *NodeService) Heartbeat(id uint64, version string) error {
 }
 
 func (s *NodeService) ProbeNode(id uint64) (bool, int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	n, ok := s.nodes[id]
 	if !ok {
+		s.mu.RUnlock()
 		return false, 0, errors.New("node not found")
 	}
 	targetHost := strings.TrimSpace(n.IP)
 	if n.Address != "" {
 		targetHost = strings.TrimSpace(n.Address)
 	}
+	targetPort := n.Port
+	s.mu.RUnlock()
 	if host, _, err := net.SplitHostPort(targetHost); err == nil {
 		targetHost = host
 	}
-	targetPort := n.Port
 	if targetPort <= 0 {
 		targetPort = 443
 	}
 	targetAddr := net.JoinHostPort(targetHost, fmt.Sprint(targetPort))
 
+	// 拨号最长 3 秒：不得持有 NodeService 全局锁（否则一个无关请求就能阻塞全部节点操作）。
 	start := time.Now()
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := dialer.Dial("tcp", targetAddr)
 	now := time.Now()
 	if err != nil {
-		n.Status = false
-		n.UpdatedAt = now
+		s.mu.Lock()
+		if cur, ok := s.nodes[id]; ok {
+			cur.Status = false
+			cur.UpdatedAt = now
+		}
+		s.mu.Unlock()
 		return false, 0, fmt.Errorf("连通性探测失败 (%s: %w)", targetAddr, err)
 	}
-	defer conn.Close()
+	_ = conn.Close()
 
 	latency := time.Since(start).Milliseconds()
-	n.Status = true
-	n.LatencyMS = latency
-	n.LastHeartbeat = &now
-	n.UpdatedAt = now
+	s.mu.Lock()
+	if cur, ok := s.nodes[id]; ok {
+		cur.Status = true
+		cur.LatencyMS = latency
+		cur.LastHeartbeat = &now
+		cur.UpdatedAt = now
+	}
+	s.mu.Unlock()
 	return true, latency, nil
 }
 
@@ -352,6 +369,19 @@ func (h *NodeHandler) Get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": n})
 }
 
+// validAgentVersion 限制心跳上报的版本号格式（只含字母数字与 ._+-，≤64 字节），防止把任意文本写进节点记录。
+func validAgentVersion(v string) bool {
+	if len(v) == 0 || len(v) > 64 {
+		return false
+	}
+	for _, c := range v {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '+' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *NodeHandler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
 	var req struct {
@@ -365,6 +395,10 @@ func (h *NodeHandler) Heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.AgentVersion != "" {
+		if !validAgentVersion(req.AgentVersion) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": "invalid agent_version"})
+			return
+		}
 		if err := h.svc.Heartbeat(id, req.AgentVersion); err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"code": 1001, "message": err.Error(), "online": false})
 			return
@@ -1354,7 +1388,7 @@ func (s *FileVPSStore) GetCredentials(id uint64) (*Credentials, error) {
 		}
 		plain, err := s.box.Decrypt(encPass)
 		if err != nil {
-			return nil, fmt.Errorf("ssh password of vps %d cannot be decrypted (check SSH_CRED_KEY/HMAC_SECRET and %s): %w: %v", id, credKeyFile, errCredentialDecrypt, err)
+			return nil, fmt.Errorf("ssh password of vps %d cannot be decrypted (check SSH_CRED_KEY and %s): %w: %v", id, credKeyFile, errCredentialDecrypt, err)
 		}
 		pass = plain
 	}
@@ -1382,7 +1416,7 @@ type EndpointInfo struct {
 	Port     int    `json:"port"`
 	AdminKey string `json:"admin_key"`
 	HasAdmin bool   `json:"has_admin"`
-	// MeteringKey 是节点 C6 计量只读密钥（usage_api 开启后经 SSH 只读回读）；只用于拉取 /v1/usage，
+	// MeteringKey 是节点 C6 计量只读密钥（usage_api 开启后经 C13 /admin/v1/usage-api 获取）；只用于拉取 /v1/usage，
 	// 不经管理接口返回（见 public）。
 	MeteringKey string    `json:"metering_key,omitempty"`
 	Installed   bool      `json:"installed"`
@@ -1436,7 +1470,11 @@ func NewEndpointStore(path string) (*EndpointStore, error) {
 		path:  path,
 		items: make(map[uint64]EndpointInfo),
 	}
-	_ = es.load()
+	// 文件不存在才当作空表；读不了或 JSON 损坏必须让启动失败——管理密钥只存在这里，
+	// 静默当空表会让下一次 Upsert 整体覆盖，丢光全部节点的管理密钥。
+	if err := es.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("load endpoint store %s: %w", path, err)
+	}
 	return es, nil
 }
 
@@ -1466,11 +1504,18 @@ func (s *EndpointStore) persistLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	// 临时文件 fsync 后再 rename，再 fsync 目录：断电不会留下截断的 JSON。
+	if err := writeFileAtomic0600(s.path, b); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(s.path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (s *EndpointStore) Upsert(ep EndpointInfo) error {
@@ -1752,6 +1797,7 @@ func (h *VPSHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/vps/{id}/diagnose/", h.Diagnose)
 	mux.HandleFunc("POST /api/v1/vps/{id}/cert/renew/", h.RenewCert)
 	mux.HandleFunc("POST /api/v1/vps/{id}/install-aero/", h.InstallAero)
+	mux.HandleFunc("POST /api/v1/vps/{id}/forget-hostkey/", h.ForgetHostKey)
 }
 
 func parseVPSID(r *http.Request) (uint64, error) {
@@ -1925,6 +1971,29 @@ func (h *VPSHandler) VerifyDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"code": 0, "data": res})
+}
+
+// ForgetHostKey 重置该主机记录的 SSH 指纹（目标主机重装系统后指纹会变；仅管理员，Gate 对非 user-open 接口要求 staff）。
+func (h *VPSHandler) ForgetHostKey(w http.ResponseWriter, r *http.Request) {
+	id, err := parseVPSID(r)
+	if err != nil {
+		writeJSON(w, 422, errResp(1002, "invalid vps id"))
+		return
+	}
+	cred, err := h.svc.store.GetCredentials(id)
+	if err != nil {
+		writeJSON(w, 404, errResp(1001, "vps not found"))
+		return
+	}
+	port := cred.SSHPort
+	if port <= 0 {
+		port = 22
+	}
+	if err := sshHostKeys.Forget(cred.IP, port); err != nil {
+		writeJSON(w, 500, errResp(1006, "reset host key failed"))
+		return
+	}
+	writeJSON(w, 200, map[string]any{"code": 0, "message": "ssh host key reset; the next install/upgrade will record a new one"})
 }
 
 func (h *VPSHandler) CFStatus(w http.ResponseWriter, r *http.Request) {

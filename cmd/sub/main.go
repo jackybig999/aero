@@ -151,6 +151,10 @@ func main() {
 	payOutSvc := sub.NewPayOutService(ledgerSvc)
 
 	// 5. AERO Endpoints & SNI Matrix & Subscriptions
+	// SSH 主机指纹库：首次连接记录、之后严格校验；文件损坏时启动失败，不静默放行
+	if err := sub.OpenSSHHostKeyStore(filepath.Join(dataDir, "ssh_known_hosts.json")); err != nil {
+		log.Fatalf("ssh host key store: %v", err)
+	}
 	epPath := filepath.Join(dataDir, "aero_endpoints.json")
 	epStore, err := sub.NewEndpointStore(epPath)
 	if err != nil {

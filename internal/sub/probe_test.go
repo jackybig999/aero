@@ -12,23 +12,26 @@ import (
 	"time"
 )
 
+// 归属查询用本地假服务（不联网）：区域由国家/城市/AS 拼成，且返回里的标记被净化；接口失败时回落到固定文案。
 func TestResolveIPRegionAndASN(t *testing.T) {
-	// Test IP known to have ASN
-	region := ResolveIPRegion("1.1.1.1")
-	if region == "" {
-		t.Fatalf("expected non-empty region for 1.1.1.1")
-	}
-	t.Logf("1.1.1.1 resolved region: %s", region)
-	// Check that it contains AS
-	if !strings.Contains(region, "AS") {
-		t.Errorf("expected region to contain AS, got: %s", region)
-	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "198.51.100.9") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"success","country":"Hong Kong","countryCode":"HK","city":"<b>Central</b>","as":"AS13335 Cloudflare"}`))
+	}))
+	defer srv.Close()
+	prev := geoAPIBase
+	geoAPIBase = srv.URL + "/json/"
+	t.Cleanup(func() { geoAPIBase = prev })
 
-	// Test fallback or local
-	localRegion := ResolveIPRegion("127.0.0.1")
-	t.Logf("127.0.0.1 resolved region: %s", localRegion)
-	if localRegion == "" {
-		t.Errorf("expected non-empty fallback region for 127.0.0.1")
+	region := ResolveIPRegion("198.51.100.7")
+	if !strings.Contains(region, "AS13335") || strings.ContainsAny(region, "<>") || !strings.Contains(region, "Central") {
+		t.Fatalf("region = %q，应含 AS 号、城市，且不含 HTML 标记", region)
+	}
+	if fb := ResolveIPRegion("198.51.100.9"); fb != "全球骨干接入点 (AS-Direct)" {
+		t.Fatalf("接口失败应回落到固定文案，got %q", fb)
 	}
 }
 

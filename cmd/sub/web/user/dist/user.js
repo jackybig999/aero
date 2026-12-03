@@ -331,11 +331,11 @@
           <tbody>
             ${data.servers.map(s => `
               <tr>
-                <td><b>${s.name}</b></td>
-                <td><code>${s.address}</code></td>
-                <td><code>${s.sni || 'edge.microsoft.com'}</code></td>
-                <td><span class="tag tag-blue">${(s.protocol || 'quic').toUpperCase()} (H3)</span></td>
-                <td><span class="tag tag-green">${s.purityScore || 100} 分</span></td>
+                <td><b>${escapeHtml(s.name)}</b></td>
+                <td><code>${escapeHtml(s.address)}</code></td>
+                <td><code>${escapeHtml(s.sni || 'edge.microsoft.com')}</code></td>
+                <td><span class="tag tag-blue">${escapeHtml((s.protocol || 'quic').toUpperCase())} (H3)</span></td>
+                <td><span class="tag tag-green">${escapeHtml(s.purityScore || 100)} 分</span></td>
                 <td><span class="dot dot-green"></span> 在线就绪</td>
               </tr>
             `).join('')}
@@ -354,7 +354,7 @@
           客户端输入此链接即可直接载入全部绑定的高速边缘节点。支持 Windows / macOS / Linux / iOS / Android。
         </div>
         <div style="display:flex;gap:10px;margin-bottom:14px">
-          <input type="text" id="subUrlInput" class="input-text" style="flex:1" readonly value="${subUrl}" />
+          <input type="text" id="subUrlInput" class="input-text" style="flex:1" readonly value="${escapeHtml(subUrl)}" />
           <button class="btn btn-primary" id="btnCopySub">一键复制链接</button>
         </div>
         <div style="display:flex;gap:24px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;flex-wrap:wrap">
@@ -400,12 +400,12 @@
       <tr>
         <td>
           <span class="dot ${n.status === 'online' || n.status === true ? 'dot-green' : 'dot-red'}"></span>
-          <b>${n.name || n.address || '边缘节点'}</b>
+          <b>${escapeHtml(n.name || n.address || '边缘节点')}</b>
         </td>
-        <td>${n.region || '全球节点'}</td>
-        <td><span class="tag tag-blue">${n.latency_ms ? n.latency_ms + 'ms' : (n.latency || '35ms')}</span></td>
-        <td>${n.bandwidth_mbps ? n.bandwidth_mbps + ' Mbps' : (n.bandwidth || '1000 Mbps 全双工')}</td>
-        <td><span class="tag tag-muted">${(n.protocol || 'quic').toUpperCase()} (H3)</span></td>
+        <td>${escapeHtml(n.region || '全球节点')}</td>
+        <td><span class="tag tag-blue">${escapeHtml(n.latency_ms ? n.latency_ms + 'ms' : (n.latency || '35ms'))}</span></td>
+        <td>${escapeHtml(n.bandwidth_mbps ? n.bandwidth_mbps + ' Mbps' : (n.bandwidth || '1000 Mbps 全双工'))}</td>
+        <td><span class="tag tag-muted">${escapeHtml((n.protocol || 'quic').toUpperCase())} (H3)</span></td>
       </tr>
     `).join('');
   }

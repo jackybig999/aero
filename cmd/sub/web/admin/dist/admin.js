@@ -1145,8 +1145,8 @@ async function refreshCertModal(id) {
       $('certModeText').textContent = c.mode || 'autocert (Let\'s Encrypt ECC-256)';
       $('certDomainText').textContent = c.domain || (v?.domain || '—');
       $('certStatusTag').innerHTML = c.ok
-        ? `<span class="tag tag-green">🟢 有效正常 (${c.detail || ''})</span>`
-        : `<span class="tag tag-red">🔴 异常 / 待签发 (${c.detail || ''})</span>`;
+        ? `<span class="tag tag-green">🟢 有效正常 (${escapeHtml(c.detail || '')})</span>`
+        : `<span class="tag tag-red">🔴 异常 / 待签发 (${escapeHtml(c.detail || '')})</span>`;
       $('certExpiryText').textContent = c.not_after || '—';
       $('certDaysLeftText').textContent = c.days_left != null ? `${c.days_left} 天` : '—';
       $('certDirText').textContent = `${c.file_count || 1} 个证书文件 · ${c.dir || '/var/lib/aero/certs'}`;
@@ -1495,7 +1495,7 @@ async function loadAeroVpsList() {
       currentAeroVpsId = String(items[0].id);
     }
   } catch (e) {
-    sel.innerHTML = `<option value="">加载失败: ${e.message}</option>`;
+    sel.innerHTML = `<option value="">加载失败: ${escapeHtml(e.message)}</option>`;
   }
 }
 
@@ -1906,7 +1906,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
             <span>🚀</span> 官方源最新版本升级检测：
           </div>
           <div style="font-size:12px;line-height:1.6">
-            1. 当前运行版本: <code>${installedVer}</code> -> 官方最新发布: <code>${releaseTag}</code><br/>
+            1. 当前运行版本: <code>${escapeHtml(installedVer)}</code> -> 官方最新发布: <code>${escapeHtml(releaseTag)}</code><br/>
             2. 升级将无缝热重载边缘服务，<strong>绝不丢失已配置的 Token 凭据与用户订阅</strong><br/>
             3. 点击下方【确认升级至最新版本】开始执行热重载流水线。
           </div>
@@ -1933,7 +1933,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
         stepper.innerHTML = `
           <div class="step-item" style="display:flex;justify-content:space-between;padding:6px 10px;background:var(--bg);border-radius:4px;font-size:12px;border:1px solid var(--line)">
             <span>1. 目标主机当前版本</span>
-            <span class="tag tag-blue">${installedVer || '旧版本'}</span>
+            <span class="tag tag-blue">${escapeHtml(installedVer || '旧版本')}</span>
           </div>
           <div class="step-item" style="display:flex;justify-content:space-between;padding:6px 10px;background:var(--bg);border-radius:4px;font-size:12px;border:1px solid var(--line)">
             <span>2. 官方 Release 最新版本</span>

@@ -18,6 +18,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -147,12 +148,7 @@ func isPublicAPI(method, path string) bool {
 	if method == http.MethodGet && (path == "/api/v1/payments/in/channels/" || path == "/api/v1/payments/in/channels") {
 		return true
 	}
-	if method == http.MethodGet && (path == "/api/v1/nodes/" || path == "/api/v1/nodes/available/") {
-		return true
-	}
-	if method == http.MethodPost && strings.HasPrefix(path, "/api/v1/nodes/") && strings.HasSuffix(path, "/heartbeat/") {
-		return true
-	}
+	// 节点列表、可用节点与心跳不是公开接口：节点的地址/端口属于敏感信息，心跳会改写节点状态。
 	if method == http.MethodPost && strings.HasPrefix(path, "/api/v1/webhooks/") {
 		return true
 	}
@@ -170,6 +166,10 @@ func isUserOpenAPI(method, path string) bool {
 		return true
 	}
 	if method == http.MethodGet && path == "/api/v1/auth/me/" {
+		return true
+	}
+	// 已登录用户在用户中心里选节点需要可用节点列表（完整列表与心跳仅管理员）。
+	if method == http.MethodGet && path == "/api/v1/nodes/available/" {
 		return true
 	}
 	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/users/") && strings.HasSuffix(path, "/traffic/") {
@@ -572,33 +572,59 @@ func parseReqVPSID(r *http.Request) (uint64, error) {
 	}
 }
 
+// vpsBusy 保证同一台 VPS 同一时刻只有一个安装/卸载任务：并发安装会让节点上写入的管理密钥与中台登记的不一致。
+var (
+	vpsBusyMu sync.Mutex
+	vpsBusy   = map[uint64]bool{}
+)
+
+func tryLockVPS(id uint64) bool {
+	vpsBusyMu.Lock()
+	defer vpsBusyMu.Unlock()
+	if vpsBusy[id] {
+		return false
+	}
+	vpsBusy[id] = true
+	return true
+}
+
+func unlockVPS(id uint64) {
+	vpsBusyMu.Lock()
+	delete(vpsBusy, id)
+	vpsBusyMu.Unlock()
+}
+
 func (h *AeroHandler) Install(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		VPSID uint64 `json:"vps_id"`
 		Port  int    `json:"port"`
 	}
-	body, err := io.ReadAll(r.Body)
-	if err == nil && len(body) > 0 {
-		if err := json.Unmarshal(body, &req); err != nil {
-			writeJSON(w, http.StatusBadRequest, errResp(1001, "invalid json body: "+err.Error()))
-			return
-		}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errResp(1001, "invalid json body: "+err.Error()))
+		return
 	}
 	if req.VPSID == 0 {
-		vpsID, err := parseReqVPSID(r)
-		if err != nil {
-			writeJSON(w, 422, errResp(1002, "vps_id required"))
-			return
-		}
-		req.VPSID = vpsID
+		writeJSON(w, 422, errResp(1002, "vps_id required"))
+		return
+	}
+	if req.Port != 0 && (req.Port < 1 || req.Port > 65535) {
+		writeJSON(w, 422, errResp(1002, "port must be 1-65535"))
+		return
 	}
 	cred, err := h.svc.store.GetCredentials(req.VPSID)
 	if err != nil {
 		writeCredentialsError(w, err)
 		return
 	}
+	if !tryLockVPS(req.VPSID) {
+		writeJSON(w, http.StatusConflict, errResp(1005, "该主机已有安装/卸载任务在进行"))
+		return
+	}
 	task := globalTaskManager.CreateTask("install", req.VPSID, cred.Name, DefaultInstallSteps())
-	go RunInstallTask(task.ID, req.VPSID, req.Port, h.svc)
+	go func() {
+		defer unlockVPS(req.VPSID)
+		RunInstallTask(task.ID, req.VPSID, req.Port, h.svc)
+	}()
 	writeJSON(w, 201, map[string]any{"code": 0, "data": task})
 }
 
@@ -613,8 +639,15 @@ func (h *AeroHandler) Uninstall(w http.ResponseWriter, r *http.Request) {
 		writeCredentialsError(w, err)
 		return
 	}
+	if !tryLockVPS(vpsID) {
+		writeJSON(w, http.StatusConflict, errResp(1005, "该主机已有安装/卸载任务在进行"))
+		return
+	}
 	task := globalTaskManager.CreateTask("uninstall", vpsID, cred.Name, DefaultUninstallSteps())
-	go RunUninstallTask(task.ID, vpsID, h.svc)
+	go func() {
+		defer unlockVPS(vpsID)
+		RunUninstallTask(task.ID, vpsID, h.svc)
+	}()
 	writeJSON(w, 200, map[string]any{"code": 0, "data": task})
 }
 

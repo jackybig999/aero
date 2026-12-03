@@ -137,9 +137,10 @@ func edgeAuthKey(vpsID uint64, port int, key string) string {
 type edgeAuthOutcome int
 
 const (
-	edgeAuthNeutral  edgeAuthOutcome = iota // 网络错误、无法判断（对密钥好坏不作结论）
-	edgeAuthAccepted                        // 节点接受了密钥
-	edgeAuthRejected                        // 节点拒绝了密钥
+	edgeAuthNeutral       edgeAuthOutcome = iota // 网络错误、无法判断（对密钥好坏不作结论）
+	edgeAuthAccepted                             // 节点接受了密钥
+	edgeAuthRejected                             // 节点拒绝了密钥
+	edgeAuthRejectedTwice                        // 节点拒绝了密钥，且预检 status 也被拒（节点侧共计 2 次失败）
 )
 
 // edgeAuthAcquire 在一次加锁内完成“检查 + 占用名额”；放行时调用方必须随后调用 edgeAuthRelease。
@@ -192,8 +193,11 @@ func edgeAuthRelease(vpsID uint64, port int, key string, out edgeAuthOutcome) {
 	switch out {
 	case edgeAuthAccepted:
 		st.fails, st.until = 0, time.Time{}
-	case edgeAuthRejected:
+	case edgeAuthRejected, edgeAuthRejectedTwice:
 		st.fails++
+		if out == edgeAuthRejectedTwice {
+			st.fails++ // 节点侧的封禁计数多了一次（预检请求）
+		}
 		if st.fails >= edgeAuthMaxFails {
 			st.until = b.now().Add(edgeAuthPause)
 		}
@@ -204,8 +208,8 @@ func edgeAuthRelease(vpsID uint64, port int, key string, out edgeAuthOutcome) {
 }
 
 // edgeRejectedKey 判断响应是否表示节点拒绝了管理密钥：401/403；或在 status/subs 路径上收到伪装站。
-// 其他 /admin/v1/* 路径（旧版节点没有的新接口）即使密钥正确也会返回伪装站，不能据此判定，
-// 且该情形节点不会调用 adminAuth，也就不会计入封禁。
+// 其他 /admin/v1/* 路径收到伪装站有两种可能：密钥错误（节点对所有 /admin/v1/* 都先鉴权，错误密钥计入封禁），
+// 或密钥正确但旧版节点没有这个接口。单看响应分不出来，调用方要用 status 预检再判定（见 edgeAPI）。
 func edgeRejectedKey(resp *http.Response, path string) bool {
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return true
@@ -267,6 +271,23 @@ type edgeUsageState struct {
 	MeteringKey string `json:"metering_key"`
 }
 
+// edgeAuthPreflight 对节点发一次 GET /admin/v1/status 判断密钥是否有效：JSON 2xx → 有效（中性：接口缺失属旧版节点）；
+// 伪装站/401/403 → 密钥被拒（节点侧已计 2 次失败）；网络错误 → 无法判断。
+func edgeAuthPreflight(ctx context.Context, ep EndpointInfo) edgeAuthOutcome {
+	resp, err := edgeDo(ctx, ep.Host, ep.IP, ep.Port, http.MethodGet, "/admin/v1/status", ep.AdminKey, nil, 5*time.Second)
+	if err != nil {
+		return edgeAuthNeutral
+	}
+	defer resp.Body.Close()
+	switch edgeAuthClassify(resp, "/admin/v1/status") {
+	case edgeAuthRejected:
+		return edgeAuthRejectedTwice
+	case edgeAuthAccepted:
+		return edgeAuthNeutral
+	}
+	return edgeAuthNeutral
+}
+
 // edgeAPI 以节点管理密钥调用 C13：in 非 nil 时作为 JSON 请求体，out 非 nil 时解码 JSON 响应。
 func edgeAPI(ctx context.Context, ep EndpointInfo, method, path string, in, out any) error {
 	if ep.AdminKey == "" {
@@ -289,7 +310,12 @@ func edgeAPI(ctx context.Context, ep EndpointInfo, method, path string, in, out 
 		return err
 	}
 	defer resp.Body.Close()
-	edgeAuthRelease(ep.VPSID, ep.Port, ep.AdminKey, edgeAuthClassify(resp, path))
+	outcome := edgeAuthClassify(resp, path)
+	if outcome == edgeAuthNeutral && path != "/admin/v1/status" && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		// 伪装站：密钥错误还是旧版节点没有该接口？用 status 预检区分，避免错误密钥在非 status 路径上不被熔断计数。
+		outcome = edgeAuthPreflight(ctx, ep)
+	}
+	edgeAuthRelease(ep.VPSID, ep.Port, ep.AdminKey, outcome)
 	ct := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "text/html") {
 		return errEdgeAPIUnavailable
@@ -359,7 +385,10 @@ func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*Endpoi
 		err := edgeAPI(attempt, try, http.MethodGet, "/admin/v1/status", nil, &st)
 		cancel()
 		if err != nil {
-			lastErr = err
+			// 保留“密钥被拒/已暂停/接口不可用”这类有诊断价值的原因，不被最后一个端口的“连接拒绝”覆盖
+			if lastErr == nil || errors.Is(err, errEdgeAuthSuspended) || errors.Is(err, errEdgeAPIUnavailable) || !(errors.Is(lastErr, errEdgeAuthSuspended) || errors.Is(lastErr, errEdgeAPIUnavailable)) {
+				lastErr = err
+			}
 			continue
 		}
 		ep.Port, ep.Version, ep.Installed = p, st.Version, true

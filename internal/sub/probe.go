@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -59,7 +60,7 @@ func dialSSH(c SSHCredentials, timeout time.Duration) (*ssh.Client, error) {
 	cfg := &ssh.ClientConfig{
 		User:            c.User,
 		Auth:            auth,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: sshHostKeys.callback(), // 首次记录、之后严格校验（见 ssh_hostkey.go）
 		Timeout:         timeout,
 	}
 	return ssh.Dial("tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), cfg)
@@ -883,13 +884,15 @@ func ResolveIPRegion(ip string) string {
 		AS          string `json:"as"`
 	}
 
-	url := fmt.Sprintf("http://ip-api.com/json/%s?fields=status,country,city,countryCode,as", ip)
+	url := fmt.Sprintf("%s%s?fields=status,country,city,countryCode,as", geoAPIBase, ip)
 	resp, err := geoClient.Get(url)
 	if err == nil && resp.StatusCode == http.StatusOK {
 		var data ipAPIResp
 		if jsonErr := json.NewDecoder(resp.Body).Decode(&data); jsonErr == nil && data.Status == "success" {
 			_ = resp.Body.Close()
-			cCode := strings.ToUpper(data.CountryCode)
+			// ip-api 免费接口只有明文 HTTP：返回内容不可信，只保留字母、数字与常见标点，防止被中间人注入标记进管理端/用户端页面。
+			data.Country, data.City, data.AS = sanitizeGeoText(data.Country), sanitizeGeoText(data.City), sanitizeGeoText(data.AS)
+			cCode := strings.ToUpper(sanitizeGeoText(data.CountryCode))
 			geoCountryCache.Store(ip, cCode)
 			cName := countryCN[cCode]
 			if cName == "" {
@@ -1612,4 +1615,23 @@ fi
 	globalTaskManager.AppendLog(taskID, "===> AERO Edge 深度卸载完成，中台已同步切换为未安装状态！ <===")
 	globalTaskManager.SetStep(taskID, "verify_clean", "success", "卸载完成", 100, "卸载完成")
 	globalTaskManager.Finish(taskID, "success", "")
+}
+
+// geoAPIBase 是 IP 归属查询接口的前缀（免费 ip-api 只有明文 HTTP；测试里替换成本地服务，避免联网）。
+var geoAPIBase = "http://ip-api.com/json/"
+
+// sanitizeGeoText 只保留字母（含中文）、数字、空格与 ._-·()/，截断到 64 个字符。
+func sanitizeGeoText(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= 64 {
+			break
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '.' || r == '_' || r == '-' || r == '·' || r == '(' || r == ')' || r == '/' {
+			b.WriteRune(r)
+			n++
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

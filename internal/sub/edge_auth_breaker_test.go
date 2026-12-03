@@ -8,7 +8,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -230,5 +232,63 @@ func TestEdgeAuthBreaker_InflightCapWithoutFailures(t *testing.T) {
 	edgeAuthRelease(5, 443, "k", edgeAuthAccepted)
 	if err := edgeAuthAcquire(5, 0, "k"); err != nil {
 		t.Fatalf("slot must be free again: %v", err)
+	}
+}
+
+// 密钥错误时，非 status 路径（usage-api 等）收到伪装站也要计入熔断：用 status 预检区分“密钥错误”和“旧版节点没有该接口”。
+func TestEdgeAPI_AuthBreaker_NonStatusPathWrongKeyIsCounted(t *testing.T) {
+	resetEdgeAuthBreaker(t)
+	var hits atomic.Int32
+	ep := fakeEdge(t, func(w http.ResponseWriter, r *http.Request) { // 一律伪装站：等价于密钥错误
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html></html>"))
+	})
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/usage-api", nil, nil); !errors.Is(err, errEdgeAPIUnavailable) {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	if err := edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/usage-api", nil, nil); !errors.Is(err, errEdgeAuthSuspended) {
+		t.Fatalf("wrong key on usage-api must trip the breaker, got %v", err)
+	}
+	if got := hits.Load(); got != 4 { // 每次调用 = 原请求 + status 预检；第 3 次被熔断不发请求
+		t.Fatalf("node hit %d times, want 4 (节点侧封禁阈值 5 次/分钟，必须停在阈值之下)", got)
+	}
+}
+
+func TestEdgeAPI_AuthBreaker_ValidKeyOldNodeMissingRouteNeverTrips(t *testing.T) {
+	resetEdgeAuthBreaker(t)
+	ep := fakeEdge(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin/v1/status" { // 密钥有效：status 正常
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8") // 旧版节点没有 purity：伪装站
+		_, _ = w.Write([]byte("<html></html>"))
+	})
+	for i := 0; i < 10; i++ {
+		if err := edgeAPI(context.Background(), ep, http.MethodGet, "/admin/v1/purity", nil, nil); errors.Is(err, errEdgeAuthSuspended) {
+			t.Fatalf("valid key must never be suspended (call %d)", i)
+		}
+	}
+}
+
+// 登记文件损坏时启动必须失败，不能当空表（否则下一次 Upsert 覆盖掉全部节点的管理密钥）。
+func TestNewEndpointStore_CorruptFileFailsStartup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eps.json")
+	if err := os.WriteFile(path, []byte(`{"items": [{"vps_id": 1, "admin_ke`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEndpointStore(path); err == nil {
+		t.Fatal("corrupt endpoint file must fail startup")
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "admin_ke") {
+		t.Fatal("corrupt file must not be overwritten")
+	}
+	if _, err := NewEndpointStore(filepath.Join(t.TempDir(), "absent.json")); err != nil {
+		t.Fatalf("missing file is a fresh store: %v", err)
 	}
 }
