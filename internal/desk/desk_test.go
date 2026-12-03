@@ -268,7 +268,7 @@ func TestAPIMatrixStatusCodeValidation(t *testing.T) {
 		t.Errorf("expected status 'error' for 500 Server Error, got '%s'", status)
 	}
 
-	// 6. Test Gemini authentication parameters (?key= and x-goog-api-key)
+	// 6. Gemini 只用 x-goog-api-key 头认证，不带 ?key=
 	vault.SaveKey("gemini", "gemini-secret-api-key", "http://api.matrix.local/200")
 	status, _, _ = tester.TestProvider("gemini")
 	if status != "valid" {
@@ -277,8 +277,8 @@ func TestAPIMatrixStatusCodeValidation(t *testing.T) {
 	if lastReqKeyHeader != "gemini-secret-api-key" {
 		t.Errorf("expected x-goog-api-key header to be passed, got '%s'", lastReqKeyHeader)
 	}
-	if lastReqKeyQuery != "gemini-secret-api-key" {
-		t.Errorf("expected ?key= query parameter to be passed, got '%s'", lastReqKeyQuery)
+	if lastReqKeyQuery != "" {
+		t.Errorf("Gemini Key 不得拼进查询串（URL 会进日志与错误），got '%s'", lastReqKeyQuery)
 	}
 }
 

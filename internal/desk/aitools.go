@@ -108,8 +108,67 @@ func NewExecutor(scanner *Scanner, proxyAddr string) *Executor {
 	}
 }
 
+// hostTempKeys 本程序启动时会改写的环境变量（临时目录与客户端数据目录，见 cmd/desk/portable.go）。
+var hostTempKeys = []string{"TMP", "TEMP", "TMPDIR", "AERO_DATA_DIR"}
+
+var hostTempEnv struct {
+	mu       sync.Mutex
+	captured bool
+	vals     map[string]string // 原始值；不在表里表示启动时未设置
+}
+
+// CaptureHostTempEnv 在本程序改写临时目录相关环境变量之前，记下它们的原始值。
+// AI 工具是长期运行的外部程序：若继承指向 data/tmp 的 TMP，会被“清理存储”按 24 小时规则清掉仍在使用的目录，
+// 所以启动它们时要恢复原始值（见 BuildProxyEnv）。必须在 usePortableDirs 之前调用，只记录一次。
+func CaptureHostTempEnv() {
+	hostTempEnv.mu.Lock()
+	defer hostTempEnv.mu.Unlock()
+	if hostTempEnv.captured {
+		return
+	}
+	hostTempEnv.captured = true
+	hostTempEnv.vals = map[string]string{}
+	for _, k := range hostTempKeys {
+		if v, ok := os.LookupEnv(k); ok {
+			hostTempEnv.vals[k] = v
+		}
+	}
+}
+
+// restoreHostTempEnv 把 env 里的临时目录相关变量还原成启动时的样子（未设置的就去掉）；没有记录原始值时原样返回。
+func restoreHostTempEnv(env []string) []string {
+	hostTempEnv.mu.Lock()
+	defer hostTempEnv.mu.Unlock()
+	if !hostTempEnv.captured {
+		return env
+	}
+	out := make([]string, 0, len(env)+len(hostTempKeys))
+	for _, kv := range env {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i > 0 { // i>0：Windows 上有以 = 开头的特殊变量，原样保留
+			name = kv[:i]
+		}
+		drop := false
+		for _, k := range hostTempKeys {
+			if strings.EqualFold(name, k) {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	for _, k := range hostTempKeys {
+		if v, ok := hostTempEnv.vals[k]; ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
 func (e *Executor) BuildProxyEnv() []string {
-	env := os.Environ()
+	env := restoreHostTempEnv(os.Environ())
 	filtered := make([]string, 0, len(env)+8)
 
 	for _, kv := range env {
@@ -187,7 +246,7 @@ func (e *Executor) Launch(toolKey, cwdOverride string) (string, error) {
 		return "", fmt.Errorf("启动失败: %w", err)
 	}
 
-	msg := fmt.Sprintf("已成功启动 %s (已自动注入高速代理 %s, 工作目录: %s)", toolKey, e.proxy, cwd)
+	msg := fmt.Sprintf("已成功启动 %s (已自动注入高速代理 %s, 工作目录: %s)", toolKey, e.currentProxy(), cwd)
 	GlobalLogger.Log("INFO", "AITOOLS", msg)
 	return msg, nil
 }

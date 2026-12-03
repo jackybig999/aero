@@ -63,6 +63,7 @@ func main() {
 	dataDir := filepath.Join(baseDir, "data")
 	_ = os.MkdirAll(dataDir, 0755)
 	appDataDir = dataDir
+	desk.CaptureHostTempEnv()         // 先记下原始 TMP/TEMP/AERO_DATA_DIR：启动 AI 工具时要还原，免得它们的临时目录被“清理存储”清掉
 	usePortableDirs(dataDir)          // 临时文件与客户端数据都放进应用目录，见 portable.go
 	desk.SweepStaleDownloads(dataDir) // 清掉上次被中断的下载留下的暂存目录（此刻不会有下载在进行）
 

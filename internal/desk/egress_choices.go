@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"sort"
 	"strings"
@@ -95,6 +96,9 @@ func (s *AppService) residentialChoices() []EgressChoice {
 				latestID, latestKey = id, key
 			}
 		}
+		if err := rows.Err(); err != nil { // 迭代中途出错：已读到的照用，但要留下记录
+			log.Printf("[WARN] 读取环境出口清单中断: %v", err)
+		}
 		_ = rows.Close() // 读完即关；关闭失败不影响结果
 	}
 
@@ -117,6 +121,10 @@ func (s *AppService) residentialChoices() []EgressChoice {
 			proxies[id] = p
 			order = append(order, id)
 		}
+	}
+	if err := prows.Err(); err != nil {
+		log.Printf("[WARN] 读取已保存代理清单中断: %v", err)
+		return nil
 	}
 	for key := range uses {
 		var pid int64

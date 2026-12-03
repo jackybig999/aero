@@ -533,7 +533,9 @@ func RegisterAPIHandlers(w IPCBinder, vault *APIVault, tester *Tester) {
 
 	w.Bind("goSaveAPI", func(id, key, baseURL string) map[string]interface{} {
 		if vault != nil {
-			vault.SaveKey(id, key, baseURL)
+			if err := vault.SaveKey(id, key, baseURL); err != nil {
+				return map[string]interface{}{"status": "error", "error": err.Error()}
+			}
 		}
 		return map[string]interface{}{"status": "ok"}
 	})
