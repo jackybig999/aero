@@ -218,13 +218,12 @@ jobs:
         run: |
           go vet ./internal/client ./cmd/client ./internal/desk ./cmd/desk
 
-      - name: Build macOS Client & Desk
+      - name: Build macOS Client
+        # 桌面工作台（cmd/desk）目前只有 Windows 界面入口，macOS 版启动即退出，不再发布（只经上面的 vet 做编译检查）
         run: |
           mkdir -p dist/client-macos
           GOOS=darwin GOARCH=arm64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroprot_mac_arm64 ./cmd/client
           GOOS=darwin GOARCH=amd64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroprot_mac_amd64 ./cmd/client
-          GOOS=darwin GOARCH=arm64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroos_mac_arm64 ./cmd/desk
-          GOOS=darwin GOARCH=amd64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroos_mac_amd64 ./cmd/desk
 
       - name: Build iOS Client (arm64)
         run: |

@@ -81,7 +81,7 @@ func TestNormalizeFixesMixedConfig(t *testing.T) {
 func TestRegenerateChangesSeedAndHardwareButKeepsUserChoices(t *testing.T) {
 	fp := GenerateFingerprintForPreset("orig", "DE", "chrome", "", PresetWin)
 	fp.Timezone, fp.Languages = "Europe/Vienna", []string{"de-AT", "de"}
-	fp.ProxyMode, fp.GeoFollow, fp.WebRTCBlock = "custom", true, true
+	fp.ProxyMode, fp.GeoFollow = "custom", true
 	orig := *fp
 	fp.Regenerate("chrome", "")
 	if fp.Seed == orig.Seed {
@@ -90,7 +90,7 @@ func TestRegenerateChangesSeedAndHardwareButKeepsUserChoices(t *testing.T) {
 	if fp.Timezone != "Europe/Vienna" || fp.Languages[0] != "de-AT" || fp.Country != "DE" {
 		t.Errorf("用户选择的时区、语言、国家应保留: %+v", fp)
 	}
-	if fp.ProxyMode != "custom" || !fp.GeoFollow || !fp.WebRTCBlock || fp.Preset != PresetWin {
+	if fp.ProxyMode != "custom" || !fp.GeoFollow || fp.Preset != PresetWin {
 		t.Errorf("出站与预设应保留: %+v", fp)
 	}
 }
@@ -150,7 +150,7 @@ func TestAlignUAAndKernelVersion(t *testing.T) {
 
 func TestCreateProfileUsesHostPresetAndCountryLanguages(t *testing.T) {
 	s := newEgressTestService(t)
-	p, err := s.CreateProfileAdvanced(&CreateProfileRequest{Name: "pp", KernelType: "chrome", Country: "JP", ProxyMode: "direct", WebRTCBlock: true, GeoFollow: true})
+	p, err := s.CreateProfileAdvanced(&CreateProfileRequest{Name: "pp", KernelType: "chrome", Country: "JP", ProxyMode: "direct", GeoFollow: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestCreateProfileUsesHostPresetAndCountryLanguages(t *testing.T) {
 	if fp.Languages[0] != "ja-JP" || fp.Country != "JP" {
 		t.Errorf("语言应跟随国家而不是宿主系统: %v / %s", fp.Languages, fp.Country)
 	}
-	if !fp.WebRTCBlock || !fp.GeoFollow || fp.SchemaVersion != fingerprintSchemaVersion {
+	if !fp.GeoFollow || fp.SchemaVersion != fingerprintSchemaVersion {
 		t.Errorf("字段丢失: %+v", fp)
 	}
 

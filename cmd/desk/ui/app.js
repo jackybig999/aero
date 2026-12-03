@@ -1200,7 +1200,7 @@ function escapeHtml(str) {
                 sel.innerHTML = sorted.map(k => {
                     const isReady = k.is_installed || k.status === 'ready';
                     const readyLabel = isReady ? ' [✅ 就绪]' : ' [⚠️ 待下载]';
-                    return '<option value="' + k.type + '" data-milestone="' + (k.milestone || '') + '">' + k.type.toUpperCase() + ' (' + k.version + ')' + readyLabel + '</option>';
+                    return '<option value="' + escapeHTML(k.type) + '" data-milestone="' + escapeHTML(k.milestone || '') + '">' + escapeHTML(String(k.type || '').toUpperCase()) + ' (' + escapeHTML(k.version) + ')' + readyLabel + '</option>';
                 }).join('');
 
                 let matched = false;
@@ -1260,7 +1260,6 @@ function escapeHtml(str) {
             document.getElementById('modalProfLanguages').value = defLang;
             syncLangSelectFromInput(defLang);
             document.getElementById('modalProfGeoFollow').checked = true;
-            document.getElementById('modalProfWebRTCBlock').checked = true;
             syncAutoPresetUI();
             document.getElementById('profileModalOverlay').style.display = 'flex';
         }
@@ -1317,7 +1316,6 @@ function escapeHtml(str) {
                 if (p.fingerprint_config) {
                     const fp = JSON.parse(p.fingerprint_config);
                     if (fp.country) document.getElementById('modalProfCountry').value = fp.country;
-                    document.getElementById('modalProfWebRTCBlock').checked = !!fp.webrtc_block;
                     document.getElementById('modalProfGeoFollow').checked = !!fp.geo_follow;
                     const chain = fp.proxy_chain || (fp.proxy_via_aero ? 'aero' : '');
                     document.getElementById('modalProfViaAero').checked = !!chain;
@@ -1407,7 +1405,6 @@ function escapeHtml(str) {
 
             const canvasNoise = document.getElementById('modalProfCanvasNoise').checked;
             const audioNoise = document.getElementById('modalProfAudioNoise').checked;
-            const webrtcBlock = document.getElementById('modalProfWebRTCBlock').checked;
             const geoFollow = document.getElementById('modalProfGeoFollow').checked;
 
             const req = {
@@ -1434,7 +1431,6 @@ function escapeHtml(str) {
                 webgl_renderer: webglRenderer,
                 canvas_noise: canvasNoise,
                 audio_noise: audioNoise,
-                webrtc_block: webrtcBlock,
                 geo_follow: geoFollow,
                 startup_url: startupURL
             };

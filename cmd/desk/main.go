@@ -50,6 +50,11 @@ func getHTMLUI() string {
 }
 
 func main() {
+	if !desktopSupported {
+		// 必须早于第 2 步：之后日志改写到 app.log，双击启动会无提示退出
+		fmt.Fprintln(os.Stderr, "AERO OS 桌面工作台目前仅支持 Windows（macOS/Linux 尚无可用的界面入口）")
+		os.Exit(1)
+	}
 	if !ensureSingleInstance() {
 		return
 	}
@@ -61,14 +66,16 @@ func main() {
 		baseDir = filepath.Dir(exe)
 	}
 	dataDir := filepath.Join(baseDir, "data")
-	_ = os.MkdirAll(dataDir, 0755)
+	if err := ensureDataDir(dataDir); err != nil {
+		log.Printf("[AERO OS] 创建数据目录 %s 失败: %v", dataDir, err)
+	}
 	appDataDir = dataDir
 	desk.CaptureHostTempEnv()         // 先记下原始 TMP/TEMP/AERO_DATA_DIR：启动 AI 工具时要还原，免得它们的临时目录被“清理存储”清掉
 	usePortableDirs(dataDir)          // 临时文件与客户端数据都放进应用目录，见 portable.go
 	desk.SweepStaleDownloads(dataDir) // 清掉上次被中断的下载留下的暂存目录（此刻不会有下载在进行）
 
 	// 2. Setup persistent file logging
-	logFile, err := os.OpenFile(filepath.Join(baseDir, "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	logFile, err := os.OpenFile(filepath.Join(baseDir, "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err == nil {
 		defer logFile.Close()
 		log.SetOutput(logFile)
@@ -121,8 +128,6 @@ func main() {
 	apiTester := desk.NewTester(apiVault, "127.0.0.1:55555")
 	apiTester.SetProxyProvider(netBridge.ListenAddr)
 
-	historyStore := desk.NewHistoryStore(dataDir)
-
 	// Async VPN check
 	desk.BackgroundAsyncVPNCheck(func(vpn *desk.VPNInfo) {
 		if vpn != nil && vpn.Detected {
@@ -143,19 +148,18 @@ func main() {
 
 	// 7. Register all native IPC functions and launch window
 	deps := &desk.IPCDependencies{
-		AppService:   appService,
-		DataDir:      dataDir,
-		AppDB:        appDB,
-		NetBridge:    netBridge,
-		NetDaemon:    netDaemon,
-		AIScanner:    aiScanner,
-		AIExecutor:   aiExecutor,
-		AIToolStore:  aiStore,
-		APIVault:     apiVault,
-		APITester:    apiTester,
-		HistoryStore: historyStore,
-		Detector:     detector,
-		DirSelector:  selectDirectoryDialog,
+		AppService:  appService,
+		DataDir:     dataDir,
+		AppDB:       appDB,
+		NetBridge:   netBridge,
+		NetDaemon:   netDaemon,
+		AIScanner:   aiScanner,
+		AIExecutor:  aiExecutor,
+		AIToolStore: aiStore,
+		APIVault:    apiVault,
+		APITester:   apiTester,
+		Detector:    detector,
+		DirSelector: selectDirectoryDialog,
 	}
 
 	runDesktopWindow(deps, netDaemon)

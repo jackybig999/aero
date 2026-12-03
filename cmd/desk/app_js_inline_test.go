@@ -36,3 +36,28 @@ func TestAppJSNoInlineStringInterpolationInOnclick(t *testing.T) {
 		t.Error("API Key 并未加密存储，不得声称已加密保存")
 	}
 }
+
+// 内核下拉框的类型、里程碑、版本号来自后端清单（部分源自外部 JSON），拼进 option 前必须转义；
+// 同时界面不再有只存不生效的 WebRTC 开关（防泄漏始终开启）。
+func TestAppJSKernelOptionEscapedAndNoWebRTCToggle(t *testing.T) {
+	b, err := os.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	for _, want := range []string{
+		`'<option value="' + escapeHTML(k.type) + '"`,
+		`data-milestone="' + escapeHTML(k.milestone || '') + '"`,
+		`' (' + escapeHTML(k.version) + ')'`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("内核下拉框缺少转义: %s", want)
+		}
+	}
+	if strings.Contains(src, "' (' + k.version + ')'") {
+		t.Error("内核版本号仍未转义就拼进 option")
+	}
+	if strings.Contains(src, "webrtc_block") || strings.Contains(src, "modalProfWebRTCBlock") {
+		t.Error("WebRTC 防泄漏始终开启，界面不应再提交 webrtc_block")
+	}
+}

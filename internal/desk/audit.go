@@ -4,69 +4,12 @@
 package desk
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 )
-
-type HistoryItem struct {
-	ID        string `json:"id"`
-	Type      string `json:"type"` // "browser", "aitool", "net"
-	Name      string `json:"name"`
-	Detail    string `json:"detail"`
-	Status    string `json:"status"`
-	Timestamp string `json:"timestamp"`
-}
-
-type HistoryStore struct {
-	filePath string
-	items    []HistoryItem
-	mu       sync.RWMutex
-}
-
-func NewHistoryStore(dataDir string) *HistoryStore {
-	fp := filepath.Join(dataDir, "history.json")
-	s := &HistoryStore{
-		filePath: fp,
-		items:    make([]HistoryItem, 0),
-	}
-	s.load()
-	return s
-}
-
-func (s *HistoryStore) GetItems() []HistoryItem {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	res := make([]HistoryItem, len(s.items))
-	copy(res, s.items)
-	return res
-}
-
-func (s *HistoryStore) Clear() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.items = s.items[:0]
-	s.save()
-}
-
-func (s *HistoryStore) load() {
-	b, err := os.ReadFile(s.filePath)
-	if err == nil {
-		_ = json.Unmarshal(b, &s.items)
-	}
-}
-
-func (s *HistoryStore) save() {
-	b, err := json.MarshalIndent(s.items, "", "  ")
-	if err == nil {
-		_ = os.MkdirAll(filepath.Dir(s.filePath), 0755)
-		_ = os.WriteFile(s.filePath, b, 0644)
-	}
-}
 
 type LogEntry struct {
 	Timestamp string `json:"timestamp"`

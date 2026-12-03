@@ -21,13 +21,15 @@ bash tools/check-ui-vars.sh || exit 1
 for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n "$f" || { echo "bash -n $f FAILED"; exit 1; }; done
 
 # 两个 fork 有独立的 go.mod，主模块的 ./... 不包含它们（CI 同款）
-(cd third_party/connect-ip-go && go vet ./... && go test -count=1 -race -shuffle=on ./... >/dev/null) \
-  || { echo "third_party/connect-ip-go: vet/test FAILED"; exit 1; }
-(cd third_party/quic-go && go vet ./... && go test -count=1 -race -shuffle=on ./internal/congestion/... ./internal/ackhandler/... >/dev/null) \
-  || { echo "third_party/quic-go: vet/test FAILED"; exit 1; }
+# 测试输出写进日志，失败时打印失败行与末尾，不再被 >/dev/null 吞掉原因。
+rm -f tmp/gate-fork-connectip.log tmp/gate-fork-quic.log # 防止 vet 先失败时读到上一次的旧日志
+(cd third_party/connect-ip-go && go vet ./... && go test -count=1 -race -shuffle=on ./... > "$root/tmp/gate-fork-connectip.log" 2>&1) \
+  || { echo "third_party/connect-ip-go: vet/test FAILED (tmp/gate-fork-connectip.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-fork-connectip.log | head -20 || true; tail -20 tmp/gate-fork-connectip.log; exit 1; }
+(cd third_party/quic-go && go vet ./... && go test -count=1 -race -shuffle=on ./internal/congestion/... ./internal/ackhandler/... > "$root/tmp/gate-fork-quic.log" 2>&1) \
+  || { echo "third_party/quic-go: vet/test FAILED (tmp/gate-fork-quic.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-fork-quic.log | head -20 || true; tail -20 tmp/gate-fork-quic.log; exit 1; }
 
 for t in linux/amd64 windows/amd64 darwin/arm64 android/arm64; do
-  GOOS=${t%/*} GOARCH=${t#*/} go vet ./... >/dev/null
+  GOOS=${t%/*} GOARCH=${t#*/} go vet ./... || { echo "go vet $t FAILED"; exit 1; }
 done
 go test -count=1 -race -shuffle=on -cover ./... > tmp/gate-test.log 2>&1 || {
   echo "tests FAILED (tmp/gate-test.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-test.log | head -20; exit 1; }
