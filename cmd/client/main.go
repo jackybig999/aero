@@ -765,6 +765,11 @@ func getClientHTMLUI(uiFS fs.FS) string {
 	}
 	html := string(indexBytes)
 
+	// 退路页没有来源，相对路径的样式表解析不到：共享基座也要内联，且在 style.css 之前。
+	if baseBytes, err := fs.ReadFile(uiFS, "aero-ui.css"); err == nil {
+		baseTag := fmt.Sprintf("<style>\n%s\n</style>", string(baseBytes))
+		html = strings.Replace(html, `<link rel="stylesheet" href="aero-ui.css" />`, baseTag, 1)
+	}
 	if cssBytes, err := fs.ReadFile(uiFS, "style.css"); err == nil {
 		cssTag := fmt.Sprintf("<style>\n%s\n</style>", string(cssBytes))
 		html = strings.Replace(html, `<link rel="stylesheet" href="style.css" />`, cssTag, 1)

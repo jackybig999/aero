@@ -28,6 +28,7 @@ func getHTMLUI() string {
 	if err != nil {
 		return "<html><body><h3>Failed to load UI assets</h3></body></html>"
 	}
+	baseCSS, _ := uiFS.ReadFile("ui/aero-ui.css")
 	styleCSS, _ := uiFS.ReadFile("ui/style.css")
 	bridgeJS, _ := uiFS.ReadFile("ui/bridge.js")
 	appJS, _ := uiFS.ReadFile("ui/app.js")
@@ -37,6 +38,9 @@ func getHTMLUI() string {
 		html = strings.Replace(html, `<html lang="zh-CN" data-theme="dark">`, `<html lang="zh-CN" data-theme="`+desk.LoadUIPrefs(appDataDir).Theme+`">`, 1)
 	}
 
+	// SetHtml 加载的页面没有来源，相对路径的样式表解析不到：共享基座与桌面端样式都必须内联，且基座在前。
+	baseTag := fmt.Sprintf("<style>\n%s\n</style>", string(baseCSS))
+	html = strings.Replace(html, `<link rel="stylesheet" href="aero-ui.css" />`, baseTag, 1)
 	cssTag := fmt.Sprintf("<style>\n%s\n</style>", string(styleCSS))
 	html = strings.Replace(html, `<link rel="stylesheet" href="style.css" />`, cssTag, 1)
 
