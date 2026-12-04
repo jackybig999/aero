@@ -3358,8 +3358,12 @@ func TestPhase6Gate_SalamanderAndPadding(t *testing.T) {
 		if bytes.Contains(pkt, []byte(host)) {
 			t.Fatalf("packet %d: leaked plain SNI %q", i, host)
 		}
-		if bytes.Contains(pkt, []byte("\x02h3")) {
-			t.Fatalf("packet %d: leaked plain ALPN \\x02h3", i)
+		// 明文 ClientHello 里的 ALPN 扩展编码是 type=0x0010 len=5 列表长=3 再加 "\x02h3"，共 8 字节。
+		// 只查 3 字节的 "\x02h3" 会误报：高熵随机数据报（约 1300 字节）里碰巧出现这 3 个字节的概率约 8e-5/包，
+		// 累计到 CI 的多次运行里会偶发失败（1.0.2 的 CI 就因此失败过一次）；8 字节的完整扩展编码随机命中的概率可忽略，
+		// 而真正泄漏时每个握手包都会带着它，检测能力不变。
+		if bytes.Contains(pkt, []byte("\x00\x10\x00\x05\x00\x03\x02h3")) {
+			t.Fatalf("packet %d: leaked plain ALPN extension (\\x00\\x10\\x00\\x05\\x00\\x03\\x02h3)", i)
 		}
 		if bytes.Contains(pkt, []byte{0x00, 0x00, 0x00, 0x01}) {
 			t.Fatalf("packet %d: leaked QUIC v1 version magic", i)
@@ -5037,5 +5041,26 @@ func TestEdge_DefaultDataDir_And_TUN_FailFast(t *testing.T) {
 		if errProd == nil {
 			t.Fatal("expected NewServer to fail-fast on nonexistent TUN device in production mode, but got nil error")
 		}
+	}
+}
+
+// 守住 TestPhase6Gate_SalamanderAndPadding 的 8 字节 ALPN 特征码：必须真的出现在明文 TLS ClientHello 里，
+// 否则那条“不泄漏明文 ALPN”的断言就成了恒真。
+func TestALPNLeakSignatureMatchesPlainClientHello(t *testing.T) {
+	c, s := net.Pipe()
+	defer s.Close()
+	go func() {
+		conn := tls.Client(c, &tls.Config{ServerName: "example.test", InsecureSkipVerify: true, NextProtos: []string{"h3"}})
+		_ = conn.Handshake() // 服务端不回应，握手会失败；只关心发出的 ClientHello
+		_ = c.Close()
+	}()
+	buf := make([]byte, 4096)
+	_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, err := s.Read(buf)
+	if err != nil {
+		t.Fatalf("读取 ClientHello 失败: %v", err)
+	}
+	if !bytes.Contains(buf[:n], []byte("\x00\x10\x00\x05\x00\x03\x02h3")) {
+		t.Errorf("明文 ClientHello 应包含 8 字节 ALPN 扩展特征码，实际 %x", buf[:n])
 	}
 }
