@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AERO 中台运维命令 v1.0.1
+# AERO 中台运维命令 v1.0.2
 # 与节点的 aero 命令各管各的（ADR-0016：节点与中台独立部署、独立运维）。
 # 用法：aero-midctl help
 set -uo pipefail
@@ -31,7 +31,8 @@ env_set() {
   if grep -q "^$k=" "$ENVF"; then
     awk -v k="$k" -v v="$v" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$ENVF" > "$tmp" || { rm -f "$tmp"; return 1; }
   else
-    { cat "$ENVF" && echo "$k=$v"; } > "$tmp" || { rm -f "$tmp"; return 1; }
+    # 原文件末尾没有换行时先补一个，免得新键粘到最后一行上
+    { cat "$ENVF" && { [[ -z "$(tail -c1 "$ENVF")" ]] || echo; } && echo "$k=$v"; } > "$tmp" || { rm -f "$tmp"; return 1; }
   fi
   after=$(wc -l < "$tmp")
   if [[ "$after" -lt "$before" ]] || ! grep -q "^$k=" "$tmp"; then rm -f "$tmp"; return 1; fi
@@ -164,8 +165,11 @@ cmd_restore() {
   confirm "继续?" || return 0
   local stamp keep f was=0 moved=()
   stamp=$(date -u +%Y%m%dT%H%M%SZ); keep="$DATA/pre-restore-$stamp"
-  systemctl is-active --quiet aero-mid && was=1
-  if [[ $was -eq 1 ]]; then systemctl stop aero-mid || { err "停止服务失败，已放弃（当前数据未改动）"; return 1; }; fi
+  # 不管服务当前是什么状态都先停：崩溃循环（activating/auto-restart）时 is-active 为假，
+  # 而 Restart=always 会在恢复过程中重新拉起服务、新建空库，和恢复出来的库混在一起。
+  # was 只决定恢复后要不要再启动：active 或 activating（崩溃循环）都算“本来在跑”。
+  case "$(systemctl is-active aero-mid 2>/dev/null)" in active|activating) was=1 ;; esac
+  systemctl stop aero-mid || { err "停止服务失败，已放弃（当前数据未改动）"; return 1; }
   install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$keep" || { err "创建 $keep 失败，已放弃"; [[ $was -eq 1 ]] && systemctl start aero-mid; return 1; }
   rollback() { # 失败时把已移走的文件放回去，再拉起服务
     local m; for m in "${moved[@]}"; do mv -f "$keep/$m" "$DATA/$m" 2>/dev/null; done

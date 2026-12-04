@@ -15,7 +15,7 @@
 
 ```bash
 # 在中台所在机器上，root。V 换成要装的版本（见 GitHub Releases）
-V=1.0.1
+V=1.0.2
 curl -fLO https://github.com/jackybig999/aero/releases/download/v$V/mid-install.sh
 curl -fLO https://github.com/jackybig999/aero/releases/download/v$V/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS      # 必须显示 OK

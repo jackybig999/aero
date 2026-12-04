@@ -17,7 +17,7 @@
 set -euo pipefail
 
 REPO="jackybig999/aero"
-VERSION="1.0.1"
+VERSION="1.0.2"
 VERSION="${AERO_VERSION:-$VERSION}"
 BIN=/usr/local/bin/aero-mid
 CLI=/usr/local/bin/aero-midctl
@@ -89,7 +89,11 @@ GOT=$("$TMP/mid_linux_${ARCH}" -version | awk '{print $NF}')
 echo "[2/4] 准备用户与目录..."
 UPGRADE=0
 [[ -f "$BIN" && -f "$ETC/mid.env" ]] && UPGRADE=1
-if [[ $UPGRADE -eq 0 ]] && { compgen -G "$LEGACY_DATA/*.db" >/dev/null || [[ -f "$UNITDIR/aero-mid.service" ]]; }; then
+# 旧版部署的特征：旧数据目录里有库，或存在不是本脚本写的服务单元（不含 EnvironmentFile=…/mid.env）。
+# 本脚本自己写了单元但在写 mid.env 前失败的重跑不算旧版部署。
+legacy_unit=0
+if [[ -f "$UNITDIR/aero-mid.service" ]] && ! grep -q "^EnvironmentFile=$ETC/mid.env" "$UNITDIR/aero-mid.service"; then legacy_unit=1; fi
+if [[ $UPGRADE -eq 0 ]] && { compgen -G "$LEGACY_DATA/*.db" >/dev/null || [[ $legacy_unit -eq 1 ]]; }; then
   # 旧版部署：中台以 root 运行、数据在 /opt/aero/data。直接当全新安装会覆盖旧服务单元，
   # 重启后新服务在空的 $DATA 里新建数据库和密钥，表现为“数据丢失”。
   die "检测到旧版中台部署（$LEGACY_DATA 或已有 aero-mid.service，但没有 $ETC/mid.env）。

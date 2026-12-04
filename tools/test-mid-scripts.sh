@@ -46,7 +46,9 @@ cat > "$FB/systemctl" <<EOF
 #!/usr/bin/env bash
 echo "systemctl \$*" >> $T/sysctl.log
 case "\$1" in
-  is-active) [[ -n "\${FAKE_UNSTABLE:-}" && -f $T/restarted ]] && exit 3; [[ -f $T/active ]] ;;
+  is-active) if [[ -n "\${FAKE_UNSTABLE:-}" && -f $T/restarted ]]; then echo failed; exit 3; fi
+             if [[ -f $T/active ]]; then echo active; exit 0; fi
+             echo \${FAKE_STATE:-inactive}; exit 3 ;;
   start|restart) touch $T/restarted $T/active ;;
   stop) rm -f $T/active ;;
   *) exit 0 ;;
@@ -183,6 +185,9 @@ check "非法域名被拒绝" test $? -ne 0
 echo "SSH_CRED_KEY=keepme-0123456789" >> "$R/etc/mid.env"
 $CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem" > /dev/null 2>&1
 check "setup 保留已有的 SSH_CRED_KEY 且 mid.env 仍是 600" bash -c "grep -q '^SSH_CRED_KEY=keepme-0123456789' '$R/etc/mid.env' && test \"\$(stat -c %a '$R/etc/mid.env')\" = 600"
+printf 'LASTLINE=nonewline' >> "$R/etc/mid.env"   # 末尾没有换行
+$CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem" > /dev/null 2>&1
+check "mid.env 末尾无换行时新键不粘连" bash -c "grep -qx 'LASTLINE=nonewline' '$R/etc/mid.env' && grep -q '^MID_DOMAIN=mid.example.com' '$R/etc/mid.env'"
 AERO_MID_HEALTH_TRIES=1 FAKE_HEALTH_RC=1 $CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem" > /dev/null 2>&1
 check "HTTPS 自检失败时 setup 返回非 0" test $? -ne 0
 make_db "$R/var"; echo hmackey > "$R/var/hmac.key"
@@ -200,6 +205,12 @@ mkdir -p "$R/bk/20990101T000000Z"; echo "garbage garbage garbage garbage" > "$R/
 cp "$R/var/aero.db" "$T/before.db"
 AERO_YES=1 $CTL restore 20990101T000000Z > /dev/null 2>&1
 check "损坏的备份被拒绝且当前数据不变" cmp -s "$T/before.db" "$R/var/aero.db"
+# 崩溃循环（is-active 报 activating）时也必须先 stop，恢复后要重新拉起
+rm -f "$T/active" "$T/sysctl.log"
+STAMP2=$(ls -1 "$R/bk" | grep -E '^2026' | head -1)
+FAKE_STATE=activating AERO_YES=1 $CTL restore "$STAMP2" > /dev/null 2>&1
+check "崩溃循环时恢复也先停服务" grep -q '^systemctl stop aero-mid' "$T/sysctl.log"
+check "崩溃循环的服务恢复后被拉起" test -f "$T/active"
 $CTL restore /nonexistent > /dev/null 2>&1
 check "恢复不存在的备份被拒绝" test $? -ne 0
 $CTL keys "$T/keys.tgz" > /dev/null 2>&1

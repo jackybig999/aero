@@ -80,8 +80,9 @@ func (r *CertReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 		if cerr == nil && kerr == nil && (!cm.Equal(r.certMod) || !km.Equal(r.keyMod)) {
 			// 失败不覆盖旧证书，下一个间隔再试；但要留日志，免得续期失败时无人知晓。
 			if err := r.load(); err != nil {
+				// 不记录 mtime：写了一半的文件写完后 mtime 可能不再变，记了就永远不会重试。
+				// 日志频率由 certRecheckInterval 限制（每 30 秒最多一条）。
 				log.Printf("[TLS] certificate reload failed (keeping the previous one, will retry): %v", err)
-				r.certMod, r.keyMod = cm, km // 同一份坏文件只报一次，文件再变化才重试
 			} else {
 				log.Printf("[TLS] certificate reloaded from %s", r.certFile)
 			}

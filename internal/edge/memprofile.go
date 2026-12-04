@@ -11,27 +11,20 @@ import (
 	"strings"
 )
 
-// 默认 QUIC 接收窗口很大（连接窗口最大 128MB，按高带宽高延迟链路设计）。小内存机器上，几个并发的大流量连接
-// 就可能把内存顶满。配置里没写 profile 时，按本机内存自动选档，而不是一律用最大窗口。
-const (
-	autoTinyMaxMB  = 768  // ≤768MB：tiny（连接窗口最大 8MB）
-	autoSmallMaxMB = 2048 // ≤2GB：small（连接窗口最大 32MB）
-)
+// profile 为空（配置没写、命令行也没给）时按本机内存自动选档：≤768MB 的小机器用 tiny（连接窗口最大 8MB、
+// 连接数与限速也相应收紧），其余一律 small——与此前的默认值一致，已有节点的行为不变。
+// medium 只在显式配置时使用，不自动选。
+const autoTinyMaxMB = 768
 
-// EffectiveProfile 返回实际使用的部署档位：配置显式给出就用配置，否则按内存（MB）自动选择；内存未知时用默认（空）。
+// EffectiveProfile 返回实际使用的部署档位：配置显式给出就用配置，否则按内存（MB）选择；内存未知时用 small。
 func EffectiveProfile(configured string, memTotalMB uint64) string {
 	if p := strings.ToLower(strings.TrimSpace(configured)); p != "" {
 		return p
 	}
-	switch {
-	case memTotalMB == 0:
-		return ""
-	case memTotalMB <= autoTinyMaxMB:
+	if memTotalMB > 0 && memTotalMB <= autoTinyMaxMB {
 		return "tiny"
-	case memTotalMB <= autoSmallMaxMB:
-		return "small"
 	}
-	return ""
+	return "small"
 }
 
 // PhysicalMemoryMB 读取可用内存上限（MB）：取 /proc/meminfo 的 MemTotal 与 cgroup 内存上限中较小者；读不到返回 0。

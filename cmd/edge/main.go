@@ -44,7 +44,7 @@ func main() {
 	keyFile := flag.String("key", "", "path to TLS key PEM")
 	dataDir := flag.String("data-dir", defaultDataDir(), "data directory for tokens.json and client-sub.json")
 	adminKey := flag.String("admin-key", "", "remote Admin API key (X-Aero-Admin-Key)")
-	profile := flag.String("profile", "small", "performance profile: tiny|small|medium")
+	profile := flag.String("profile", "", "performance profile: tiny|small|medium (empty: chosen from the machine's memory, small by default)")
 	maxConn := flag.Int("max-conn", 0, "max active tunnels global (0=default)")
 	maxConnUser := flag.Int("max-conn-user", 0, "max active tunnels per user token (0=default)")
 	rateIP := flag.Int("rate-ip", 0, "max incoming connections/s/IP (0=default)")
@@ -122,9 +122,9 @@ func main() {
 
 	// 配置没写 profile 时按本机内存自动选档：小内存机器不再默认使用最大的 QUIC 接收窗口与连接上限
 	mem := edge.PhysicalMemoryMB()
-	if auto := edge.EffectiveProfile(cfg.Profile, mem); cfg.Profile == "" && auto != "" {
-		log.Printf("[INIT] profile not set: using %q for %d MB of memory (set \"profile\" in the config to override)", auto, mem)
-		cfg.Profile = auto
+	if cfg.Profile == "" {
+		cfg.Profile = edge.EffectiveProfile("", mem)
+		log.Printf("[INIT] profile not set: using %q for %d MB of memory (set \"profile\" in the config to override)", cfg.Profile, mem)
 	}
 	if lim := edge.ApplyMemoryLimit(mem); lim > 0 {
 		log.Printf("[INIT] Go soft memory limit %d MB (75%% of %d MB; set GOMEMLIMIT to override)", lim>>20, mem)

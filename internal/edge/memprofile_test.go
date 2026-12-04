@@ -17,10 +17,10 @@ func TestEffectiveProfile(t *testing.T) {
 	}{
 		{"", 512, "tiny"},
 		{"", 768, "tiny"},
-		{"", 967, "small"}, // 1GB 的 VPS（Debian 报 967MB）
+		{"", 967, "small"}, // 1GB 的 VPS（Debian 报 967MB）：与此前默认一致
 		{"", 2048, "small"},
-		{"", 4096, ""},
-		{"", 0, ""}, // 内存未知：用默认，不猜
+		{"", 4096, "small"}, // 大机器不自动升到 medium，保持此前的默认
+		{"", 0, "small"},    // 内存未知：用此前的默认，不猜
 		{"medium", 512, "medium"},
 		{" Tiny ", 8192, "tiny"}, // 显式配置优先，且忽略大小写与空白
 	}
