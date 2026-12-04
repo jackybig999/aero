@@ -533,3 +533,32 @@ func TestFSWebHandlerRoutesFeedToAPI(t *testing.T) {
 		t.Fatalf("feed request not routed to API: %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+// 服务退出排空时 Stop 必须唤醒挂起的长轮询（最长 25 秒），否则 Shutdown 要等满；Stop 可重复调用、nil 安全。
+func TestFeedStopWakesLongPoll(t *testing.T) {
+	fx := newFeedFixture(t)
+	fx.user("stop", nil)
+	p0 := fx.verify(fx.get(context.Background(), fx.key, "since=0", "192.0.2.1:1"))
+	q := fmt.Sprintf("since=%d&wait=20", p0.Next)
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- fx.get(context.Background(), fx.key, q, "192.0.2.1:1") }()
+	waitFor(t, func() bool { fx.feed.mu.Lock(); defer fx.feed.mu.Unlock(); return fx.feed.waiting == 1 })
+
+	start := time.Now()
+	fx.feed.Stop()
+	fx.feed.Stop() // 重复调用不应 panic
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusOK {
+			t.Errorf("Stop 后应返回当前状态，状态码 = %d", rec.Code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop 之后长轮询没有及时返回")
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Errorf("唤醒耗时 %v", el)
+	}
+	var nilFeed *FeedService
+	nilFeed.Stop() // nil 安全
+}

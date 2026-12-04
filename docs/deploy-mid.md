@@ -45,8 +45,10 @@ aero-midctl admin-password                   # 管理员 admin 的初始密码�
 aero-midctl update            # 取 GitHub 最新版；或 aero-midctl update 1.0.2
 ```
 
-流程：下载并校验 → 在线备份数据库（失败则放弃升级，旧版本不动）→ 换程序并重启 → 15 秒内持续运行才算成功，
-否则自动还原旧程序并重启旧版本。**数据库迁移不回滚**：需要回到升级前的数据时用 `aero-midctl restore`。
+流程：下载并校验 → 停服务并在线备份数据库（失败则放弃升级，旧版本不动并把服务拉回）→ 换程序并重启 →
+15 秒内连续 5 次检查通过（服务 active，且已配置域名时本机 HTTPS `/health` 自检通过）才算成功，
+否则自动还原旧程序并重启旧版本。服务升级前没在运行的，只换文件、保持停止。
+**数据库迁移不回滚**：需要回到升级前的数据时用 `aero-midctl restore`。
 
 ## 备份与恢复（涉及账务，请认真对待）
 
@@ -74,9 +76,22 @@ SQLite 单文件、单实例，**不能多机并行写**。目前没有压测数
 
 1. 新机器按上面安装；`aero-midctl stop`（旧机）；
 2. 旧机 `aero-midctl backup` 与 `aero-midctl keys`，把最新备份目录和密钥包搬到新机；
-3. 新机 `aero-midctl restore <备份目录>`，并把密钥文件放回 `/var/lib/aero-mid/`（或设置同一个 `SSH_CRED_KEY`）；
+3. 新机 `aero-midctl restore <备份目录>`，并把密钥文件放回 `/var/lib/aero-mid/`，然后
+   `chown aero-mid:aero-mid /var/lib/aero-mid/*.key && chmod 0600 /var/lib/aero-mid/*.key`（或在 `mid.env` 设置同一个 `SSH_CRED_KEY`）；
 4. 改 DNS 指向新机，`aero-midctl setup --domain ...`（443）；
 5. 各节点的 `feed_url` 由 `…:8443/…` 改为不带端口的新地址（中台“安装/升级”重新写入，或节点上 `aero-edge config set feed_url`）。
+
+## 从旧版部署迁移
+
+旧版 `mid-install.sh` 以 root 运行，数据在 `/opt/aero/data`。新安装脚本检测到旧布局会**拒绝安装**（直接装会覆盖旧服务单元，
+新服务在空目录里新建数据库与密钥，看起来像数据丢失）。迁移步骤：
+
+1. `systemctl stop aero-mid`，并备份旧数据：`cp -a /opt/aero/data /root/aero-mid-legacy-backup-$(date +%Y%m%d)`；
+2. 为了让安装脚本继续，临时让它认不出旧布局：`mv /etc/systemd/system/aero-mid.service /root/aero-mid.service.legacy`，
+   并把 `/opt/aero/data` 改名（例如 `mv /opt/aero/data /opt/aero/data.legacy`）；
+3. 按上面“安装”装好新版；
+4. 把旧的 `*.db` 与 `hmac.key`、`admin.key`、`cred.key` 复制到 `/var/lib/aero-mid/`，`chown aero-mid:aero-mid`，`*.key` 设 `0600`；
+5. `aero-midctl setup --domain <域名>`，确认可以登录、订单与账本数据都在，再删除旧备份之外的旧目录。
 
 ## 卸载
 

@@ -22,17 +22,21 @@ need_root() { [[ $EUID -eq 0 ]] || { err "需要 root 权限"; exit 1; }; }
 confirm() { [[ "${AERO_YES:-}" == 1 ]] && return 0; local a; read -r -p "$1 [y/N] " a; [[ "$a" == y || "$a" == Y ]]; }
 
 env_get() { [[ -f "$ENVF" ]] && sed -n "s/^$1=//p" "$ENVF" | tail -1; }
-# env_set KEY VALUE：只改这一行，其余（含注释、SSH_CRED_KEY）保持原样
+# env_set KEY VALUE：只改这一行，其余（含注释、SSH_CRED_KEY）保持原样。
+# 写失败（磁盘满等）绝不能把截断的文件换上去：SSH_CRED_KEY 丢了，已加密的结算账户与 SSH 凭据就解不开。
 env_set() {
-  local k="$1" v="$2" tmp
+  local k="$1" v="$2" tmp before after
   tmp=$(mktemp "$ETC/.mid.env.XXXXXX") || return 1
+  before=$(wc -l < "$ENVF")
   if grep -q "^$k=" "$ENVF"; then
-    awk -v k="$k" -v v="$v" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$ENVF" > "$tmp"
+    awk -v k="$k" -v v="$v" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$ENVF" > "$tmp" || { rm -f "$tmp"; return 1; }
   else
-    { cat "$ENVF"; echo "$k=$v"; } > "$tmp"
+    { cat "$ENVF" && echo "$k=$v"; } > "$tmp" || { rm -f "$tmp"; return 1; }
   fi
-  chown root:"$SVC_USER" "$tmp"; chmod 0640 "$tmp"
-  mv -f "$tmp" "$ENVF"
+  after=$(wc -l < "$tmp")
+  if [[ "$after" -lt "$before" ]] || ! grep -q "^$k=" "$tmp"; then rm -f "$tmp"; return 1; fi
+  chown root:root "$tmp" && chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$ENVF" || { rm -f "$tmp"; return 1; }
 }
 
 # 本机 TCP 端口是否被 aero-mid 以外的进程监听（自己占着不算，免得重复 setup 时误改端口）
@@ -102,9 +106,9 @@ cmd_setup() {
   systemctl enable aero-mid >/dev/null 2>&1
   systemctl restart aero-mid || { err "启动失败，查看: journalctl -u aero-mid -n 40"; return 1; }
   local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for i in $(seq 1 "${AERO_MID_HEALTH_TRIES:-10}"); do
     sleep 1
-    if curl -fsS -m 3 --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/health" >/dev/null 2>&1; then
+    if curl -fsS --connect-timeout 3 -m 5 --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/health" >/dev/null 2>&1; then
       ok "中台已运行，HTTPS 自检通过（证书链与域名均校验）"
       echo "  FEED_URL（节点拉取账户状态用）: $feed"
       echo "  管理员用户名 admin；初始密码: aero-midctl admin-password"
@@ -117,6 +121,7 @@ cmd_setup() {
 }
 
 cmd_status() {
+  need_root
   echo -e "${C}== 服务${N}"
   echo " 状态: $(systemctl is-active aero-mid 2>/dev/null || true)   版本: $("$BIN" -version 2>/dev/null | awk '{print $NF}')"
   echo " 域名: $(env_get MID_DOMAIN)   端口: $(env_get MID_PORT)"
@@ -153,21 +158,33 @@ cmd_restore() {
   [[ -n "$src" ]] || { err "用法: aero-midctl restore <备份时间戳|备份目录>（aero-midctl backups 查看）"; return 1; }
   [[ -d "$src" ]] || src="$BACKUPS/$src"
   compgen -G "$src/*.db" >/dev/null || { err "$src 里没有 *.db"; return 1; }
-  local f
-  for f in "$src"/*.db; do
-    [[ "$(head -c 15 "$f")" == "SQLite format 3" ]] || { err "$f 不是有效的 SQLite 文件，已放弃"; return 1; }
-  done
+  # 恢复前先确认备份可用：每个文件都过 SQLite 完整性检查，通不过就一个文件都不动
+  "$BIN" verify "$src"/*.db >/dev/null || { err "备份文件完整性检查未通过，已放弃（当前数据未改动）"; return 1; }
   warn "将用 $src 覆盖当前数据库；当前数据库会先移到 $DATA/pre-restore-<时间>/（不删除）。"
   confirm "继续?" || return 0
-  local stamp; stamp=$(date -u +%Y%m%dT%H%M%SZ) was=0
+  local stamp keep f was=0 moved=()
+  stamp=$(date -u +%Y%m%dT%H%M%SZ); keep="$DATA/pre-restore-$stamp"
   systemctl is-active --quiet aero-mid && was=1
-  systemctl stop aero-mid
-  local keep="$DATA/pre-restore-$stamp"
-  install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$keep"
-  for f in "$DATA"/*.db "$DATA"/*.db-wal "$DATA"/*.db-shm; do [[ -e "$f" ]] && mv -f "$f" "$keep/"; done
-  for f in "$src"/*.db; do install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$f" "$DATA/$(basename "$f")"; done
+  if [[ $was -eq 1 ]]; then systemctl stop aero-mid || { err "停止服务失败，已放弃（当前数据未改动）"; return 1; }; fi
+  install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$keep" || { err "创建 $keep 失败，已放弃"; [[ $was -eq 1 ]] && systemctl start aero-mid; return 1; }
+  rollback() { # 失败时把已移走的文件放回去，再拉起服务
+    local m; for m in "${moved[@]}"; do mv -f "$keep/$m" "$DATA/$m" 2>/dev/null; done
+    [[ $was -eq 1 ]] && systemctl start aero-mid
+    err "恢复失败，已尽力还原；移走的文件如有残留在 $keep"
+  }
+  # 库文件与它的 -wal/-shm 必须一起处理：旧 WAL 套到恢复出来的库上会损坏数据
+  for f in "$DATA"/*.db "$DATA"/*.db-wal "$DATA"/*.db-shm; do
+    [[ -e "$f" ]] || continue
+    mv -f "$f" "$keep/" || { rollback; return 1; }
+    moved+=("$(basename "$f")")
+  done
+  for f in "$src"/*.db; do
+    install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$f" "$DATA/$(basename "$f")" || {
+      for m in "$src"/*.db; do rm -f "$DATA/$(basename "$m")"; done
+      rollback; return 1; }
+  done
   ok "已恢复；旧数据保留在 $keep"
-  if [[ $was -eq 1 ]]; then systemctl start aero-mid && ok "服务已重新启动"; fi
+  if [[ $was -eq 1 ]]; then systemctl start aero-mid && ok "服务已重新启动" || { err "服务启动失败: journalctl -u aero-mid -n 40"; return 1; }; fi
 }
 
 cmd_keys() {
@@ -201,11 +218,11 @@ cmd_admin_password() {
 cmd_update() {
   need_root
   local v="${1:-}"
-  [[ -n "$v" ]] || v=$(curl -fsSL https://api.github.com/repos/$REPO/releases/latest | grep -o '"tag_name": *"v[^"]*"' | grep -o '[0-9][0-9.]*') || true
+  [[ -n "$v" ]] || v=$(curl -fsSL --connect-timeout 10 -m 30 https://api.github.com/repos/$REPO/releases/latest | grep -o '"tag_name": *"v[^"]*"' | grep -o '[0-9][0-9.]*') || true
   [[ -n "$v" ]] || { err "无法获取最新版本"; return 1; }
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "版本号无效: $v"; return 1; }
   local tmp; tmp=$(mktemp -d) base="https://github.com/$REPO/releases/download/v$v"
-  if ! curl -fsSL -o "$tmp/mid-install.sh" "$base/mid-install.sh" || ! curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"; then
+  if ! curl -fsSL --connect-timeout 10 -m 120 -o "$tmp/mid-install.sh" "$base/mid-install.sh" || ! curl -fsSL --connect-timeout 10 -m 120 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"; then
     err "下载 v$v 安装脚本失败"; rm -rf "$tmp"; return 1
   fi
   local line; line=$(awk '$2=="mid-install.sh" || $2=="*mid-install.sh"' "$tmp/SHA256SUMS")

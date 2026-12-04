@@ -64,7 +64,9 @@ type FeedService struct {
 	eps    *EndpointStore
 	now    func() time.Time
 
-	kick chan struct{}
+	kick     chan struct{}
+	stop     chan struct{} // 关闭后唤醒挂起的长轮询（服务退出排空时用）
+	stopOnce sync.Once
 
 	mu         sync.Mutex
 	dirty      map[uint64]struct{}
@@ -83,13 +85,22 @@ func NewFeedService(usage *UsageCollector, users UserStore, issuer *TokenIssuer,
 		return nil, fmt.Errorf("migrate feed tables: %w", err)
 	}
 	f := &FeedService{db: usage.db, users: users, usage: usage, issuer: issuer, eps: eps, now: time.Now,
-		kick: make(chan struct{}, 1), dirty: make(map[uint64]struct{}), changed: make(chan struct{})}
+		kick: make(chan struct{}, 1), stop: make(chan struct{}), dirty: make(map[uint64]struct{}), changed: make(chan struct{})}
 	hw, err := f.meta("issued_hw")
 	if err != nil {
 		return nil, fmt.Errorf("load feed issued_at: %w", err)
 	}
 	f.lastIssued, f.issuedHW = hw, hw // 重启/时钟回拨后不低于上次进程签发过的值（节点拒收更早的响应）
 	return f, nil
+}
+
+// Stop 唤醒所有挂起的长轮询并让它们立即返回当前状态：服务退出排空时调用，
+// 否则 http.Server.Shutdown 要等满最长 25 秒的长轮询。可重复调用。
+func (f *FeedService) Stop() {
+	if f == nil || f.stop == nil {
+		return
+	}
+	f.stopOnce.Do(func() { close(f.stop) })
 }
 
 // Notify 标记账户待重算（非阻塞，可在任意写路径调用）。
@@ -687,6 +698,7 @@ func (f *FeedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-changed:
 		case <-timer.C:
+		case <-f.stop:
 		case <-r.Context().Done():
 		}
 		timer.Stop()

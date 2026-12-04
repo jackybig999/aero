@@ -21,7 +21,7 @@ go build -o "$FIX/mid_linux_amd64" ./cmd/sub || { echo "构建 aero-mid 失败";
 cp deploy/aero-midctl "$FIX/aero-midctl"
 rewrite() { # 把脚本里的系统路径改写到 $R 下
   sed -e "s#/usr/local/bin#$R/bin#g" -e "s#/etc/systemd/system#$R/unit#g" -e "s#/etc/aero-mid#$R/etc#g" \
-      -e "s#/var/lib/aero-mid#$R/var#g" -e "s#/var/backups/aero-mid#$R/bk#g" "$1"
+      -e "s#/var/lib/aero-mid#$R/var#g" -e "s#/var/backups/aero-mid#$R/bk#g" -e "s#/opt/aero/data#$R/opt/data#g" "$1"
 }
 rewrite deploy/aero-midctl > "$FIX/aero-midctl"
 rewrite deploy/mid-install.sh > "$FIX/mid-install.sh"
@@ -37,8 +37,8 @@ EOF
 cat > "$FB/curl" <<EOF
 #!/usr/bin/env bash
 out=""; url=""
-while [[ \$# -gt 0 ]]; do case "\$1" in -o) out="\$2"; shift 2 ;; --resolve|-m|--retry) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac; done
-[[ -z "\$out" ]] && exit 0
+while [[ \$# -gt 0 ]]; do case "\$1" in -o) out="\$2"; shift 2 ;; --resolve|-m|--retry|--connect-timeout) shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac; done
+[[ -z "\$out" ]] && exit \${FAKE_HEALTH_RC:-0}
 [[ -f "$FIX/\$(basename "\$url")" ]] || exit 22
 cp "$FIX/\$(basename "\$url")" "\$out"
 EOF
@@ -61,9 +61,17 @@ exec /usr/bin/id "$@"
 EOF
 cat > "$FB/runuser" <<'EOF'
 #!/usr/bin/env bash
+# 模拟降权：目标程序所在的每一级目录都必须对“其他用户”可进入（o+x），否则像真实的 runuser 一样失败
 shift 3   # runuser -u 用户 --
+d=$(dirname "$(readlink -f "$1")")
+while [[ "$d" != / && "$d" != "$FAKE_TOP" ]]; do   # 只检查测试根目录以下的各级（根目录本身是 mktemp 的 0700）
+  perm=$(stat -c %a "$d")
+  [[ $((perm % 10 & 1)) -eq 1 ]] || { echo "runuser: $1: Permission denied（$d 权限 $perm）" >&2; exit 126; }
+  d=$(dirname "$d")
+done
 exec "$@"
 EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$FB/sleep"
 cat > "$FB/install" <<'EOF'
 #!/usr/bin/env bash
 # 去掉 -o/-g（假用户不存在）后交给真正的 install
@@ -77,9 +85,10 @@ exit 0
 EOF
 chmod +x "$FB"/*
 
-new_root() { rm -rf "$R" "$T/sysctl.log" "$T/active" "$T/restarted"; mkdir -p "$R"/{bin,unit,etc,var,bk}; }
+new_root() { rm -rf "$R" "$T/sysctl.log" "$T/active" "$T/restarted"; mkdir -p "$R"/{bin,unit,etc,var,bk,opt}; }
 make_db() { cp "$T/seed.db" "$1/aero.db"; }
-export PATH="$FB:$PATH" AERO_VERSION="$VER"
+mkdir -p "$T/tmp"; chmod 0755 "$T/tmp"
+export PATH="$FB:$PATH" AERO_VERSION="$VER" TMPDIR="$T/tmp" FAKE_TOP="$T"
 run_install() { bash "$T/inst.sh" > "$T/out.log" 2>&1; echo $?; }
 
 echo "== 场景 1：全新安装"
@@ -92,6 +101,7 @@ check "服务单元以专用用户运行" grep -q '^User=aero-mid' "$R/unit/aero
 check "单元有隔离选项" grep -q '^NoNewPrivileges=true' "$R/unit/aero-mid.service"
 check "备份定时器已写入" test -f "$R/unit/aero-mid-backup.timer"
 check "mid.env 已生成且不含明文密钥" bash -c "grep -q '^MID_PORT=443' '$R/etc/mid.env' && ! grep -Eq '^SSH_CRED_KEY=.' '$R/etc/mid.env'"
+check "mid.env 权限 600（服务用户无需读它）" test "$(stat -c %a "$R/etc/mid.env")" = 600
 check "全新安装不启动服务" test ! -f "$T/active"
 check "没有遗留 .prev 文件" bash -c "! ls '$R'/bin/*.prev '$R'/unit/*.prev"
 
@@ -139,6 +149,25 @@ check "旧程序已还原" grep -q OLDBIN "$R/bin/aero-mid"
 check "旧服务单元已还原" grep -q OLDUNIT "$R/unit/aero-mid.service"
 check "升级前的备份仍在" bash -c "ls '$R'/bk/*/aero.db"
 
+echo "== 场景 5b：新版本 active 但 HTTPS 自检不过 → 还原"
+new_root; run_install >/dev/null
+echo "MID_DOMAIN=mid.example.com" >> "$R/etc/mid.env"
+make_db "$R/var"; touch "$T/active"; rm -f "$T/restarted"
+echo OLDBIN > "$R/bin/aero-mid"; chmod +x "$R/bin/aero-mid"
+export FAKE_HEALTH_RC=1
+rc=$(run_install)
+unset FAKE_HEALTH_RC
+check "退出码非 0" test "$rc" != 0
+check "旧程序已还原" grep -q OLDBIN "$R/bin/aero-mid"
+
+echo "== 场景 7：旧版部署（/opt/aero/data 有数据库）拒绝当全新安装"
+new_root
+mkdir -p "$R/opt/data"; cp "$T/seed.db" "$R/opt/data/aero.db"
+rc=$(run_install)
+check "退出码非 0" test "$rc" != 0
+check "没有覆盖服务单元" test ! -e "$R/unit/aero-mid.service"
+check "提示了迁移" grep -q "旧版中台部署" "$T/out.log"
+
 echo "== 场景 6：aero-midctl setup / backup / restore / keys"
 new_root; run_install >/dev/null
 CTL="bash $R/bin/aero-midctl"
@@ -151,6 +180,11 @@ $CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem
 check "指定 443 时 FEED_URL 不带端口" grep -q 'feed-url https://mid.example.com/v1/edge/feed' "$R/etc/mid.env"
 $CTL setup --domain 'bad domain' --cert "$T/c.pem" --key "$T/k.pem" > /dev/null 2>&1
 check "非法域名被拒绝" test $? -ne 0
+echo "SSH_CRED_KEY=keepme-0123456789" >> "$R/etc/mid.env"
+$CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem" > /dev/null 2>&1
+check "setup 保留已有的 SSH_CRED_KEY 且 mid.env 仍是 600" bash -c "grep -q '^SSH_CRED_KEY=keepme-0123456789' '$R/etc/mid.env' && test \"\$(stat -c %a '$R/etc/mid.env')\" = 600"
+AERO_MID_HEALTH_TRIES=1 FAKE_HEALTH_RC=1 $CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem" > /dev/null 2>&1
+check "HTTPS 自检失败时 setup 返回非 0" test $? -ne 0
 make_db "$R/var"; echo hmackey > "$R/var/hmac.key"
 $CTL backup > "$T/bk.log" 2>&1
 check "手动备份成功" bash -c "ls '$R'/bk/*/aero.db"
@@ -159,7 +193,13 @@ echo 'mutated' > "$R/var/aero.db"
 STAMP=$(ls -1 "$R/bk" | head -1)
 AERO_YES=1 $CTL restore "$STAMP" > "$T/restore.log" 2>&1
 check "恢复后数据库是有效 SQLite" bash -c "head -c 15 '$R/var/aero.db' | grep -q 'SQLite format 3'"
+check "恢复后内容是备份时的数据（seed）" bash -c "python3 -I -c \"import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('select v from t').fetchone()[0])\" '$R/var/aero.db' | grep -qx seed"
 check "恢复前的数据被保留" bash -c "grep -rq mutated '$R'/var/pre-restore-*/"
+# 备份文件损坏：必须在动任何东西之前拒绝，当前数据原样保留
+mkdir -p "$R/bk/20990101T000000Z"; echo "garbage garbage garbage garbage" > "$R/bk/20990101T000000Z/aero.db"
+cp "$R/var/aero.db" "$T/before.db"
+AERO_YES=1 $CTL restore 20990101T000000Z > /dev/null 2>&1
+check "损坏的备份被拒绝且当前数据不变" cmp -s "$T/before.db" "$R/var/aero.db"
 $CTL restore /nonexistent > /dev/null 2>&1
 check "恢复不存在的备份被拒绝" test $? -ne 0
 $CTL keys "$T/keys.tgz" > /dev/null 2>&1

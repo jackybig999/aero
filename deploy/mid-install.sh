@@ -26,6 +26,7 @@ ETC=/etc/aero-mid
 DATA=/var/lib/aero-mid
 BACKUPS=/var/backups/aero-mid
 SVC_USER=aero-mid
+LEGACY_DATA=/opt/aero/data   # 旧版 mid-install.sh 的数据目录（以 root 运行）
 
 die() { echo "错误: $*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die "需要 root 权限"
@@ -40,6 +41,7 @@ case "$(uname -m)" in
 esac
 
 TMP=$(mktemp -d)
+chmod 0755 "$TMP"   # 备份要让 aero-mid 用户执行下载来的新程序；里面只有公开的发布文件
 UNITS=(aero-mid.service aero-mid-backup.service aero-mid-backup.timer aero-mid-certsync.service aero-mid-certsync.timer)
 PREV_SAVED=0
 INSTALL_DONE=0
@@ -72,7 +74,7 @@ trap cleanup EXIT
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 echo "[1/4] 下载 AERO 中台 v${VERSION}（${ARCH}）并校验..."
 for f in "mid_linux_${ARCH}" aero-midctl SHA256SUMS; do
-  curl -fsSL --retry 3 -o "$TMP/$f" "$BASE/$f" || die "下载 $f 失败"
+  curl -fsSL --retry 3 --connect-timeout 10 -m 300 -o "$TMP/$f" "$BASE/$f" || die "下载 $f 失败"
 done
 ( cd "$TMP"
   for f in "mid_linux_${ARCH}" aero-midctl; do
@@ -87,6 +89,17 @@ GOT=$("$TMP/mid_linux_${ARCH}" -version | awk '{print $NF}')
 echo "[2/4] 准备用户与目录..."
 UPGRADE=0
 [[ -f "$BIN" && -f "$ETC/mid.env" ]] && UPGRADE=1
+if [[ $UPGRADE -eq 0 ]] && { compgen -G "$LEGACY_DATA/*.db" >/dev/null || [[ -f "$UNITDIR/aero-mid.service" ]]; }; then
+  # 旧版部署：中台以 root 运行、数据在 /opt/aero/data。直接当全新安装会覆盖旧服务单元，
+  # 重启后新服务在空的 $DATA 里新建数据库和密钥，表现为“数据丢失”。
+  die "检测到旧版中台部署（$LEGACY_DATA 或已有 aero-mid.service，但没有 $ETC/mid.env）。
+  请先手工迁移，不要直接安装：
+    1) systemctl stop aero-mid
+    2) 备份旧数据：cp -a $LEGACY_DATA /root/aero-mid-legacy-backup-\$(date +%Y%m%d)
+    3) 本脚本安装后，把 *.db 与 hmac.key、admin.key、cred.key 复制到 $DATA，chown $SVC_USER:$SVC_USER，*.key 改 0600
+    4) aero-midctl setup --domain <域名>
+  详见 docs/deploy-mid.md「从旧版部署迁移」。"
+fi
 systemctl is-active --quiet aero-mid 2>/dev/null && WAS_ACTIVE=1
 if ! id "$SVC_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin "$SVC_USER" || die "创建用户 $SVC_USER 失败"
@@ -115,8 +128,9 @@ echo "[4/4] 安装程序与服务单元..."
 for f in "$BIN" "$CLI" "${UNITS[@]/#/$UNITDIR/}"; do
   if [[ -f "$f" ]]; then cp -p "$f" "$f.prev"; PREV_SAVED=1; fi
 done
-install -m 0755 "$TMP/mid_linux_${ARCH}" "$BIN.new" && mv -f "$BIN.new" "$BIN"
-install -m 0755 "$TMP/aero-midctl" "$CLI"
+install -m 0755 "$TMP/mid_linux_${ARCH}" "$BIN.new" || die "安装 $BIN 失败"
+mv -f "$BIN.new" "$BIN" || die "替换 $BIN 失败"
+install -m 0755 "$TMP/aero-midctl" "$CLI" || die "安装 $CLI 失败"
 
 cat > "$UNITDIR/aero-mid.service" <<'UNIT'
 [Unit]
@@ -133,7 +147,7 @@ EnvironmentFile=/etc/aero-mid/mid.env
 ExecStart=/usr/local/bin/aero-mid -host ${MID_HOST} -port ${MID_PORT} -data /var/lib/aero-mid $MID_ARGS
 Restart=always
 RestartSec=5
-TimeoutStopSec=30
+TimeoutStopSec=45
 LimitNOFILE=65535
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -207,10 +221,18 @@ if [[ $UPGRADE -eq 1 ]]; then
     echo "已升级到 v${VERSION}（服务当前未运行，保持停止；需要时执行: aero-midctl start）。"
     exit 0
   fi
+  # 稳定 = 15 秒内连续 5 次检查都通过：服务 active，且（已配置域名时）本机 HTTPS /health 自检通过。
+  mdomain=$(sed -n 's/^MID_DOMAIN=//p' "$ETC/mid.env" | tail -1)
+  mport=$(sed -n 's/^MID_PORT=//p' "$ETC/mid.env" | tail -1)
+  healthy() {
+    systemctl is-active --quiet aero-mid || return 1
+    [[ -z "$mdomain" ]] && return 0
+    curl -fsS --connect-timeout 3 -m 5 --resolve "$mdomain:${mport:-443}:127.0.0.1" "https://$mdomain:${mport:-443}/health" >/dev/null 2>&1
+  }
   if systemctl restart aero-mid 2>/dev/null; then
     for _ in $(seq 1 15); do
       sleep 1
-      systemctl is-active --quiet aero-mid && ok=$((ok + 1)) || ok=0
+      healthy && ok=$((ok + 1)) || ok=0
       [[ $ok -ge 5 ]] && break
     done
   fi
@@ -237,7 +259,7 @@ MID_ARGS=
 # 正式环境建议设置，并把它和数据库备份分开保管：备份泄漏不应连带密钥。
 #SSH_CRED_KEY=
 ENV
-  chown root:"$SVC_USER" "$ETC/mid.env"; chmod 0640 "$ETC/mid.env"
+  chown root:root "$ETC/mid.env"; chmod 0600 "$ETC/mid.env"   # systemd 以 root 读取 EnvironmentFile，服务用户不需要读它
   systemctl enable aero-mid-backup.timer aero-mid-certsync.timer >/dev/null 2>&1 || true
   echo "已安装 AERO 中台 v${VERSION}。服务尚未启动。"
   echo "下一步：aero-midctl setup --domain <中台域名>（需要该域名的有效证书；同机有 aero-edge 时自动改用 8443，仅用于测试）。"

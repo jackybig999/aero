@@ -53,11 +53,35 @@ func BackupDatabases(dataDir, outDir string, keep int, now time.Time) (string, e
 	}
 	ok = true
 	if keep > 0 {
+		// 备份已经成功：轮转失败只告警，不能让调用方误以为备份失败。
 		if err := pruneBackups(outDir, keep); err != nil {
-			return dest, fmt.Errorf("backup: prune old backups: %w", err)
+			fmt.Fprintf(os.Stderr, "warning: backup ok, but pruning old backups failed: %v\n", err)
 		}
 	}
 	return dest, nil
+}
+
+// VerifyDatabases 对每个文件做 SQLite 完整性检查（只读打开），供恢复前确认备份可用。
+func VerifyDatabases(paths []string) error {
+	if len(paths) == 0 {
+		return errors.New("verify: no files given")
+	}
+	for _, p := range paths {
+		db, err := sql.Open("sqlite", "file:"+url.PathEscape(p)+"?mode=ro")
+		if err != nil {
+			return fmt.Errorf("verify: open %s: %w", p, err)
+		}
+		var res string
+		qerr := db.QueryRow("PRAGMA integrity_check").Scan(&res)
+		_ = db.Close() // 只读连接，关闭失败不影响判定
+		if qerr != nil {
+			return fmt.Errorf("verify: check %s: %w", p, qerr)
+		}
+		if res != "ok" {
+			return fmt.Errorf("verify: %s failed integrity_check: %s", p, res)
+		}
+	}
+	return nil
 }
 
 func backupOne(src, dst string) error {

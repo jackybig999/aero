@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -75,9 +76,15 @@ func (r *CertReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 		r.checkedAt = now
 		cm, cerr := modTimeOf(r.certFile)
 		km, kerr := modTimeOf(r.keyFile)
-		if cerr == nil && kerr == nil && (cm.After(r.certMod) || km.After(r.keyMod)) {
-			// 失败不覆盖旧证书：错误只留给下一个间隔重试。
-			_ = r.load()
+		// 用 !Equal 而不是 After：用 cp -p 换文件时修改时间可能不比旧的新，照样要重载。
+		if cerr == nil && kerr == nil && (!cm.Equal(r.certMod) || !km.Equal(r.keyMod)) {
+			// 失败不覆盖旧证书，下一个间隔再试；但要留日志，免得续期失败时无人知晓。
+			if err := r.load(); err != nil {
+				log.Printf("[TLS] certificate reload failed (keeping the previous one, will retry): %v", err)
+				r.certMod, r.keyMod = cm, km // 同一份坏文件只报一次，文件再变化才重试
+			} else {
+				log.Printf("[TLS] certificate reloaded from %s", r.certFile)
+			}
 		}
 	}
 	return r.cert, nil

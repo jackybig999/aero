@@ -31,6 +31,15 @@ const Version = "1.0.1"
 
 func main() {
 
+	// 子命令 verify：对给定的 SQLite 文件做完整性检查（恢复前确认备份可用）。
+	if len(os.Args) > 1 && os.Args[1] == "verify" {
+		if err := sub.VerifyDatabases(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("ok")
+		return
+	}
 	// 子命令 backup：在线一致性备份数据库，供 systemd 定时器与升级脚本调用，不启动服务。
 	if len(os.Args) > 1 && os.Args[1] == "backup" {
 		dest, err := sub.RunBackupCommand(os.Args[2:], time.Now())
@@ -196,8 +205,11 @@ func main() {
 	}
 	userDB.SetNotifier(feedSvc.Notify)
 	usageCollector.SetAccountNotifier(feedSvc.Notify)
-	go feedSvc.Run(context.Background())
-	go usageCollector.Run(context.Background())
+	// 根上下文：退出排空后取消，后台循环停下，之后 defer 才关数据库
+	rootCtx, stopRoot := context.WithCancel(context.Background())
+	defer stopRoot()
+	go feedSvc.Run(rootCtx)
+	go usageCollector.Run(rootCtx)
 
 	// 6. VPS Asset Management & Probe Engine
 	box, err := sub.NewSecretBox(dataDir)
@@ -217,7 +229,7 @@ func main() {
 		log.Fatalf("-feed-url: %v", err)
 	}
 	log.Printf("[AUTH] C3 token issuer kid=%s (signed tokens in subscriptions: %v)", tokenIssuer.Kid(), *signedTokens)
-	vpsSvc.StartPurityTicker(context.Background(), 4*time.Hour)
+	vpsSvc.StartPurityTicker(rootCtx, 4*time.Hour)
 
 	sniPath := filepath.Join(dataDir, "sni_matrix.json")
 	sniMgr := sub.NewSNIMatrixManager(sniPath)
@@ -371,7 +383,7 @@ func main() {
 	} else if n > 0 {
 		log.Printf("[RECONCILE] Startup completed %d pending revocations", n)
 	}
-	payWebhookHandler.StartReconciliationLoop(context.Background(), 5*time.Minute)
+	payWebhookHandler.StartReconciliationLoop(rootCtx, 5*time.Minute)
 
 	payInHandler := sub.NewPayInHandler(payInSvc)
 	payInHandler.SetDeps(userDB, billingSvc, userSvc, vpsSvc)
@@ -401,6 +413,7 @@ func main() {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 	}
+	server.RegisterOnShutdown(feedSvc.Stop) // 挂起的 C4 长轮询（最长 25 秒）立即返回，免得排空超时
 	if (*tlsCertFlag == "") != (*tlsKeyFlag == "") {
 		log.Fatal("-tls-cert and -tls-key must be set together")
 	}
@@ -435,5 +448,6 @@ func main() {
 		if err := server.Shutdown(ctx); err != nil {
 			log.Printf("[SHUTDOWN] drain incomplete: %v", err)
 		}
+		stopRoot() // 排空之后再停后台循环；随后 defer 关闭数据库（sql.DB.Close 会等进行中的查询）
 	}
 }

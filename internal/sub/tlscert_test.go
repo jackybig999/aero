@@ -121,3 +121,24 @@ func TestNewCertReloader_RejectsBadInput(t *testing.T) {
 		t.Error("文件不存在应报错")
 	}
 }
+
+// 用 cp -p 换证书时修改时间可能比旧的还早：只要变了就要重载（旧实现用 After 会漏掉）。
+func TestCertReloader_ReloadsWhenModTimeMovesBackwards(t *testing.T) {
+	dir := t.TempDir()
+	cf, kf := filepath.Join(dir, "c.pem"), filepath.Join(dir, "k.pem")
+	writeTestCert(t, cf, kf, 1)
+	r, err := NewCertReloader(cf, kf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Now()
+	r.now = func() time.Time { return clock }
+	writeTestCert(t, cf, kf, 2)
+	past := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(cf, past, past)
+	_ = os.Chtimes(kf, past, past)
+	clock = clock.Add(certRecheckInterval + time.Second)
+	if got := serialOf(t, r); got != 2 {
+		t.Errorf("修改时间变早的新证书也应加载：序列号 = %d", got)
+	}
+}

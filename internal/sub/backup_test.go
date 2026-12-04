@@ -131,3 +131,25 @@ func TestRunBackupCommand_Args(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyDatabases(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.db")
+	makeTestDB(t, good, 2)
+	if err := VerifyDatabases([]string{good}); err != nil {
+		t.Errorf("有效的库应通过: %v", err)
+	}
+	bad := filepath.Join(dir, "bad.db")
+	if err := os.WriteFile(bad, []byte("this is not an sqlite database file at all"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyDatabases([]string{good, bad}); err == nil {
+		t.Error("损坏的文件应使检查失败")
+	}
+	if err := VerifyDatabases(nil); err == nil {
+		t.Error("没有文件时应报错，不能静默通过")
+	}
+	if err := VerifyDatabases([]string{filepath.Join(dir, "missing.db")}); err == nil {
+		t.Error("文件不存在应报错")
+	}
+}
