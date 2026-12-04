@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/bits"
 	"net/http"
 	"strings"
 	"sync"
@@ -67,7 +68,63 @@ type WebhookEvent struct {
 	Currency       string // USD, EUR, etc.
 	ChannelTradeNo string // External trade/transaction number
 	RawPayload     string // Raw payload for immutable audit trail
+
+	// 退款事件的金额语义（仅 payment.refunded 有意义）：
+	// RefundCumulative=true 表示 AmountCents 是该订单累计已退额（已折算到订单金额口径，如 LemonSqueezy 的 refunded_amount），
+	// 入账时按“累计 - 已记”求本次增量；false 表示 AmountCents 是本次单笔退款额（如 Creem 的 refund_amount）。
+	RefundCumulative bool
+	// RefundFull 表示提供方明确声明订单已全额退款（如 LemonSqueezy status=refunded）；此时金额可以缺失，
+	// 入账时补足到实付额。
+	RefundFull bool
+	// CheckoutRef 是事件引用的收银台会话 ID（下单时落库为 income.external_id）；OrderNo 缺失时据此反查订单。
+	CheckoutRef string
+
+	// PeriodRef 是订阅某一期扣款的唯一号（LemonSqueezy 的 subscription-invoice id、Creem 的 transaction id）。
+	// 到账事件据此为每一期续费生成独立入账记录（同一期号只入账一次）；退款事件据此定位退的是哪一期。
+	PeriodRef string
+	// PeriodKind 是这一期扣款的性质（见 periodInitial 等常量）；空表示提供方没有说明，按首单是否已认领该期判断。
+	PeriodKind string
+	// ChannelOrderRef 是提供方的订单号：Creem checkout.completed 为 order.id，subscription.paid / 退款为该期交易的 order。
+	// 首单完成时落库；判断某期交易是否首期时与首单的提供方订单号比较。
+	ChannelOrderRef string
+	// SubscriptionRef 是提供方的订阅号（Creem subscription.id、LemonSqueezy subscription id）；
+	// 事件不带本地订单号时据此反查首单（订阅号在首单完成或 LS subscription_created 时落库）。
+	SubscriptionRef string
+	// RefundPending 表示退款尚未完成（Creem refund status=pending）：不记账、不吊销，转人工核对。
+	RefundPending bool
 }
+
+// ErrGatewayUpstream 表示校验通过的回调需要向提供方补查数据（如 Creem 交易详情）但没取到：
+// 回调返回 503 让提供方重投，不登记事件。
+var ErrGatewayUpstream = errors.New("payment provider lookup failed")
+
+// 订阅扣款的性质（WebhookEvent.PeriodKind）。
+const (
+	periodInitial = "initial" // 首期扣款，对应首单本身
+	periodRenewal = "renewal" // 续费扣款，独立入账并续期
+	periodOther   = "other"   // 非周期扣款（如 LemonSqueezy 改套餐的补差价发票）：不入账、不续期，转人工核对
+)
+
+// netRefundCents 把实付口径的退款额（与 gross 同口径）按 net/gross 折算到本地订单金额口径（net）。
+// 实付可能高于 net（含税），也可能低于 net（折扣单）：两种情况都按比例折算，达到 gross 即按 net（全额）。
+// 负数按 0；net 或 gross 缺失时无从折算，原样返回。乘法用 128 位中间值，不会溢出。
+func netRefundCents(refund, net, gross int64) int64 {
+	if refund <= 0 {
+		return 0
+	}
+	if gross <= 0 || net <= 0 {
+		return refund
+	}
+	if refund >= gross {
+		return net
+	}
+	hi, lo := bits.Mul64(uint64(refund), uint64(net))
+	q, _ := bits.Div64(hi, lo, uint64(gross)) // refund < gross 且 net < 2^63，故 hi < gross，Div64 不会 panic；商 < net
+	return int64(q)
+}
+
+// gatewayHTTPTimeout 是调用支付提供方 API 的超时（PROJECT_RULES §8.1“HTTP/TLS 外部调用 10 秒”）。
+const gatewayHTTPTimeout = 10 * time.Second
 
 // PaymentGateway defines the contract for an authoritative payment provider.
 type PaymentGateway interface {
@@ -155,7 +212,10 @@ func NewGatewayRegistry(payDB *AeroPayDB, box *SecretBox) *GatewayRegistry {
 		box:      box,
 		payDB:    payDB,
 	}
-	_ = r.Reload()
+	// 构造函数不改签名（调用方很多）；加载失败必须留告警：此时没有任何网关，所有回调都会被拒。
+	if err := r.Reload(); err != nil {
+		log.Printf("[PAY_CONFIG_ALERT] load payment gateways: %v", err)
+	}
 	return r
 }
 

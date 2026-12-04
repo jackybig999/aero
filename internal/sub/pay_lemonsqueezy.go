@@ -14,7 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
+	"strconv"
 )
 
 // LemonSqueezyGateway implements PaymentGateway for Lemon Squeezy via pure Go net/http.
@@ -39,7 +39,7 @@ func NewLemonSqueezyGateway(apiKey, webhookSecret, storeID string, isTest bool, 
 		storeID:       storeID,
 		isTest:        isTest,
 		baseURL:       "https://api.lemonsqueezy.com/v1",
-		httpClient:    &http.Client{Timeout: 15 * time.Second},
+		httpClient:    &http.Client{Timeout: gatewayHTTPTimeout},
 		planMapping:   planMapping,
 	}
 }
@@ -192,13 +192,18 @@ func (g *LemonSqueezyGateway) VerifyAndParseWebhook(r *http.Request) (*WebhookEv
 			ID         string `json:"id"`
 			Type       string `json:"type"`
 			Attributes struct {
-				Identifier string `json:"identifier"`
-				Total      int64  `json:"total"`
-				Subtotal   int64  `json:"subtotal"`
-				Currency   string `json:"currency"`
-				Status     string `json:"status"`
-				Refunded   bool   `json:"refunded"`
-				RefundedAt string `json:"refunded_at"`
+				Identifier     string `json:"identifier"`
+				Total          int64  `json:"total"`
+				Subtotal       int64  `json:"subtotal"`
+				Currency       string `json:"currency"`
+				Status         string `json:"status"`
+				Refunded       bool   `json:"refunded"`
+				RefundedAmount int64  `json:"refunded_amount"`
+				RefundedAt     string `json:"refunded_at"`
+				// 订阅发票（subscription-invoices）特有：initial / renewal / updated（lemonsqueezy-go subscription_invoice.go:10）
+				BillingReason string `json:"billing_reason"`
+				// 订阅发票所属订阅（subscription_invoice.go:9）；订阅对象的 subscription_id 同名字段不用（订阅号取 data.id）。
+				SubscriptionID int64 `json:"subscription_id"`
 			} `json:"attributes"`
 		} `json:"data"`
 	}
@@ -206,6 +211,7 @@ func (g *LemonSqueezyGateway) VerifyAndParseWebhook(r *http.Request) (*WebhookEv
 	if err := json.Unmarshal(rawBody, &lsEvent); err != nil {
 		return nil, fmt.Errorf("unmarshal ls event: %w", err)
 	}
+	attrs := lsEvent.Data.Attributes
 
 	var orderNo string
 	if lsEvent.Meta.CustomData != nil {
@@ -214,40 +220,118 @@ func (g *LemonSqueezyGateway) VerifyAndParseWebhook(r *http.Request) (*WebhookEv
 		}
 	}
 
-	eventID := r.Header.Get("X-Event-Id")
-	if eventID == "" {
-		eventID = fmt.Sprintf("ls_%s_%s", lsEvent.Meta.EventName, lsEvent.Data.ID)
-	}
-
 	// Prefer subtotal to exclude VAT/Sales Tax, fallback to total
-	amountCents := lsEvent.Data.Attributes.Subtotal
+	amountCents := attrs.Subtotal
 	if amountCents <= 0 {
-		amountCents = lsEvent.Data.Attributes.Total
+		amountCents = attrs.Total
 	}
 
-	tradeNo := lsEvent.Data.Attributes.Identifier
+	tradeNo := attrs.Identifier
 	if tradeNo == "" {
 		tradeNo = lsEvent.Data.ID
 	}
 
 	normalizedType := "payment.unknown"
+	var refundCumulative, refundFull bool
+	var periodRef, periodKind, subscriptionRef string
+	invoiceSubscription := func() string {
+		if attrs.SubscriptionID > 0 {
+			return strconv.FormatInt(attrs.SubscriptionID, 10)
+		}
+		return ""
+	}
 	switch lsEvent.Meta.EventName {
-	case "order_created", "subscription_created", "subscription_payment_success":
-		normalizedType = "payment.success"
+	case "order_created":
+		// 只有 status=paid 才算到账：订单的 pending/failed/fraudulent 等都不得履约。
+		if attrs.Status == "paid" {
+			normalizedType = "payment.success"
+		}
+	case "subscription_created":
+		// 载荷是订阅对象，没有金额与币种（见 lemonsqueezy-go 的 Subscription），不是到账事件（到账以 order_created 为准）。
+		// 用它把订阅号（data.id）记到首单上：之后的发票事件若缺 custom_data.order_no，可按 subscription_id 反查首单。
+		normalizedType = "subscription.created"
+		subscriptionRef = lsEvent.Data.ID
+	case "subscription_payment_success", "subscription_payment_recovered":
+		// data 是订阅发票（lemonsqueezy-go webhook_request.go:10 WebhookRequestSubscriptionInvoice）：
+		// data.id 是每期唯一的发票号，billing_reason 区分首期（initial）与续费（renewal）。
+		// recovered 是扣款失败后补扣成功，与 success 是同一张发票，按发票号去重不会重复续期。
+		// 只有发票 status=paid 才算到账（pending/void/refunded 等都不得履约）。
+		if attrs.Status == "paid" {
+			normalizedType = "payment.success"
+		}
+		periodRef, periodKind = lsEvent.Data.ID, lsPeriodKind(attrs.BillingReason)
+		subscriptionRef = invoiceSubscription()
+	case "subscription_payment_refunded":
+		// 某一期发票被退款：按发票号定位到那一期（首单或对应的续费入账记录）。金额语义同 order_refunded：
+		// refunded_amount 为累计已退额（SDK 的发票结构没有该字段，官方 API 文档有；缺失时只能依赖状态判全额）。
+		normalizedType = "payment.refunded"
+		refundCumulative = true
+		refundFull = lsRefundFull(attrs.Status, attrs.Refunded, attrs.RefundedAmount, attrs.Total)
+		amountCents = netRefundCents(attrs.RefundedAmount, attrs.Subtotal, attrs.Total)
+		periodRef, periodKind = lsEvent.Data.ID, lsPeriodKind(attrs.BillingReason)
+		subscriptionRef = invoiceSubscription()
 	case "order_refunded":
 		normalizedType = "payment.refunded"
+		// refunded_amount 是订单累计已退额（订单币种，与 total 同口径）；按 subtotal/total 折算到
+		// 本地订单金额口径（本地订单金额对应 subtotal）。全额退款时 refunded_amount==total，折算后恰为 subtotal。
+		refundCumulative = true
+		refundFull = lsRefundFull(attrs.Status, attrs.Refunded, attrs.RefundedAmount, attrs.Total)
+		amountCents = netRefundCents(attrs.RefundedAmount, attrs.Subtotal, attrs.Total)
 	case "subscription_cancelled", "subscription_expired":
 		normalizedType = "subscription.cancelled"
 	}
 
+	eventID := r.Header.Get("X-Event-Id")
+	if eventID == "" {
+		eventID = fmt.Sprintf("ls_%s_%s", lsEvent.Meta.EventName, lsEvent.Data.ID)
+		if normalizedType == "payment.refunded" {
+			// 同一订单可以多次部分退款，每次推送的 data.id 都是订单 ID：事件号必须带上累计已退额，
+			// 否则第二次部分退款会被当成重复事件丢掉。同一累计额的重投仍得到同一事件号。
+			eventID = fmt.Sprintf("%s_%d", eventID, attrs.RefundedAmount)
+			if refundFull {
+				eventID += "_full"
+			}
+		}
+	}
+
 	return &WebhookEvent{
-		EventID:        eventID,
-		Provider:       "lemonsqueezy",
-		EventType:      normalizedType,
-		OrderNo:        orderNo,
-		AmountCents:    amountCents,
-		Currency:       lsEvent.Data.Attributes.Currency,
-		ChannelTradeNo: tradeNo,
-		RawPayload:     string(rawBody),
+		EventID:          eventID,
+		Provider:         "lemonsqueezy",
+		EventType:        normalizedType,
+		OrderNo:          orderNo,
+		AmountCents:      amountCents,
+		Currency:         attrs.Currency,
+		ChannelTradeNo:   tradeNo,
+		RawPayload:       string(rawBody),
+		RefundCumulative: refundCumulative,
+		RefundFull:       refundFull,
+		PeriodRef:        periodRef,
+		PeriodKind:       periodKind,
+		SubscriptionRef:  subscriptionRef,
 	}, nil
+}
+
+// lsRefundFull 判断订单/发票是否已全额退款。LemonSqueezy 的订单与发票都有独立的状态 partial_refund，
+// 部分退款时 refunded 布尔的取值未经核实：状态存在时只认 status=="refunded" 或累计已退额达到 total；
+// 只有状态缺失时才看 refunded 布尔。
+func lsRefundFull(status string, refunded bool, refundedAmount, total int64) bool {
+	reachedTotal := total > 0 && refundedAmount >= total
+	if status != "" {
+		return status == "refunded" || reachedTotal
+	}
+	return refunded || reachedTotal
+}
+
+// lsPeriodKind 把订阅发票的 billing_reason 映射为扣款性质：initial 首期、renewal 续费；
+// 其他已知取值（updated：改套餐补差价）不是周期扣款；缺失时返回空，由入账逻辑按首单是否已认领该期判断。
+func lsPeriodKind(billingReason string) string {
+	switch billingReason {
+	case "initial":
+		return periodInitial
+	case "renewal":
+		return periodRenewal
+	case "":
+		return ""
+	}
+	return periodOther
 }

@@ -573,7 +573,21 @@ func TestS2_CreateSubscription_SlugCollisionDoesNotReplace(t *testing.T) {
 	}
 }
 
+// resetLoginLimiter 清空进程级登录限速表（测试前后各一次）：-count>1 重跑或其他用例用过同一 IP+用户名时，
+// 上一次留下的失败计数不得影响本用例。
+func resetLoginLimiter(t *testing.T) {
+	t.Helper()
+	wipe := func() {
+		loginLimiter.mu.Lock()
+		loginLimiter.m = make(map[string]*loginAttempt)
+		loginLimiter.mu.Unlock()
+	}
+	wipe()
+	t.Cleanup(wipe)
+}
+
 func TestS2_Login_RateLimitedPerIPAndUser(t *testing.T) {
+	resetLoginLimiter(t)
 	e := newS2Env(t)
 	e.user("rl_user", false)
 	try := func(pw, addr string) int {

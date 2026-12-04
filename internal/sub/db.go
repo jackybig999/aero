@@ -119,6 +119,15 @@ func NewAeroDB(dbPath string, payDB *AeroPayDB) (*AeroDB, error) {
 		sub_id TEXT NOT NULL,
 		created_at TEXT NOT NULL
 	);
+
+	-- 订单已开通/续期的标记：与续期或新开订阅同一事务写入，同一订单（首单或续费入账记录）只续期/开通一次。
+	-- kind 为 create（本订单新开的订阅）或 renew（续期已有订阅）：重试时据此决定是否重做新开后的用户侧赋值。
+	CREATE TABLE IF NOT EXISTS subscription_fulfillment (
+		order_no TEXT PRIMARY KEY,
+		sub_id TEXT NOT NULL,
+		kind TEXT NOT NULL DEFAULT 'renew',
+		created_at TEXT NOT NULL
+	);
 	CREATE INDEX IF NOT EXISTS idx_sub_user ON subscription(user_id);
 
 	CREATE TABLE IF NOT EXISTS order_record (
@@ -190,6 +199,10 @@ func NewAeroDB(dbPath string, payDB *AeroPayDB) (*AeroDB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init aero schema: %w", err)
+	}
+	if err := migrateFulfillmentKind(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate subscription_fulfillment: %w", err)
 	}
 
 	a := &AeroDB{
@@ -707,6 +720,13 @@ func (a *AeroDB) Renew(id uint64, planName string, months int32, priceCents int6
 // ----------------------------------------------------------------------
 
 func (a *AeroDB) CreateSubscription(sub *Subscription) error {
+	return insertSubscription(a.db, sub)
+}
+
+// insertSubscription 写入一条新订阅（exec 为库或事务）。
+func insertSubscription(exec interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}, sub *Subscription) error {
 	now := time.Now()
 	nowStr := now.Format(time.RFC3339)
 	expStr := sub.ExpireAt.Format(time.RFC3339)
@@ -721,12 +741,123 @@ func (a *AeroDB) CreateSubscription(sub *Subscription) error {
 	}
 
 	// 纯 INSERT：sub_id 或 slug 撞库时报错（调用方换 slug 重试），不再静默替换并删掉另一条订阅。
-	_, err := a.db.Exec(`INSERT INTO subscription 
+	_, err := exec.Exec(`INSERT INTO subscription
 		(sub_id, user_id, user_uuid, sub_slug, sub_token, sub_ticket_seed, plan_id, plan_name, assigned_nodes_json, limit_bytes, used_bytes, expire_at, switch_status, status, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sub.SubID, sub.UserID, sub.UserUUID, sub.SubSlug, sub.SubToken, sub.SubTicketSeed,
 		sub.PlanName, string(nodesJSON), sub.LimitBytes, sub.UsedBytes, expStr, sw, statusInt, nowStr, nowStr)
 	return err
+}
+
+// migrateFulfillmentKind 给旧版 subscription_fulfillment 补 kind 列（旧标记一律按 renew：不重做新开后的赋值，与旧行为相同）。
+func migrateFulfillmentKind(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('subscription_fulfillment') WHERE name = 'kind'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := db.Exec(`ALTER TABLE subscription_fulfillment ADD COLUMN kind TEXT NOT NULL DEFAULT 'renew'`)
+	return err
+}
+
+// fulfillmentMarkTx 读取订单的开通/续期标记（订阅号与种类）；没有返回空串。
+func fulfillmentMarkTx(tx *sql.Tx, orderNo string) (subID, kind string, err error) {
+	err = tx.QueryRow(`SELECT sub_id, kind FROM subscription_fulfillment WHERE order_no = ?`, orderNo).Scan(&subID, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	return subID, kind, err
+}
+
+// markedFulfillment 结束事务后读回已标记的订阅（单连接：先结束事务再读）。
+func (a *AeroDB) markedFulfillment(tx *sql.Tx, subID, kind string) (OrderFulfillment, error) {
+	_ = tx.Rollback()
+	sub, err := a.GetSubscription(subID)
+	if err != nil {
+		return OrderFulfillment{}, err
+	}
+	return OrderFulfillment{Sub: sub, Kind: kind}, nil
+}
+
+// RenewSubscriptionForOrder 因订单 orderNo 续期订阅（规则同 RenewSubscription），并在同一事务写入该订单的 renew 标记。
+// 订单已有标记（上次履约中途失败，对账或重投再次进入）时不再续期，返回标记的订阅与种类，Applied=false。
+func (a *AeroDB) RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string) (OrderFulfillment, error) {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return OrderFulfillment{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	marked, kind, err := fulfillmentMarkTx(tx, orderNo)
+	if err != nil {
+		return OrderFulfillment{}, err
+	}
+	if marked != "" {
+		return a.markedFulfillment(tx, marked, kind)
+	}
+	var expStr string
+	if err := tx.QueryRow(`SELECT expire_at FROM subscription WHERE sub_id = ?`, subID).Scan(&expStr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return OrderFulfillment{}, errors.New("subscription not found")
+		}
+		return OrderFulfillment{}, err
+	}
+	exp, err := time.Parse(time.RFC3339, expStr)
+	if err != nil {
+		return OrderFulfillment{}, fmt.Errorf("parse subscription expiry: %w", err)
+	}
+	now := time.Now()
+	base := now
+	if exp.After(now) {
+		base = exp
+	}
+	nowStr := now.Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE subscription SET expire_at = ?, plan_name = CASE WHEN ? != '' THEN ? ELSE plan_name END,
+		switch_status = 'on', status = 1, updated_at = ? WHERE sub_id = ?`,
+		base.AddDate(0, int(months), 0).Format(time.RFC3339), planName, planName, nowStr, subID); err != nil {
+		return OrderFulfillment{}, err
+	}
+	if _, err := tx.Exec(`INSERT INTO subscription_fulfillment (order_no, sub_id, kind, created_at) VALUES (?, ?, ?, ?)`,
+		orderNo, subID, FulfillRenew, nowStr); err != nil {
+		return OrderFulfillment{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return OrderFulfillment{}, err
+	}
+	sub, err := a.GetSubscription(subID)
+	if err != nil {
+		return OrderFulfillment{}, err
+	}
+	return OrderFulfillment{Sub: sub, Applied: true, Kind: FulfillRenew}, nil
+}
+
+// CreateSubscriptionForOrder 为订单 orderNo 新开订阅，并在同一事务写入该订单的 create 标记；
+// 订单已有标记时不新开，返回标记的订阅与种类，Applied=false。sub_id 或 slug 撞库时报错（调用方换 slug 重试）。
+func (a *AeroDB) CreateSubscriptionForOrder(orderNo string, sub *Subscription) (OrderFulfillment, error) {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return OrderFulfillment{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	marked, kind, err := fulfillmentMarkTx(tx, orderNo)
+	if err != nil {
+		return OrderFulfillment{}, err
+	}
+	if marked != "" {
+		return a.markedFulfillment(tx, marked, kind)
+	}
+	if err := insertSubscription(tx, sub); err != nil {
+		return OrderFulfillment{}, err
+	}
+	if _, err := tx.Exec(`INSERT INTO subscription_fulfillment (order_no, sub_id, kind, created_at) VALUES (?, ?, ?, ?)`,
+		orderNo, sub.SubID, FulfillCreate, time.Now().Format(time.RFC3339)); err != nil {
+		return OrderFulfillment{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return OrderFulfillment{}, err
+	}
+	return OrderFulfillment{Sub: sub, Applied: true, Kind: FulfillCreate}, nil
 }
 
 // RevokeSubscriptionForOrder 在一个事务里：登记“订单 orderNo 已扣”标记（重复则不再扣，返回 false），
@@ -1139,7 +1270,11 @@ func (a *AeroDB) GetPlan(id int64) (*Plan, error) {
 	var statusInt int
 	var nodesJSON, createdStr, updatedStr string
 	if err := row.Scan(&p.ID, &p.Name, &p.PeriodType, &p.PeriodValue, &p.PriceCents, &p.TrafficBytes, &nodesJSON, &statusInt, &p.SortOrder, &createdStr, &updatedStr); err != nil {
-		return nil, errors.New("plan not found")
+		// 只有“不存在”才报 errPlanNotFound；数据库故障如实返回，调用方不得把它当成套餐不存在而改用默认值。
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errPlanNotFound
+		}
+		return nil, fmt.Errorf("get plan %d: %w", id, err)
 	}
 	p.Status = statusInt == 1
 	p.DurationMonths = p.PeriodValue
