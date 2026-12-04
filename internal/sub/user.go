@@ -262,6 +262,12 @@ type UserStore interface {
 	// RevokeSubscriptionForOrder 因订单退款把该订阅到期回退 months 个月（回退到 now 之前则停用），
 	// 并在同一事务记下“该订单已扣”：同一订单重复调用返回 applied=false 且不再扣减。不重写整行。
 	RevokeSubscriptionForOrder(orderNo, subID string, months int32, now time.Time) (applied bool, err error)
+	// RenewSubscriptionForOrder 因订单 orderNo 续期订阅（同 RenewSubscription），并在同一事务记下 renew 标记：
+	// 同一订单再次调用不再续期，返回当初续期或开通的订阅、标记种类与 Applied=false。
+	RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string) (OrderFulfillment, error)
+	// CreateSubscriptionForOrder 为订单 orderNo 新开订阅并在同一事务记下 create 标记；订单已有标记时不新开，
+	// 返回当初续期或开通的订阅、标记种类与 Applied=false。
+	CreateSubscriptionForOrder(orderNo string, sub *Subscription) (OrderFulfillment, error)
 	DeleteSubscription(subID string) error
 }
 
@@ -274,7 +280,8 @@ type MemoryUserStore struct {
 	users         map[uint64]*User
 	orders        map[string]*Order
 	subscriptions map[string]*Subscription
-	revokedOrders map[string]bool // 已因退款扣过到期的订单号
+	revokedOrders map[string]bool        // 已因退款扣过到期的订单号
+	fulfilled     map[string]fulfillMark // 已开通/续期的订单号 → 标记
 	nextID        uint64
 }
 
@@ -284,6 +291,7 @@ func NewMemoryUserStore() *MemoryUserStore {
 		orders:        make(map[string]*Order),
 		subscriptions: make(map[string]*Subscription),
 		revokedOrders: make(map[string]bool),
+		fulfilled:     make(map[string]fulfillMark),
 		nextID:        1,
 	}
 }
@@ -650,6 +658,70 @@ func (m *MemoryUserStore) RevokeSubscriptionForOrder(orderNo, subID string, mont
 	sub.UpdatedAt = now
 	m.revokedOrders[orderNo] = true
 	return true, nil
+}
+
+// 订单开通/续期标记的种类（subscription_fulfillment.kind）。
+const (
+	FulfillCreate = "create" // 本订单新开的订阅
+	FulfillRenew  = "renew"  // 本订单续期了已有订阅
+)
+
+// OrderFulfillment 是按订单开通/续期的结果。
+type OrderFulfillment struct {
+	Sub     *Subscription
+	Applied bool   // 本次调用真正新开或续期；false 表示订单早已有标记，本次未改动
+	Kind    string // 该订单标记的种类：FulfillCreate 或 FulfillRenew
+}
+
+// fulfillMark 是 MemoryUserStore 里的订单标记。
+type fulfillMark struct{ subID, kind string }
+
+func (m *MemoryUserStore) RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string) (OrderFulfillment, error) {
+	m.mu.Lock()
+	if mark, ok := m.fulfilled[orderNo]; ok {
+		m.mu.Unlock()
+		sub, err := m.GetSubscription(mark.subID)
+		if err != nil {
+			return OrderFulfillment{}, err
+		}
+		return OrderFulfillment{Sub: sub, Kind: mark.kind}, nil
+	}
+	if _, ok := m.subscriptions[subID]; !ok {
+		m.mu.Unlock()
+		return OrderFulfillment{}, errors.New("subscription not found")
+	}
+	m.fulfilled[orderNo] = fulfillMark{subID: subID, kind: FulfillRenew}
+	m.mu.Unlock()
+	// 标记与续期之间没有别的写入者能插入同一订单（标记已占），续期失败时撤销标记。
+	sub, err := m.RenewSubscription(subID, months, priceCents, planName)
+	if err != nil {
+		m.mu.Lock()
+		delete(m.fulfilled, orderNo)
+		m.mu.Unlock()
+		return OrderFulfillment{}, err
+	}
+	return OrderFulfillment{Sub: sub, Applied: true, Kind: FulfillRenew}, nil
+}
+
+func (m *MemoryUserStore) CreateSubscriptionForOrder(orderNo string, sub *Subscription) (OrderFulfillment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mark, ok := m.fulfilled[orderNo]; ok {
+		existing, ok := m.subscriptions[mark.subID]
+		if !ok {
+			return OrderFulfillment{}, errors.New("subscription not found")
+		}
+		cp := *existing
+		return OrderFulfillment{Sub: &cp, Kind: mark.kind}, nil
+	}
+	for id, other := range m.subscriptions {
+		if id == sub.SubID || other.SubSlug == sub.SubSlug {
+			return OrderFulfillment{}, errors.New("subscription id or slug already in use")
+		}
+	}
+	m.subscriptions[sub.SubID] = sub
+	m.fulfilled[orderNo] = fulfillMark{subID: sub.SubID, kind: FulfillCreate}
+	return OrderFulfillment{Sub: sub, Applied: true, Kind: FulfillCreate}, nil
 }
 
 // revokedExpiry 计算退款回退后的到期：回退 months 个月，若已不晚于 now 则停用并到期于 now。
