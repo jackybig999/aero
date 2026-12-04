@@ -15,8 +15,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aero-protocol/aero/internal/sub"
@@ -28,11 +30,24 @@ var embeddedWebFS embed.FS
 const Version = "1.0.1"
 
 func main() {
+
+	// 子命令 backup：在线一致性备份数据库，供 systemd 定时器与升级脚本调用，不启动服务。
+	if len(os.Args) > 1 && os.Args[1] == "backup" {
+		dest, err := sub.RunBackupCommand(os.Args[2:], time.Now())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(dest)
+		return
+	}
 	showVer := flag.Bool("version", false, "print version and exit")
 	hostFlag := flag.String("host", "0.0.0.0", "middle platform listen host")
 	portFlag := flag.String("port", "18080", "middle platform listen port")
 	dataDirFlag := flag.String("data", "", "data directory path")
 	signedTokens := flag.Bool("signed-tokens", false, "issue C3 signed tokens in subscriptions (nodes need auth_signed_token and this platform's token_issuers key)")
+	tlsCertFlag := flag.String("tls-cert", "", "TLS certificate file (PEM, full chain); with -tls-key serves HTTPS directly and reloads on renewal")
+	tlsKeyFlag := flag.String("tls-key", "", "TLS private key file (PEM)")
 	feedURLFlag := flag.String("feed-url", "", "public https URL of this platform's C4 account feed, e.g. https://mid.example.com/v1/edge/feed (needs a domain and a valid certificate; written to nodes at install)")
 	flag.Parse()
 
@@ -386,5 +401,39 @@ func main() {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 	}
-	log.Fatal(server.ListenAndServe())
+	if (*tlsCertFlag == "") != (*tlsKeyFlag == "") {
+		log.Fatal("-tls-cert and -tls-key must be set together")
+	}
+	useTLS := *tlsCertFlag != ""
+	if useTLS {
+		reloader, err := sub.NewCertReloader(*tlsCertFlag, *tlsKeyFlag)
+		if err != nil {
+			log.Fatalf("tls: %v", err)
+		}
+		server.TLSConfig = reloader.ServerTLSConfig()
+		log.Printf("[TLS] serving HTTPS on %s (certificate %s, reloaded on renewal)", listenAddr, *tlsCertFlag)
+	}
+
+	// 收到 SIGTERM/SIGINT 先排空再退出：让 SQLite 的 defer Close 真正执行（log.Fatal 会跳过它们）。
+	errCh := make(chan error, 1)
+	go func() {
+		if useTLS {
+			errCh <- server.ListenAndServeTLS("", "")
+		} else {
+			errCh <- server.ListenAndServe()
+		}
+	}()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	select {
+	case err := <-errCh:
+		log.Fatalf("server: %v", err)
+	case sig := <-sigCh:
+		log.Printf("[SHUTDOWN] %v: draining connections", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("[SHUTDOWN] drain incomplete: %v", err)
+		}
+	}
 }

@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright 2026 Aero AI System
+
+package sub
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// backupStampLayout 是备份目录名的时间格式；字典序等于时间序，轮转按它排序。
+const backupStampLayout = "20060102T150405Z"
+
+// BackupDatabases 对 dataDir 下的每个 *.db 做在线一致性备份（VACUUM INTO），写到 outDir/<UTC 时间戳>/，
+// 复制后立刻对副本做 integrity_check，任何一个库失败整个备份目录都会删除并返回错误。
+// keep>0 时只保留最新的 keep 份。服务运行中可调用：WAL 模式下读连接不阻塞写入。
+// 只备份数据库：hmac.key、admin.key、cred.key 等密钥文件不进备份（备份泄漏不能连带密钥）。
+func BackupDatabases(dataDir, outDir string, keep int, now time.Time) (string, error) {
+	dbs, err := filepath.Glob(filepath.Join(dataDir, "*.db"))
+	if err != nil {
+		return "", fmt.Errorf("backup: list databases: %w", err)
+	}
+	if len(dbs) == 0 {
+		return "", fmt.Errorf("backup: no *.db files in %s", dataDir)
+	}
+	sort.Strings(dbs)
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		return "", fmt.Errorf("backup: create %s: %w", outDir, err)
+	}
+	dest := filepath.Join(outDir, now.UTC().Format(backupStampLayout))
+	if err := os.Mkdir(dest, 0o700); err != nil {
+		return "", fmt.Errorf("backup: create %s: %w", dest, err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.RemoveAll(dest) // 半成品备份不能留下，免得被当成可用备份
+		}
+	}()
+	for _, src := range dbs {
+		if err := backupOne(src, filepath.Join(dest, filepath.Base(src))); err != nil {
+			return "", err
+		}
+	}
+	ok = true
+	if keep > 0 {
+		if err := pruneBackups(outDir, keep); err != nil {
+			return dest, fmt.Errorf("backup: prune old backups: %w", err)
+		}
+	}
+	return dest, nil
+}
+
+func backupOne(src, dst string) error {
+	db, err := sql.Open("sqlite", "file:"+url.PathEscape(src)+"?_pragma=busy_timeout(10000)")
+	if err != nil {
+		return fmt.Errorf("backup: open %s: %w", src, err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if _, err := db.Exec("VACUUM INTO ?", dst); err != nil {
+		return fmt.Errorf("backup: copy %s: %w", src, err)
+	}
+	if err := os.Chmod(dst, 0o600); err != nil {
+		return fmt.Errorf("backup: chmod %s: %w", dst, err)
+	}
+	cp, err := sql.Open("sqlite", "file:"+url.PathEscape(dst)+"?mode=ro")
+	if err != nil {
+		return fmt.Errorf("backup: open copy %s: %w", dst, err)
+	}
+	defer cp.Close()
+	var res string
+	if err := cp.QueryRow("PRAGMA integrity_check").Scan(&res); err != nil {
+		return fmt.Errorf("backup: check copy %s: %w", dst, err)
+	}
+	if res != "ok" {
+		return fmt.Errorf("backup: copy %s failed integrity_check: %s", dst, res)
+	}
+	return nil
+}
+
+// pruneBackups 只删除名字符合时间戳格式的目录，别的文件和目录一概不碰。
+func pruneBackups(outDir string, keep int) error {
+	ents, err := os.ReadDir(outDir)
+	if err != nil {
+		return err
+	}
+	var stamps []string
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		if _, perr := time.Parse(backupStampLayout, e.Name()); perr == nil {
+			stamps = append(stamps, e.Name())
+		}
+	}
+	sort.Strings(stamps)
+	var errs []error
+	for len(stamps) > keep {
+		if err := os.RemoveAll(filepath.Join(outDir, stamps[0])); err != nil {
+			errs = append(errs, err)
+		}
+		stamps = stamps[1:]
+	}
+	return errors.Join(errs...)
+}
+
+// RunBackupCommand 实现 `aero-mid backup -data DIR -out DIR [-keep N]`，供 systemd 定时器与升级脚本调用。
+func RunBackupCommand(args []string, now time.Time) (string, error) {
+	var data, out string
+	keep := 14
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-data", "-out", "-keep":
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("backup: %s needs a value", args[i])
+			}
+			v := args[i+1]
+			i++
+			switch args[i-1] {
+			case "-data":
+				data = v
+			case "-out":
+				out = v
+			case "-keep":
+				if _, err := fmt.Sscanf(v, "%d", &keep); err != nil || keep < 0 {
+					return "", fmt.Errorf("backup: invalid -keep %q", v)
+				}
+			}
+		default:
+			return "", fmt.Errorf("backup: unknown argument %q", args[i])
+		}
+	}
+	if strings.TrimSpace(data) == "" || strings.TrimSpace(out) == "" {
+		return "", errors.New("usage: aero-mid backup -data DIR -out DIR [-keep N]")
+	}
+	return BackupDatabases(data, out, keep, now)
+}

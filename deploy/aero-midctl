@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# AERO 中台运维命令 v1.0.1
+# 与节点的 aero 命令各管各的（ADR-0016：节点与中台独立部署、独立运维）。
+# 用法：aero-midctl help
+set -uo pipefail
+
+REPO="jackybig999/aero"
+BIN=/usr/local/bin/aero-mid
+ETC=/etc/aero-mid
+ENVF="$ETC/mid.env"
+TLSDIR="$ETC/tls"
+DATA=/var/lib/aero-mid
+BACKUPS=/var/backups/aero-mid
+SVC_USER=aero-mid
+ACME_HOME="${ACME_HOME:-/root/.acme.sh}"
+
+C=$'\e[36m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'
+ok() { echo -e "${G}✓${N} $*"; }
+warn() { echo -e "${Y}!${N} $*" >&2; }
+err() { echo -e "${R}✗${N} $*" >&2; }
+need_root() { [[ $EUID -eq 0 ]] || { err "需要 root 权限"; exit 1; }; }
+confirm() { [[ "${AERO_YES:-}" == 1 ]] && return 0; local a; read -r -p "$1 [y/N] " a; [[ "$a" == y || "$a" == Y ]]; }
+
+env_get() { [[ -f "$ENVF" ]] && sed -n "s/^$1=//p" "$ENVF" | tail -1; }
+# env_set KEY VALUE：只改这一行，其余（含注释、SSH_CRED_KEY）保持原样
+env_set() {
+  local k="$1" v="$2" tmp
+  tmp=$(mktemp "$ETC/.mid.env.XXXXXX") || return 1
+  if grep -q "^$k=" "$ENVF"; then
+    awk -v k="$k" -v v="$v" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$ENVF" > "$tmp"
+  else
+    { cat "$ENVF"; echo "$k=$v"; } > "$tmp"
+  fi
+  chown root:"$SVC_USER" "$tmp"; chmod 0640 "$tmp"
+  mv -f "$tmp" "$ENVF"
+}
+
+# 本机 TCP 端口是否被 aero-mid 以外的进程监听（自己占着不算，免得重复 setup 时误改端口）
+port_busy_other() { ss -ltnpH 2>/dev/null | awk -v p="$1" '$4 ~ "[:.]" p "$" {print}' | grep -qv '"aero-mid"'; }
+
+# find_cert DOMAIN → 打印 "证书路径 私钥路径"（acme.sh 的 ECC 目录优先）
+find_cert() {
+  local d="$1" dir
+  for dir in "$ACME_HOME/${d}_ecc" "$ACME_HOME/$d"; do
+    if [[ -f "$dir/fullchain.cer" && -f "$dir/$d.key" ]]; then echo "$dir/fullchain.cer $dir/$d.key"; return 0; fi
+  done
+  return 1
+}
+
+install_cert() { # install_cert 证书 私钥：内容有变化才复制；用 install 以便修改时间变新，中台才会热加载
+  local c="$1" k="$2" changed=0
+  install -d -m 0750 -o root -g "$SVC_USER" "$TLSDIR"
+  cmp -s "$c" "$TLSDIR/fullchain.pem" || { install -m 0640 -o root -g "$SVC_USER" "$c" "$TLSDIR/fullchain.pem"; changed=1; }
+  cmp -s "$k" "$TLSDIR/key.pem" || { install -m 0640 -o root -g "$SVC_USER" "$k" "$TLSDIR/key.pem"; changed=1; }
+  return $changed
+}
+
+cmd_setup() {
+  need_root
+  [[ -f "$ENVF" ]] || { err "尚未安装（找不到 $ENVF），先运行 mid-install.sh"; return 1; }
+  local domain="${MID_DOMAIN:-}" port="" cert="" key=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --domain) domain="$2"; shift 2 ;;
+      --port) port="$2"; shift 2 ;;
+      --cert) cert="$2"; shift 2 ;;
+      --key) key="$2"; shift 2 ;;
+      *) err "未知参数: $1"; return 1 ;;
+    esac
+  done
+  [[ -n "$domain" ]] || domain=$(env_get MID_DOMAIN)
+  [[ -n "$domain" ]] || { err "需要 --domain <中台域名>（该域名须已指向本机并有有效证书）"; return 1; }
+  [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$domain" == *.* ]] || { err "域名格式无效: $domain"; return 1; }
+
+  if [[ -z "$cert" || -z "$key" ]]; then
+    read -r cert key < <(find_cert "$domain") || { err "找不到 $domain 的证书（查找 $ACME_HOME/${domain}_ecc 与 $ACME_HOME/$domain）。"
+      echo "  先用 acme.sh 签发（需 80 端口或 DNS 验证），或用 --cert 与 --key 指定现有证书文件。节点按域名严格校验证书，不接受自签名。" >&2; return 1; }
+  fi
+  [[ -f "$cert" && -f "$key" ]] || { err "证书或私钥文件不存在"; return 1; }
+  if command -v openssl >/dev/null; then
+    openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || { err "证书已过期或无效: $cert"; return 1; }
+  fi
+
+  if [[ -z "$port" ]]; then
+    if port_busy_other 443; then
+      port=8443
+      warn "本机 443 已被占用（同机部署了节点？），改用 $port——这只适合测试；正式环境中台请独占一台机器，用 443。"
+    else
+      port="$(env_get MID_PORT)"; port="${port:-443}"
+    fi
+  fi
+  [[ "$port" =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535 ]] || { err "端口无效: $port"; return 1; }
+
+  local feed="https://$domain"
+  [[ "$port" == 443 ]] || feed="$feed:$port"
+  feed="$feed/v1/edge/feed"
+  install_cert "$cert" "$key"
+  env_set MID_DOMAIN "$domain" && env_set MID_PORT "$port" \
+    && env_set MID_ARGS "-tls-cert $TLSDIR/fullchain.pem -tls-key $TLSDIR/key.pem -feed-url $feed" || { err "写入 $ENVF 失败"; return 1; }
+  ok "已写入配置：域名 $domain，端口 $port"
+
+  systemctl enable aero-mid >/dev/null 2>&1
+  systemctl restart aero-mid || { err "启动失败，查看: journalctl -u aero-mid -n 40"; return 1; }
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    if curl -fsS -m 3 --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/health" >/dev/null 2>&1; then
+      ok "中台已运行，HTTPS 自检通过（证书链与域名均校验）"
+      echo "  FEED_URL（节点拉取账户状态用）: $feed"
+      echo "  管理员用户名 admin；初始密码: aero-midctl admin-password"
+      [[ "$port" == 443 ]] || warn "非 443 端口：收付款网关的 webhook 是否接受该端口请先确认。"
+      return 0
+    fi
+  done
+  err "服务已启动，但 HTTPS 自检未通过（证书/域名/端口）。查看: aero-midctl logs"
+  return 1
+}
+
+cmd_status() {
+  echo -e "${C}== 服务${N}"
+  echo " 状态: $(systemctl is-active aero-mid 2>/dev/null || true)   版本: $("$BIN" -version 2>/dev/null | awk '{print $NF}')"
+  echo " 域名: $(env_get MID_DOMAIN)   端口: $(env_get MID_PORT)"
+  echo -e "${C}== 备份${N}"
+  local last; last=$(ls -1 "$BACKUPS" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z$' | tail -1)
+  echo " 最近一次: ${last:-无}   共 $(ls -1 "$BACKUPS" 2>/dev/null | grep -cE '^[0-9]{8}T[0-9]{6}Z$') 份（$BACKUPS）"
+  echo " 定时器: $(systemctl is-active aero-mid-backup.timer 2>/dev/null || true)"
+  echo -e "${C}== 证书${N}"
+  [[ -f "$TLSDIR/fullchain.pem" ]] && openssl x509 -in "$TLSDIR/fullchain.pem" -noout -enddate 2>/dev/null | sed 's/^/ /'
+  echo -e "${C}== 监听${N}"
+  ss -ltnp 2>/dev/null | grep aero-mid | awk '{print " "$1, $4}' | sort -u || true
+}
+
+cmd_backup() {
+  need_root
+  local out
+  out=$(runuser -u "$SVC_USER" -- "$BIN" backup -data "$DATA" -out "$BACKUPS" -keep "${MID_BACKUP_KEEP:-14}") || { err "备份失败（旧备份未动）"; return 1; }
+  ok "已备份到 $out"
+  # 可选异地推送：在 mid.env 里设 MID_BACKUP_REMOTE=user@host:/path 与 MID_BACKUP_KEY=私钥路径（root 可读）
+  local remote key; remote=$(env_get MID_BACKUP_REMOTE); key=$(env_get MID_BACKUP_KEY)
+  if [[ -n "$remote" ]]; then
+    command -v rsync >/dev/null || { err "配置了异地备份但没有 rsync"; return 1; }
+    local ssh="ssh -o StrictHostKeyChecking=yes -o BatchMode=yes"
+    [[ -n "$key" ]] && ssh="$ssh -i $key"
+    rsync -a -e "$ssh" "$out" "$remote/" && ok "已推送到 $remote" || { err "异地推送失败（本机备份已保留）"; return 1; }
+  fi
+}
+
+cmd_backups() { ls -1 "$BACKUPS" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z$' || echo "（没有备份）"; }
+
+cmd_restore() {
+  need_root
+  local src="${1:-}"
+  [[ -n "$src" ]] || { err "用法: aero-midctl restore <备份时间戳|备份目录>（aero-midctl backups 查看）"; return 1; }
+  [[ -d "$src" ]] || src="$BACKUPS/$src"
+  compgen -G "$src/*.db" >/dev/null || { err "$src 里没有 *.db"; return 1; }
+  local f
+  for f in "$src"/*.db; do
+    [[ "$(head -c 15 "$f")" == "SQLite format 3" ]] || { err "$f 不是有效的 SQLite 文件，已放弃"; return 1; }
+  done
+  warn "将用 $src 覆盖当前数据库；当前数据库会先移到 $DATA/pre-restore-<时间>/（不删除）。"
+  confirm "继续?" || return 0
+  local stamp; stamp=$(date -u +%Y%m%dT%H%M%SZ) was=0
+  systemctl is-active --quiet aero-mid && was=1
+  systemctl stop aero-mid
+  local keep="$DATA/pre-restore-$stamp"
+  install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$keep"
+  for f in "$DATA"/*.db "$DATA"/*.db-wal "$DATA"/*.db-shm; do [[ -e "$f" ]] && mv -f "$f" "$keep/"; done
+  for f in "$src"/*.db; do install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$f" "$DATA/$(basename "$f")"; done
+  ok "已恢复；旧数据保留在 $keep"
+  if [[ $was -eq 1 ]]; then systemctl start aero-mid && ok "服务已重新启动"; fi
+}
+
+cmd_keys() {
+  need_root
+  local out="${1:-}"
+  [[ -n "$out" ]] || { err "用法: aero-midctl keys <输出文件>（请保存到离线介质，勿与数据库备份放一起）"; return 1; }
+  [[ ! -e "$out" ]] || { err "$out 已存在，不覆盖"; return 1; }
+  local files=() f
+  for f in hmac.key admin.key cred.key; do [[ -f "$DATA/$f" ]] && files+=("$f"); done
+  [[ ${#files[@]} -gt 0 ]] || { err "数据目录里没有密钥文件（可能用 SSH_CRED_KEY 环境变量，请自行保管）"; return 1; }
+  ( umask 077; tar czf "$out" -C "$DATA" "${files[@]}" ) || return 1
+  ok "已导出 ${files[*]} 到 $out（权限 0600）。丢失 cred.key 将无法解开已保存的结算账户与 SSH 凭据。"
+}
+
+cmd_cert_sync() {
+  need_root
+  local d; d=$(env_get MID_DOMAIN)
+  [[ -n "$d" ]] || { err "尚未 setup"; return 1; }
+  local c k
+  read -r c k < <(find_cert "$d") || { warn "找不到 $d 的 acme.sh 证书，跳过同步"; return 0; }
+  if install_cert "$c" "$k"; then echo "证书无变化。"; else ok "证书已更新，中台会在下次握手时自动加载。"; fi
+}
+
+cmd_admin_password() {
+  need_root
+  local f="$DATA/initial_admin_password"
+  if [[ -f "$f" ]]; then echo " 管理员用户名: admin"; echo " 初始密码: $(cat "$f")"; echo " 改密码后请删除 $f"
+  else echo "没有 $f（已设置 ADMIN_INIT_PASSWORD，或已删除）。"; fi
+}
+
+cmd_update() {
+  need_root
+  local v="${1:-}"
+  [[ -n "$v" ]] || v=$(curl -fsSL https://api.github.com/repos/$REPO/releases/latest | grep -o '"tag_name": *"v[^"]*"' | grep -o '[0-9][0-9.]*') || true
+  [[ -n "$v" ]] || { err "无法获取最新版本"; return 1; }
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "版本号无效: $v"; return 1; }
+  local tmp; tmp=$(mktemp -d) base="https://github.com/$REPO/releases/download/v$v"
+  if ! curl -fsSL -o "$tmp/mid-install.sh" "$base/mid-install.sh" || ! curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"; then
+    err "下载 v$v 安装脚本失败"; rm -rf "$tmp"; return 1
+  fi
+  local line; line=$(awk '$2=="mid-install.sh" || $2=="*mid-install.sh"' "$tmp/SHA256SUMS")
+  if [[ -z "$line" ]] || ! ( cd "$tmp" && echo "$line" | sha256sum -c --quiet - ); then
+    err "mid-install.sh 校验失败"; rm -rf "$tmp"; return 1
+  fi
+  local rc=0
+  AERO_VERSION="$v" bash "$tmp/mid-install.sh" || rc=$?
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+cmd_uninstall() {
+  need_root
+  confirm "卸载 AERO 中台程序与服务（数据保留，除非下一步确认删除）?" || return 0
+  local u
+  systemctl disable --now aero-mid aero-mid-backup.timer aero-mid-certsync.timer >/dev/null 2>&1 || true
+  for u in aero-mid.service aero-mid-backup.service aero-mid-backup.timer aero-mid-certsync.service aero-mid-certsync.timer; do rm -f "/etc/systemd/system/$u"; done
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  rm -f "$BIN"
+  if confirm "同时删除数据、配置与本机备份（$DATA、$ETC、$BACKUPS）？此操作不可恢复"; then
+    rm -rf "$DATA" "$ETC" "$BACKUPS"
+    id "$SVC_USER" >/dev/null 2>&1 && userdel "$SVC_USER" 2>/dev/null
+    ok "已删除程序、数据与配置"
+  else
+    ok "已卸载程序，数据与配置保留在 $DATA、$ETC、$BACKUPS"
+  fi
+  rm -f /usr/local/bin/aero-midctl
+}
+
+cmd_help() {
+  cat <<EOF
+aero-midctl — AERO 中台运维
+  setup --domain <域名> [--port N] [--cert F --key F]   写配置、同步证书、启动并做 HTTPS 自检
+  status                 服务、备份、证书、监听
+  start | stop | restart | logs [行数]
+  update [版本]          从 GitHub Release 下载、校验并升级（升级前自动备份，失败还原）
+  backup                 立即备份数据库（每日定时器也会做）；可选异地推送，见 mid.env
+  backups                列出备份
+  restore <时间戳|目录>  用备份恢复（当前数据先移到 pre-restore-*，不删除）
+  keys <输出文件>        导出密钥（hmac/admin/cred），请离线保存，勿与数据库备份放一起
+  cert-sync              把 acme.sh 的新证书复制给中台（每日定时器也会做）
+  admin-password         显示管理员初始密码
+  uninstall              卸载
+EOF
+}
+
+case "${1:-help}" in
+  setup) shift; cmd_setup "$@" ;;
+  status) cmd_status ;;
+  start) need_root; systemctl start aero-mid && ok "已启动" ;;
+  stop) need_root; systemctl stop aero-mid && ok "已停止" ;;
+  restart) need_root; systemctl restart aero-mid && ok "已重启" ;;
+  logs) journalctl -u aero-mid -n "${2:-80}" --no-pager ;;
+  update) cmd_update "${2:-}" ;;
+  backup) cmd_backup ;;
+  backups) cmd_backups ;;
+  restore) cmd_restore "${2:-}" ;;
+  keys) cmd_keys "${2:-}" ;;
+  cert-sync) cmd_cert_sync ;;
+  admin-password) cmd_admin_password ;;
+  uninstall) cmd_uninstall ;;
+  version|-v|--version) "$BIN" -version ;;
+  help|-h|--help) cmd_help ;;
+  *) err "未知命令: $1"; cmd_help; exit 1 ;;
+esac

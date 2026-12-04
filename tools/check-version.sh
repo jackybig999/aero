@@ -13,6 +13,8 @@ checks=(
   'internal/client/engine.go|ClientVersion = "[0-9.]+"'
   'deploy/edge-install.sh|^VERSION="[0-9.]+"'
   'deploy/aero|v[0-9]+\.[0-9]+\.[0-9]+'
+  'deploy/aero-midctl|中台运维命令 v[0-9]+\.[0-9]+\.[0-9]+'
+  'deploy/mid-install.sh|^VERSION="[0-9.]+"'
   'cmd/sub/web/admin/dist/index.html|官方管控中台 v[0-9.]+'
   'cmd/sub/web/admin/dist/admin.js|release_tag\) \|\| .v[0-9.]+'
   'cmd/client/ui/index.html|>v[0-9.]+</span>'

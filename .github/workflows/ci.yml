@@ -45,7 +45,7 @@ jobs:
           bash tools/check-ui-vars.sh
 
       - name: Deploy Script Syntax
-        run: for f in deploy/aero deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n "$f"; done
+        run: for f in deploy/aero deploy/aero-midctl deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n "$f"; done
 
       - name: Forked Library Tests (third_party/connect-ip-go, ADR-0017)
         # fork 目录有独立的 go.mod，主模块的 ./... 不包含它
@@ -92,6 +92,8 @@ jobs:
           install -m 0755 deploy/aero dist/server/aero
           install -m 0755 deploy/edge-install.sh dist/server/edge-install.sh
           install -m 0755 deploy/edge-uninstall.sh dist/server/edge-uninstall.sh
+          install -m 0755 deploy/mid-install.sh dist/server/mid-install.sh
+          install -m 0755 deploy/aero-midctl dist/server/aero-midctl
 
       - name: Build Midplatform Control Plane (linux/amd64 & linux/arm64)
         run: |
