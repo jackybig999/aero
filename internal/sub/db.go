@@ -141,7 +141,9 @@ func NewAeroDB(dbPath string, payDB *AeroPayDB) (*AeroDB, error) {
 		pay_channel TEXT NOT NULL,
 		status TEXT NOT NULL,
 		created_at TEXT NOT NULL,
-		paid_at TEXT
+		paid_at TEXT,
+		plan_traffic_bytes INTEGER NOT NULL DEFAULT 0,
+		plan_months INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_order_user ON order_record(user_id);
 
@@ -195,6 +197,10 @@ func NewAeroDB(dbPath string, payDB *AeroPayDB) (*AeroDB, error) {
 	if err := migrateFulfillmentKind(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate subscription_fulfillment: %w", err)
+	}
+	if err := migrateOrderPlanSnapshot(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate order_record: %w", err)
 	}
 
 	a := &AeroDB{
@@ -735,6 +741,26 @@ func migrateFulfillmentKind(db *sql.DB) error {
 	return err
 }
 
+// migrateOrderPlanSnapshot 给旧版 order_record 补套餐快照列（旧订单无快照：PlanMonths=0，履约时转人工）。
+func migrateOrderPlanSnapshot(db *sql.DB) error {
+	for _, col := range []struct{ name, def string }{
+		{"plan_traffic_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"plan_months", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('order_record') WHERE name = ?`, col.name).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE order_record ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // fulfillmentMarkTx 读取订单的开通/续期标记（订阅号与种类）；没有返回空串。
 func fulfillmentMarkTx(tx *sql.Tx, orderNo string) (subID, kind string, err error) {
 	err = tx.QueryRow(`SELECT sub_id, kind FROM subscription_fulfillment WHERE order_no = ?`, orderNo).Scan(&subID, &kind)
@@ -1033,6 +1059,11 @@ func (a *AeroDB) UpdateSubscriptionSlug(subID, slug string) error {
 
 func (a *AeroDB) CreateOrder(order *Order) error {
 	now := time.Now().Format(time.RFC3339)
+	if order.PlanMonths <= 0 && order.PlanID > 0 { // 调用方没给快照：按库里的套餐补（查不到则无快照，履约时转人工）
+		if p, err := a.GetPlan(int64(order.PlanID)); err == nil && p != nil {
+			order.PlanTrafficBytes, order.PlanMonths = p.TrafficBytes, p.DurationMonths
+		}
+	}
 
 	nodesJSON, _ := json.Marshal(order.AssignedNodes)
 	var paidStr *string
@@ -1043,9 +1074,10 @@ func (a *AeroDB) CreateOrder(order *Order) error {
 
 	// 纯 INSERT：订单号撞库时报错，不静默覆盖已有订单（含其状态）。
 	_, err := a.db.Exec(`INSERT INTO order_record 
-		(order_no, user_id, plan_id, plan_name, assigned_nodes_json, amount_cents, pay_channel, status, created_at, paid_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		order.OrderNo, order.UserID, order.PlanID, order.PlanName, string(nodesJSON), order.AmountCents, order.PayChannel, order.Status, now, paidStr)
+		(order_no, user_id, plan_id, plan_name, assigned_nodes_json, amount_cents, pay_channel, status, created_at, paid_at, plan_traffic_bytes, plan_months)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		order.OrderNo, order.UserID, order.PlanID, order.PlanName, string(nodesJSON), order.AmountCents, order.PayChannel, order.Status, now, paidStr,
+		order.PlanTrafficBytes, order.PlanMonths)
 	if err != nil {
 		return err
 	}
@@ -1105,12 +1137,12 @@ func (a *AeroDB) ListOrders(userID uint64) ([]Order, error) {
 }
 
 func (a *AeroDB) GetOrderByOrderNo(orderNo string) (*Order, error) {
-	row := a.db.QueryRow(`SELECT order_no, user_id, plan_id, plan_name, assigned_nodes_json, amount_cents, pay_channel, status, created_at, paid_at FROM order_record WHERE order_no = ?`, orderNo)
+	row := a.db.QueryRow(`SELECT order_no, user_id, plan_id, plan_name, assigned_nodes_json, amount_cents, pay_channel, status, created_at, paid_at, plan_traffic_bytes, plan_months FROM order_record WHERE order_no = ?`, orderNo)
 	var o Order
 	var nodesJSON string
 	var createdStr string
 	var paidStr sql.NullString
-	if err := row.Scan(&o.OrderNo, &o.UserID, &o.PlanID, &o.PlanName, &nodesJSON, &o.AmountCents, &o.PayChannel, &o.Status, &createdStr, &paidStr); err != nil {
+	if err := row.Scan(&o.OrderNo, &o.UserID, &o.PlanID, &o.PlanName, &nodesJSON, &o.AmountCents, &o.PayChannel, &o.Status, &createdStr, &paidStr, &o.PlanTrafficBytes, &o.PlanMonths); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(nodesJSON), &o.AssignedNodes)

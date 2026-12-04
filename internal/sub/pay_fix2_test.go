@@ -355,31 +355,50 @@ func closedAeroDB(t *testing.T) *AeroDB {
 	return db
 }
 
-// 读套餐失败（库故障，不是套餐不存在）：不得按默认时长开通或吊销，也不得改用内存默认套餐。
+// orderReadFailStore 在读订单（套餐快照所在）上注入库故障（不是“订单不存在”）。
+type orderReadFailStore struct {
+	UserStore
+	fail atomic.Bool
+}
+
+func (f *orderReadFailStore) GetOrderByOrderNo(orderNo string) (*Order, error) {
+	if f.fail.Load() {
+		return nil, errors.New("injected order read failure")
+	}
+	return f.UserStore.GetOrderByOrderNo(orderNo)
+}
+
+// 读套餐快照失败（库故障，不是快照缺失）：不得按默认时长开通或吊销，也不得转人工（临时故障由对账重试）。
+// 履约与退款扣回按订单的套餐快照执行（审核 M3），故障注入点从 billing 移到订单读取；billing 故障不再影响履约。
 func TestPayFix2_PlanLookupErrorNotSwallowed(t *testing.T) {
 	e := newS2Env(t)
 	e.configureCreem()
 	u, _ := e.user("pf2_plan", false)
 	e.newOrder("ORD-PF2-PL1", u.ID, 1, 999)
+	fs := &orderReadFailStore{UserStore: e.aeroDB}
+	e.wh.userStore = fs
 	broken := NewBillingService(closedAeroDB(t))
-	good := e.wh.billing
+	e.wh.billing = broken // 履约不再读当前套餐：billing 故障与本测试结果无关
 
-	e.wh.billing = broken
+	fs.fail.Store(true)
 	if rec := e.webhook(s2PayBody("evt_pf2_pl1", "ORD-PF2-PL1", 999, "USD")); rec.Code != http.StatusInternalServerError {
-		t.Fatalf("plan lookup failure must surface as 5xx on fulfill, got %d", rec.Code)
+		t.Fatalf("plan snapshot lookup failure must surface as 5xx on fulfill, got %d", rec.Code)
 	}
 	if subs, _ := e.aeroDB.ListSubscriptions(u.ID); len(subs) != 0 {
 		t.Fatalf("must not fulfill with default plan values, got %d subscriptions", len(subs))
 	}
-
-	e.wh.billing = good
-	if _, err := e.wh.ReconcileUnfulfilledOrders(); err != nil {
-		t.Fatal(err)
+	if ord, _ := e.aeroDB.GetOrderByOrderNo("ORD-PF2-PL1"); ord == nil || ord.Status == orderStatusManualReview {
+		t.Fatalf("a transient read failure must not move the order to manual review: %+v", ord)
 	}
-	e.wh.billing = broken
+
+	fs.fail.Store(false)
+	if n, err := e.wh.ReconcileUnfulfilledOrders(); err != nil || n != 1 {
+		t.Fatalf("reconcile must fulfil once the order can be read: %d %v", n, err)
+	}
+	fs.fail.Store(true)
 	e.webhook(s2RefundBody("evt_pf2_pl1_ref", "ORD-PF2-PL1", 999))
 	if st := e.revokeState("ORD-PF2-PL1"); st != revokePending {
-		t.Fatalf("revocation must stay pending while the plan cannot be read, got %q", st)
+		t.Fatalf("revocation must stay pending while the plan snapshot cannot be read, got %q", st)
 	}
 	if _, err := broken.GetPlan(1); err == nil {
 		t.Fatal("GetPlan must report the database failure instead of falling back to in-memory defaults")

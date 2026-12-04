@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -73,9 +74,12 @@ type Order struct {
 	AssignedNodes []string   `json:"assigned_nodes"`
 	AmountCents   int64      `json:"amount_cents"`
 	PayChannel    string     `json:"pay_channel"`
-	Status        string     `json:"status"` // pending | completed | closed
+	Status        string     `json:"status"` // pending | completed | closed | refunded | manual_review
 	CreatedAt     time.Time  `json:"created_at"`
 	PaidAt        *time.Time `json:"paid_at,omitempty"`
+	// 下单时的套餐快照：履约、续费与退款扣回按它执行，不依赖套餐之后是否被修改或删除（PlanMonths=0 表示没有快照）
+	PlanTrafficBytes int64 `json:"plan_traffic_bytes"`
+	PlanMonths       int32 `json:"plan_months"`
 }
 
 type Subscription struct {
@@ -500,7 +504,7 @@ func (m *MemoryUserStore) GetOrderByOrderNo(orderNo string) (*Order, error) {
 	defer m.mu.RUnlock()
 	o, ok := m.orders[orderNo]
 	if !ok {
-		return nil, errors.New("order not found")
+		return nil, fmt.Errorf("order not found: %w", sql.ErrNoRows) // 与 AeroDB 一致，调用方可区分“不存在”
 	}
 	cp := *o
 	return &cp, nil

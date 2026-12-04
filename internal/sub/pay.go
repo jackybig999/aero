@@ -2651,6 +2651,12 @@ func (h *PayInHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"code": 1001, "message": "plan not found"})
 		return
 	}
+	// 套餐快照必须可履约（与 orderPlanSnapshot 同一标准）：否则用户付款后才转人工
+	if _, terr := PlanTrafficLimit(plan.TrafficBytes); plan.DurationMonths <= 0 || terr != nil {
+		log.Printf("[PAY_ORDER_ALERT] plan %d not purchasable: months=%d traffic=%d", plan.ID, plan.DurationMonths, plan.TrafficBytes)
+		writeJSON(w, http.StatusConflict, map[string]any{"code": 1002, "message": "plan misconfigured: duration or traffic invalid"})
+		return
+	}
 
 	if req.Channel == "" {
 		req.Channel = "creem"
@@ -2699,6 +2705,9 @@ func (h *PayInHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		PayChannel:    req.Channel,
 		Status:        "pending",
 		CreatedAt:     now,
+		// 套餐快照（ADR-0022，审核 M3）：履约与续费按下单时的流量与时长执行
+		PlanTrafficBytes: plan.TrafficBytes,
+		PlanMonths:       plan.DurationMonths,
 	}
 
 	// 订单与入账记录必须落库成功：否则用户付款后 webhook 找不到订单，钱收了却开不了通。

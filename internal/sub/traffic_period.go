@@ -392,6 +392,52 @@ func (s *UserService) ResetTrafficForOrder(userID uint64, orderNo string, plan *
 	return nil
 }
 
+// errOrderNeedsReview：订单没有可用的套餐快照（缺失或流量/时长非法），自动履约无法进行，须人工处理。
+var errOrderNeedsReview = errors.New("order needs manual review")
+
+// orderStatusManualReview 是转人工的订单状态（aero.db order_record）：对账循环跳过它，不再自动重试。
+const orderStatusManualReview = "manual_review"
+
+// orderPlanSnapshot 取下单时的套餐快照（流量、时长、名称），供履约、续费与退款扣回使用；
+// 续费入账记录（aero.db 没有订单行）取其首单的快照。
+// 读库失败按临时错误返回（对账重试）；订单不存在或快照缺失/非法返回 errOrderNeedsReview。
+func orderPlanSnapshot(store UserStore, income *IncomeRecord) (*BillingPlan, error) {
+	orderNo := income.OrderNo
+	if income.RenewalOf != "" {
+		orderNo = income.RenewalOf
+	}
+	ord, err := store.GetOrderByOrderNo(orderNo)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && ord == nil) {
+		return nil, fmt.Errorf("%w: order %s not found", errOrderNeedsReview, orderNo)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load order %s: %w", orderNo, err)
+	}
+	if ord.PlanMonths <= 0 {
+		return nil, fmt.Errorf("%w: order %s has no plan snapshot", errOrderNeedsReview, orderNo)
+	}
+	if _, err := PlanTrafficLimit(ord.PlanTrafficBytes); err != nil {
+		return nil, fmt.Errorf("%w: order %s: %w", errOrderNeedsReview, orderNo, err)
+	}
+	name := ord.PlanName
+	if name == "" {
+		name = income.PlanName
+	}
+	return &BillingPlan{ID: int32(ord.PlanID), Name: name, DurationMonths: ord.PlanMonths, TrafficBytes: ord.PlanTrafficBytes}, nil
+}
+
+// markOrderNeedsReview 告警，并把首单订单置为 manual_review（对账不再重试）。
+// 续费入账记录没有订单行、不改首单状态：由 webhook 把事件转人工；对账每轮只告警，不做任何写入。
+func (h *PayWebhookHandler) markOrderNeedsReview(income *IncomeRecord, err error) {
+	log.Printf("[PAY_EVENT_ALERT] order %s needs manual review (renewal_of=%q): %v", income.OrderNo, income.RenewalOf, err)
+	if income.RenewalOf != "" || h.userStore == nil {
+		return
+	}
+	if uerr := h.userStore.UpdateOrderStatus(income.OrderNo, orderStatusManualReview); uerr != nil {
+		log.Printf("[PAY_EVENT_ALERT] mark order %s manual_review: %v", income.OrderNo, uerr)
+	}
+}
+
 // 账户状态（C4 AccountEntry.state）。
 const (
 	accountActive        = "active"

@@ -493,6 +493,66 @@ func TestFulfillmentResetsTrafficPeriod(t *testing.T) {
 	}
 }
 
+// 审核 M3：履约与续费按下单时的套餐快照执行——下单后套餐被删除，首单与续费仍按快照开通、重置流量；
+// 没有快照的订单转人工（webhook 200 不让渠道重投，订单置 manual_review，对账不再重试），不开通、不动流量。
+func TestFulfillmentUsesOrderPlanSnapshot(t *testing.T) {
+	e := newS2Env(t)
+	e.configureCreem()
+	traffic := int64(7 << 30)
+	if err := e.aeroDB.UpdatePlan(1, nil, nil, &traffic, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := e.user("m3_snap", false)
+	const ord = "ORD-M3-SNAP"
+	e.newOrder(ord, u.ID, 1, 999)
+	if err := e.aeroDB.DeletePlan(1); err != nil { // 下单后套餐被删
+		t.Fatal(err)
+	}
+	period := func(uid uint64) TrafficPeriod {
+		t.Helper()
+		v, err := e.aeroDB.GetUser(uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mustPeriod(t, e.userSvc.traffic, v)
+	}
+	if rec := e.webhook(creemCheckoutBody("evt_m3_co", ord, "tran_M3A", 999)); rec.Code != http.StatusOK {
+		t.Fatalf("checkout with deleted plan: %d %s", rec.Code, rec.Body.String())
+	}
+	e.assertMonthsAhead(u.ID, 1, "first order from snapshot")
+	if p := period(u.ID); p.LimitBytes != traffic || p.Gen != 1 {
+		t.Fatalf("period after snapshot fulfilment: %+v", p)
+	}
+	// 续费（首单已 completed，新一期）：取首单快照
+	if rec := e.webhook(creemSubPaidBody("evt_m3_p2", ord, "tran_M3B", 999)); rec.Code != http.StatusOK {
+		t.Fatalf("renewal with deleted plan: %d %s", rec.Code, rec.Body.String())
+	}
+	e.assertMonthsAhead(u.ID, 2, "renewal from the first order's snapshot")
+	if p := period(u.ID); p.LimitBytes != traffic || p.Gen != 2 {
+		t.Fatalf("period after snapshot renewal: %+v", p)
+	}
+
+	// 没有快照（下单时套餐就不存在）：转人工
+	v, _ := e.user("m3_nosnap", false)
+	const ord2 = "ORD-M3-NOSNAP"
+	e.newOrder(ord2, v.ID, 99999, 999)
+	if rec := e.webhook(creemCheckoutBody("evt_m3_co2", ord2, "tran_M3C", 999)); rec.Code != http.StatusOK {
+		t.Fatalf("missing snapshot must not make the provider retry: %d %s", rec.Code, rec.Body.String())
+	}
+	if o, _ := e.aeroDB.GetOrderByOrderNo(ord2); o == nil || o.Status != orderStatusManualReview {
+		t.Fatalf("order not moved to manual review: %+v", o)
+	}
+	if n, err := e.wh.ReconcileUnfulfilledOrders(); err != nil || n != 0 {
+		t.Fatalf("reconcile retried a manual-review order: n=%d err=%v", n, err)
+	}
+	if subs, _ := e.aeroDB.ListSubscriptions(v.ID); len(subs) != 0 {
+		t.Fatalf("manual-review order opened %d subscription(s)", len(subs))
+	}
+	if p := period(v.ID); p.Gen != 0 {
+		t.Fatalf("manual-review order reset traffic: %+v", p)
+	}
+}
+
 // 超额账户取订阅 403（签名模式同时拒签）；staff 不受限；重置流量后恢复。
 func TestSubscriptionRefusedWhenQuotaExceeded(t *testing.T) {
 	store := NewMemoryUserStore()

@@ -296,6 +296,9 @@ func (h *PayWebhookHandler) handlePaymentSuccess(event *WebhookEvent, income *In
 		log.Printf("[PAY_EVENT_ALERT] order %s had a partial refund before its payment event; fulfilling, refund recorded", income.OrderNo)
 	}
 	fulfilled, err := h.fulfillOrder(income.OrderNo)
+	if errors.Is(err, errOrderNeedsReview) { // 入账已提交；没有套餐快照无法自动开通：转人工，不让 provider 与对账无限重试
+		return h.manualReview(event, "PAY_EVENT_ALERT", "paid order has no usable plan snapshot")
+	}
 	if err != nil {
 		// 入账已提交；履约失败由对账循环补齐，同时返回 5xx 让 provider 重投。
 		log.Printf("[PAY_EVENT_ALERT] fulfill order %s failed (reconcile will retry): %v", income.OrderNo, err)
@@ -347,6 +350,9 @@ func (h *PayWebhookHandler) handleRenewalPayment(event *WebhookEvent, base *Inco
 	}
 	// 续费与首单共用同一履约函数（含续期、到期同步与之后在履约成功处追加的处理）。
 	fulfilled, err := h.fulfillOrder(renewalNo)
+	if errors.Is(err, errOrderNeedsReview) {
+		return h.manualReview(event, "PAY_EVENT_ALERT", "renewal's order has no usable plan snapshot")
+	}
 	if err != nil {
 		log.Printf("[PAY_EVENT_ALERT] fulfill renewal %s failed (reconcile will retry): %v", renewalNo, err)
 		return http.StatusInternalServerError, errResp(1006, "fulfill failed, will be reconciled"), false
@@ -506,6 +512,9 @@ func (h *PayWebhookHandler) fulfillOrder(orderNo string) (fulfilled bool, err er
 		return true, nil
 	}
 	if err := h.fulfillSubscription(inc); err != nil {
+		if errors.Is(err, errOrderNeedsReview) {
+			h.markOrderNeedsReview(inc, err)
+		}
 		return false, err
 	}
 	return true, nil
@@ -578,21 +587,13 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 		return nil
 	}
 
-	// 套餐已不存在时按订单里的套餐名与默认时长/流量开通；读库失败如实返回（对账循环重试），不再按默认值开通。
-	plan, err := h.planFor(income.PlanID)
-	if err != nil && !errors.Is(err, errPlanNotFound) {
-		return fmt.Errorf("load plan %d: %w", income.PlanID, err)
+	// 按下单时的套餐快照履约（续费取首单快照），不依赖套餐当前是否存在或被改过（审核 M3）；
+	// 快照缺失或非法返回 errOrderNeedsReview（fulfillOrder 转人工）；读库失败如实返回（对账循环重试）。
+	plan, err := orderPlanSnapshot(h.userStore, income)
+	if err != nil {
+		return err
 	}
-	durationMonths := int32(1)
-	planName := income.PlanName
-	var trafficBytes int64 = 100 * 1024 * 1024 * 1024
-	if plan != nil {
-		durationMonths = plan.DurationMonths
-		planName = plan.Name
-		if plan.TrafficBytes > 0 {
-			trafficBytes = plan.TrafficBytes
-		}
-	}
+	durationMonths, planName, trafficBytes := plan.DurationMonths, plan.Name, plan.TrafficBytes
 
 	u, err := h.userStore.GetUser(income.UserID)
 	if err != nil || u == nil {
@@ -688,7 +689,8 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 		}
 	}
 	// 本订单新开的订阅（含上次新开后、用户侧赋值失败的重试，此时上面走的是“已有标记”分支）：
-	// 用户侧套餐、月数、价格、到期与流量上限都是幂等赋值，每次都按这条订阅重做（R2）。
+	// 用户侧套餐、月数、价格、到期都是幂等赋值，每次都按这条订阅重做（R2）。
+	// 流量上限不在这里写：由上面按订单幂等的 ResetTrafficForOrder 负责（续期写入之前，重试不二次清零）。
 	if res.Kind == FulfillCreate {
 		baseExp := targetSub.ExpireAt
 		if err := h.userStore.UpdateUser(u.ID, UpdateUserParams{
@@ -814,13 +816,20 @@ func (h *PayWebhookHandler) revokeSubscription(income *IncomeRecord) error {
 		log.Printf("[PAY_REFUND_ALERT] order %s refunded but no matching subscription found (sub_id=%q); manual check needed", income.OrderNo, income.SubID)
 	} else {
 		// 读套餐失败如实返回（吊销待办会重试）：以前按 1 个月扣，季度/年度套餐退款后用户仍保留其余时长。
+		// 扣回的月数与履约一致，按订单的套餐快照；没有快照（旧订单）时沿用按当前套餐、默认 1 个月的取法。
 		months := int32(1)
-		plan, err := h.planFor(income.PlanID)
-		if err != nil && !errors.Is(err, errPlanNotFound) {
-			return fmt.Errorf("load plan %d: %w", income.PlanID, err)
-		}
-		if plan != nil && plan.DurationMonths > 0 {
-			months = plan.DurationMonths
+		if snap, err := orderPlanSnapshot(h.userStore, income); err == nil {
+			months = snap.DurationMonths
+		} else if !errors.Is(err, errOrderNeedsReview) {
+			return err
+		} else {
+			plan, err := h.planFor(income.PlanID)
+			if err != nil && !errors.Is(err, errPlanNotFound) {
+				return fmt.Errorf("load plan %d: %w", income.PlanID, err)
+			}
+			if plan != nil && plan.DurationMonths > 0 {
+				months = plan.DurationMonths
+			}
 		}
 		if _, err := h.userStore.RevokeSubscriptionForOrder(income.OrderNo, target.SubID, months, now); err != nil {
 			return fmt.Errorf("revoke subscription %s: %w", target.SubID, err)
@@ -925,7 +934,7 @@ func (h *PayWebhookHandler) reconcileOne(inc IncomeRecord) bool {
 			log.Printf("[RECONCILE_ALERT] load order %s: %v", inc.OrderNo, err)
 			return false
 		}
-		if ord.Status == "completed" {
+		if ord.Status == "completed" || ord.Status == orderStatusManualReview { // 转人工的订单不再自动重试（M3）
 			return false
 		}
 	}
