@@ -25,6 +25,7 @@ rewrite() { # 把脚本里的系统路径改写到 $R 下
 }
 rewrite deploy/aero-midctl > "$FIX/aero-midctl"
 rewrite deploy/mid-install.sh > "$FIX/mid-install.sh"
+rewrite deploy/aero | sed "s#^ACME_HOME=/root/.acme.sh#ACME_HOME=$T/acme#" > "$T/aero"
 cp "$FIX/mid-install.sh" "$T/inst.sh"
 ( cd "$FIX" && sha256sum mid_linux_amd64 aero-midctl mid-install.sh > SHA256SUMS )
 
@@ -83,7 +84,15 @@ EOF
 cat > "$FB/ss" <<'EOF'
 #!/usr/bin/env bash
 [[ -n "${FAKE_443_BUSY:-}" ]] && echo "LISTEN 0 4096 0.0.0.0:443 0.0.0.0:*"
+[[ -n "${FAKE_80_BUSY:-}" ]] && echo "LISTEN 0 4096 0.0.0.0:80 0.0.0.0:*"
 exit 0
+EOF
+cat > "$FB/aero-edge-fake" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  *-version*) echo "aero-edge $VER" ;;
+  *"get domain"*) [[ -n "\${FAKE_NO_DOMAIN:-}" ]] || echo node.example.com ;;
+esac
 EOF
 chmod +x "$FB"/*
 
@@ -217,6 +226,122 @@ $CTL keys "$T/keys.tgz" > /dev/null 2>&1
 check "keys 导出成功且权限 600" bash -c "test \"\$(stat -c %a '$T/keys.tgz')\" = 600 && tar tzf '$T/keys.tgz' | grep -q hmac.key"
 $CTL keys "$T/keys.tgz" > /dev/null 2>&1
 check "keys 不覆盖已有文件" test $? -ne 0
+
+echo "== 场景 8：mid-install.sh 带参数一条命令装好并启动"
+new_root
+bash "$T/inst.sh" --email a@b.co > "$T/out.log" 2>&1
+check "只给 --email 没有 --domain 被拒绝" test $? -ne 0
+bash "$T/inst.sh" --bogus > "$T/out.log" 2>&1
+check "未知参数被拒绝" test $? -ne 0
+bash "$T/inst.sh" --domain > "$T/out.log" 2>&1
+check "缺参数的 --domain 被拒绝" test $? -ne 0
+new_root
+bash "$T/inst.sh" --domain mid.example.com --cert "$T/c.pem" --key "$T/k.pem" > "$T/out.log" 2>&1
+check "安装并 setup 成功（退出码 0）" test $? -eq 0
+check "已写入域名与 FEED_URL" grep -q 'feed-url https://mid.example.com/v1/edge/feed' "$R/etc/mid.env"
+check "服务已启动" test -f "$T/active"
+check "输出了管理员密码提示" grep -q '管理员' "$T/out.log"
+check "记下了证书源文件" grep -q "^MID_CERT_SRC=$T/c.pem" "$R/etc/mid.env"
+# setup 失败：程序已装好但退出码非 0，并提示重跑命令
+new_root
+FAKE_HEALTH_RC=1 AERO_MID_HEALTH_TRIES=1 bash "$T/inst.sh" --domain mid.example.com --cert "$T/c.pem" --key "$T/k.pem" > "$T/out.log" 2>&1
+check "setup 失败时退出码非 0" test $? -ne 0
+check "失败时程序仍保留" test -x "$R/bin/aero-mid"
+check "失败时提示重跑命令" grep -q 'aero-midctl setup --domain mid.example.com' "$T/out.log"
+
+echo "== 场景 8b：升级时服务没在运行，带 --domain 不能静默当成功"
+new_root; run_install >/dev/null
+rm -f "$T/active"
+bash "$T/inst.sh" --domain mid.example.com --cert "$T/c.pem" --key "$T/k.pem" > "$T/out.log" 2>&1
+check "升级且服务未运行时带 --domain 返回非 0" test $? -ne 0
+check "程序已升级、没有启动服务" test ! -f "$T/active"
+
+echo "== 场景 9：证书发现、签发与续期同步"
+new_root; run_install >/dev/null
+CTL="bash $R/bin/aero-midctl"
+mkdir -p "$T/acme" "$T/certbot/live/mid.example.com"
+export ACME_HOME="$T/acme" CERTBOT_LIVE="$T/certbot/live"
+$CTL setup --domain mid.example.com > "$T/s.log" 2>&1
+check "没有证书且没给 --email：拒绝并提示 --email" bash -c "grep -q -- '--email' '$T/s.log'"
+cp "$T/c.pem" "$T/certbot/live/mid.example.com/fullchain.pem"; cp "$T/k.pem" "$T/certbot/live/mid.example.com/privkey.pem"
+$CTL setup --domain mid.example.com --port 443 > "$T/s.log" 2>&1
+check "自动发现 certbot 证书" cmp -s "$T/c.pem" "$R/etc/tls/fullchain.pem"
+check "自动发现的证书不记源路径" bash -c "grep -q '^MID_CERT_SRC=$' '$R/etc/mid.env'"
+rm -rf "$T/certbot/live/mid.example.com"   # 之后只有记下的源路径能提供证书，测试才有区分力
+# 自己指定的证书文件：续期（文件内容变化）后每日同步要能跟上
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$T/k2.pem" -out "$T/c2.pem" -days 3 -subj "/CN=mid.example.com" 2>/dev/null
+cp "$T/c2.pem" "$T/own-c.pem"; cp "$T/k2.pem" "$T/own-k.pem"
+$CTL setup --domain mid.example.com --port 443 --cert "$T/own-c.pem" --key "$T/own-k.pem" > /dev/null 2>&1
+rm -rf "$T/acme/mid.example.com_ecc" "$T/certbot/live/mid.example.com"
+$CTL setup --domain mid.example.com --port 443 > "$T/s.log" 2>&1; rc=$?
+check "域名没变、没再给 --cert 时 setup 成功" test $rc -eq 0
+check "并沿用记下的证书源" grep -q "^MID_CERT_SRC=$T/own-c.pem" "$R/etc/mid.env"
+$CTL setup --domain mid.example.com --cert "$T/own-c.pem" > /dev/null 2>&1
+check "只给 --cert 不给 --key 被拒绝" test $? -ne 0
+cp "$T/c.pem" "$T/own-c.pem"; cp "$T/k.pem" "$T/own-k.pem"   # 模拟续期：源文件内容变了
+$CTL cert-sync > "$T/s.log" 2>&1
+check "指定的证书文件续期后 cert-sync 同步" cmp -s "$T/c.pem" "$R/etc/tls/fullchain.pem"
+# certbot 风格：live/ 里是指向 archive/ 的符号链接，续期后链接换目标；记下的必须是链接本身而不是解析后的 archive 文件
+mkdir -p "$T/lt/archive" "$T/lt/live"
+cp "$T/c.pem" "$T/lt/archive/fullchain1.pem"; cp "$T/k.pem" "$T/lt/archive/privkey1.pem"
+ln -s ../archive/fullchain1.pem "$T/lt/live/fullchain.pem"; ln -s ../archive/privkey1.pem "$T/lt/live/privkey.pem"
+$CTL setup --domain mid.example.com --port 443 --cert "$T/lt/live/fullchain.pem" --key "$T/lt/live/privkey.pem" > /dev/null 2>&1
+check "记下的是 live 链接路径而不是解析后的 archive 文件" grep -q "^MID_CERT_SRC=$T/lt/live/fullchain.pem\$" "$R/etc/mid.env"
+cp "$T/c2.pem" "$T/lt/archive/fullchain2.pem"; cp "$T/k2.pem" "$T/lt/archive/privkey2.pem"
+ln -sf ../archive/fullchain2.pem "$T/lt/live/fullchain.pem"; ln -sf ../archive/privkey2.pem "$T/lt/live/privkey.pem"
+$CTL cert-sync > /dev/null 2>&1
+check "certbot 续期（链接换目标）后 cert-sync 取到新证书" cmp -s "$T/c2.pem" "$R/etc/tls/fullchain.pem"
+# 用 --email 签发（假 acme.sh）；80 被占用时拒绝
+rm -rf "$T/acme"; mkdir -p "$T/acme"
+cat > "$T/acme/acme.sh" <<EOF
+#!/usr/bin/env bash
+d=""; while [[ \$# -gt 0 ]]; do [[ "\$1" == -d ]] && d="\$2"; shift; done
+mkdir -p "$T/acme/\${d}_ecc"; cp "$T/c.pem" "$T/acme/\${d}_ecc/fullchain.cer"; cp "$T/k.pem" "$T/acme/\${d}_ecc/\$d.key"
+EOF
+chmod +x "$T/acme/acme.sh"
+mkdir -p "$T/socatbin"; printf '#!/usr/bin/env bash\nexit 0\n' > "$T/socatbin/socat"; chmod +x "$T/socatbin/socat"
+AERO_MID_SOCAT=socat-not-installed $CTL setup --domain new.example.com --port 443 --email a@b.co > "$T/s.log" 2>&1; rc=$?
+check "缺 socat 时 setup 失败" test $rc -ne 0
+check "并提示安装 socat" grep -q 'apt install socat' "$T/s.log"
+check "且没有签发" test ! -e "$T/acme/new.example.com_ecc"
+export PATH="$T/socatbin:$PATH"
+FAKE_80_BUSY=1 $CTL setup --domain new.example.com --port 443 --email a@b.co > "$T/s.log" 2>&1
+check "80 端口被占用时不签发" test $? -ne 0
+check "80 被占用时没有调用 acme.sh 产生证书" test ! -e "$T/acme/new.example.com_ecc"
+$CTL setup --domain new.example.com --port 443 --email 'bad email' > "$T/s.log" 2>&1
+check "邮箱无效被拒绝" test $? -ne 0
+$CTL setup --domain new.example.com --port 443 --email a@b.co > "$T/s.log" 2>&1
+check "换域名后旧的证书源被清空" grep -q '^MID_CERT_SRC=$' "$R/etc/mid.env"
+check "给 --email 时签发并启动（换域名重跑 setup）" bash -c "grep -q '^MID_DOMAIN=new.example.com' '$R/etc/mid.env' && grep -q 'feed-url https://new.example.com/v1/edge/feed' '$R/etc/mid.env'"
+unset ACME_HOME CERTBOT_LIVE
+
+echo "== 场景 10：aero mid install（同机，复用节点域名与证书）"
+new_root
+cp "$FB/aero-edge-fake" "$R/bin/aero-edge"
+mkdir -p "$T/acme/node.example.com_ecc"
+cp "$T/c.pem" "$T/acme/node.example.com_ecc/fullchain.cer"; cp "$T/k.pem" "$T/acme/node.example.com_ecc/node.example.com.key"
+export ACME_HOME="$T/acme" CERTBOT_LIVE="$T/none"
+AERO="bash $T/aero"
+FAKE_NO_DOMAIN=1 AERO_YES=1 $AERO mid install > "$T/m.log" 2>&1
+check "节点没设域名时拒绝" test $? -ne 0
+check "拒绝时没有安装中台" test ! -e "$R/bin/aero-mid"
+cp "$FIX/SHA256SUMS" "$T/SHA256SUMS.bak"
+sed -i 's/^[0-9a-f]\{64\}  mid-install.sh/0000000000000000000000000000000000000000000000000000000000000000  mid-install.sh/' "$FIX/SHA256SUMS"
+FAKE_443_BUSY=1 AERO_YES=1 $AERO mid install > "$T/m.log" 2>&1
+check "mid-install.sh 校验失败时拒绝" test $? -ne 0
+check "校验失败时没有安装中台" test ! -e "$R/bin/aero-mid"
+cp "$T/SHA256SUMS.bak" "$FIX/SHA256SUMS"
+FAKE_443_BUSY=1 AERO_YES=1 $AERO mid install > "$T/m.log" 2>&1
+check "安装成功" test $? -eq 0
+check "复用节点域名" grep -q '^MID_DOMAIN=node.example.com' "$R/etc/mid.env"
+check "443 被节点占用时用 8443" grep -q '^MID_PORT=8443' "$R/etc/mid.env"
+check "复用节点的证书" cmp -s "$T/c.pem" "$R/etc/tls/fullchain.pem"
+check "输出了仅测试提示" grep -q '仅测试' "$T/m.log"
+AERO_YES=1 $AERO mid install > "$T/m.log" 2>&1
+check "已安装时拒绝重复安装" test $? -ne 0
+$AERO mid status > "$T/m.log" 2>&1
+check "aero mid status 转交给 aero-midctl" grep -q 'node.example.com' "$T/m.log"
+unset ACME_HOME CERTBOT_LIVE
 
 echo
 if [[ $fails -eq 0 ]]; then echo "test-mid-scripts: 全部通过"; else echo "test-mid-scripts: $fails 项失败"; exit 1; fi

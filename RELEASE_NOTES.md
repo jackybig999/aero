@@ -1,3 +1,13 @@
+## 待发布（版本号待维护者指定）
+
+**中台一条命令安装；同机测试用 `aero mid install`。**
+
+- **分离部署一条命令**：`curl -fsSL …/mid-install.sh | bash -s -- --domain <域名> --email <邮箱>`。安装后自动 `setup`：没有证书时用 acme.sh（80 端口）签发，启动并 HTTPS 自检，打印 FEED_URL 与管理员初始密码。
+- **同机测试**：节点上 `aero mid install` 复用节点的域名与证书，443 被占用时中台用 8443；`aero mid <子命令>` 转交给 `aero-midctl`。
+- **证书**：自动发现范围加上 certbot 默认目录；`--cert/--key` 指定的文件会被记住，续期后每日同步不再丢（此前只有 acme.sh 默认目录能同步）。
+- **换域名**：`aero-midctl setup --domain 新域名` 可重复执行；域名不在数据库里。文档补充了换域名需要改的三处（setup、网关 webhook、节点 feed_url）。
+- **测试**：`tools/test-mid-scripts.sh` 新增带参数安装、证书发现与签发、续期同步、`aero mid install` 场景。
+
 ## AERO 1.0.2
 
 **中台可以从 GitHub 安装和升级（`aero-midctl`）；节点在 ≤768MB 的小内存机器上自动用更收紧的档位。节点可不升级（除非是 ≤768MB 的小机器想要新档位）；桌面端与客户端无变化。**

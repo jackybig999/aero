@@ -12,8 +12,13 @@
 # 部署形态（同机 / 分离）：安装脚本不区分，端口与域名由 setup 决定——本机已有程序占着 443（例如同机的 aero-edge）时
 # setup 默认改用 8443 并提示“仅用于测试”；中台独占一台机器时用 443。
 #
-# 用法：bash mid-install.sh                   # 安装本脚本对应版本
+# 用法：bash mid-install.sh                   # 只安装，之后手工 aero-midctl setup
 #       AERO_VERSION=1.0.2 bash mid-install.sh
+#       一条命令装好并启动（域名须已解析到本机；没有证书时用 --email 让 acme.sh 签发，需 80 端口空闲）：
+#         curl -fsSL https://github.com/jackybig999/aero/releases/latest/download/mid-install.sh \
+#           | bash -s -- --domain mid.example.com --email you@example.com
+#       参数：--domain 域名  --email 邮箱  [--port N]  [--cert 证书文件 --key 私钥文件]
+#       这些参数会在安装后原样交给 aero-midctl setup；证书与端口的规则见 aero-midctl help。
 set -euo pipefail
 
 REPO="jackybig999/aero"
@@ -29,6 +34,20 @@ SVC_USER=aero-mid
 LEGACY_DATA=/opt/aero/data   # 旧版 mid-install.sh 的数据目录（以 root 运行）
 
 die() { echo "错误: $*" >&2; exit 1; }
+# 命令行参数：交给安装后的 aero-midctl setup（没给 --domain 就只安装，不配置）
+SETUP_ARGS=()
+DOMAIN=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --domain|--email|--port|--cert|--key)
+      [[ $# -ge 2 ]] || die "$1 需要参数"
+      [[ "$1" != --domain ]] || DOMAIN="$2"
+      SETUP_ARGS+=("$1" "$2"); shift 2 ;;
+    -h|--help) echo "用法: mid-install.sh [--domain 域名 [--email 邮箱] [--port N] [--cert 证书 --key 私钥]]"; exit 0 ;;
+    *) die "未知参数: $1（--help 查看用法）" ;;
+  esac
+done
+[[ -z "$DOMAIN" && ${#SETUP_ARGS[@]} -gt 0 ]] && die "给了 --email/--port/--cert/--key 但没有 --domain"
 [[ $EUID -eq 0 ]] || die "需要 root 权限"
 command -v systemctl >/dev/null || die "需要 systemd"
 command -v curl >/dev/null || die "需要 curl"
@@ -72,6 +91,18 @@ cleanup() {
 trap cleanup EXIT
 
 BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
+# 装完后配置并启动（给了 --domain 才做）：失败时程序已装好，不回滚，提示重跑的命令
+run_setup() {
+  [[ -n "$DOMAIN" ]] || return 0
+  echo "[配置] aero-midctl setup ${SETUP_ARGS[*]}"
+  # </dev/null：curl|bash 时脚本本身就在 stdin 上，子进程读 stdin 会吃掉脚本剩余部分
+  if ! "$CLI" setup "${SETUP_ARGS[@]}" </dev/null; then
+    echo "程序已安装，但配置未完成。修复上面的问题后重跑: aero-midctl setup ${SETUP_ARGS[*]}" >&2
+    return 1
+  fi
+  "$CLI" admin-password </dev/null || true
+}
+
 echo "[1/4] 下载 AERO 中台 v${VERSION}（${ARCH}）并校验..."
 for f in "mid_linux_${ARCH}" aero-midctl SHA256SUMS; do
   curl -fsSL --retry 3 --connect-timeout 10 -m 300 -o "$TMP/$f" "$BASE/$f" || die "下载 $f 失败"
@@ -223,6 +254,10 @@ if [[ $UPGRADE -eq 1 ]]; then
     INSTALL_DONE=1
     drop_prev
     echo "已升级到 v${VERSION}（服务当前未运行，保持停止；需要时执行: aero-midctl start）。"
+    if [[ -n "$DOMAIN" ]]; then   # 脚本化调用要能发现“没配置”：返回非 0
+      echo "服务升级前未运行，没有执行 setup（程序已升级）；需要时执行: aero-midctl setup ${SETUP_ARGS[*]}" >&2
+      exit 1
+    fi
     exit 0
   fi
   # 稳定 = 15 秒内连续 5 次检查都通过：服务 active，且（已配置域名时）本机 HTTPS /health 自检通过。
@@ -251,6 +286,7 @@ if [[ $UPGRADE -eq 1 ]]; then
   INSTALL_DONE=1
   drop_prev
   echo "已升级到 v${VERSION} 并稳定运行。"
+  run_setup || exit 1
 else
   INSTALL_DONE=1
   drop_prev
@@ -265,7 +301,11 @@ MID_ARGS=
 ENV
   chown root:root "$ETC/mid.env"; chmod 0600 "$ETC/mid.env"   # systemd 以 root 读取 EnvironmentFile，服务用户不需要读它
   systemctl enable aero-mid-backup.timer aero-mid-certsync.timer >/dev/null 2>&1 || true
-  echo "已安装 AERO 中台 v${VERSION}。服务尚未启动。"
-  echo "下一步：aero-midctl setup --domain <中台域名>（需要该域名的有效证书；同机有 aero-edge 时自动改用 8443，仅用于测试）。"
+  echo "已安装 AERO 中台 v${VERSION}。"
+  if [[ -n "$DOMAIN" ]]; then
+    run_setup || exit 1
+  else
+    echo "服务尚未启动。下一步：aero-midctl setup --domain <中台域名> [--email <邮箱>]（没有证书时 --email 由 acme.sh 签发；同机有 aero-edge 时自动改用 8443，仅用于测试）。"
+  fi
   echo "命令一览：aero-midctl help"
 fi

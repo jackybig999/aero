@@ -481,6 +481,53 @@ cmd_menu() {
   done
 }
 
+# aero mid：同机部署中台（仅测试）。中台与节点各自独立（ADR-0016）：这里只下载并运行中台自己的安装脚本，
+# 节点不依赖它；装好后中台的运维用 aero-midctl，aero mid <子命令> 只是转交。
+MIDCTL=/usr/local/bin/aero-midctl
+cmd_mid() {
+  local sub="${1:-help}"
+  case "$sub" in
+    install) shift; mid_install "$@" ;;
+    help|-h|--help)
+      cat <<'EOF'
+用法: aero mid install [版本] [--port N]   在本机安装中台（同机测试：复用节点的域名与证书，443 被节点占用时用 8443）
+      aero mid <子命令>                    转交给 aero-midctl：status、update、backup、backups、restore、keys、setup、logs ...
+正式环境请把中台装在独立机器上：见 docs/deploy-mid.md。
+EOF
+      ;;
+    *) [[ -x "$MIDCTL" ]] || { err "尚未安装中台。先运行: aero mid install"; return 1; }
+       "$MIDCTL" "$@" ;;
+  esac
+}
+
+mid_install() {
+  need_root
+  [[ ! -x "$MIDCTL" ]] || { err "中台已安装。升级: aero mid update；换域名或重配: aero mid setup --domain <域名>"; return 1; }
+  local v="${AERO_VERSION:-}"
+  if [[ $# -gt 0 && "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then v="$1"; shift; fi
+  [[ -n "$v" ]] || v=$("$EDGE" -version 2>/dev/null | awk '{print $2}')
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "版本号无效: ${v:-（空）}"; return 1; }
+  local d; d=$(cfg_get domain)
+  [[ -n "$d" ]] || { err "节点还没有域名（aero domain <域名>）。同机测试的中台复用节点的域名与证书。"; return 1; }
+  warn "同机部署（仅测试）：中台复用节点域名 $d 与它的证书；443 被节点占用，中台用 8443。"
+  warn "正式环境请把中台装在独立机器、用专用域名（docs/deploy-mid.md）；以后换域名只需 aero mid setup --domain <新域名>。"
+  confirm "在本机安装 AERO 中台 v$v，域名 $d?" || return 1
+  local tmp; tmp=$(mktemp -d)
+  local base="https://github.com/jackybig999/aero/releases/download/v$v"
+  if ! curl -fsSL --connect-timeout 10 -m 120 -o "$tmp/mid-install.sh" "$base/mid-install.sh" \
+     || ! curl -fsSL --connect-timeout 10 -m 120 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"; then
+    err "下载 v$v 的 mid-install.sh 失败（v1.0.2 起才有；可指定版本: aero mid install 1.0.2）"; rm -rf "$tmp"; return 1
+  fi
+  local line; line=$(cd "$tmp" && awk '$2=="mid-install.sh" || $2=="*mid-install.sh"' SHA256SUMS)
+  if [[ -z "$line" ]] || ! ( cd "$tmp" && sha256sum -c --quiet - <<<"$line" ); then
+    err "mid-install.sh 校验失败"; rm -rf "$tmp"; return 1
+  fi
+  local rc=0
+  AERO_VERSION="$v" bash "$tmp/mid-install.sh" --domain "$d" "$@" || rc=$?
+  rm -rf "$tmp"
+  return "$rc"
+}
+
 usage() {
   cat <<'EOF'
 用法: aero [命令]        不带命令时进入功能菜单（需要终端）
@@ -502,6 +549,7 @@ usage() {
   info               节点地址与 Web 控制台链接
   net                TUN 与转发规则状态
   update [版本]      升级服务端
+  mid [install|...]  同机部署中台（仅测试，复用本节点的域名与证书）；aero mid help
   uninstall          卸载（WARP、acme.sh 逐项询问；acme.sh 仅限 aero 安装的）
 修改配置后执行 aero restart（先检查，通过才重启）。
 EOF
@@ -529,6 +577,7 @@ case "${1:-menu}" in
   info) cmd_info ;;
   net) cmd_net ;;
   update) cmd_update "${2:-}" ;;
+  mid) cmd_mid "${@:2}" ;;
   uninstall) cmd_uninstall ;;
   *) usage ;;
 esac

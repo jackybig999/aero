@@ -6,6 +6,7 @@
 |---|---|---|
 | 机器 | 中台独占一台 | 与 aero-edge 同机 |
 | 端口 | 443 | 8443（`setup` 检测到 443 被占用时自动选） |
+| 安装 | `mid-install.sh --domain ...` | `aero mid install`（复用节点域名与证书） |
 | 域名 | 专用域名，如 `mid.example.com` | 同左（建议同样用专用子域） |
 
 同机的限制：节点占着 443，中台只能用 8443；收付款网关的 webhook 是否接受非 443 端口须先在网关后台确认；
@@ -13,31 +14,63 @@
 
 ## 安装
 
+### 分离部署（中台独占一台机器）：一条命令
+
+先把中台域名（如 `mid.example.com`）的 DNS 指向这台机器，并保证 80 端口空闲、已安装 `socat`（acme.sh 签发证书用；Debian/Ubuntu: `apt install socat`；已有证书则都不需要）。root 执行：
+
 ```bash
-# 在中台所在机器上，root。V 换成要装的版本（见 GitHub Releases）
-V=1.0.2
-curl -fLO https://github.com/jackybig999/aero/releases/download/v$V/mid-install.sh
-curl -fLO https://github.com/jackybig999/aero/releases/download/v$V/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS      # 必须显示 OK
-AERO_VERSION=$V bash mid-install.sh           # 下载并校验程序，创建专用用户 aero-mid，写服务单元与备份定时器
+curl -fsSL https://github.com/jackybig999/aero/releases/latest/download/mid-install.sh \
+  | bash -s -- --domain mid.example.com --email you@example.com
 ```
 
-### 证书与启动
+脚本依次做：下载并按 `SHA256SUMS` 校验程序 → 创建专用用户 `aero-mid`、服务单元与备份/证书同步定时器 →
+（没有该域名的证书时）安装官方 acme.sh 并用 80 端口签发 Let's Encrypt 证书 → 写配置、启动、做 HTTPS 自检 →
+打印 `FEED_URL` 与管理员初始密码。登录后请改密码并删除初始密码文件。
 
-中台需要域名的有效证书（Let's Encrypt 等公共 CA；节点按域名严格校验，不接受自签名）。
-用 acme.sh 签发（默认目录 `/root/.acme.sh/<域名>_ecc/`）后：
+- 已有证书（acme.sh、certbot 默认目录会自动发现）就不用 `--email`；证书在别处用 `--cert <fullchain.pem> --key <key.pem>`（两个必须同时给；记下的是你给的路径本身，certbot 的 `live/` 链接续期后换目标也能跟上）。
+- 对已安装的中台再运行并带 `--domain`：会先升级再重新 `setup`；若升级前服务没在运行，不会启动它，脚本以非 0 退出提示你手工 `setup`。
+- 只想安装、之后手工配置：不带参数运行，再 `aero-midctl setup --domain ...`。
+- 想先核对脚本再运行：`curl -fLO .../mid-install.sh`、`curl -fLO .../SHA256SUMS`，`sha256sum -c --ignore-missing SHA256SUMS`
+  显示 OK 后 `bash mid-install.sh --domain ...`。指定版本时把 `latest/download` 换成 `download/v<版本>`。
+- 一条命令的信任基础与节点的 `edge-install.sh` 相同（GitHub 的 HTTPS）；程序本体仍按 `SHA256SUMS` 校验。
+
+### 同机部署（与节点同机，仅测试）：`aero mid install`
+
+在已装好节点并设置了域名的机器上：
 
 ```bash
-aero-midctl setup --domain mid.example.com   # 同步证书、写配置、启动、做 HTTPS 自检
+aero mid install          # 复用节点的域名与证书；443 被节点占用，中台用 8443
+aero mid status           # 之后 aero mid <子命令> 都转交给 aero-midctl（update、backup、restore、keys ...）
+```
+
+默认版本是本节点的版本；也可 `aero mid install 1.0.2`。节点不依赖中台（ADR-0016）：`aero mid` 只是下载并运行中台自己的安装脚本。
+同机时节点占着 443，中台只能用 8443；收付款网关的 webhook 是否接受非 443 端口须先在网关后台确认。**测试期请用网关沙盒，不要把正式 webhook 指向测试中台。**
+
+### 证书
+
+中台需要域名的有效证书（Let's Encrypt 等公共 CA；节点按域名严格校验，不接受自签名）。证书自动发现范围与节点一致：
+`/root/.acme.sh/<域名>_ecc/`、`/root/.acme.sh/<域名>/`、`/etc/letsencrypt/live/<域名>/`。
+续期后每日定时器 `aero-mid-certsync.timer` 把新证书复制给中台（`--cert/--key` 指定的文件会被记住并同样同步），
+中台在下次握手时自动热加载，无需重启。acme.sh 自己的续期用 80 端口，请保持 80 空闲。
+
+```bash
 aero-midctl status
 aero-midctl admin-password                   # 管理员 admin 的初始密码；登录后改密码并删除该文件
 ```
 
-已有证书文件不在 acme.sh 目录时：`--cert <fullchain.pem> --key <key.pem>`。
-证书续期后，每日定时器 `aero-mid-certsync.timer` 会把新证书复制给中台，中台在下次握手时自动热加载，无需重启。
-
 `setup` 输出的 `FEED_URL` 就是节点拉取账户状态的地址。经中台纳管（安装/升级）的节点会自动写入 `feed_url` 与独立的
 `feed_key`；手工接入的节点见 ADR-0022 与 `aero-edge config`。
+
+### 以后换域名（测试域名 → 正式域名）
+
+域名没有写进数据库：订单、账本、用户都与域名无关（支付回跳地址按请求的 Origin/Host 临时生成）。换域名要改的只有：
+
+1. 新域名的 DNS 与证书；在中台上 `aero-midctl setup --domain 新域名 [--email 邮箱]`（可重复执行，会重写配置并重启）；
+2. **收付款网关后台的 webhook 地址**（Creem、Lemon Squeezy）——必须手工改，改后用沙盒付一笔验证；
+3. 各节点的 `feed_url`：中台“安装/升级”重新写入，或节点上 `aero-edge config set feed_url https://新域名/v1/edge/feed`。
+
+切换期间节点拉不到中台时沿用最后一次的账户状态，不会断开用户（ADR-0022）。
+正式上线时建议中台从空库开始、装在独立机器；要带着数据迁移用下面的“迁移”流程。
 
 ## 升级
 

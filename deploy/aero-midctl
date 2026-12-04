@@ -49,37 +49,79 @@ find_cert() {
   for dir in "$ACME_HOME/${d}_ecc" "$ACME_HOME/$d"; do
     if [[ -f "$dir/fullchain.cer" && -f "$dir/$d.key" ]]; then echo "$dir/fullchain.cer $dir/$d.key"; return 0; fi
   done
+  dir="${CERTBOT_LIVE:-/etc/letsencrypt/live}/$d"   # certbot 默认目录
+  if [[ -f "$dir/fullchain.pem" && -f "$dir/privkey.pem" ]]; then echo "$dir/fullchain.pem $dir/privkey.pem"; return 0; fi
   return 1
+}
+
+# issue_cert DOMAIN EMAIL：没有 acme.sh 时安装官方版（https://get.acme.sh），再用 80 端口 standalone 签发 Let's Encrypt 证书。
+# 调用方已确认用户同意（给了 --email 或交互确认）；80 被占用就放弃，不停别的服务。
+ACME="$ACME_HOME/acme.sh"
+issue_cert() {
+  local d="$1" email="$2"
+  [[ "$email" =~ ^[^[:space:]@-][^[:space:]@]*@[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || { err "邮箱无效: $email"; return 1; }
+  if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE '[:.]80$'; then
+    err "80 端口已被其他程序占用，standalone 无法签发（不会停止其他服务）。请改用 DNS 方式自行签发，再用 --cert/--key 指定。"
+    return 1
+  fi
+  command -v "${AERO_MID_SOCAT:-socat}" >/dev/null || { err "acme.sh 的 standalone 模式需要 socat，本机没有。请先安装（Debian/Ubuntu: apt install socat），或自行签发后用 --cert/--key 指定。"; return 1; }
+  if [[ ! -x "$ACME" ]]; then
+    echo "安装官方 acme.sh（https://get.acme.sh，会添加它自己的自动续期 cron）..."
+    curl -fsSL --connect-timeout 10 -m 120 https://get.acme.sh | sh -s email="$email" || { err "acme.sh 安装失败"; return 1; }
+  fi
+  "$ACME" --issue --standalone -d "$d" --keylength ec-256 --server letsencrypt \
+    || { err "签发失败：检查 $d 的 DNS 是否指向本机、80 端口是否可从公网访问"; return 1; }
+  ok "证书已签发到 $ACME_HOME/${d}_ecc/"
 }
 
 install_cert() { # install_cert 证书 私钥：内容有变化才复制；用 install 以便修改时间变新，中台才会热加载
   local c="$1" k="$2" changed=0
   install -d -m 0750 -o root -g "$SVC_USER" "$TLSDIR"
-  cmp -s "$c" "$TLSDIR/fullchain.pem" || { install -m 0640 -o root -g "$SVC_USER" "$c" "$TLSDIR/fullchain.pem"; changed=1; }
-  cmp -s "$k" "$TLSDIR/key.pem" || { install -m 0640 -o root -g "$SVC_USER" "$k" "$TLSDIR/key.pem"; changed=1; }
+  # 返回：0=无变化，1=已更新，2=复制失败（磁盘满、权限等）
+  cmp -s "$c" "$TLSDIR/fullchain.pem" || { install -m 0640 -o root -g "$SVC_USER" "$c" "$TLSDIR/fullchain.pem" || return 2; changed=1; }
+  cmp -s "$k" "$TLSDIR/key.pem" || { install -m 0640 -o root -g "$SVC_USER" "$k" "$TLSDIR/key.pem" || return 2; changed=1; }
   return $changed
 }
 
 cmd_setup() {
   need_root
   [[ -f "$ENVF" ]] || { err "尚未安装（找不到 $ENVF），先运行 mid-install.sh"; return 1; }
-  local domain="${MID_DOMAIN:-}" port="" cert="" key=""
+  local domain="${MID_DOMAIN:-}" port="" cert="" key="" email="" given=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --domain) domain="$2"; shift 2 ;;
-      --port) port="$2"; shift 2 ;;
-      --cert) cert="$2"; shift 2 ;;
-      --key) key="$2"; shift 2 ;;
+      --domain) [[ $# -ge 2 ]] || { err "--domain 需要参数"; return 1; }; domain="$2"; shift 2 ;;
+      --port) [[ $# -ge 2 ]] || { err "--port 需要参数"; return 1; }; port="$2"; shift 2 ;;
+      --cert) [[ $# -ge 2 ]] || { err "--cert 需要参数"; return 1; }; cert="$2"; shift 2 ;;
+      --key) [[ $# -ge 2 ]] || { err "--key 需要参数"; return 1; }; key="$2"; shift 2 ;;
+      --email) [[ $# -ge 2 ]] || { err "--email 需要参数"; return 1; }; email="$2"; shift 2 ;;
       *) err "未知参数: $1"; return 1 ;;
     esac
   done
+  if [[ -n "$cert" || -n "$key" ]]; then
+    [[ -n "$cert" && -n "$key" ]] || { err "--cert 与 --key 必须同时给出"; return 1; }
+    given=1
+  fi
   [[ -n "$domain" ]] || domain=$(env_get MID_DOMAIN)
   [[ -n "$domain" ]] || { err "需要 --domain <中台域名>（该域名须已指向本机并有有效证书）"; return 1; }
   [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$domain" == *.* ]] || { err "域名格式无效: $domain"; return 1; }
 
+  if [[ $given -eq 0 && "$(env_get MID_DOMAIN)" == "$domain" ]]; then
+    # 域名没变：沿用上次 --cert/--key 记下的来源（否则 setup --port N 这类重跑会找不到证书或另签一张）
+    local sc sk; sc=$(env_get MID_CERT_SRC); sk=$(env_get MID_KEY_SRC)
+    if [[ -n "$sc" && -n "$sk" && -f "$sc" && -f "$sk" ]]; then cert="$sc"; key="$sk"; given=1; fi
+  fi
   if [[ -z "$cert" || -z "$key" ]]; then
-    read -r cert key < <(find_cert "$domain") || { err "找不到 $domain 的证书（查找 $ACME_HOME/${domain}_ecc 与 $ACME_HOME/$domain）。"
-      echo "  先用 acme.sh 签发（需 80 端口或 DNS 验证），或用 --cert 与 --key 指定现有证书文件。节点按域名严格校验证书，不接受自签名。" >&2; return 1; }
+    if ! read -r cert key < <(find_cert "$domain"); then
+      if [[ -n "$email" ]]; then
+        # 给了 --email 即同意：安装 acme.sh（如需）并为该域名签发
+        issue_cert "$domain" "$email" || return 1
+        read -r cert key < <(find_cert "$domain") || { err "签发后仍找不到 $domain 的证书"; return 1; }
+      else
+        err "找不到 $domain 的证书（查找 $ACME_HOME/${domain}_ecc、$ACME_HOME/$domain、/etc/letsencrypt/live/$domain）。"
+        echo "  加 --email <邮箱> 让本命令用 acme.sh 签发（需 80 端口空闲且 DNS 已指向本机），或自行签发后重试，或用 --cert 与 --key 指定现有证书文件。节点按域名严格校验证书，不接受自签名。" >&2
+        return 1
+      fi
+    fi
   fi
   [[ -f "$cert" && -f "$key" ]] || { err "证书或私钥文件不存在"; return 1; }
   if command -v openssl >/dev/null; then
@@ -99,8 +141,14 @@ cmd_setup() {
   local feed="https://$domain"
   [[ "$port" == 443 ]] || feed="$feed:$port"
   feed="$feed/v1/edge/feed"
-  install_cert "$cert" "$key"
-  env_set MID_DOMAIN "$domain" && env_set MID_PORT "$port" \
+  local irc=0; install_cert "$cert" "$key" || irc=$?
+  [[ $irc -lt 2 ]] || { err "复制证书到 $TLSDIR 失败（磁盘或权限）"; return 1; }
+  # 证书来源：--cert/--key 指定的文件要记下来，续期后每日同步才找得到；自动发现的则清空，按域名重新发现
+  local csrc="" ksrc=""
+  # 只转绝对路径、不解析符号链接：certbot 的 live/ 指向 archive/ 最新版，续期后目标会变
+  [[ $given -eq 1 ]] && { csrc=$(realpath -s "$cert"); ksrc=$(realpath -s "$key"); }
+  env_set MID_CERT_SRC "$csrc" && env_set MID_KEY_SRC "$ksrc" \
+    && env_set MID_DOMAIN "$domain" && env_set MID_PORT "$port" \
     && env_set MID_ARGS "-tls-cert $TLSDIR/fullchain.pem -tls-key $TLSDIR/key.pem -feed-url $feed" || { err "写入 $ENVF 失败"; return 1; }
   ok "已写入配置：域名 $domain，端口 $port"
 
@@ -208,8 +256,17 @@ cmd_cert_sync() {
   local d; d=$(env_get MID_DOMAIN)
   [[ -n "$d" ]] || { err "尚未 setup"; return 1; }
   local c k
-  read -r c k < <(find_cert "$d") || { warn "找不到 $d 的 acme.sh 证书，跳过同步"; return 0; }
-  if install_cert "$c" "$k"; then echo "证书无变化。"; else ok "证书已更新，中台会在下次握手时自动加载。"; fi
+  c=$(env_get MID_CERT_SRC); k=$(env_get MID_KEY_SRC)
+  if [[ -z "$c" || -z "$k" ]]; then
+    read -r c k < <(find_cert "$d") || { warn "找不到 $d 的证书（acme.sh/certbot），跳过同步"; return 0; }
+  fi
+  [[ -f "$c" && -f "$k" ]] || { warn "证书源文件不存在（$c），跳过同步"; return 0; }
+  local irc=0; install_cert "$c" "$k" || irc=$?
+  case $irc in
+    0) echo "证书无变化。" ;;
+    1) ok "证书已更新，中台会在下次握手时自动加载。" ;;
+    *) err "复制证书到 $TLSDIR 失败（磁盘或权限）"; return 1 ;;
+  esac
 }
 
 cmd_admin_password() {
@@ -260,7 +317,9 @@ cmd_uninstall() {
 cmd_help() {
   cat <<EOF
 aero-midctl — AERO 中台运维
-  setup --domain <域名> [--port N] [--cert F --key F]   写配置、同步证书、启动并做 HTTPS 自检
+  setup --domain <域名> [--email <邮箱>] [--port N] [--cert F --key F]
+                         写配置、同步证书、启动并做 HTTPS 自检；找不到证书时加 --email 由 acme.sh 签发。
+                         可重复执行：换域名就用新域名再跑一次（别忘了改收付款网关的 webhook 与各节点的 feed_url）
   status                 服务、备份、证书、监听
   start | stop | restart | logs [行数]
   update [版本]          从 GitHub Release 下载、校验并升级（升级前自动备份，失败还原）
