@@ -13,7 +13,7 @@
 # setup 默认改用 8443 并提示“仅用于测试”；中台独占一台机器时用 443。
 #
 # 用法：bash mid-install.sh                   # 只安装，之后手工 aero-midctl setup
-#       AERO_VERSION=1.0.2 bash mid-install.sh
+#       AERO_VERSION=1.0.3 bash mid-install.sh
 #       一条命令装好并启动（域名须已解析到本机；没有证书时用 --email 让 acme.sh 签发，需 80 端口空闲）：
 #         curl -fsSL https://github.com/jackybig999/aero/releases/latest/download/mid-install.sh \
 #           | bash -s -- --domain mid.example.com --email you@example.com
@@ -22,7 +22,7 @@
 set -euo pipefail
 
 REPO="jackybig999/aero"
-VERSION="1.0.2"
+VERSION="1.0.3"
 VERSION="${AERO_VERSION:-$VERSION}"
 BIN=/usr/local/bin/aero-mid
 CLI=/usr/local/bin/aero-midctl

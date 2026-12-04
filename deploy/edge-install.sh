@@ -12,7 +12,7 @@
 set -euo pipefail
 
 REPO="jackybig999/aero"
-VERSION="1.0.2"
+VERSION="1.0.3"
 VERSION="${AERO_VERSION:-$VERSION}"
 BIN=/usr/local/bin/aero-edge
 CLI=/usr/local/bin/aero

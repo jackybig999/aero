@@ -1,6 +1,6 @@
-## 待发布（版本号待维护者指定）
+## AERO 1.0.3
 
-**中台一条命令安装；同机测试用 `aero mid install`。**
+**中台一条命令安装；同机测试用 `aero mid install`。节点程序无功能变化（要用 `aero mid` 需 `aero update` 取新的 `aero` 命令）；客户端与桌面端无变化。**
 
 - **分离部署一条命令**：`curl -fsSL …/mid-install.sh | bash -s -- --domain <域名> --email <邮箱>`。安装后自动 `setup`：没有证书时用 acme.sh（80 端口）签发，启动并 HTTPS 自检，打印 FEED_URL 与管理员初始密码。
 - **同机测试**：节点上 `aero mid install` 复用节点的域名与证书，443 被占用时中台用 8443；`aero mid <子命令>` 转交给 `aero-midctl`。
