@@ -304,3 +304,28 @@ func TestEdgeInstanceRunningDetectsHeldLockAndOtherErrors(t *testing.T) {
 		}
 	}
 }
+
+// C4 配置项：feed_url 只接受 https + 域名；feed_key 与管理密钥同样的字符集与长度；空串关闭。
+func TestConfigSetFeed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "edge.json")
+	for _, bad := range []string{"http://mid.example.com/v1/edge/feed", "https://203.0.113.1/v1/edge/feed"} {
+		if _, err := ConfigSet(path, "feed_url", bad); err == nil {
+			t.Errorf("feed_url %s accepted", bad)
+		}
+	}
+	if _, err := ConfigSet(path, "feed_key", "short"); err == nil {
+		t.Error("short feed_key accepted")
+	}
+	if _, err := ConfigSet(path, "feed_url", "https://mid.example.com/v1/edge/feed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfigSet(path, "feed_key", strings.Repeat("k", 40)); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := ConfigGet(path, "feed_url"); err != nil || v != "https://mid.example.com/v1/edge/feed" {
+		t.Fatalf("feed_url = %q %v", v, err)
+	}
+	if _, err := ConfigGet(path, "feed_key"); err == nil {
+		t.Fatal("feed_key must not be readable via config get")
+	}
+}

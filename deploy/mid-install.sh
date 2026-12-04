@@ -1,8 +1,18 @@
 #!/bin/bash
 # AERO Midplatform (aero-mid) Linux VPS 一键部署脚本
+#
+# C4 账户状态拉取（ADR-0022，节点长轮询中台以执行到期/超额/停用）的部署前提：
+#   - 中台必须有域名与有效证书（Let's Encrypt 等公共 CA）。节点按域名严格校验证书，不接受自签名、
+#     不提供跳过校验的开关。可由 Cloudflare 或反向代理（nginx/caddy）终止 TLS 后转发到本机 ${PORT}。
+#   - 反向代理须原样转发 GET /v1/edge/feed 与 Authorization 头；长轮询最长 25 秒，代理读超时须 ≥ 40 秒。
+#   - 安装时传入 FEED_URL=https://<中台域名>/v1/edge/feed；之后经中台纳管（安装）的节点会自动写入
+#     feed_url 与每节点独立的 feed_key，并自动开启 usage_api。未设置 FEED_URL 时节点不开启 C4
+#     （只执行 token 自带到期与 /admin/subs，流量配额不在节点执行）。
+#   - 已安装的节点：在中台重新执行“安装/升级”，或在节点上手工执行 aero-edge config set feed_url <url> 与 aero-edge config set feed_key -（标准输入）。
 set -e
 
 PORT=${PORT:-18080}
+FEED_URL=${FEED_URL:-}
 BIN="/usr/local/bin/aero-mid"
 DATA_DIR="/opt/aero/data"
 CONFIG_DIR="/opt/aero/config"
@@ -63,7 +73,7 @@ RestartSec=5
 WorkingDirectory=/opt/aero
 Environment="PORT=${PORT}"
 Environment="DATA_DIR=${DATA_DIR}"
-ExecStart=${BIN} -port ${PORT} -data ${DATA_DIR}
+ExecStart=${BIN} -port ${PORT} -data ${DATA_DIR}${FEED_URL:+ -feed-url ${FEED_URL}}
 LimitNOFILE=65535
 
 [Install]
@@ -75,4 +85,7 @@ systemctl enable aero-mid
 systemctl restart aero-mid
 
 echo ">> aero-mid service started successfully on port ${PORT}"
+if [ -z "$FEED_URL" ]; then
+    echo ">> 提示：未设置 FEED_URL，节点不会拉取账户状态（流量配额与停用不会在节点执行）。见本脚本开头说明。"
+fi
 systemctl status aero-mid --no-pager

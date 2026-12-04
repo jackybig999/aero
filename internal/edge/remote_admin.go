@@ -151,6 +151,9 @@ type remoteStatus struct {
 	Cert        certInfo      `json:"cert"`
 	Sessions    sessionCounts `json:"sessions"`
 	UsageAPI    bool          `json:"usage_api"`
+	FeedEnabled bool          `json:"feed_enabled"` // C4（1.0.3 追加）
+	FeedLastOK  int64         `json:"feed_last_ok"`
+	FeedRev     int64         `json:"feed_rev"`
 	Warp        warpState     `json:"warp"`
 	Host        hostLoad      `json:"host"`
 }
@@ -211,6 +214,9 @@ func (s *Server) remoteStatus() remoteStatus {
 	}
 	us := s.usageState()
 	st.NodeID, st.UsageAPI = us.NodeID, us.Enabled
+	if s.feed != nil {
+		st.FeedEnabled, st.FeedLastOK, st.FeedRev = true, s.accounts.LastOK(), s.accounts.Rev()
+	}
 	for _, addr := range append([]string{s.Addr()}, s.AltAddrs()...) {
 		if _, p, err := net.SplitHostPort(addr); err == nil {
 			if n, err := strconv.Atoi(p); err == nil && n > 0 {
@@ -277,7 +283,7 @@ func (s *Server) warpState() warpState {
 func (s *Server) usageState() usageAPIState {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-	st := usageAPIState{Enabled: s.usageMeter != nil, NodeID: s.cfg.NodeID}
+	st := usageAPIState{Enabled: s.usageMeter != nil && s.cfg.UsageAPI, NodeID: s.cfg.NodeID}
 	if st.Enabled {
 		st.MeteringKey = s.cfg.MeteringKey
 	}
@@ -288,7 +294,7 @@ func (s *Server) usageState() usageAPIState {
 // 关闭时停止计量并做最后一次落盘。先持久化配置，持久化失败则不改变运行状态。
 func (s *Server) setUsageAPI(enabled bool) (usageAPIState, error) {
 	s.cfgMu.Lock()
-	if enabled == (s.usageMeter != nil) {
+	if enabled == (s.usageMeter != nil && s.cfg.UsageAPI) {
 		s.cfgMu.Unlock()
 		return s.usageState(), nil
 	}
@@ -300,6 +306,8 @@ func (s *Server) setUsageAPI(enabled bool) (usageAPIState, error) {
 			s.cfgMu.Unlock()
 			return usageAPIState{}, err
 		}
+	}
+	if enabled && s.usageMeter == nil {
 		m, err := OpenUsageMeter(filepath.Join(s.dataDir, "usage.db"))
 		if err != nil {
 			s.cfgMu.Unlock()
@@ -322,9 +330,14 @@ func (s *Server) setUsageAPI(enabled bool) (usageAPIState, error) {
 		return usageAPIState{}, fmt.Errorf("persist usage_api: %w", err)
 	}
 	s.cfg.UsageAPI, s.cfg.MeteringKey, s.cfg.NodeID = cfg.UsageAPI, cfg.MeteringKey, cfg.NodeID
-	if enabled {
+	switch {
+	case enabled && meter != nil:
 		s.startUsageLocked(meter)
-	} else {
+	case enabled: // 计量已因 C4 在运行：只暴露 C6 接口
+		s.exposeUsageAPILocked()
+	case s.meterRequiredLocked(): // C4 或本地流量上限仍需本地计数：只摘除 C6 接口，继续计量
+		s.usageAPI.Store(nil)
+	default:
 		s.stopUsageLocked()
 	}
 	s.cfgMu.Unlock()
@@ -336,15 +349,22 @@ func (s *Server) setUsageAPI(enabled bool) (usageAPIState, error) {
 func (s *Server) startUsageLocked(m *UsageMeter) {
 	s.usageMeter = m
 	s.quicServer.SetUsageMeter(m)
-	u := newUsageAPI(m, s.cfg.MeteringKey, s.cfg.NodeID, s.nodeStatus)
-	u.isBanned = s.isIPBanned
-	s.usageAPI.Store(u)
+	if s.cfg.UsageAPI {
+		s.exposeUsageAPILocked()
+	}
 	stop, done := make(chan struct{}), make(chan struct{})
 	s.usageStop, s.usageDone = stop, done
 	go func() {
 		defer close(done)
 		m.Run(stop)
 	}()
+}
+
+// exposeUsageAPILocked 暴露 C6 接口（调用方持有 cfgMu，计量已在运行）。
+func (s *Server) exposeUsageAPILocked() {
+	u := newUsageAPI(s.usageMeter, s.cfg.MeteringKey, s.cfg.NodeID, s.nodeStatus)
+	u.isBanned = s.isIPBanned
+	s.usageAPI.Store(u)
 }
 
 // stopUsageLocked 停止计量：先摘除接口与数据路径钩子，再等落盘协程退出并关闭数据库（调用方持有 cfgMu）。

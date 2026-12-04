@@ -27,8 +27,8 @@ import (
 // 重复读取幂等。游标早于保留期（410）或节点标识变化时从头重读。只保存 iss=sub 的记录。
 // 计量只读密钥经 C13 GET /admin/v1/usage-api 取得（节点开启 usage_api 后才有）。
 //
-// 汇总（用户决定 2026-11-12）：按自然月（UTC，每月 1 日清零）把该用户在所有节点上的上下行之和写入
-// traffic.used_bytes。每轮只重算本轮有变化的用户；跨月时把上月写过的用户清零。
+// 汇总（ADR-0022，用户裁决 2026-12-03，取代 2026-11-12 的自然月清零）：按账户计量周期累加，
+// 见 traffic_period.go。每轮只重算本轮有变化的用户。
 
 const (
 	usagePollInterval  = 60 * time.Second // 契约 x-aero-decisions
@@ -36,19 +36,20 @@ const (
 	usagePollMaxPages  = 50               // 单轮每节点最多页数（50×1000 条），其余下一轮继续
 	usagePageLimit     = 1000
 	usagePageBodyLimit = 4 << 20
-	usageKeepDays      = 400 // 中台保留约 13 个月，按天清理
+	usageKeepDays      = 400 // 中台保留约 13 个月，按天清理（不删任何有限额周期内的数据）
 )
 
 // UsageCollector 拉取并汇总各节点的计量记录。
 type UsageCollector struct {
 	db     *sql.DB
 	eps    *EndpointStore
-	users  UserStore // 汇总目标；nil 时只采集不汇总
+	users  UserStore // 汇总时把 uid 映射回用户；nil 时只采集不汇总
 	client *http.Client
 	now    func() time.Time
+	notify func(userID uint64) // 账户周期或已用量变化（C4 下发）；nil 时不通知
 }
 
-// SetUserStore 设置汇总目标（traffic.used_bytes）。须在 Run 之前调用。
+// SetUserStore 设置汇总所需的用户库。须在 Run 之前调用。
 func (c *UsageCollector) SetUserStore(u UserStore) { c.users = u }
 
 // OpenUsageCollector 打开 path（独立 SQLite，不与 aero.db 共享表结构）。
@@ -75,8 +76,7 @@ CREATE TABLE IF NOT EXISTS node_cursor (
 	node_id TEXT NOT NULL,
 	cursor  TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS uid_dirty (uid TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS user_month (user_id INTEGER PRIMARY KEY, month_start INTEGER NOT NULL);`); err != nil {
+CREATE TABLE IF NOT EXISTS uid_dirty (uid TEXT PRIMARY KEY);` + trafficSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate usage db: %w", err)
 	}
@@ -101,11 +101,11 @@ func (c *UsageCollector) Run(ctx context.Context) {
 	var lastPrune time.Time
 	for {
 		c.PollOnce(ctx)
-		if err := c.ApplyMonthly(); err != nil {
-			log.Printf("[USAGE] apply monthly usage: %v", err)
+		if err := c.ApplyPeriods(); err != nil {
+			log.Printf("[USAGE] apply period usage: %v", err)
 		}
 		if now := c.now(); now.Sub(lastPrune) > 24*time.Hour {
-			if _, err := c.db.Exec(`DELETE FROM node_usage WHERE period_start < ?`, now.AddDate(0, 0, -usageKeepDays).Unix()); err != nil {
+			if err := c.pruneUsage(now); err != nil {
 				log.Printf("[USAGE] prune: %v", err)
 			}
 			lastPrune = now
@@ -276,71 +276,6 @@ func (c *UsageCollector) UsageSince(uid string, since time.Time) (up, down int64
 	return up, down, err
 }
 
-// monthStart 返回 t 所在自然月（UTC）的起点。
-func monthStart(t time.Time) time.Time {
-	t = t.UTC()
-	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
-}
-
-// ApplyMonthly 把本月（UTC）各用户在所有节点上的用量写入 traffic.used_bytes：
-// 先把上月写过、本月尚无变化的用户清零，再重算本轮有变化的用户。失败的用户留待下一轮。
-func (c *UsageCollector) ApplyMonthly() error {
-	if c.users == nil {
-		return nil
-	}
-	month := monthStart(c.now())
-	var errs []error
-	stale, err := c.queryInts(`SELECT user_id FROM user_month WHERE month_start < ?`, month.Unix())
-	if err != nil {
-		return err
-	}
-	for _, id := range stale {
-		if err := c.users.UpdateTraffic(uint64(id), 0, 0); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if _, err := c.db.Exec(`UPDATE user_month SET month_start = ? WHERE user_id = ?`, month.Unix(), id); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	dirty, err := c.queryStrings(`SELECT uid FROM uid_dirty`)
-	if err != nil {
-		return errors.Join(append(errs, err)...)
-	}
-	for _, uid := range dirty {
-		if err := c.applyUID(uid, month); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", uid, err))
-			continue
-		}
-		if _, err := c.db.Exec(`DELETE FROM uid_dirty WHERE uid = ?`, uid); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// applyUID 写入一个 uid 的本月用量；uid 不对应任何现有用户（已删除或非本中台签发）时直接丢弃。
-func (c *UsageCollector) applyUID(uid string, month time.Time) error {
-	id, ok := userIDFromTokenUID(uid)
-	if !ok {
-		return nil
-	}
-	u, err := c.users.GetUser(id)
-	if err != nil || u == nil || tokenUID(u) != uid {
-		return nil
-	}
-	up, down, err := c.UsageSince(uid, month)
-	if err != nil {
-		return err
-	}
-	if err := c.users.UpdateTraffic(id, up+down, 0); err != nil {
-		return err
-	}
-	_, err = c.db.Exec(`INSERT INTO user_month (user_id, month_start) VALUES (?, ?)
-		ON CONFLICT (user_id) DO UPDATE SET month_start = excluded.month_start`, id, month.Unix())
-	return err
-}
-
 // userIDFromTokenUID 从 tokenUID 的末段取出用户 ID（调用方须再以 tokenUID(user) == uid 核对）。
 func userIDFromTokenUID(uid string) (uint64, bool) {
 	i := strings.LastIndexByte(uid, '-')
@@ -349,23 +284,6 @@ func userIDFromTokenUID(uid string) (uint64, bool) {
 	}
 	id, err := strconv.ParseUint(uid[i+1:], 10, 64)
 	return id, err == nil && id > 0
-}
-
-func (c *UsageCollector) queryInts(q string, args ...any) ([]int64, error) {
-	rows, err := c.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var v int64
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
 }
 
 func (c *UsageCollector) queryStrings(q string, args ...any) ([]string, error) {

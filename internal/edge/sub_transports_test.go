@@ -45,7 +45,7 @@ func TestSubscriptionOutputsDeclareTransports(t *testing.T) {
 		t.Fatal(err)
 	}
 	us, _ := store.GetUserSub("bob1234567")
-	user, err := store.UserDocumentJSON(us)
+	user, err := store.UserDocumentJSON(us, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

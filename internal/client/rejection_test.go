@@ -76,6 +76,19 @@ func TestRejectionWait(t *testing.T) {
 	if e.lastErrCode != "EDGE_AUTH_TOKEN_EXPIRED" {
 		t.Fatalf("status code %q", e.lastErrCode)
 	}
+	// 账户状态拒绝（C4）：流量用尽 403、停用 401 REVOKED：等 60 秒并刷新订阅，不再 15 秒一次打节点
+	// （改前：403 QUOTA 走“其他拒绝”按原退避立即重试）
+	for _, r := range []*EdgeRejectError{
+		{Status: 403, Code: "proxy_authorization_required", Details: "EDGE_QUOTA_EXCEEDED"},
+		{Status: 401, Code: "proxy_authorization_required", Details: "EDGE_AUTH_TOKEN_REVOKED"},
+	} {
+		if w := e.rejectionWait(context.Background(), r, time.Second); w != accountBlockedRetry {
+			t.Fatalf("%s wait %v, want %v", r.Details, w, accountBlockedRetry)
+		}
+		if e.lastErrCode != r.Details {
+			t.Fatalf("status code %q, want %s", e.lastErrCode, r.Details)
+		}
+	}
 }
 
 // 节点返回“不可用”（503）：记入冷却名单并换到其他可达节点，跳过仍在冷却中的节点；换成功则立即重连。

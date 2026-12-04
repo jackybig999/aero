@@ -33,6 +33,7 @@ func main() {
 	portFlag := flag.String("port", "18080", "middle platform listen port")
 	dataDirFlag := flag.String("data", "", "data directory path")
 	signedTokens := flag.Bool("signed-tokens", false, "issue C3 signed tokens in subscriptions (nodes need auth_signed_token and this platform's token_issuers key)")
+	feedURLFlag := flag.String("feed-url", "", "public https URL of this platform's C4 account feed, e.g. https://mid.example.com/v1/edge/feed (needs a domain and a valid certificate; written to nodes at install)")
 	flag.Parse()
 
 	if *showVer {
@@ -124,7 +125,8 @@ func main() {
 	}
 	defer aeroDB.Close()
 
-	userDB := aeroDB
+	// 用户库的写操作经 FeedNotifyStore 通知 C4 下发重算（ADR-0022）
+	userDB := sub.NewFeedNotifyStore(aeroDB)
 	userSvc := sub.NewUserService(userDB, hmacSecret)
 	if err := sub.EnsureAdmin(userSvc, userDB, dataDir); err != nil {
 		log.Fatalf("ensure admin account: %v", err)
@@ -166,7 +168,20 @@ func main() {
 		log.Fatalf("usage collector: %v", err)
 	}
 	defer usageCollector.Close()
-	usageCollector.SetUserStore(userDB) // 按自然月（UTC）写入 traffic.used_bytes
+	usageCollector.SetUserStore(userDB)      // 按账户计量周期汇总（ADR-0022）
+	userSvc.SetTrafficLedger(usageCollector) // 流量接口、重置流量、履约开始新周期
+	tokenIssuer, err := sub.LoadOrCreateTokenIssuer(dataDir)
+	if err != nil {
+		log.Fatalf("token signing key: %v", err)
+	}
+	// C4：节点长轮询拉取账户状态（签名、增量游标；“edge 不调用中台”的唯一例外，ADR-0022）
+	feedSvc, err := sub.NewFeedService(usageCollector, userDB, tokenIssuer, epStore)
+	if err != nil {
+		log.Fatalf("account feed: %v", err)
+	}
+	userDB.SetNotifier(feedSvc.Notify)
+	usageCollector.SetAccountNotifier(feedSvc.Notify)
+	go feedSvc.Run(context.Background())
 	go usageCollector.Run(context.Background())
 
 	// 6. VPS Asset Management & Probe Engine
@@ -182,11 +197,10 @@ func main() {
 	vpsSvc := sub.NewVPSService(vpsDB, box, epStore)
 	vpsSvc.SetNodeService(nodeSvc)
 	vpsSvc.SetUserStore(userDB)
-	tokenIssuer, err := sub.LoadOrCreateTokenIssuer(dataDir)
-	if err != nil {
-		log.Fatalf("token signing key: %v", err)
-	}
 	vpsSvc.SetTokenIssuer(tokenIssuer)
+	if err := vpsSvc.SetFeedURL(*feedURLFlag); err != nil {
+		log.Fatalf("-feed-url: %v", err)
+	}
 	log.Printf("[AUTH] C3 token issuer kid=%s (signed tokens in subscriptions: %v)", tokenIssuer.Kid(), *signedTokens)
 	vpsSvc.StartPurityTicker(context.Background(), 4*time.Hour)
 
@@ -194,6 +208,7 @@ func main() {
 	sniMgr := sub.NewSNIMatrixManager(sniPath)
 	subBuilder := sub.NewSubBuilder(userDB, epStore, vpsDB, sniMgr)
 	subBuilder.SetTokenIssuer(tokenIssuer, *signedTokens)
+	subBuilder.SetTrafficLedger(usageCollector)
 
 	// 7. Auto-sync All VPS Assets & AERO Endpoints into Node Registry
 	existingHosts, _ := vpsDB.List()
@@ -291,6 +306,7 @@ func main() {
 			"timestamp": time.Now().Unix(),
 		})
 	}
+	api.Handle("GET /v1/edge/feed", feedSvc)
 	api.HandleFunc("GET /health", healthHandler)
 	api.HandleFunc("GET /healthz", healthHandler)
 

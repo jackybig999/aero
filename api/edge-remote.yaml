@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO edge remote management API (C13)
-  version: 1.0.2
+  version: 1.0.3
   description: |
     状态：final（2026-11-12，用户确认）。flag `remote_admin_v1` 默认 ON（1.0.2，用户 2026-11-12 决定；显式 false 关闭）。
     用途：中台（sub）管理节点的唯一通道（ADR-0016）。edge 是独立可部署的基石：没有中台也能完整运行；
@@ -142,6 +142,9 @@ components:
             active: { type: integer, minimum: 0, description: 在线 QUIC 连接 }
             tunnels: { type: integer, minimum: 0, description: 活动隧道（CONNECT-IP/UDP/TCP） }
         usage_api: { type: boolean }
+        feed_enabled: { type: boolean, description: "C4 拉取已配置（1.0.3 追加，可选字段）" }
+        feed_last_ok: { type: integer, format: int64, description: "最后一次 C4 拉取校验通过的 Unix 秒；从未成功为 0（1.0.3）" }
+        feed_rev: { type: integer, format: int64, description: "本地已应用的 C4 游标（1.0.3）" }
         warp: { $ref: "#/components/schemas/WarpState" }
         host:
           type: object

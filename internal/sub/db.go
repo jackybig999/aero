@@ -136,14 +136,6 @@ func NewAeroDB(dbPath string, payDB *AeroPayDB) (*AeroDB, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_order_user ON order_record(user_id);
 
-	CREATE TABLE IF NOT EXISTS traffic (
-		user_id INTEGER PRIMARY KEY,
-		used_bytes INTEGER DEFAULT 0,
-		limit_bytes INTEGER DEFAULT 107374182400,
-		is_connected INTEGER DEFAULT 0,
-		updated_at TEXT NOT NULL
-	);
-
 	CREATE TABLE IF NOT EXISTS node (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		vps_id INTEGER DEFAULT 0,
@@ -247,7 +239,6 @@ func (a *AeroDB) migrateUsersJSON(data []byte) {
 	var pf struct {
 		Users         map[string]*User         `json:"users"`
 		Orders        []*Order                 `json:"orders"`
-		Traffic       map[string]*TrafficStats `json:"traffic"`
 		Subscriptions map[string]*Subscription `json:"subscriptions"`
 	}
 	if err := json.Unmarshal(data, &pf); err != nil {
@@ -357,27 +348,7 @@ func (a *AeroDB) migrateUsersJSON(data []byte) {
 		}
 	}
 
-	// Migrate traffic
-	for uidStr, t := range pf.Traffic {
-		if t == nil {
-			continue
-		}
-		var uid uint64
-		_, _ = fmt.Sscanf(uidStr, "%d", &uid)
-		if uid == 0 {
-			uid = t.UserID
-		}
-		isConn := 0
-		if t.IsConnected {
-			isConn = 1
-		}
-		updatedStr := t.UpdatedAt.Format(time.RFC3339)
-		if t.UpdatedAt.IsZero() {
-			updatedStr = now
-		}
-		_, _ = tx.Exec(`INSERT OR REPLACE INTO traffic (user_id, used_bytes, limit_bytes, is_connected, updated_at)
-			VALUES (?, ?, ?, ?, ?)`, uid, t.UsedBytes, t.LimitBytes, isConn, updatedStr)
-	}
+	// 旧 users.json 的 traffic（按自然月的已用量）不迁移：计量周期以 usage.db 为准（ADR-0022）
 
 	_ = tx.Commit()
 }
@@ -479,8 +450,11 @@ func (a *AeroDB) scanUser(row *sql.Row) (*User, error) {
 	err := row.Scan(&u.ID, &u.UUID, &u.Username, &u.PasswordHash, &u.Email, &u.Phone, &u.Role,
 		&statusInt, &isStaffInt, &u.PlanName, &u.PlanMonths, &u.PriceCents, &u.SubSlug, &u.SubToken,
 		&u.SubTicketSeed, &nodesJSON, &expStr, &createdStr, &updatedStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUserNotFound
+	}
 	if err != nil {
-		return nil, errors.New("user not found")
+		return nil, fmt.Errorf("load user: %w", err) // 真实数据库错误不能当作“用户不存在”（C4 会据此下发删除）
 	}
 	u.Status = statusInt == 1
 	u.IsStaff = isStaffInt == 1
@@ -643,7 +617,6 @@ func (a *AeroDB) DeleteUser(id uint64) error {
 	}
 	_, _ = a.db.Exec(`DELETE FROM subscription WHERE user_id = ? OR (user_uuid != '' AND user_uuid = ?) OR (sub_slug != '' AND sub_slug = ?)`, id, uuid, slug)
 	_, _ = a.db.Exec(`DELETE FROM order_record WHERE user_id = ?`, id)
-	_, _ = a.db.Exec(`DELETE FROM traffic WHERE user_id = ?`, id)
 	_, err := a.db.Exec(`DELETE FROM user WHERE id = ?`, id)
 	return err
 }
@@ -929,6 +902,7 @@ func (a *AeroDB) UpdateSubscriptionSlug(subID, slug string) error {
 
 func (a *AeroDB) CreateOrder(order *Order) error {
 	now := time.Now().Format(time.RFC3339)
+
 	nodesJSON, _ := json.Marshal(order.AssignedNodes)
 	var paidStr *string
 	if order.PaidAt != nil {
@@ -1030,43 +1004,6 @@ func (a *AeroDB) UpdateOrderStatus(orderNo string, status string) error {
 		paidStr = &nowStr
 	}
 	_, err := a.db.Exec(`UPDATE order_record SET status = ?, paid_at = ? WHERE order_no = ?`, status, paidStr, orderNo)
-	return err
-}
-
-func (a *AeroDB) GetTraffic(id uint64) (*TrafficStats, error) {
-	row := a.db.QueryRow(`SELECT user_id, used_bytes, limit_bytes, is_connected, updated_at FROM traffic WHERE user_id = ?`, id)
-	var ts TrafficStats
-	var isConn int
-	var updatedStr string
-	err := row.Scan(&ts.UserID, &ts.UsedBytes, &ts.LimitBytes, &isConn, &updatedStr)
-	if err != nil {
-		return &TrafficStats{
-			UserID:      id,
-			UsedBytes:   0,
-			LimitBytes:  107374182400,
-			IsConnected: false,
-			UpdatedAt:   time.Now(),
-		}, nil
-	}
-	ts.IsConnected = isConn == 1
-	if t, perr := time.Parse(time.RFC3339, updatedStr); perr == nil {
-		ts.UpdatedAt = t
-	}
-	return &ts, nil
-}
-
-// UpdateTraffic 只更新给出的字段（usedBytes ≥ 0；limitBytes > 0 或 -1），单条语句完成：计量汇总与支付回调
-// 并发更新同一用户时互不覆盖（原先先读后整行替换会丢失对方的修改）。
-func (a *AeroDB) UpdateTraffic(id uint64, usedBytes, limitBytes int64) error {
-	setUsed := usedBytes >= 0
-	setLimit := limitBytes > 0 || limitBytes == -1
-	_, err := a.db.Exec(`INSERT INTO traffic (user_id, used_bytes, limit_bytes, is_connected, updated_at)
-		VALUES (?1, CASE WHEN ?2 THEN ?3 ELSE 0 END, CASE WHEN ?4 THEN ?5 ELSE 107374182400 END, 0, ?6)
-		ON CONFLICT (user_id) DO UPDATE SET
-			used_bytes = CASE WHEN ?2 THEN ?3 ELSE used_bytes END,
-			limit_bytes = CASE WHEN ?4 THEN ?5 ELSE limit_bytes END,
-			updated_at = ?6`,
-		id, setUsed, usedBytes, setLimit, limitBytes, time.Now().Format(time.RFC3339))
 	return err
 }
 

@@ -121,5 +121,6 @@ components:
         detail: { type: string }
 x-aero-decisions:
   - 计量口径：IP 层字节（含 IP/UDP/TCP 头），与运营商口径一致。
-  - 跨节点超额允许延迟一个拉取周期后由吊销处理（C3 §7）。
+  - 跨节点超额允许延迟一个拉取周期后由 C4 账户状态处理（C3 §7，api/sub-revocation.yaml）。
+  - 计量与本接口暴露解耦（2026-12-03，ADR-0022）：节点存在带配额的账户（C4 或本地用户）时总是计量；usage_api 只控制本接口是否暴露。不透明 token 经 C4 的 token_sha256 映射到 uid 后按 iss=sub 计量。
   - sub 拉取间隔 60 秒。

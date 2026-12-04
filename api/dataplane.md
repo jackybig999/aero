@@ -112,4 +112,5 @@ edge 以 HTTP 状态 + `Proxy-Status`（RFC 9209，`aero; error=<token>; details
 ## 9. 未定稿
 - CONNECT-IP 经入口中继到出口（入口不建 TUN，转发 IP 数据报；涉及地址分配、源地址校验与两跳 MTU）与 UDP 的 QUIC 连接复用：多跳第 2 步（b、c）。
 - 场景 `browser`、`game`（保留值）的会话与出口：待 ADR-0006（出口模块）与 ADR-0017 后续步骤。`default`、`ai` 已按 §4.1 实现。
-- token 吊销（C3 第 5 步，`EDGE_AUTH_TOKEN_REVOKED`）、按 uid 的配额 `quota_bytes` 与带宽 `bw_bps` 尚未在 edge 执行：依赖中台下发吊销名单（C4），随中台对接实现。在此之前，被吊销的 token 在过期（最长 7 天）前仍被接受。
+- 账户状态（C4 `api/sub-revocation.yaml`，2026-12-03）：开启 C4 拉取的节点按账户状态拒绝并在 5 秒内断开已有连接——账户到期 401 `EDGE_AUTH_TOKEN_EXPIRED`；本周期流量用尽（含单节点硬限）403 `EDGE_QUOTA_EXCEEDED`；账户停用或 `jti` 被吊销 401 `EDGE_AUTH_TOKEN_REVOKED`。这三类是已知 token，**不计入**失败封禁；未知 token 仍计入（§7）。不透明 token 已过期同样返回 `EDGE_AUTH_TOKEN_EXPIRED` 且不计封禁。客户端收到这三类错误时退避 60 秒并刷新订阅。
+- 按 uid 的带宽 `bw_bps` 尚未在 edge 执行；token 载荷里的 `quota_bytes` 保留但 edge 忽略（配额经 C4 下发）。

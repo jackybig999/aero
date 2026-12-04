@@ -35,7 +35,7 @@ aero1.<payload>.<signature>
 | 2 | `kid` 已配置且属于 `iss`；Ed25519 验签通过 | `EDGE_AUTH_INVALID_TOKEN` |
 | 3 | 载荷符合 schema；`exp - iat` ≤ 604800 | `EDGE_AUTH_INVALID_TOKEN` |
 | 4 | `iat` ≤ 当前时间 + 300 秒；当前时间 < `exp` + 0（不放宽过期） | `EDGE_AUTH_TOKEN_EXPIRED` |
-| 5 | `jti` 不在吊销列表（C4） | `EDGE_AUTH_TOKEN_REVOKED` |
+| 5 | `jti` 不在吊销列表，且账户状态为 active（C4 `api/sub-revocation.yaml`；2026-12-03 扩充）：账户到期 → `EDGE_AUTH_TOKEN_EXPIRED`；本周期流量用尽（含单节点硬限）→ `EDGE_QUOTA_EXCEEDED`；账户停用或 `jti` 吊销 → `EDGE_AUTH_TOKEN_REVOKED`。这些是已知 token，**不计入**失败封禁 | 见左 |
 | 6 | 请求的场景在 `classes` 内 | `EDGE_CLASS_NOT_ALLOWED` |
 | 7 | 该 `uid` 在本节点的存活 QUIC 连接数达到 `max_devices` 时，**接受新连接并断开该 uid 最早的连接**（服务端原子计数，L0 §7.5；修订 2026-11-11，用户决定） | 被断开的连接以 `EDGE_DEVICE_LIMIT` 为关闭原因 |
 
@@ -50,7 +50,7 @@ aero1.<payload>.<signature>
 |---|---|
 | token 有效期 | 24 小时；client 在剩余 25% 时刷新 |
 | 最长有效期 | 7 天（硬上限） |
-| 吊销列表拉取间隔 | 60 秒（**已知缺口**：edge 侧的拉取与校验第 5 步尚未实现，签名 token 在 `exp` 前（最长 7 天）无法吊销，只能靠有效期与 `max_devices`/配额；2026-12-01 记录，清理与修复完成后另立项） |
+| 账户状态/吊销列表拉取 | 长轮询（≤25 秒；C4，2026-12-03 ADR-0022）；中台侧变化下发到节点实测约 0.1 秒，应用后立即断开已建立连接（实测 ≤10 毫秒；本地到期与单节点硬限由 5 秒执行器断开；2026-12-04 本机命名空间端到端） |
 
 ## 5. 迁移
 
@@ -61,7 +61,7 @@ aero1.<payload>.<signature>
 ## 6. 档位与执行参数（用户决定，2026-11-10）
 
 - 档位（`tier`）由中台定义和命名，edge **不解析**、不保存档位表；`tier` 仅用于展示与日志。
-- 中台签发 token 时把执行所需的全部参数写入载荷：`classes`、`max_devices`、`quota_bytes`、`bw_bps`。edge 只执行这些数字。
+- 中台签发 token 时把执行所需的全部参数写入载荷：`classes`、`max_devices`、`bw_bps`。edge 只执行这些数字。`quota_bytes` 保留（兼容），edge 忽略；流量配额经 C4 下发（2026-12-03）。
 - 中台修改档位参数后：新参数随用户下一次 token 刷新（≤ 24 小时）生效；需立即生效时，中台吊销旧 token（C4）。
 - 新增限制项 = 在载荷中新增字段（兼容变更，L0 §4.6）；edge 不认识的字段忽略。
 
@@ -70,10 +70,10 @@ aero1.<payload>.<signature>
 | 限制 | 单节点（立即，硬限制） | 跨节点（延迟一个拉取周期，软限制） |
 |---|---|---|
 | 设备数 `max_devices` | 本节点同一 `uid` 并发 QUIC 连接原子计数，超限时新连接优先、断开最早连接 | sub 汇总各节点 `/v1/status` 的每用户在线会话数，超限则吊销最早签发的 `jti` |
-| 流量 `quota_bytes` | 本节点累计计量达到即断开 | sub 汇总 `/v1/usage`，跨节点合计超限即吊销 |
+| 流量（C4 `quota`） | 本节点本周期计量 + `used_elsewhere_bytes` ≥ 限额即断开（≤5 秒） | sub 汇总 `/v1/usage`，跨节点合计超限即下发 `quota_exceeded`（约一个计量周期） |
 | 带宽 `bw_bps` | 本节点按 `uid` 令牌桶 | 不做跨节点合计 |
 
-节点之间不互相通信（ADR-0001）；跨节点一致性只经 sub 的只读拉取与吊销列表实现。
+节点之间不互相通信（ADR-0001）；跨节点一致性只经 sub 的只读拉取与 C4 账户状态拉取实现（ADR-0022）。
 
 ## 8. 过渡期
 

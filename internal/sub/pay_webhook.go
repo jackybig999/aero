@@ -335,6 +335,10 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 	}
 
 	now := time.Now()
+	// 账户周期配额（ADR-0022）：按订单幂等地开始新周期；放在不可重放的续期写入之前，失败整单重试不会重复续期
+	if err := h.usersSvc.ResetTrafficForOrder(income.UserID, income.OrderNo, plan, now); err != nil {
+		return err
+	}
 	var targetSub *Subscription
 
 	// Check if user has an existing subscription to renew
@@ -397,9 +401,6 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 			ExpireAt:   &baseExp,
 		}); err != nil {
 			return fmt.Errorf("update user plan: %w", err)
-		}
-		if err := h.userStore.UpdateTraffic(u.ID, -1, trafficBytes); err != nil {
-			return fmt.Errorf("update traffic: %w", err)
 		}
 	} else if targetSub.ExpireAt.After(u.ExpireAt) {
 		// 续期路径同样要把用户侧到期时间推后，ServePrivateSub/边缘同步才认

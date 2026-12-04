@@ -394,16 +394,18 @@
 
     el.usersTableBody.innerHTML = users.map(u => {
       const isExp = u.is_expired || (u.expire_at > 0 && Math.floor(Date.now() / 1000) > u.expire_at);
-      const isOver = u.is_traffic_exceeded || (u.traffic_limit_bytes > 0 && u.traffic_used_bytes >= u.traffic_limit_bytes);
+      // 超额与用量只取服务端计量结果；未计量时不显示用量（不推算）
+      const isOver = u.is_traffic_exceeded === true;
+      const metered = typeof u.traffic_used_bytes === 'number';
 
       let statusBadge = '<span class="badge badge-success">正常有效</span>';
       if (isExp) statusBadge = '<span class="badge badge-danger">已到期</span>';
       else if (isOver) statusBadge = '<span class="badge badge-warning">流量超额</span>';
 
       const expDate = u.expire_at === 0 ? '永久有效' : new Date(u.expire_at * 1000).toLocaleDateString();
-      const usedGB = (u.traffic_used_bytes / (1024 * 1024 * 1024)).toFixed(2);
+      const usedGB = metered ? (u.traffic_used_bytes / (1024 * 1024 * 1024)).toFixed(2) : '未计量';
       const limitGB = u.traffic_limit_bytes === 0 ? '无限' : `${(u.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(0)} GB`;
-      const usagePct = u.traffic_limit_bytes > 0 ? Math.min((u.traffic_used_bytes / u.traffic_limit_bytes) * 100, 100).toFixed(1) : 0;
+      const usagePct = metered && u.traffic_limit_bytes > 0 ? Math.min((u.traffic_used_bytes / u.traffic_limit_bytes) * 100, 100).toFixed(1) : 0;
 
       return `
         <tr>

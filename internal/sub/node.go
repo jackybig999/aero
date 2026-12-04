@@ -18,6 +18,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1418,7 +1419,9 @@ type EndpointInfo struct {
 	HasAdmin bool   `json:"has_admin"`
 	// MeteringKey 是节点 C6 计量只读密钥（usage_api 开启后经 C13 /admin/v1/usage-api 获取）；只用于拉取 /v1/usage，
 	// 不经管理接口返回（见 public）。
-	MeteringKey string    `json:"metering_key,omitempty"`
+	MeteringKey string `json:"metering_key,omitempty"`
+	// FeedKeyHash 是节点 C4 feed_key 的 SHA-256（hex）；明文只在安装时写入节点，中台不保存（ADR-0022）。
+	FeedKeyHash string    `json:"feed_key_sha256,omitempty"`
 	Installed   bool      `json:"installed"`
 	Version     string    `json:"version,omitempty"`
 	ECHConfig   string    `json:"ech_config,omitempty"`
@@ -1446,9 +1449,10 @@ func (ep *EndpointInfo) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// public 返回给管理接口的副本：不含计量只读密钥。
+// public 返回给管理接口的副本：不含计量只读密钥与 feed_key 哈希。
 func (ep EndpointInfo) public() EndpointInfo {
 	ep.MeteringKey = ""
+	ep.FeedKeyHash = ""
 	return ep
 }
 
@@ -1574,11 +1578,29 @@ type VPSService struct {
 	nodeSvc   *NodeService
 	userStore UserStore
 	issuer    *TokenIssuer // 全新安装时把公钥写入节点 token_issuers（auth_signed_token 仍默认关闭）
+	feedURL   string       // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
 }
 
 // SetTokenIssuer 设置 C3 签发方，供安装流程写入节点配置的公钥。
 func (s *VPSService) SetTokenIssuer(ti *TokenIssuer) {
 	s.issuer = ti
+}
+
+// SetFeedURL 设置 C4 拉取地址；只接受 https（节点严格校验证书，ADR-0022）。空串表示不给节点配置 C4。
+func (s *VPSService) SetFeedURL(raw string) error {
+	if raw == "" {
+		s.feedURL = ""
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("feed url must be https://<domain>/<path> without credentials or query, got %q", raw)
+	}
+	if net.ParseIP(u.Hostname()) != nil {
+		return fmt.Errorf("feed url must use a domain name (certificate is verified by name), got %q", raw)
+	}
+	s.feedURL = u.String()
+	return nil
 }
 
 func NewVPSService(s VPSStore, box *SecretBox, eps *EndpointStore) *VPSService {

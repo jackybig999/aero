@@ -150,14 +150,13 @@ func (s *SubServer) UnmarshalJSON(data []byte) error {
 // UserSub represents a user-specific subscription (e.g. /sub/username{6-char-code})
 type UserSub struct {
 	Username          string      `json:"username"`
-	Slug              string      `json:"slug"`     // e.g. jacky123456
-	Token             string      `json:"token"`    // user token
-	ExpireAt          int64       `json:"expireAt"` // unix epoch seconds
-	TrafficLimitBytes int64       `json:"trafficLimitBytes,omitempty"`
-	TrafficUsedBytes  int64       `json:"trafficUsedBytes,omitempty"`
-	Servers           []SubServer `json:"servers"`             // nodes allocated to user
-	Signature         string      `json:"signature,omitempty"` // 已废弃（C5 §5）：只为读取旧版 sub_meta.json，不再写入或输出
-	CreatedAt         int64       `json:"createdAt"`           // creation timestamp
+	Slug              string      `json:"slug"`                        // e.g. jacky123456
+	Token             string      `json:"token"`                       // user token
+	ExpireAt          int64       `json:"expireAt"`                    // unix epoch seconds
+	TrafficLimitBytes int64       `json:"trafficLimitBytes,omitempty"` // 本周期（自 CreatedAt 起）本节点流量上限，≤0 不限；用量来自计量（ADR-0022）
+	Servers           []SubServer `json:"servers"`                     // nodes allocated to user
+	Signature         string      `json:"signature,omitempty"`         // 已废弃（C5 §5）：只为读取旧版 sub_meta.json，不再写入或输出
+	CreatedAt         int64       `json:"createdAt"`                   // creation timestamp
 }
 
 func (u *UserSub) UnmarshalJSON(data []byte) error {
@@ -166,8 +165,6 @@ func (u *UserSub) UnmarshalJSON(data []byte) error {
 		*Alias
 		SnakeTrafficLimit int64 `json:"traffic_limit_bytes"`
 		CamelTrafficLimit int64 `json:"trafficLimitBytes"`
-		SnakeTrafficUsed  int64 `json:"traffic_used_bytes"`
-		CamelTrafficUsed  int64 `json:"trafficUsedBytes"`
 		SnakeExpireAt     int64 `json:"expire_at"`
 		SnakeCreatedAt    int64 `json:"created_at"`
 	}{
@@ -181,13 +178,6 @@ func (u *UserSub) UnmarshalJSON(data []byte) error {
 			u.TrafficLimitBytes = aux.SnakeTrafficLimit
 		} else if aux.CamelTrafficLimit != 0 {
 			u.TrafficLimitBytes = aux.CamelTrafficLimit
-		}
-	}
-	if u.TrafficUsedBytes == 0 {
-		if aux.SnakeTrafficUsed != 0 {
-			u.TrafficUsedBytes = aux.SnakeTrafficUsed
-		} else if aux.CamelTrafficUsed != 0 {
-			u.TrafficUsedBytes = aux.CamelTrafficUsed
 		}
 	}
 	if u.ExpireAt == 0 && aux.SnakeExpireAt != 0 {
@@ -205,14 +195,6 @@ func (u *UserSub) IsExpired() bool {
 		return false
 	}
 	return time.Now().Unix() > u.ExpireAt
-}
-
-// IsTrafficExceeded returns true if the user has reached or exceeded traffic quota
-func (u *UserSub) IsTrafficExceeded() bool {
-	if u.TrafficLimitBytes <= 0 {
-		return false
-	}
-	return u.TrafficUsedBytes >= u.TrafficLimitBytes
 }
 
 // SubMeta holds on-disk subscription metadata
@@ -248,6 +230,23 @@ type SubStore struct {
 	dir           string
 	meta          SubMeta
 	adminAccounts AdminAccountStore
+	onUsersChange func() // 用户订阅增删改落盘后调用（不持锁）；本地用户配额据此刷新
+}
+
+// SetOnUsersChange 设置用户订阅变化回调（构造期调用）。
+func (s *SubStore) SetOnUsersChange(fn func()) {
+	s.mu.Lock()
+	s.onUsersChange = fn
+	s.mu.Unlock()
+}
+
+func (s *SubStore) usersChanged() {
+	s.mu.RLock()
+	fn := s.onUsersChange
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // SetAdminAccountSource 绑定管理员账号源，用于按当前管理员用户名派生 3 位随机后缀订阅 slug。
@@ -492,6 +491,14 @@ func (s *SubStore) Document() SubDocument {
 
 // UpsertUserSub adds or updates a user-specific subscription
 func (s *SubStore) UpsertUserSub(sub UserSub) error {
+	if err := s.upsertUserSub(sub); err != nil {
+		return err
+	}
+	s.usersChanged()
+	return nil
+}
+
+func (s *SubStore) upsertUserSub(sub UserSub) error {
 	adminSlug := s.AdminSlug()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -506,12 +513,6 @@ func (s *SubStore) UpsertUserSub(sub UserSub) error {
 	}
 	if sub.CreatedAt == 0 {
 		sub.CreatedAt = time.Now().Unix()
-	}
-	// If existing user already has accumulated TrafficUsedBytes and new sub has 0, preserve usage unless explicitly passed
-	if existing, exists := s.meta.UserSubs[sub.Slug]; exists {
-		if sub.TrafficUsedBytes == 0 && existing.TrafficUsedBytes > 0 {
-			sub.TrafficUsedBytes = existing.TrafficUsedBytes
-		}
 	}
 	// If no specific servers assigned, inherit default server and replace token
 	if len(sub.Servers) == 0 && len(s.meta.Document.Servers) > 0 {
@@ -533,25 +534,6 @@ func (s *SubStore) UpsertUserSub(sub UserSub) error {
 		return err
 	}
 	return nil
-}
-
-// RecordTraffic adds used bytes to a user subscription's TrafficUsedBytes
-func (s *SubStore) RecordTraffic(slug string, bytes int64) error {
-	if bytes <= 0 || slug == "" {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.meta.UserSubs == nil {
-		return nil
-	}
-	sub, exists := s.meta.UserSubs[slug]
-	if !exists {
-		return nil
-	}
-	sub.TrafficUsedBytes += bytes
-	s.meta.UserSubs[slug] = sub
-	return s.saveLocked()
 }
 
 // AdminDocument returns the dedicated admin subscription document with permanent validity and unlimited quota
@@ -596,6 +578,14 @@ func (s *SubStore) ListUserSubs() []UserSub {
 
 // DeleteUserSub deletes a user subscription by slug
 func (s *SubStore) DeleteUserSub(slug string) error {
+	if err := s.deleteUserSub(slug); err != nil {
+		return err
+	}
+	s.usersChanged()
+	return nil
+}
+
+func (s *SubStore) deleteUserSub(slug string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.meta.UserSubs == nil {
@@ -613,8 +603,8 @@ func (s *SubStore) DeleteUserSub(slug string) error {
 	return nil
 }
 
-// UserDocumentJSON formats a UserSub into subscription JSON
-func (s *SubStore) UserDocumentJSON(sub UserSub) ([]byte, error) {
+// UserDocumentJSON formats a UserSub into subscription JSON；usedBytes 为本周期真实用量（未计量时 0，仅展示）。
+func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error) {
 	servers := sub.Servers
 	if len(servers) == 0 {
 		s.mu.RLock()
@@ -634,7 +624,7 @@ func (s *SubStore) UserDocumentJSON(sub UserSub) ([]byte, error) {
 		UserID:            sub.Username,
 		ExpireAt:          sub.ExpireAt,
 		TrafficLimitBytes: sub.TrafficLimitBytes,
-		TrafficUsedBytes:  sub.TrafficUsedBytes,
+		TrafficUsedBytes:  usedBytes,
 		Servers:           servers,
 		CreatedAt:         sub.CreatedAt,
 	}
@@ -661,6 +651,8 @@ func ExtractSPKIPin(cert *tls.Certificate) (string, error) {
 // SubHandler serves subscription endpoints
 type SubHandler struct {
 	Store *SubStore
+	// Quota 返回本地用户本周期真实用量（metered=false 表示未计量）与是否已超额；nil 视为未计量
+	Quota func(UserSub) (used int64, metered, over bool)
 }
 
 // TryServe handles GET /sub/{slug}：用户 {用户名}{6位随机码} 或管理员 {管理员用户名}{3位随机码}
@@ -699,11 +691,18 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 			http.Error(w, "subscription expired", http.StatusForbidden)
 			return true
 		}
-		if userSub.IsTrafficExceeded() {
-			http.Error(w, "traffic limit exceeded", http.StatusForbidden)
-			return true
+		var used int64
+		if h.Quota != nil {
+			u, metered, over := h.Quota(userSub)
+			if over {
+				http.Error(w, "traffic limit exceeded", http.StatusForbidden)
+				return true
+			}
+			if metered {
+				used = u
+			}
 		}
-		body, err := h.Store.UserDocumentJSON(userSub)
+		body, err := h.Store.UserDocumentJSON(userSub, used)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return true

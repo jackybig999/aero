@@ -911,7 +911,6 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 		Token:             token,
 		ExpireAt:          req.ExpireAt,
 		TrafficLimitBytes: req.TrafficLimitBytes,
-		TrafficUsedBytes:  0,
 		CreatedAt:         now,
 	}
 	if err := h.subStore.UpsertUserSub(userSub); err != nil {
@@ -954,7 +953,8 @@ func (h *ConsoleHandler) handleAPIListUsers(w http.ResponseWriter, r *http.Reque
 
 	for _, u := range userSubs {
 		isExpired := u.ExpireAt > 0 && now > u.ExpireAt
-		isOverQuota := u.TrafficLimitBytes > 0 && u.TrafficUsedBytes >= u.TrafficLimitBytes
+		// 用量与超额来自本节点计量（ADR-0022）；未计量时不输出用量，也不判超额
+		used, metered, isOverQuota := h.server.localQuota(u)
 		status := "active"
 		if isExpired {
 			status = "expired"
@@ -963,18 +963,21 @@ func (h *ConsoleHandler) handleAPIListUsers(w http.ResponseWriter, r *http.Reque
 		}
 
 		subURL := FormatZeroPortSubURL(domain, u.Slug)
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"username":            u.Username,
 			"slug":                u.Slug,
 			"sub_url":             subURL,
 			"expire_at":           u.ExpireAt,
 			"traffic_limit_bytes": u.TrafficLimitBytes,
-			"traffic_used_bytes":  u.TrafficUsedBytes,
 			"is_expired":          isExpired,
 			"is_traffic_exceeded": isOverQuota,
 			"status":              status,
 			"created_at":          u.CreatedAt,
-		})
+		}
+		if metered {
+			item["traffic_used_bytes"] = used
+		}
+		out = append(out, item)
 	}
 
 	writeJSON(w, map[string]any{

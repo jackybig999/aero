@@ -224,14 +224,6 @@ func (s *Subscription) IsExpired() bool {
 	return time.Now().Unix() > s.ExpireAt
 }
 
-// IsTrafficExceeded 检查用户流量是否超限
-func (s *Subscription) IsTrafficExceeded() bool {
-	if s.TrafficLimitBytes <= 0 {
-		return false
-	}
-	return s.TrafficUsedBytes >= s.TrafficLimitBytes
-}
-
 // subDefaultPort 是 C5 §3 规定的缺省端口（address 缺省或只有主机名时）。
 const subDefaultPort = 443
 
