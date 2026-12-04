@@ -16,6 +16,7 @@ MAX_ERRORS = 80
 FRAME = re.compile(r"^\s*(=== (RUN|PAUSE|CONT|NAME)\b|--- (PASS|SKIP)\b)")
 SUBRESULT = re.compile(r"^\s*--- (FAIL|PASS|SKIP)\b")
 NONJSON_ERR = re.compile(r"FAIL|: error|cannot")
+IMPORTANT = re.compile(r"_test\.go:\d+|--- FAIL|DATA RACE|race detected|panic:|fatal error|timed out|goroutine \d+ \[")
 
 
 def read_text(path):
@@ -95,6 +96,10 @@ def report(text, notice_re, out):
     for l in nonjson_errs:
         errors.append(l.strip())
 
+    # GitHub 每个步骤只展示前 10 条注解：失败原因（断言行、DATA RACE、panic）要排在日志噪声前面，
+    # 否则像“服务启动日志”这种行会把真正的失败信息挤出可见范围（Actions 页看不到、API 也读不到）。
+    errors = ([e for e in errors if IMPORTANT.search(e)] + [e for e in errors if not IMPORTANT.search(e)])
+
     for e in errors[:MAX_ERRORS - 1 if len(errors) > MAX_ERRORS else MAX_ERRORS]:
         out.write("::error::" + esc(e) + "\n")
     if len(errors) > MAX_ERRORS:
@@ -156,6 +161,13 @@ def self_test():
         ("notice", "::notice::--- PASS: TestHostWindows (0.1s)" in res),
         ("原样输出 Output", "    a_test.go:10: noisy log" in res),
     ]
+    # 失败原因排在日志噪声前面（GitHub 只展示前 10 条注解）
+    noisy = [ev("output", test="TestN", output="2026/12/04 [EDGE] startup noise %d\n" % i) for i in range(30)]
+    noisy += [ev("output", test="TestN", output="    n_test.go:99: the real reason\n"), ev("fail", test="TestN")]
+    nb = io.StringIO()
+    report("\n".join(noisy) + "\n", None, nb)
+    nerrs = [l for l in nb.getvalue().splitlines() if l.startswith("::error::")]
+    checks.append(("失败原因排在噪声前面", bool(nerrs) and "the real reason" in nerrs[0]))
     # 上限
     big = [ev("output", test="T", output="    x_test.go:1: l%d\n" % i) for i in range(200)]
     big.append(ev("fail", test="T"))
