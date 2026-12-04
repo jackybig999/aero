@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -432,8 +433,13 @@ func browserRelayTransient(err error) bool {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
+	// 对端关闭后本机再写：Linux 报 ECONNRESET/EPIPE，Windows 常报 WSAECONNABORTED（文案“established connection was aborted”）。
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
 	m := err.Error()
-	return strings.Contains(m, "connection reset") || strings.Contains(m, "broken pipe") || strings.Contains(m, "forcibly closed")
+	return strings.Contains(m, "connection reset") || strings.Contains(m, "broken pipe") || strings.Contains(m, "forcibly closed") ||
+		strings.Contains(m, "connection was aborted") || strings.Contains(m, "connection aborted")
 }
 
 // checkRoundTrip 经上游建隧道并发一个最小 HTTP 请求，确认有数据返回。

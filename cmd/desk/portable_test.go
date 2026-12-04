@@ -11,8 +11,18 @@ import (
 	"testing"
 )
 
+// usePortableDirs 会用 os.Setenv 改临时目录变量；测试结束后数据目录被删，
+// 不先用 t.Setenv 登记还原，后面的测试调用 t.TempDir 会指向已删除的目录而失败。
+func restoreTempEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"TMP", "TEMP", "TMPDIR"} {
+		t.Setenv(k, os.Getenv(k))
+	}
+}
+
 func TestUsePortableDirsKeepsEverythingUnderDataDir(t *testing.T) {
 	data := t.TempDir()
+	restoreTempEnv(t)
 	t.Setenv("AERO_DATA_DIR", "")
 	usePortableDirs(data)
 	if tmp := os.TempDir(); !strings.HasPrefix(tmp, data) || filepath.Base(tmp) != "tmp" {
@@ -29,6 +39,7 @@ func TestUsePortableDirsKeepsEverythingUnderDataDir(t *testing.T) {
 func TestUsePortableDirsRespectsExplicitDataDir(t *testing.T) {
 	data := t.TempDir()
 	explicit := filepath.Join(t.TempDir(), "mine")
+	restoreTempEnv(t)
 	t.Setenv("AERO_DATA_DIR", explicit)
 	usePortableDirs(data)
 	if got := os.Getenv("AERO_DATA_DIR"); got != explicit {

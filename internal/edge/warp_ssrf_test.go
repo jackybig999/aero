@@ -85,7 +85,13 @@ func TestDialGuard_WarpTargetUnresolvableFailsClosed(t *testing.T) {
 	dialed := make(chan struct{}, 8)
 	go func() {
 		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
-			dialed <- struct{}{}
+			// SetWarpProxy 会触发后台健康探测：探测只连上就关，不发数据；
+			// 真正经 SOCKS5 拨过来的连接会先发问候字节。只统计后者，免得探测的时序让测试偶发失败。
+			_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			var b [1]byte
+			if n, _ := c.Read(b[:]); n == 1 {
+				dialed <- struct{}{}
+			}
 			_ = c.Close()
 		}
 	}()
