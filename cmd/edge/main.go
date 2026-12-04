@@ -120,6 +120,16 @@ func main() {
 		cfg.ConfigPath = "/etc/aero/edge.json"
 	}
 
+	// 配置没写 profile 时按本机内存自动选档：小内存机器不再默认使用最大的 QUIC 接收窗口与连接上限
+	mem := edge.PhysicalMemoryMB()
+	if auto := edge.EffectiveProfile(cfg.Profile, mem); cfg.Profile == "" && auto != "" {
+		log.Printf("[INIT] profile not set: using %q for %d MB of memory (set \"profile\" in the config to override)", auto, mem)
+		cfg.Profile = auto
+	}
+	if lim := edge.ApplyMemoryLimit(mem); lim > 0 {
+		log.Printf("[INIT] Go soft memory limit %d MB (75%% of %d MB; set GOMEMLIMIT to override)", lim>>20, mem)
+	}
+
 	// Apply profiles if not explicitly overridden
 	applyProfileDefaults(&cfg)
 
