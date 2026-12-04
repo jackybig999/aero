@@ -36,6 +36,12 @@ func (e *EdgeRejectError) Error() string {
 // AuthFailure 报告是否为认证失败（需要新的 token）。
 func (e *EdgeRejectError) AuthFailure() bool { return e.Status == http.StatusUnauthorized }
 
+// AccountBlocked 报告是否因账户状态被拒（C4，ADR-0022）：本周期流量用尽或账户停用/吊销。
+// token 本身是已知的，换节点无用，只有续费或管理员操作后刷新订阅才能恢复。
+func (e *EdgeRejectError) AccountBlocked() bool {
+	return e.Details == "EDGE_QUOTA_EXCEEDED" || e.Details == "EDGE_AUTH_TOKEN_REVOKED"
+}
+
 // NodeUnavailable 报告本节点暂时不能提供该服务（应换节点）：关闭了 CONNECT-IP、地址池耗尽、连接数已满。
 func (e *EdgeRejectError) NodeUnavailable() bool {
 	switch e.Code {

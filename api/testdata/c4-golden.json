@@ -1,0 +1,7 @@
+{
+  "description": "C4 cross-component golden vector: sub must produce exactly this envelope; edge must verify it with public_key for a node configured with feed_key. Do not edit by hand.",
+  "kid": "sub-golden",
+  "public_key": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=",
+  "feed_key": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+  "envelope": "{\"kid\":\"sub-golden\",\"payload\":\"eyJ2IjoxLCJraWQiOiJzdWItZ29sZGVuIiwibm9kZV9pZCI6ImZrLTg0MGJkNzkzYTllZmFhMGQiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAxMjMsInNpbmNlIjozLCJuZXh0Ijo3LCJoYXNfbW9yZSI6ZmFsc2UsImZ1bGwiOmZhbHNlLCJlbnRyaWVzIjpbeyJ1aWQiOiJ1X2ExYjJjMy00MiIsInJldiI6Nywic3RhdGUiOiJxdW90YV9leGNlZWRlZCIsImV4cGlyZV9hdCI6MTgwMDA4NjQwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxODAwMDAwMDAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNDAwLCJ1c2VkX2Vsc2V3aGVyZV9ieXRlcyI6MTIzNH0sInRva2VuX3NoYTI1NiI6WyI1YTY4ZmIxYTVmYjJiNTVhMzRhMDQ5ZWYyMGNjMjM2Njg5NzAxOWQ0YWYxMDQ0YTcyODIwN2UzZjg4ZDM5ZTM5Il19XSwianRpX3Jldm9rZWQiOlt7Imp0aSI6Imp0aV9nb2xkZW5fMDAwMDAwMDAwMDAxIiwiZXhwIjoxODAwMDg2NDAwfV19\",\"sig\":\"T0WhFgQx1JdheORj6NUavMfnmLstN23act_dVsNTr9qycNfyMBnVJfw8DUTFfGF9MheBW02qwr3bCvxXvna8Aw\"}"
+}

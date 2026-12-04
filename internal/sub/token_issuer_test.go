@@ -183,3 +183,50 @@ func TestSubscriptionDocSignedTokens(t *testing.T) {
 		t.Fatalf("expired subscription: status=%d err=%v, want 403", status, err)
 	}
 }
+
+// C4 跨组件黄金向量（api/testdata/c4-golden.json）：sub 对相同种子与载荷必须产出逐字节相同的信封，
+// edge 侧测试用同一信封验签与解析。AERO_WRITE_C4_GOLDEN=1 时重新生成（只在修改契约时使用）。
+func TestC4GoldenVector(t *testing.T) {
+	path := filepath.Join("..", "..", "api", "testdata", "c4-golden.json")
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	feedKey := strings.Repeat("c4", 20)
+	e := feedEntry{UID: "u_a1b2c3-42", Rev: 7, State: accountQuotaExceeded, ExpireAt: 1800086400,
+		Quota: feedQuota{WindowStart: 1800000000, LimitBytes: 107374182400, UsedElsewhereBytes: 1234}, TokenSHA256: []string{sha256Hex("aero_golden_token")}}
+	p := &feedPayload{V: 1, NodeID: feedNodeID(sha256Hex(feedKey)), Since: 3, Next: 7, Entries: []feedEntry{e}, JTIRevoked: []feedJTI{{JTI: "jti_golden_000000000001", Exp: 1800086400}}}
+	// 高水位已高于固定时钟：不需要持久化（本测试没有 db），issued_at 仍取 now
+	f := &FeedService{issuer: &TokenIssuer{kid: "sub-golden", priv: ed25519.NewKeyFromSeed(seed)}, now: func() time.Time { return time.UnixMilli(1800000000123) },
+		issuedHW: 1800000000123 + feedIssuedReserve}
+	env, err := f.sign(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type golden struct {
+		Description string `json:"description"`
+		Kid         string `json:"kid"`
+		PublicKey   string `json:"public_key"`
+		FeedKey     string `json:"feed_key"`
+		Envelope    string `json:"envelope"`
+	}
+	want := golden{Description: "C4 cross-component golden vector: sub must produce exactly this envelope; edge must verify it with public_key for a node configured with feed_key. Do not edit by hand.",
+		Kid: "sub-golden", PublicKey: base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)), FeedKey: feedKey, Envelope: string(env)}
+	if os.Getenv("AERO_WRITE_C4_GOLDEN") == "1" {
+		b, _ := json.MarshalIndent(want, "", "  ")
+		if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got golden
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("sub encoding diverged from the C4 golden vector:\n got  %s\n want %s", want.Envelope, got.Envelope)
+	}
+}

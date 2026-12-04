@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -32,8 +33,34 @@ type SubBuilder struct {
 	vps    VPSStore
 	sniMgr *SNIMatrixManager
 
-	issuer       *TokenIssuer // C3 签发方
-	signedTokens bool         // 订阅下发签名 token（-signed-tokens，默认关闭）
+	issuer       *TokenIssuer    // C3 签发方
+	signedTokens bool            // 订阅下发签名 token（-signed-tokens，默认关闭）
+	traffic      *UsageCollector // 账户计量周期；本周期用尽时拒发订阅与签名 token（ADR-0022）
+}
+
+// SetTrafficLedger 接入账户计量周期（nil 时不检查流量）。
+func (sb *SubBuilder) SetTrafficLedger(c *UsageCollector) { sb.traffic = c }
+
+// errQuotaExceeded：本周期流量已用尽（续费或管理员重置流量后恢复）。
+var errQuotaExceeded = errors.New("traffic quota exceeded, please renew")
+
+// checkQuota 返回账户本周期是否还能取订阅（staff 不限）；读库失败返回 500，不放行也不误报超额。
+func (sb *SubBuilder) checkQuota(userID uint64) (int, error) {
+	if sb.traffic == nil || sb.users == nil {
+		return 0, nil
+	}
+	u, err := sb.users.GetUser(userID) // 订阅 slug 路径传入的是虚拟用户，按 ID 取真实账户
+	if err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("load user: %w", err)
+	}
+	p, err := sb.traffic.TrafficPeriod(u)
+	if err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("load traffic: %w", err)
+	}
+	if !u.IsStaff && p.Exceeded() {
+		return http.StatusForbidden, errQuotaExceeded
+	}
+	return 0, nil
 }
 
 // SetTokenIssuer 设置 C3 签发方；enabled 为真时订阅下发签名 token（替代旧的不透明 token）。
@@ -176,6 +203,9 @@ func (sb *SubBuilder) ServeSub(w http.ResponseWriter, r *http.Request) {
 }
 
 func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allowDegrade bool) (map[string]any, int, error) {
+	if status, err := sb.checkQuota(user.ID); err != nil { // 超额：拒发订阅，签名模式同时拒签
+		return nil, status, err
+	}
 	// C3：同一订阅在所有节点使用同一个签名 token（edge 以 uid 计设备数）
 	signedToken := ""
 	if sb.signedTokens {
@@ -544,36 +574,49 @@ func (s *VPSService) SyncUsersToEdge(vpsID uint64, users []*User) error {
 	return nil
 }
 
+// forEachUserPage 按页遍历全部用户（每页 pageSize；不再只取前 1000 个）。fn 返回错误时停止。
+func forEachUserPage(store UserStore, pageSize int, fn func([]*User) error) error {
+	for page := 1; ; page++ {
+		users, _, err := store.ListUsers(page, pageSize)
+		if err != nil {
+			return err
+		}
+		if len(users) > 0 {
+			ptrs := make([]*User, len(users))
+			for i := range users {
+				ptrs[i] = &users[i]
+			}
+			if err := fn(ptrs); err != nil {
+				return err
+			}
+		}
+		if len(users) < pageSize {
+			return nil
+		}
+	}
+}
+
+// userSyncPageSize 是经 /admin/subs 推送时每批的用户数（edge 按条 upsert，分批不改变语义）。
+const userSyncPageSize = 500
+
 func (s *VPSService) SyncAllUsersToVPS(vpsID uint64, userStore UserStore) error {
 	if userStore == nil {
 		return nil
 	}
-	users, _, err := userStore.ListUsers(1, 1000)
-	if err != nil || len(users) == 0 {
-		return err
-	}
-	userPtrs := make([]*User, len(users))
-	for i := range users {
-		userPtrs[i] = &users[i]
-	}
-	return s.SyncUsersToEdge(vpsID, userPtrs)
+	return forEachUserPage(userStore, userSyncPageSize, func(users []*User) error {
+		return s.SyncUsersToEdge(vpsID, users)
+	})
 }
 
 func (s *VPSService) BroadcastAllUsersToAllEdges(userStore UserStore) {
 	if s.eps == nil || userStore == nil {
 		return
 	}
-	users, _, err := userStore.ListUsers(1, 1000)
-	if err != nil || len(users) == 0 {
-		return
-	}
-	userPtrs := make([]*User, len(users))
-	for i := range users {
-		userPtrs[i] = &users[i]
-	}
 	for _, ep := range s.eps.List() {
 		if ep.Installed && ep.Host != "" {
-			_ = s.SyncUsersToEdge(ep.VPSID, userPtrs)
+			if err := s.SyncAllUsersToVPS(ep.VPSID, userStore); err != nil {
+				log.Printf("[SYNC] broadcast users to vps %d: %v", ep.VPSID, err)
+			}
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +26,9 @@ import (
 )
 
 var ErrInvalidCredentials = errors.New("invalid credentials")
+
+// ErrUserNotFound：用户不存在（与数据库错误区分）。
+var ErrUserNotFound = errors.New("user not found")
 
 // ----------------------------------------------------------------------
 // User Center Domain Models
@@ -61,16 +66,6 @@ func (u *User) Sanitize() *User {
 	return &cp
 }
 
-type TrafficStats struct {
-	UserID          uint64     `json:"user_id"`
-	UsedBytes       int64      `json:"used_bytes"`
-	LimitBytes      int64      `json:"limit_bytes"`
-	IsConnected     bool       `json:"is_connected"`
-	LastConnectedAt *time.Time `json:"last_connected_at,omitempty"`
-	ResetDate       *time.Time `json:"reset_date,omitempty"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-}
-
 type Order struct {
 	OrderNo       string     `json:"order_no"`
 	UserID        uint64     `json:"user_id"`
@@ -79,9 +74,12 @@ type Order struct {
 	AssignedNodes []string   `json:"assigned_nodes"`
 	AmountCents   int64      `json:"amount_cents"`
 	PayChannel    string     `json:"pay_channel"`
-	Status        string     `json:"status"` // pending | completed | closed
+	Status        string     `json:"status"` // pending | completed | closed | refunded | manual_review
 	CreatedAt     time.Time  `json:"created_at"`
 	PaidAt        *time.Time `json:"paid_at,omitempty"`
+	// 下单时的套餐快照：履约、续费与退款扣回按它执行，不依赖套餐之后是否被修改或删除（PlanMonths=0 表示没有快照）
+	PlanTrafficBytes int64 `json:"plan_traffic_bytes"`
+	PlanMonths       int32 `json:"plan_months"`
 }
 
 type Subscription struct {
@@ -257,8 +255,6 @@ type UserStore interface {
 	GetOrderByOrderNo(orderNo string) (*Order, error)
 	ListOrders(userID uint64) ([]Order, error)
 	UpdateOrderStatus(orderNo string, status string) error
-	GetTraffic(id uint64) (*TrafficStats, error)
-	UpdateTraffic(id uint64, usedBytes, limitBytes int64) error
 	CreateSubscription(sub *Subscription) error
 	GetSubscription(subID string) (*Subscription, error)
 	GetSubscriptionBySlug(slug string) (*Subscription, error)
@@ -287,7 +283,6 @@ type MemoryUserStore struct {
 	mu            sync.RWMutex
 	users         map[uint64]*User
 	orders        map[string]*Order
-	traffic       map[uint64]*TrafficStats
 	subscriptions map[string]*Subscription
 	revokedOrders map[string]bool        // 已因退款扣过到期的订单号
 	fulfilled     map[string]fulfillMark // 已开通/续期的订单号 → 标记
@@ -298,7 +293,6 @@ func NewMemoryUserStore() *MemoryUserStore {
 	return &MemoryUserStore{
 		users:         make(map[uint64]*User),
 		orders:        make(map[string]*Order),
-		traffic:       make(map[uint64]*TrafficStats),
 		subscriptions: make(map[string]*Subscription),
 		revokedOrders: make(map[string]bool),
 		fulfilled:     make(map[string]fulfillMark),
@@ -323,7 +317,7 @@ func (m *MemoryUserStore) GetUser(id uint64) (*User, error) {
 	defer m.mu.RUnlock()
 	u, ok := m.users[id]
 	if !ok {
-		return nil, errors.New("user not found")
+		return nil, ErrUserNotFound
 	}
 	cp := *u
 	return &cp, nil
@@ -374,6 +368,8 @@ func (m *MemoryUserStore) ListUsers(page, pageSize int) ([]User, int, error) {
 	for _, u := range m.users {
 		all = append(all, *u)
 	}
+	// 与 SQLite 实现一致按 id 倒序：map 遍历无序时分页会重复或漏掉用户
+	sort.Slice(all, func(i, j int) bool { return all[i].ID > all[j].ID })
 	total := len(all)
 	offset := (page - 1) * pageSize
 	if offset < 0 {
@@ -437,7 +433,6 @@ func (m *MemoryUserStore) DeleteUser(id uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.users, id)
-	delete(m.traffic, id)
 	return nil
 }
 
@@ -509,7 +504,7 @@ func (m *MemoryUserStore) GetOrderByOrderNo(orderNo string) (*Order, error) {
 	defer m.mu.RUnlock()
 	o, ok := m.orders[orderNo]
 	if !ok {
-		return nil, errors.New("order not found")
+		return nil, fmt.Errorf("order not found: %w", sql.ErrNoRows) // 与 AeroDB 一致，调用方可区分“不存在”
 	}
 	cp := *o
 	return &cp, nil
@@ -537,45 +532,6 @@ func (m *MemoryUserStore) UpdateOrderStatus(orderNo string, status string) error
 			o.PaidAt = &now
 		}
 	}
-	return nil
-}
-
-func (m *MemoryUserStore) GetTraffic(id uint64) (*TrafficStats, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	t, ok := m.traffic[id]
-	if !ok {
-		return &TrafficStats{
-			UserID:      id,
-			UsedBytes:   0,
-			LimitBytes:  107374182400,
-			IsConnected: false,
-			UpdatedAt:   time.Now(),
-		}, nil
-	}
-	cp := *t
-	return &cp, nil
-}
-
-func (m *MemoryUserStore) UpdateTraffic(id uint64, usedBytes, limitBytes int64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	t, ok := m.traffic[id]
-	if !ok {
-		t = &TrafficStats{
-			UserID:     id,
-			LimitBytes: 107374182400,
-			UpdatedAt:  time.Now(),
-		}
-		m.traffic[id] = t
-	}
-	if usedBytes >= 0 {
-		t.UsedBytes = usedBytes
-	}
-	if limitBytes > 0 || limitBytes == -1 {
-		t.LimitBytes = limitBytes
-	}
-	t.UpdatedAt = time.Now()
 	return nil
 }
 
@@ -795,7 +751,11 @@ func (m *MemoryUserStore) DeleteSubscription(subID string) error {
 type UserService struct {
 	store   UserStore
 	hmacKey []byte
+	traffic *UsageCollector // 账户计量周期（ADR-0022）；nil 时流量接口返回 503
 }
+
+// SetTrafficLedger 接入账户计量周期（usage.db）。须在处理请求之前调用。
+func (s *UserService) SetTrafficLedger(c *UsageCollector) { s.traffic = c }
 
 func NewUserService(store UserStore, hmacSecret string) *UserService {
 	return &UserService{
@@ -1024,8 +984,68 @@ func (s *UserService) DeleteUser(id uint64) error {
 	return s.store.DeleteUser(id)
 }
 
-func (s *UserService) GetTraffic(id uint64) (*TrafficStats, error) {
-	return s.store.GetTraffic(id)
+// errTrafficUnavailable：中台没有接入计量库（只在测试或裁剪部署中出现）。
+var errTrafficUnavailable = errors.New("traffic ledger unavailable")
+
+// GetTraffic 返回账户本周期的流量与状态。
+func (s *UserService) GetTraffic(id uint64) (*TrafficView, error) {
+	if s.traffic == nil {
+		return nil, errTrafficUnavailable
+	}
+	u, err := s.store.GetUser(id)
+	if err != nil {
+		return nil, err
+	}
+	if u == nil {
+		return nil, ErrUserNotFound
+	}
+	p, err := s.traffic.TrafficPeriod(u)
+	if err != nil {
+		return nil, err
+	}
+	return newTrafficView(u, p, time.Now()), nil
+}
+
+// SetTrafficLimit 改账户本周期限额（不重新计量）。
+func (s *UserService) SetTrafficLimit(id uint64, limitBytes int64) error {
+	if s.traffic == nil {
+		return errTrafficUnavailable
+	}
+	u, err := s.store.GetUser(id)
+	if err != nil {
+		return err
+	}
+	if u == nil {
+		return ErrUserNotFound
+	}
+	return s.traffic.SetTrafficLimit(u, limitBytes)
+}
+
+// ResetTraffic 是管理员“重置流量”：以当前限额开始新周期（已用清零、起点 = 现在），按 auditID 幂等。
+func (s *UserService) ResetTraffic(id uint64, auditID string) (*TrafficView, error) {
+	if s.traffic == nil {
+		return nil, errTrafficUnavailable
+	}
+	u, err := s.store.GetUser(id)
+	if err != nil {
+		return nil, err
+	}
+	if u == nil {
+		return nil, ErrUserNotFound
+	}
+	cur, err := s.traffic.TrafficPeriod(u)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	if _, err := s.traffic.ResetTrafficPeriod(u, "admin:"+auditID, now, cur.LimitBytes); err != nil {
+		return nil, err
+	}
+	p, err := s.traffic.TrafficPeriod(u)
+	if err != nil {
+		return nil, err
+	}
+	return newTrafficView(u, p, now), nil
 }
 
 // ----------------------------------------------------------------------
@@ -1058,6 +1078,7 @@ func (h *UserHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/users/{id}/reset-slug/", h.ResetSlug)
 	mux.HandleFunc("DELETE /api/v1/users/{id}/", h.DeleteUser)
 	mux.HandleFunc("GET /api/v1/users/{id}/traffic/", h.GetTraffic)
+	mux.HandleFunc("POST /api/v1/users/{id}/traffic/reset/", h.ResetTraffic)
 	mux.HandleFunc("GET /api/v1/subscriptions/", h.ListSubscriptions)
 	mux.HandleFunc("POST /api/v1/users/{id}/subscriptions/", h.CreateUserSubscription)
 	mux.HandleFunc("POST /api/v1/subscriptions/{id}/switch/", h.SwitchSubscription)
@@ -1445,8 +1466,46 @@ func (h *UserHandler) GetTraffic(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, errResp(1003, "forbidden: not your account"))
 		return
 	}
-	ts, _ := h.svc.GetTraffic(id)
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": ts})
+	tv, err := h.svc.GetTraffic(id)
+	if err != nil {
+		writeTrafficErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": tv})
+}
+
+// ResetTraffic：管理员“重置流量”（仅 staff；Gate 已拦非 staff，这里再核一次）。写审计日志。
+func (h *UserHandler) ResetTraffic(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	actor, staff := ctxUser(r)
+	if actor == 0 || !staff {
+		writeJSON(w, http.StatusForbidden, errResp(1003, "admin privilege required"))
+		return
+	}
+	auditID, err := randomHex(8)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, "internal error"))
+		return
+	}
+	tv, err := h.svc.ResetTraffic(id, auditID)
+	if err != nil {
+		writeTrafficErr(w, err)
+		return
+	}
+	log.Printf("[AUDIT] traffic reset user=%d by staff=%d audit=%s limit=%d", id, actor, auditID, tv.LimitBytes)
+	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": tv})
+}
+
+func writeTrafficErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrUserNotFound):
+		writeJSON(w, http.StatusNotFound, errResp(1001, "user not found"))
+	case errors.Is(err, errTrafficUnavailable):
+		writeJSON(w, http.StatusServiceUnavailable, errResp(1006, "traffic ledger unavailable"))
+	default:
+		log.Printf("[TRAFFIC] %v", err)
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, "internal error"))
+	}
 }
 
 func (h *UserHandler) ListSubscriptions(w http.ResponseWriter, r *http.Request) {
@@ -1463,9 +1522,29 @@ func (h *UserHandler) ListSubscriptions(w http.ResponseWriter, r *http.Request) 
 	if subs == nil {
 		subs = []*Subscription{}
 	}
+	// 流量是账户级（ADR-0022）：limit_bytes/used_bytes 一律取账户本周期的真实值，不读 subscription 表里的旧字段
+	views := map[uint64]*TrafficView{}
+	out := make([]Subscription, 0, len(subs))
+	for _, sub := range subs {
+		cp := *sub
+		cp.LimitBytes, cp.UsedBytes = 0, 0
+		tv, ok := views[sub.UserID]
+		if !ok {
+			var err error
+			if tv, err = h.svc.GetTraffic(sub.UserID); err != nil && !errors.Is(err, errTrafficUnavailable) && !errors.Is(err, ErrUserNotFound) {
+				writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+				return
+			}
+			views[sub.UserID] = tv
+		}
+		if tv != nil {
+			cp.LimitBytes, cp.UsedBytes = tv.LimitBytes, tv.UsedBytes
+		}
+		out = append(out, cp)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code": 0,
-		"data": map[string]any{"results": subs},
+		"data": map[string]any{"results": out},
 	})
 }
 
@@ -1494,8 +1573,16 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 	if req.DurationMonth <= 0 {
 		req.DurationMonth = 1
 	}
-	if req.LimitBytes <= 0 {
-		req.LimitBytes = 100 * 1024 * 1024 * 1024
+	// 流量限额是账户级：给出 limit_bytes（-1 不限或正数）时改账户本周期限额（不重新计量，与管理员改套餐一致）；
+	// 不给（0）时不改。subscription 表里的 limit_bytes 不再生效（ADR-0022）。
+	if req.LimitBytes == 0 || req.LimitBytes < -1 {
+		if req.LimitBytes != 0 {
+			writeJSON(w, http.StatusBadRequest, errResp(1002, "limit_bytes must be -1 (unlimited) or positive"))
+			return
+		}
+	} else if err := h.svc.SetTrafficLimit(u.ID, req.LimitBytes); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+		return
 	}
 
 	now := time.Now()

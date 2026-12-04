@@ -354,9 +354,14 @@ func (ct *ConnTracker) CloseUnauthorized(valid func(token string) bool) int {
 	}
 	ct.mu.Unlock()
 	for _, c := range toClose {
-		_ = c.CloseWithError(0x100, "token no longer valid")
+		closeUnauthorizedConn(c)
 	}
 	return len(toClose)
+}
+
+// closeUnauthorizedConn 关闭 token 已失效（过期、吊销、停用、超额）的连接；测试可替换。
+var closeUnauthorizedConn = func(c *quic.Conn) {
+	_ = c.CloseWithError(0x100, "token no longer valid")
 }
 
 // Sessions 返回在线（未关闭）连接总数与签名 token 用户的每 uid 连接数（C6 /v1/status，C3 §7 跨节点汇总）。
@@ -467,9 +472,10 @@ func storeHook[T any](p *atomic.Pointer[T], fn *T, isNil bool) {
 type QUICServer struct {
 	cfg               *ServerConfig
 	validator         *Validator
-	tokenVerifier     *TokenVerifier             // 非 nil 即启用 C3 签名 token（auth_signed_token）
-	connectIPDisabled bool                       // connect_ip=false：CONNECT-IP 返回 503，不使用 TUN
-	usageMeter        atomic.Pointer[UsageMeter] // C6 计量；nil 表示不计量
+	tokenVerifier     *TokenVerifier               // 非 nil 即启用 C3 签名 token（auth_signed_token）
+	connectIPDisabled bool                         // connect_ip=false：CONNECT-IP 返回 503，不使用 TUN
+	usageMeter        atomic.Pointer[UsageMeter]   // C6 计量；nil 表示不计量
+	accounts          atomic.Pointer[AccountTable] // C4 账户状态（ADR-0022）；nil 表示未开启
 	connLimiter       *ConnLimiter
 	bandwidthLimiter  *BandwidthLimiter
 	dialGuard         *DialGuard
@@ -549,13 +555,27 @@ func (s *QUICServer) startTokenEnforcer() {
 				case <-s.stopCh:
 					return
 				case <-ticker.C:
-					if n := s.connTracker.CloseUnauthorized(s.tokenStillValid); n > 0 {
-						log.Printf("[AUTH] closed %d connection(s) whose token is no longer valid", n)
-					}
+					s.EnforceNow()
 				}
 			}
 		}()
 	})
+}
+
+// EnforceNow 立即执行一轮：先按本地实时计数重算单节点硬限（ADR-0022），再断开不再有效的连接。
+// 执行器每个 tick 调用；C4 拉取应用了新数据后也调用（停用/到期/超额不等 tick）。可并发调用。
+func (s *QUICServer) EnforceNow() {
+	if s == nil || s.connTracker == nil {
+		return
+	}
+	if acct, m := s.accounts.Load(), s.usageMeter.Load(); acct != nil && m != nil {
+		if err := acct.RefreshQuota(m); err != nil {
+			log.Printf("[QUOTA] refresh: %v", err)
+		}
+	}
+	if n := s.connTracker.CloseUnauthorized(s.tokenStillValid); n > 0 {
+		log.Printf("[AUTH] closed %d connection(s) whose token is no longer valid", n)
+	}
 }
 
 // SetUDPIdleTimeoutsForTest sets custom idle timeouts for STUN and standard UDP sessions in unit tests.
@@ -1424,11 +1444,7 @@ func (s *QUICServer) authRequestClaims(w http.ResponseWriter, r *http.Request) (
 		return "", nil, false
 	}
 	claims, err := s.checkToken(token)
-	if errors.Is(err, ErrTokenExpired) {
-		// 过期是正常用户的常态（休眠后），客户端会刷新 token；不计入防爆破封禁
-		w.Header().Set("WWW-Authenticate", `Bearer realm="aero", error="invalid_token"`)
-		w.Header().Set("Proxy-Status", `aero; error=proxy_authorization_required; details="EDGE_AUTH_TOKEN_EXPIRED"`)
-		w.WriteHeader(http.StatusUnauthorized)
+	if rejectKnownToken(w, err) {
 		return "", nil, false
 	}
 	if err != nil {
@@ -1456,20 +1472,70 @@ func (s *QUICServer) authRequestClaims(w http.ResponseWriter, r *http.Request) (
 	return token, claims, true
 }
 
-// checkToken 校验 token（C3 §3 第 1–4 步）。aero1 签名 token 只在 auth_signed_token 开启时接受；
+// rejectKnownToken 处理本中台/本节点签发的已知 token 的拒绝（过期、超额、停用/吊销）：返回对应错误码，
+// **不计入**失败封禁（客户端会刷新订阅；续费后恢复）。其他错误返回 false，由调用方按未知 token 计封禁
+// （BASELINE #9、C1 §7 不变）。
+func rejectKnownToken(w http.ResponseWriter, err error) bool {
+	code, status := "", http.StatusUnauthorized
+	switch {
+	case errors.Is(err, ErrTokenExpired):
+		code = "EDGE_AUTH_TOKEN_EXPIRED"
+	case errors.Is(err, ErrTokenRevoked):
+		code = "EDGE_AUTH_TOKEN_REVOKED"
+	case errors.Is(err, ErrQuotaExceeded):
+		code, status = "EDGE_QUOTA_EXCEEDED", http.StatusForbidden
+	default:
+		return false
+	}
+	if status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="aero", error="invalid_token"`)
+	}
+	w.Header().Set("Proxy-Status", fmt.Sprintf("aero; error=proxy_authorization_required; details=%q", code))
+	w.WriteHeader(status)
+	return true
+}
+
+// checkToken 校验 token（C3 §3 第 1–5 步）。aero1 签名 token 只在 auth_signed_token 开启时接受；
 // 其他视为旧的不透明 token（过渡期 30 天，C3 §8）。返回签名 token 的载荷，不透明 token 返回 nil。
+// 开启 C4 时再查账户状态（ADR-0022）：不透明 token 的 SHA-256 命中账户表即视为该账户的 token
+// （支付新建订阅的 token 不必经 /admin/subs 推送）；账户状态优先于本地 token 表。
 func (s *QUICServer) checkToken(token string) (*TokenClaims, error) {
+	acct := s.accounts.Load()
 	if strings.HasPrefix(token, tokenPrefix) {
 		if s.tokenVerifier == nil {
 			return nil, ErrTokenInvalid
 		}
-		return s.tokenVerifier.Verify(token)
+		claims, err := s.tokenVerifier.Verify(token)
+		if err != nil {
+			return nil, err
+		}
+		if claims.Iss == "sub" {
+			if err := acct.Check(claims.UID, claims.JTI); err != nil {
+				return nil, err
+			}
+		}
+		return claims, nil
 	}
-	if s.validator == nil || !s.validator.Validate(token) {
+	if uid, ok := acct.UIDForToken(token); ok {
+		return nil, acct.Check(uid, "")
+	}
+	if s.validator == nil {
 		return nil, ErrTokenInvalid
 	}
-	return nil, nil
+	switch known, valid := s.validator.Lookup(token); {
+	case valid:
+		if uid, ok := acct.LocalUIDForToken(token); ok { // 控制台本地用户：到期与流量上限（ADR-0022 决定 6）
+			return nil, acct.Check(uid, "")
+		}
+		return nil, nil
+	case known:
+		return nil, ErrTokenExpired // 已知但过期：与签名 token 过期同样处理，不计封禁
+	}
+	return nil, ErrTokenInvalid
 }
+
+// SetAccountTable 启用 C4 账户状态（nil 关闭）。
+func (s *QUICServer) SetAccountTable(t *AccountTable) { s.accounts.Store(t) }
 
 // tokenStillValid 供执行器周期检查已绑定连接（过期、删除、吊销后断开）。
 func (s *QUICServer) tokenStillValid(token string) bool {
@@ -1480,8 +1546,25 @@ func (s *QUICServer) tokenStillValid(token string) bool {
 // SetUsageMeter 启用 C6 计量（nil 关闭）；只影响之后建立的会话。
 func (s *QUICServer) SetUsageMeter(m *UsageMeter) { s.usageMeter.Store(m) }
 
-// usageCell 返回 token 的计量单元；未启用计量或不透明 token 返回 nil（Add 为无操作）。
-func (s *QUICServer) usageCell(token string) *usageCell { return s.usageMeter.Load().Cell(token) }
+// usageCell 返回 token 的计量单元：签名 token 取载荷 uid；不透明 token 经 C4 的 token 哈希取账户 uid
+// （iss=sub）；未启用计量或无法识别时返回 nil（Add 为无操作）。
+func (s *QUICServer) usageCell(token string) *usageCell {
+	m := s.usageMeter.Load()
+	if m == nil {
+		return nil
+	}
+	if !strings.HasPrefix(token, tokenPrefix) {
+		acct := s.accounts.Load()
+		if uid, ok := acct.UIDForToken(token); ok {
+			return m.CellFor(uid, "sub")
+		}
+		if uid, ok := acct.LocalUIDForToken(token); ok {
+			return m.CellFor(uid, "edge")
+		}
+		return nil
+	}
+	return m.Cell(token)
+}
 
 // SetTokenVerifier 启用 C3 签名 token 校验（nil 关闭）。
 func (s *QUICServer) SetTokenVerifier(v *TokenVerifier) {

@@ -85,7 +85,10 @@ type ServerConfig struct {
 	TokenIssuers    map[string]string `json:"token_issuers,omitempty" yaml:"token_issuers"`
 	// C6 只读接口（api/edge-public.yaml）：开关、计量只读密钥（32 字节随机 hex，开启时自动生成并持久化）、
 	// 节点稳定标识（不是域名）。关闭时不计量、不生成。
-	UsageAPI    bool   `json:"usage_api,omitempty" yaml:"usage_api"`
+	UsageAPI bool `json:"usage_api,omitempty" yaml:"usage_api"`
+	// C4 账户状态拉取（api/sub-revocation.yaml，ADR-0022）：两者都非空时开启；中台不可达时沿用最后状态。
+	FeedURL     string `json:"feed_url,omitempty" yaml:"feed_url"`
+	FeedKey     string `json:"feed_key,omitempty" yaml:"feed_key"`
 	MeteringKey string `json:"metering_key,omitempty" yaml:"metering_key"`
 	NodeID      string `json:"node_id,omitempty" yaml:"node_id"`
 	// ConnectIP 控制 CONNECT-IP（全局隧道）：未配置时开启，需要 TUN 并修改宿主转发（ADR-0012）；
@@ -135,7 +138,9 @@ type Server struct {
 	instanceLock   *instanceLock
 	hostStateDir   string                   // 非空：已修改宿主（规则、ip_forward），Close 时按该目录的状态日志还原
 	dataDir        string                   // 数据目录（绝对路径）
-	usageMeter     *UsageMeter              // C6 计量；nil 表示 usage_api 关闭（cfgMu 保护）
+	usageMeter     *UsageMeter              // 计量；usage_api 或 C4 开启时存在（cfgMu 保护）
+	accounts       *AccountTable            // C4 账户状态；nil 表示未开启（ADR-0022）
+	feed           *FeedPuller              // C4 拉取器；nil 表示未开启
 	usageAPI       atomic.Pointer[usageAPI] // ServeHTTP 并发读取
 	usageStop      chan struct{}            // 通知计量落盘协程退出
 	usageDone      chan struct{}            // 计量落盘协程已退出
@@ -406,9 +411,29 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	rateLimit := NewRateLimiter(cfg.RateIP)
 
-	// 4c. C6 计量（usage_api）
+	// 4b'. C4 账户状态拉取（ADR-0022）：feed_url 与 feed_key 都配置时开启；验签用 token_issuers（与 auth_signed_token 无关）
+	var accounts *AccountTable
+	var feed *FeedPuller
+	if cfg.FeedURL != "" && cfg.FeedKey != "" {
+		keys, kerr := parseTokenIssuers(cfg.TokenIssuers)
+		if kerr != nil {
+			return nil, fmt.Errorf("feed: %w", kerr)
+		}
+		if accounts, err = NewAccountTable(filepath.Join(absDataDir, "account_state.json")); err != nil {
+			return nil, fmt.Errorf("feed: %w", err)
+		}
+		if feed, err = NewFeedPuller(cfg.FeedURL, cfg.FeedKey, keys, accounts); err != nil {
+			return nil, fmt.Errorf("feed: %w", err)
+		}
+		log.Printf("[FEED] C4 account feed enabled (rev %d loaded from disk)", accounts.Rev())
+	} else if accounts, err = NewAccountTable(""); err != nil { // 未开启 C4：只在内存承载本地用户配额
+		return nil, err
+	}
+	accounts.SetLocal(localAccountEntries(subStore.ListUserSubs()))
+
+	// 4c. 计量：usage_api、C4 或本地用户有流量上限时计量（硬限需要本地实时计数，ADR-0022）；usage_api 只控制 C6 接口暴露
 	var usageMeter *UsageMeter
-	if cfg.UsageAPI {
+	if cfg.UsageAPI || feed != nil || localQuotaConfigured(subStore) {
 		if usageMeter, err = OpenUsageMeter(filepath.Join(absDataDir, "usage.db")); err != nil {
 			return nil, fmt.Errorf("usage_api: %w", err)
 		}
@@ -557,6 +582,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	srv.certDiscovered = certDiscovered
 	srv.usageMeter = usageMeter // Start 时启用
+	srv.accounts, srv.feed = accounts, feed
+	if feed != nil {
+		feed.onApplied = quicServer.EnforceNow // 中台侧变化应用后立即断开，不等 5 秒 tick
+	}
+	quicServer.SetAccountTable(accounts)
+	subHandler.Quota = srv.localQuota
+	subStore.SetOnUsersChange(srv.onLocalUsersChange)
 	srv.restartCh = make(chan struct{})
 	if cfg.RemoteAdminV1 == nil || *cfg.RemoteAdminV1 {
 		if trimmedKey := strings.TrimSpace(cfg.AdminKey); len(trimmedKey) >= minAdminKeyLen {
@@ -567,6 +599,62 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	constructed = true
 	return srv, nil
+}
+
+// localQuotaConfigured 返回是否有本地用户设置了流量上限（需要计量才能执行硬限）。
+func localQuotaConfigured(subStore *SubStore) bool {
+	for _, u := range subStore.ListUserSubs() {
+		if u.TrafficLimitBytes > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// meterRequiredLocked 返回 usage_api 关闭时是否仍须计量：C4 或本地流量上限需要本地实时计数（调用方持有 cfgMu）。
+func (s *Server) meterRequiredLocked() bool {
+	return s.feed != nil || (s.subStore != nil && localQuotaConfigured(s.subStore))
+}
+
+// onLocalUsersChange 在本地用户增删改落盘后刷新本地账户条目；新设流量上限而计量未运行时开启计量。
+func (s *Server) onLocalUsersChange() {
+	if s.accounts == nil || s.subStore == nil {
+		return
+	}
+	s.accounts.SetLocal(localAccountEntries(s.subStore.ListUserSubs()))
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.usageMeter != nil || !localQuotaConfigured(s.subStore) {
+		return
+	}
+	m, err := OpenUsageMeter(filepath.Join(s.dataDir, "usage.db"))
+	if err != nil {
+		log.Printf("[QUOTA] [ERROR] local user traffic limit set but metering unavailable: %v", err)
+		return
+	}
+	if s.ready.Load() {
+		s.startUsageLocked(m)
+	} else {
+		s.usageMeter = m // Start 时启动落盘协程
+		s.quicServer.SetUsageMeter(m)
+	}
+	log.Printf("[QUOTA] metering enabled for local user traffic limits")
+}
+
+// localQuota 返回本地用户本周期在本节点的真实用量（metered=false 表示未计量）与是否已超额（ADR-0022）。
+func (s *Server) localQuota(u UserSub) (used int64, metered, over bool) {
+	if s == nil || s.accounts == nil || s.quicServer == nil {
+		return 0, false, false
+	}
+	uid := localUID(u.Slug)
+	over = errors.Is(s.accounts.Check(uid, ""), ErrQuotaExceeded)
+	if m := s.quicServer.usageMeter.Load(); m != nil {
+		n, ok, err := m.PeriodUsed(uid)
+		if err == nil && ok {
+			used, metered = n, true
+		}
+	}
+	return used, metered, over
 }
 
 // syncUserTokensFromSubs 启动时按订阅同步用户 token：有效期总是覆盖为订阅当前的
@@ -700,6 +788,9 @@ func (s *Server) Start() error {
 		s.startUsageLocked(s.usageMeter)
 	}
 	s.cfgMu.Unlock()
+	if s.feed != nil {
+		go s.feed.Run(s.ctx) // 协程恒为 1，随 s.ctx 退出
+	}
 
 	s.ready.Store(true)
 	log.Printf("[EDGE] Server started on %s (TLS + QUIC)", s.cfg.Listen)

@@ -4220,13 +4220,13 @@ func TestEdge_M2_UserSub_NormalAndQuotaEnforcement(t *testing.T) {
 		Token:             userToken,
 		ExpireAt:          time.Now().Add(24 * time.Hour).Unix(),
 		TrafficLimitBytes: limit,
-		TrafficUsedBytes:  0,
 	})
 	if err != nil {
 		t.Fatalf("UpsertUserSub: %v", err)
 	}
 
-	handler := &SubHandler{Store: store}
+	quota := newLocalQuotaHarness(t, store)
+	handler := &SubHandler{Store: store, Quota: quota.srv.localQuota}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/sub/", func(w http.ResponseWriter, r *http.Request) {
 		if !handler.TryServe(w, r) {
@@ -4258,7 +4258,7 @@ func TestEdge_M2_UserSub_NormalAndQuotaEnforcement(t *testing.T) {
 	}
 
 	// 2. Record traffic: 500 KB used (500 KB < 1 MB) -> 200 OK
-	_ = store.RecordTraffic(slug, 500*1024)
+	quota.use(t, slug, 500*1024) // 真实计量路径
 	resp2, err := http.Get(srv.URL + "/sub/" + slug)
 	if err != nil {
 		t.Fatalf("GET /sub/%s: %v", slug, err)
@@ -4269,7 +4269,7 @@ func TestEdge_M2_UserSub_NormalAndQuotaEnforcement(t *testing.T) {
 	}
 
 	// 3. Record more traffic: reaches limit (1 MB total) -> 403 Forbidden
-	_ = store.RecordTraffic(slug, 524*1024)
+	quota.use(t, slug, 524*1024)
 	resp3, err := http.Get(srv.URL + "/sub/" + slug)
 	if err != nil {
 		t.Fatalf("GET /sub/%s: %v", slug, err)

@@ -33,6 +33,7 @@ type s2Env struct {
 
 func newS2Env(t *testing.T) *s2Env {
 	payDB, aeroDB, box, reg, wh, payIn, userSvc, billing := setupTestPaymentEnv(t)
+	userSvc.SetTrafficLedger(newLedger(t, aeroDB)) // 流量接口需要计量库（ADR-0022）
 	mux := http.NewServeMux()
 	NewUserHandler(userSvc).RegisterRoutes(mux)
 	wh.RegisterRoutes(mux)

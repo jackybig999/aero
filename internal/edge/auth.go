@@ -64,6 +64,17 @@ func (v *Validator) Validate(token string) bool {
 	return time.Now().Before(info.ExpiresAt)
 }
 
+// Lookup 区分“不存在”与“已过期”：过期的已知 token 返回 known=true、valid=false（不计入失败封禁，C1 §7）。
+func (v *Validator) Lookup(token string) (known, valid bool) {
+	v.mu.RLock()
+	info, ok := v.tokens[token]
+	v.mu.RUnlock()
+	if !ok {
+		return false, false
+	}
+	return true, time.Now().Before(info.ExpiresAt)
+}
+
 // RemoveToken removes token from in-memory validator
 func (v *Validator) RemoveToken(token string) {
 	v.mu.Lock()

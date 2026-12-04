@@ -127,6 +127,7 @@ func (e *Engine) reconnectOnce(ctx context.Context, stack *StackEngine, host tun
 //   - 节点不可用（关闭 CONNECT-IP、地址池耗尽、连接数满）：至少等待 nodeUnavailableRetry。
 const (
 	authRetryMin           = 15 * time.Second
+	accountBlockedRetry    = time.Minute // 超额/停用：等续费，不再 15 秒一次打节点（ADR-0022）
 	nodeUnavailableRetry   = time.Minute
 	nodeUnavailableCooling = 10 * time.Minute // 不可用节点在此期间不作为换节点的候选
 )
@@ -160,6 +161,9 @@ func (e *Engine) nodeUnavailable(addr string) bool {
 func (e *Engine) rejectionWait(ctx context.Context, r *EdgeRejectError, wait time.Duration) time.Duration {
 	e.setRejection(r)
 	switch {
+	case r.AccountBlocked():
+		e.refreshAfterAuthFailure() // 每分钟至多一次；续费后新订阅/新状态生效即可重连
+		return max(wait, accountBlockedRetry)
 	case r.AuthFailure():
 		e.refreshAfterAuthFailure()
 		return max(wait, authRetryMin)

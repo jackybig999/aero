@@ -6,12 +6,10 @@
 package sub
 
 import (
-	"errors"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 )
 
@@ -87,17 +85,20 @@ func TestPayFix5_Creem_RefundedTransactionStatusIsFull(t *testing.T) {
 
 // ---- R2：首单新开订阅后用户侧赋值失败，重试补齐 ----
 
-// trafficFailStore 在 UpdateTraffic 上注入失败。
-type trafficFailStore struct {
-	UserStore
-	failTraffic atomic.Int32
-}
-
-func (f *trafficFailStore) UpdateTraffic(id uint64, used, limit int64) error {
-	if f.failTraffic.Add(-1) >= 0 {
-		return errors.New("injected traffic failure")
+// failTrafficReset 在账户周期存储（usage.db traffic_period）上注入写入失败，返回撤销函数。
+// 流量限额只经按订单幂等的 ResetTrafficForOrder 写入（ADR-0022），旧的 UpdateTraffic 已删除。
+func (e *s2Env) failTrafficReset() (restore func()) {
+	e.t.Helper()
+	db := e.userSvc.traffic.db
+	if _, err := db.Exec(`CREATE TRIGGER pf5_fail_reset_i BEFORE INSERT ON traffic_period BEGIN SELECT RAISE(ABORT, 'injected traffic failure'); END;
+		CREATE TRIGGER pf5_fail_reset_u BEFORE UPDATE ON traffic_period BEGIN SELECT RAISE(ABORT, 'injected traffic failure'); END;`); err != nil {
+		e.t.Fatal(err)
 	}
-	return f.UserStore.UpdateTraffic(id, used, limit)
+	return func() {
+		if _, err := db.Exec(`DROP TRIGGER pf5_fail_reset_i; DROP TRIGGER pf5_fail_reset_u;`); err != nil {
+			e.t.Fatal(err)
+		}
+	}
 }
 
 // pf5PlanTraffic 是测试里给套餐 1 设的流量（与默认 100GB 不同，才看得出是否按套餐写入）。
@@ -124,12 +125,15 @@ func (e *s2Env) assertFirstOrderUserState(uid uint64, msg string) {
 	if exp := e.subExpiry(uid); !u.ExpireAt.Equal(exp) {
 		e.t.Fatalf("%s: user expiry %s, want subscription expiry %s", msg, u.ExpireAt, exp)
 	}
-	tr, err := e.aeroDB.GetTraffic(uid)
+	p, err := e.userSvc.traffic.TrafficPeriod(u)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if tr.LimitBytes != pf5PlanTraffic {
-		e.t.Fatalf("%s: user traffic limit %d, want plan traffic %d", msg, tr.LimitBytes, pf5PlanTraffic)
+	if p.LimitBytes != pf5PlanTraffic {
+		e.t.Fatalf("%s: user traffic limit %d, want plan traffic %d", msg, p.LimitBytes, pf5PlanTraffic)
+	}
+	if p.Gen != 1 { // 按订单幂等：重试不会再开一次周期（已用量不会被二次清零）
+		e.t.Fatalf("%s: traffic period generation %d, want exactly 1 reset for the order", msg, p.Gen)
 	}
 	e.assertMonthsAhead(uid, 1, msg)
 }
@@ -153,20 +157,27 @@ func TestPayFix5_CreateThenUserUpdateFailsReconciled(t *testing.T) {
 	e.assertFirstOrderUserState(u.ID, "reconciled after UpdateUser failure")
 }
 
-// 新开订阅后 UpdateTraffic 失败：对账重试同样补齐流量上限，且不再新开或续期。
+// 流量写入失败：对账重试同样补齐流量上限，且不重复新开或续期。
+// 流量（账户周期）现在于续期/新开写入之前按订单幂等地重置（ADR-0022），失败时整单未开通，
+// 重试时不会出现“已新开、流量没写”的中间态；对账后限额按套餐、只开一条订阅、只续 1 个月。
 // （首单已 completed 后的重投只回“已完成”，补履约统一由对账循环负责，与第 2 轮起的设计一致。）
 func TestPayFix5_CreateThenTrafficUpdateFailsReconciled(t *testing.T) {
 	e := newS2Env(t)
 	e.configureCreem()
 	e.setPlanTraffic()
-	fs := &trafficFailStore{UserStore: e.aeroDB}
-	e.wh.userStore = fs
 	u, _ := e.user("pf5_r2b", false)
 	e.newOrder(pf4CreemOrderNo, u.ID, 1, 1000)
-	fs.failTraffic.Store(1)
+	restore := e.failTrafficReset()
 	if rec := e.webhook(creemSample(creemSampleCheckoutCompleted)); rec.Code < 500 {
 		t.Fatalf("fulfillment failure must surface as 5xx, got %d %s", rec.Code, rec.Body.String())
 	}
+	if subs, _ := e.aeroDB.ListSubscriptions(u.ID); len(subs) != 0 {
+		t.Fatalf("traffic write failed before any subscription write, got %d subscriptions", len(subs))
+	}
+	if n, err := e.wh.ReconcileUnfulfilledOrders(); err != nil || n != 0 {
+		t.Fatalf("reconcile while the traffic store still fails must not fulfill: %d %v", n, err)
+	}
+	restore()
 	if n, err := e.wh.ReconcileUnfulfilledOrders(); err != nil || n != 1 {
 		t.Fatalf("reconcile must fulfill the order: %d %v", n, err)
 	}

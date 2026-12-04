@@ -1,8 +1,8 @@
 # 错误码注册表（§4.5）初稿：新增错误码先登记再进契约
 EDGE_AUTH_INVALID_TOKEN:    {http: 401, desc: "token 签名或格式无效"}
-EDGE_AUTH_TOKEN_EXPIRED:    {http: 401, desc: "token 已过期"}
-EDGE_AUTH_TOKEN_REVOKED:    {http: 401, desc: "token 已吊销"}
-EDGE_QUOTA_EXCEEDED:        {http: 403, desc: "流量配额用尽"}
+EDGE_AUTH_TOKEN_EXPIRED:    {http: 401, desc: "token 已过期或账户已到期（已知 token，不计失败封禁，C4）"}
+EDGE_AUTH_TOKEN_REVOKED:    {http: 401, desc: "token 已吊销或账户已停用（已知 token，不计失败封禁，C4）"}
+EDGE_QUOTA_EXCEEDED:        {http: 403, desc: "账户本周期流量配额用尽（已知 token，不计失败封禁，C4）"}
 EDGE_DEVICE_LIMIT:          {http: 403, desc: "超过同时在线设备数"}
 EDGE_CLASS_NOT_ALLOWED:     {http: 403, desc: "token 未授权该流量场景"}
 EDGE_UNSUPPORTED_CLASS:     {http: 400, desc: "Aero-Class 取值无效或为保留值（browser、game）"}

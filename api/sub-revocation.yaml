@@ -1,0 +1,168 @@
+openapi: 3.1.0
+info:
+  title: AERO sub account-state / revocation feed (C4)
+  version: 1.0.0
+  description: |
+    状态：draft（2026-12-03，实现先于用户最终确认；依据用户 2026-12-03 第二批裁决与 ADR-0022）。
+    用途：edge 拉取中台签名的“账户状态 / 吊销列表”。这是 ADR-0002 备选 3 已登记的吊销列表拉取，
+    也是 ADR-0011/0016“edge 不调用中台”的唯一例外（ADR-0022）。中台不向 edge 推送账户状态。
+
+    方向与开关：edge → sub（edge 拉取，只读）。edge 配置 `feed_url` 与 `feed_key` 均非空时开启；
+    未配置时关闭（独立节点，ADR-0016），只执行本地用户、/admin/subs 与 token 自带的到期。
+
+    传输：只用 `https://`；edge 按 `feed_url` 的主机名严格校验中台证书（TLS ≥1.2，不接受自签名、
+    不提供跳过校验的开关）。中台 **MUST** 有域名与有效证书（可经 Cloudflare 或反向代理终止 TLS），
+    见 deploy/README 的中台部署说明。
+
+    鉴权：`Authorization: Bearer <feed_key>`。feed_key 每节点独立、只读，与管理密钥、计量只读密钥、
+    用户 token 互不复用（ADR-0002 凭证分离）。中台纳管节点时生成并经 `aero-edge config set feed_key -`
+    写入；手工安装的节点由运维执行 `aero-edge config set feed_url <url>` 与 `aero-edge config set feed_key -`（标准输入）。中台按节点保存（SecretBox
+    加密），常量时间比较。密钥缺失或错误：返回 404（与未知路径不可区分），并计入中台登录失败限速。
+
+    响应真实性：响应体是签名信封 `FeedEnvelope`。签名为 Ed25519（RFC 8032），签名输入是
+    **ASCII 前缀 `aero-feed1.` 加上 `payload` 字段的 base64url 字符串**（与 C3 token 的 `aero1.` 区分，
+    防止跨协议混用）；密钥与 C3 `iss=sub` 相同，edge 用配置 `token_issuers` 中 `kid` 对应的公钥验证。
+    edge **MUST** 先验签再解析载荷；拒绝：签名无效、kid 未配置、`node_id` 与本节点不符、
+    `issued_at_ms` 早于已接受的最大值（防重放/回滚）、`v` 不为 1。被拒绝的响应不改变本地状态。
+
+    增量游标：`since` 取上次响应的 `next`。中台返回 `rev > since` 的条目，按 `rev` 升序。以下情况
+    中台返回全量快照（`full: true`，从 rev 最小的存活条目开始分页）：`since=0`；`since` 早于中台的
+    压缩点（已清除的删除标记）；`since` 大于中台当前最大 rev（中台数据回滚或重建）。
+    edge 收到 `full: true` 的首页时开始暂存新表，后续页以 `since=next&snapshot=1` 拉取并合入暂存表，
+    直到 `has_more=false` 时用暂存表整体替换本地表；替换完成前继续使用旧表。`snapshot=1` 表示“同一份快照的
+    后续页”：中台对它不再按压缩点判全量（否则只要存活条目的 rev 低于压缩点，续拉页又从 rev 0 开始，快照永远
+    完成不了），按增量规则返回 `rev > since` 的条目（含删除标记，`full: false`），且不长轮询；只有 `since`
+    大于中台当前最大 rev 时仍返回新的全量快照（edge 重新暂存）。
+
+    长轮询：`wait` > 0 且没有 `rev > since` 的条目时，中台挂起到有新 rev 或 `wait` 秒后返回空页
+    （`entries` 为空，`next = since`）。中台挂起请求数上限 = 已登记节点数 × 2（至少 4），超出返回
+    429 + Retry-After。edge 请求超时 = wait + 10 秒；有变化或空页时立即续拉；错误时指数退避 2s→60s。
+
+    上限：`limit` 默认 500、最大 1000（超出按 1000 处理）；单页响应体 ≤ 4 MiB；edge 单轮最多 50 页；
+    每账户 `token_sha256` ≤ 64 个。
+
+    中台不可达（fail 策略）：edge **不** fail-closed。继续使用最后一次校验通过的状态表（持久化于
+    数据目录，0600 原子写，重启后先加载再拉取）；到期继续按本地 `expire_at` 与 token `exp` 执行；
+    单节点硬限继续按最后一次下发的额度与本地实时计数执行（离线期间其他节点的增量不计入）。
+    已知后果：中台不可达期间，续费、重置流量等恢复不会到达节点；只经本接口下发 token 的新账户在
+    恢复前无法连接。edge 在 C13 `/admin/v1/status` 报告 `feed_enabled`、`feed_last_ok`、`feed_rev`。
+
+    执行（edge）：
+    - `state=expired` 或本地时间 ≥ `expire_at`（非 0）：拒绝 401 `EDGE_AUTH_TOKEN_EXPIRED`；
+    - `state=quota_exceeded`，或单节点硬限（本节点本周期计量 + `used_elsewhere_bytes` ≥ `limit_bytes`）：
+      拒绝 403 `EDGE_QUOTA_EXCEEDED`；
+    - `state=disabled`，或签名 token 的 `jti` 在 `jti_revoked`：拒绝 401 `EDGE_AUTH_TOKEN_REVOKED`；
+    - 以上三类是“本中台签发的已知 token”，**不计入失败封禁**；未知 token 仍按 C1 计入失败封禁。
+    - 已建立的连接在状态生效后立即重查断开（每次应用新条目后执行一次）；本地触发的到期与单节点硬限由执行器在 5 秒内断开。
+    - 不透明 token：`sha256(token)` 命中某账户的 `token_sha256` 且状态不是 disabled 时视为有效，
+      计量 uid 取该账户 `uid`（iss=sub）。
+
+    断开延迟（2026-12-04 本机网络命名空间端到端实测，tmp/_e2e）：中台侧变化下发到节点约 0.1 秒（新连接随即被拒）；
+    已建立连接在应用后立即断开——中台改到期→断开实测 ≤10 毫秒（4 次）；单节点硬限越限→断开实测 0.83 秒
+    （上界 5 秒，执行器 tick，与拉取无关）；中台不可达时本地到期→断开 ≤5 秒（实测 1.5 秒）；续费履约→新连接可用约 30 毫秒。
+    跨节点合计超额约一个计量周期（≈2.5 分钟，估算）。
+
+    删除：账户删除时下发一次 `state=disabled`（rev 前进），之后不出现在全量快照中。
+servers:
+  - url: https://{mid}
+    variables:
+      mid:
+        default: mid.example.com
+security:
+  - feedKey: []
+paths:
+  /v1/edge/feed:
+    get:
+      operationId: getAccountFeed
+      summary: 账户状态 / 吊销列表（签名、增量游标、长轮询）
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema: { type: integer, format: int64, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, default: 500, description: "最大 1000，超出按 1000 处理" }
+        - name: wait
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, maximum: 25, default: 0, description: "长轮询秒数；超出按 25 处理" }
+        - name: snapshot
+          in: query
+          required: false
+          schema: { type: integer, enum: [0, 1], default: 0, description: "1 = 全量快照的后续页（edge 暂存中）；不按压缩点判全量、不长轮询（2026-12-04 追加）" }
+      responses:
+        "200":
+          description: 签名信封
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FeedEnvelope" }
+        "404":
+          description: 密钥缺失或错误（与未知路径不可区分）
+        "429":
+          description: 挂起的长轮询请求数达到上限，或鉴权失败限速
+          headers:
+            Retry-After: { schema: { type: integer } }
+components:
+  securitySchemes:
+    feedKey:
+      type: http
+      scheme: bearer
+      description: 每节点独立的只读 feed_key（与管理密钥、计量只读密钥、用户 token 互不复用）
+  schemas:
+    FeedEnvelope:
+      type: object
+      required: [kid, payload, sig]
+      additionalProperties: false
+      properties:
+        kid: { type: string, pattern: "^[a-z0-9-]{1,32}$" }
+        payload: { type: string, description: "FeedPayload 的 UTF-8 JSON 字节的 base64url（无填充）" }
+        sig: { type: string, description: "Ed25519 对 'aero-feed1.' + payload 的签名，base64url 无填充，64 字节" }
+    FeedPayload:
+      type: object
+      required: [v, kid, node_id, issued_at_ms, since, next, has_more, full, entries, jti_revoked]
+      properties:
+        v: { const: 1 }
+        kid: { type: string, description: "须与信封 kid 相同" }
+        node_id: { type: string, description: "'fk-' + SHA-256(feed_key) 小写 hex 的前 16 个字符；中台按通过鉴权的 feed_key 计算，edge 按自己配置的 feed_key 计算并比对（防止把发给其他节点的响应重放到本节点，不需要额外配置）" }
+        issued_at_ms: { type: integer, format: int64, description: "Unix 毫秒；edge 拒绝早于已接受最大值的响应" }
+        since: { type: integer, format: int64 }
+        next: { type: integer, format: int64, description: "下次请求的 since" }
+        has_more: { type: boolean }
+        full: { type: boolean, description: "true 表示全量快照（见描述）" }
+        entries:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/AccountEntry" }
+        jti_revoked:
+          type: array
+          description: 已吊销的签名 token（C3 第 5 步）；exp 之后可丢弃
+          items:
+            type: object
+            required: [jti, exp]
+            properties:
+              jti: { type: string }
+              exp: { type: integer, format: int64 }
+    AccountEntry:
+      type: object
+      required: [uid, rev, state, expire_at, quota, token_sha256]
+      properties:
+        uid: { type: string, description: "与 C3 token uid、C6 计量 uid 相同" }
+        rev: { type: integer, format: int64, description: "全局单调；edge 丢弃 rev ≤ 已存值的条目" }
+        state:
+          type: string
+          enum: [active, expired, quota_exceeded, disabled]
+        expire_at: { type: integer, format: int64, description: "账户到期 Unix 秒；0 = 不限（管理员）" }
+        quota:
+          type: object
+          required: [window_start, limit_bytes, used_elsewhere_bytes]
+          properties:
+            window_start: { type: integer, format: int64, description: "本周期起点 Unix 秒（续费或重置时刻）；edge 从该时刻所在 UTC 小时起计本地用量" }
+            limit_bytes: { type: integer, format: int64, description: "-1 = 不限" }
+            used_elsewhere_bytes: { type: integer, format: int64, minimum: 0, description: "本周期在其他节点上的用量（按请求节点渲染）；变化 ≥ max(limit 的 1%, 64 MiB) 或状态变化才前进 rev" }
+        token_sha256:
+          type: array
+          maxItems: 64
+          description: 该账户全部不透明 token 的 SHA-256（小写 hex）
+          items: { type: string, pattern: "^[0-9a-f]{64}$" }

@@ -333,7 +333,8 @@ func NewFSWebHandler(embeddedFS fs.FS, p WebPaths, api http.Handler) http.Handle
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upath := path.Clean("/" + strings.TrimPrefix(r.URL.Path, "/"))
 
-		if upath == "/health" || upath == "/healthz" || upath == "/metrics" || strings.HasPrefix(upath, "/api/") || strings.HasPrefix(upath, "/sub/") {
+		// /v1/edge/feed：C4 账户状态拉取（节点以 feed_key 鉴权，不经会话 Gate，ADR-0022）
+		if upath == "/health" || upath == "/healthz" || upath == "/metrics" || strings.HasPrefix(upath, "/api/") || strings.HasPrefix(upath, "/sub/") || upath == "/v1/edge/feed" {
 			api.ServeHTTP(w, r)
 			return
 		}

@@ -737,6 +737,7 @@ function renderUsers() {
       <td><span class="tag ${u.status ? 'tag-green' : 'tag-red'}">${u.status ? '正常' : '停用'}</span></td>
       <td>
         ${!u.is_staff ? `<button class="btn btn-sm" style="color:var(--green);border-color:var(--green)" onclick="openRenewModal(${u.id}, '${escapeHtml(u.username)}')">续费</button>` : ''}
+        ${!u.is_staff ? `<button class="btn btn-sm" title="已用流量清零，限额不变，周期从现在开始（手动续期不会重置流量）" onclick="resetTraffic(${u.id}, '${escapeHtml(u.username)}')">重置流量</button>` : ''}
         <button class="btn btn-sm" onclick="editUser(${u.id})">编辑</button>
         ${(u.id !== 1 && u.username !== 'admin') ? `<button class="btn btn-sm btn-danger" onclick="delUser(${u.id})">删除</button>` : `<button class="btn btn-sm" disabled style="opacity:0.35;cursor:not-allowed" title="内置超级管理员禁止删除">内置</button>`}
       </td>
@@ -849,6 +850,18 @@ async function submitRenew() {
     alert(`续费失败: ${e.message}`);
   }
 }
+
+// 重置流量（ADR-0022）：已用清零、限额不变、周期起点 = 现在；写审计日志，节点约 7 秒内恢复连接
+window.resetTraffic = async (id, username) => {
+  if (!await modalConfirm(`确认把用户 ${username} 本周期已用流量清零？限额不变，周期从现在开始。`, '重置流量')) return;
+  try {
+    await apiCall(`/users/${id}/traffic/reset/`, { method: 'POST' });
+    alert('已重置流量');
+    loadUsers();
+  } catch (e) {
+    alert(`重置失败: ${e.message}`);
+  }
+};
 
 window.delUser = async (id) => {
   if (!await modalConfirm(`确认彻底删除用户 #${id}？`, '删除用户')) return;

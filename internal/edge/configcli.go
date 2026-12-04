@@ -34,7 +34,7 @@ var (
 const minAdminKeyLen = 32
 
 // configKeys 是允许经命令行修改的配置项（其余配置由 edge 自己维护）。
-var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "token_issuer", "congestion_control"}
+var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "token_issuer", "congestion_control", "feed_url", "feed_key"}
 
 func readConfigMap(path string) (map[string]any, error) {
 	m := map[string]any{}
@@ -110,6 +110,18 @@ func ConfigSet(path, key, value string) (string, error) {
 		}
 		iss[kid] = pub
 		m["token_issuers"] = iss
+	case "feed_url": // C4 账户状态拉取地址（ADR-0022）：只接受 https + 域名；空串关闭 C4
+		if value != "" {
+			if err := validFeedURL(value); err != nil {
+				return "", err
+			}
+		}
+		m["feed_url"] = value
+	case "feed_key": // C4 只读密钥（经标准输入传入，不出现在命令行）；空串关闭 C4
+		if value != "" && !adminKeyRe.MatchString(value) {
+			return "", fmt.Errorf("feed key must be %d-128 characters of [A-Za-z0-9_-]", minAdminKeyLen)
+		}
+		m["feed_key"] = value
 	case "congestion_control":
 		if !ValidCongestionControl(value) {
 			return "", fmt.Errorf("congestion_control must be lossy or cubic")
@@ -154,7 +166,7 @@ func ConfigGet(path, key string) (string, error) {
 			return v, nil
 		}
 		return DefaultCongestionControl, nil
-	case "domain", "listen", "admin_key", "usage_api", "remote_admin_v1", "connect_ip", "metering_key", "node_id", "cert_file", "key_file", "data_dir":
+	case "domain", "listen", "admin_key", "usage_api", "remote_admin_v1", "connect_ip", "metering_key", "node_id", "cert_file", "key_file", "data_dir", "feed_url":
 		if v, ok := m[key]; ok && v != nil {
 			return fmt.Sprint(v), nil
 		}

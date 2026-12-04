@@ -309,6 +309,10 @@ function friendlyConnectError(raw) {
   if (raw.includes('wintun.dll')) return t('errNoWintunDll') // 缺少或无法加载 wintun.dll
   if (raw.includes('not elevated')) return t('errNeedAdmin') // 没有管理员权限
   if (raw.includes('create wintun adapter')) return t('errTunCreate') // 驱动层创建失败
+  // 账户状态（C4，ADR-0022）：续费或管理员操作后自动恢复
+  if (raw.includes('EDGE_QUOTA_EXCEEDED')) return t('errQuotaExceeded')
+  if (raw.includes('EDGE_AUTH_TOKEN_REVOKED')) return t('errAccountDisabled')
+  if (raw.includes('EDGE_AUTH_TOKEN_EXPIRED')) return t('errAccountExpired')
   return raw
 }
 

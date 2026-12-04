@@ -1090,3 +1090,25 @@ func TestPayment_ValidateAndNormalize(t *testing.T) {
 		t.Fatalf("expected 400 Bad Request on invalid channel config, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// 套餐流量配置非法（0）时下单即拒绝（409），不让用户付款后才转人工。
+func TestCheckout_RejectsMisconfiguredPlan(t *testing.T) {
+	_, aeroDB, _, _, _, payInHandler, userSvc, _ := setupTestPaymentEnv(t)
+	zero := int64(0)
+	if err := aeroDB.UpdatePlan(1, nil, nil, &zero, nil, nil); err != nil {
+		t.Fatalf("update plan: %v", err)
+	}
+	u, err := userSvc.Register(CreateUserParams{Username: "bad_plan_user", Password: "Password123#", Email: "badplan@aero-net.com"})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/orders/checkout/", bytes.NewReader([]byte(`{"plan_id": 1, "channel": "creem"}`)))
+	req.Header.Set("Authorization", "Bearer "+userSvc.GenerateSessionToken(u))
+	req = req.WithContext(WithUser(req, u.ID, false)) // 身份由 Gate 写入上下文
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	payInHandler.Checkout(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for misconfigured plan, got %d: %s", w.Code, w.Body.String())
+	}
+}

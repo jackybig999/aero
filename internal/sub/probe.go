@@ -1401,7 +1401,17 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 		}
 		adminKey = k
 	}
-	if err := configureEdge(client, domain, adminKey, customPort, svc.issuer); err != nil {
+	// C4：每次安装生成新的 feed_key（中台只存哈希）；未配置 -feed-url 时节点不开启 C4
+	feedKey := ""
+	if svc.feedURL != "" {
+		k, err := randomHex(32)
+		if err != nil {
+			globalTaskManager.Finish(taskID, "failed", err.Error())
+			return
+		}
+		feedKey = k
+	}
+	if err := configureEdge(client, domain, adminKey, customPort, svc.issuer, svc.feedURL, feedKey); err != nil {
 		errMsg := fmt.Sprintf("写入节点配置失败: %v", err)
 		globalTaskManager.SetStep(taskID, "service_config", "failed", errMsg, 65, "配置失败")
 		globalTaskManager.Finish(taskID, "failed", errMsg)
@@ -1416,6 +1426,9 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 	}
 	ep := EndpointInfo{VPSID: vpsID, Name: cred.Name, Host: domain, IP: cred.IP, Port: port, AdminKey: adminKey,
 		HasAdmin: true, Installed: true, Version: strings.TrimPrefix(tag, "v"), UpdatedAt: time.Now()}
+	if feedKey != "" {
+		ep.FeedKeyHash = sha256Hex(feedKey)
+	}
 	if svc.eps != nil {
 		if err := svc.eps.Upsert(ep); err != nil {
 			globalTaskManager.AppendLog(taskID, "[资产 警告] 记录节点信息失败: "+err.Error())
@@ -1443,6 +1456,12 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 	if got, err := svc.RefreshEndpoint(ctx, vpsID); err == nil {
 		ep = *got
 		globalTaskManager.AppendLog(taskID, fmt.Sprintf("[验收] 管理接口可达：v%s，端口 %d。", got.Version, got.Port))
+		// 纳管即开启计量（ADR-0022 决定 9）：跨节点用量与单节点硬限的 used_elsewhere 依赖各节点 C6
+		if on, err := svc.SetUsageAPI(ctx, vpsID, true); err != nil || !on {
+			globalTaskManager.AppendLog(taskID, fmt.Sprintf("[计量 警告] 开启 usage_api 失败（该节点流量暂不计入跨节点合计）: %v", err))
+		} else {
+			globalTaskManager.AppendLog(taskID, "[计量] 已开启 usage_api。")
+		}
 	} else {
 		globalTaskManager.AppendLog(taskID, "[验收 警告] 服务已启动，但管理接口暂不可达（检查防火墙与 DNS）: "+err.Error())
 	}
@@ -1486,8 +1505,8 @@ AERO_VERSION=%s bash "$T/edge-install.sh"
 	return out, nil
 }
 
-// configureEdge 经 aero-edge config 设置域名、管理密钥（标准输入）、签发公钥与可选主端口。
-func configureEdge(client *ssh.Client, domain, adminKey string, customPort int, issuer *TokenIssuer) error {
+// configureEdge 经 aero-edge config 设置域名、管理密钥（标准输入）、签发公钥、可选主端口与 C4 拉取地址/密钥。
+func configureEdge(client *ssh.Client, domain, adminKey string, customPort int, issuer *TokenIssuer, feedURL, feedKey string) error {
 	set := func(key, value string) error {
 		_, err := runSSHInput(client, "/usr/local/bin/aero-edge config set "+key+" -", value, 15*time.Second)
 		return err
@@ -1500,6 +1519,14 @@ func configureEdge(client *ssh.Client, domain, adminKey string, customPort int, 
 	}
 	if customPort > 0 {
 		if err := set("listen", strconv.Itoa(customPort)); err != nil {
+			return err
+		}
+	}
+	if feedURL != "" && feedKey != "" {
+		if err := set("feed_url", feedURL); err != nil {
+			return err
+		}
+		if err := set("feed_key", feedKey); err != nil {
 			return err
 		}
 	}
@@ -1605,6 +1632,7 @@ fi
 	if svc.eps != nil {
 		if ep, ok := svc.eps.Get(vpsID); ok {
 			ep.Installed = false
+			ep.FeedKeyHash = "" // 卸载后该节点的 C4 密钥立即失效
 			ep.UpdatedAt = time.Now()
 			_ = svc.eps.Upsert(ep)
 		}

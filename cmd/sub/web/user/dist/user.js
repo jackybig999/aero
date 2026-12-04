@@ -270,11 +270,17 @@
     const listEl = document.getElementById('subList');
     listEl.innerHTML = '<div style="color:var(--muted);padding:14px">正在获取最新订阅...</div>';
     try {
+      // 本周期流量（ADR-0022）：与订阅并行获取；失败不影响订阅展示
+      const trafficReq = currentUser && currentUser.id
+        ? apiRequest(`/users/${currentUser.id}/traffic/`).then(r => r.data || null).catch(() => null)
+        : Promise.resolve(null);
       const resp = await apiRequest('/user/subscription');
       const data = resp.data || resp;
+      data.traffic = await trafficReq;
       renderSubscription(data);
     } catch (err) {
-      listEl.innerHTML = `<div style="color:var(--red);padding:14px">获取订阅失败: ${err.message}</div>`;
+      const msg = /quota exceeded/i.test(err.message) ? '本周期流量已用完，请续费（续费后流量重新计算）' : err.message;
+      listEl.innerHTML = `<div style="color:var(--red);padding:14px">获取订阅失败: ${msg}</div>`;
     }
   }
 
@@ -304,8 +310,11 @@
     if (expVal && expVal > 0) {
       expire = new Date(expVal * 1000).toLocaleDateString('zh-CN');
     }
-    const trafficUsed = data.traffic_used_human || '0 MB';
-    const trafficLimit = data.traffic_limit_human || (data.limit_bytes ? (data.limit_bytes / (1024*1024*1024)).toFixed(0) + ' GB' : '无限制');
+    // 流量来自 GET /users/{id}/traffic/：本周期（续费时刻起）已用量与限额，-1 为不限
+    const fmtBytes = (b) => b >= 1024 ** 3 ? (b / 1024 ** 3).toFixed(2) + ' GB' : (b / 1024 ** 2).toFixed(1) + ' MB';
+    const tv = data.traffic;
+    const trafficUsed = tv ? fmtBytes(tv.used_bytes || 0) : '—';
+    const trafficLimit = !tv ? '—' : (tv.limit_bytes < 0 ? '无限制' : fmtBytes(tv.limit_bytes));
     const serverCount = data.servers.length;
 
     const serversTableHtml = `

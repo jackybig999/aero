@@ -25,12 +25,12 @@ import (
 // 热路径：每个会话开始时取得该 uid 的 usageCell，之后每个报文只做原子加法；后台每分钟把计数原子取出并
 // 写入 SQLite。每个 (uid, 小时) 只存一行，数值变化时分配新的单调序号，游标“seq > cursor”即可取到全部
 // 有变化的小时（消费方按三元组覆盖写入）；逐次追加会使 90 天保留期累积上千万行。
-// 只计量签名 token（有 uid）；过渡期内的不透明 token 不计量（sub 只处理 iss=sub 的记录）。
+// 签名 token 按载荷 uid 计量；不透明 token 经 C4 的 token 哈希映射到账户 uid 后按 iss=sub 计量（ADR-0022）。
 
 const (
 	usageRetention     = 90 * 24 * time.Hour // PROJECT_RULES §6.11
 	usageFlushInterval = time.Minute
-	usageSchemaVersion = 1
+	usageSchemaVersion = 2
 	usagePageMax       = 1000
 )
 
@@ -64,7 +64,10 @@ type UsageMeter struct {
 	store *usageStore
 	mu    sync.Mutex
 	cells map[string]*usageCell // uid → cell
-	now   func() time.Time
+	// flushMu 串行化 Flush 与周期计数的读写：未落盘计数要么已计入 period_usage、要么仍在内存，
+	// 读取（库 + pending）与按 −pending 开新周期都不会与落盘交错而多算或少算。
+	flushMu sync.Mutex
+	now     func() time.Time
 }
 
 // OpenUsageMeter 打开 dataDir/usage.db。
@@ -96,11 +99,154 @@ func (m *UsageMeter) Cell(token string) *usageCell {
 	return c
 }
 
+// CellFor 返回 uid 的计数单元（不透明 token 经 C4 映射到 uid 后使用）。
+func (m *UsageMeter) CellFor(uid, iss string) *usageCell {
+	if m == nil || !uidPattern.MatchString(uid) {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.cells[uid]
+	if !ok {
+		c = &usageCell{uid: uid, iss: iss}
+		m.cells[uid] = c
+	}
+	return c
+}
+
+// pending 返回 uid 尚未落盘的计数（属于当前小时）。
+func (m *UsageMeter) pending(uid string) int64 {
+	m.mu.Lock()
+	c := m.cells[uid]
+	m.mu.Unlock()
+	if c == nil {
+		return 0
+	}
+	return c.up.Load() + c.down.Load()
+}
+
+// SyncPeriods 让 period_usage 与当前周期集合一致（want: uid → 周期起点 Unix 秒）。
+// 首次出现的 uid：以保留期内已有记录自起点所在小时起的合计为初值（未落盘计数读取时另加），
+// 宁可多算起点所在小时里起点之前的流量，也不漏算节点首次同步之前的流量。
+// 起点变化（续费/重置）：起点所在小时早于当前小时时同上；起点在当前小时内时以 −未落盘计数
+// 为初值，只计此后的流量（不把续费前同一小时的流量算进新周期）。
+// 不在 want 中的计数删除。period_usage 不受 90 天保留期清理（ADR-0022）。
+func (m *UsageMeter) SyncPeriods(want map[string]int64) error {
+	if m == nil {
+		return nil
+	}
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	have := map[string]int64{}
+	rows, err := m.store.db.Query(`SELECT uid, window_start FROM period_usage`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var uid string
+		var w int64
+		if err := rows.Scan(&uid, &w); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		have[uid] = w
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	curHour := m.now().UTC().Truncate(time.Hour).Unix()
+	var errs []error
+	for uid, w := range want {
+		old, existed := have[uid]
+		if existed && old == w {
+			continue
+		}
+		hour := time.Unix(w, 0).UTC().Truncate(time.Hour).Unix()
+		var err error
+		if existed && hour >= curHour {
+			_, err = m.store.db.Exec(`INSERT INTO period_usage (uid, window_start, bytes) VALUES (?, ?, ?)
+				ON CONFLICT (uid) DO UPDATE SET window_start = excluded.window_start, bytes = excluded.bytes`, uid, w, -m.pending(uid))
+		} else {
+			_, err = m.store.db.Exec(`INSERT INTO period_usage (uid, window_start, bytes)
+				SELECT ?, ?, COALESCE(SUM(bytes_up + bytes_down), 0) FROM usage WHERE uid = ? AND period_start >= ?
+				ON CONFLICT (uid) DO UPDATE SET window_start = excluded.window_start, bytes = excluded.bytes`, uid, w, uid, hour)
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for uid := range have {
+		if _, ok := want[uid]; !ok {
+			if _, err := m.store.db.Exec(`DELETE FROM period_usage WHERE uid = ?`, uid); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// PeriodUsed 返回 uid 当前周期在本节点的累计字节（含未落盘计数）；ok=false 表示尚未 SyncPeriods。
+func (m *UsageMeter) PeriodUsed(uid string) (int64, bool, error) {
+	if m == nil {
+		return 0, false, nil
+	}
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	var n int64
+	err := m.store.db.QueryRow(`SELECT bytes FROM period_usage WHERE uid = ?`, uid).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	n += m.pending(uid)
+	if n < 0 {
+		n = 0
+	}
+	return n, true, nil
+}
+
+// PeriodUsage 一次读出全部已同步 uid 的本周期累计字节（含未落盘计数），供执行器每个 tick 使用。
+func (m *UsageMeter) PeriodUsage() (map[string]int64, error) {
+	if m == nil {
+		return nil, nil
+	}
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+	rows, err := m.store.db.Query(`SELECT uid, bytes FROM period_usage`)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for rows.Next() {
+		var uid string
+		var n int64
+		if err := rows.Scan(&uid, &n); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out[uid] = n
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	for uid, n := range out {
+		if n += m.pending(uid); n < 0 {
+			n = 0
+		}
+		out[uid] = n
+	}
+	return out, nil
+}
+
 // Flush 把全部单元的计数写入当前小时（取出并清零，原子）。写入失败时把计数加回，下次重试。
 func (m *UsageMeter) Flush() error {
 	if m == nil {
 		return nil
 	}
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
 	period := m.now().UTC().Truncate(time.Hour).Unix()
 	m.mu.Lock()
 	cells := make([]*usageCell, 0, len(m.cells))
@@ -272,6 +418,18 @@ PRAGMA user_version = 1;`); err != nil {
 			return nil, fmt.Errorf("migrate usage store: %w", err)
 		}
 	}
+	if version < 2 { // v2：当前周期累计（单节点硬限，不随 usage 清理）
+		if _, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS period_usage (
+	uid          TEXT PRIMARY KEY,
+	window_start INTEGER NOT NULL,
+	bytes        INTEGER NOT NULL
+);
+PRAGMA user_version = 2;`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate usage store v2: %w", err)
+		}
+	}
 	return &usageStore{db: db}, nil
 }
 
@@ -294,6 +452,9 @@ func (s *usageStore) add(uid, iss string, period, up, down int64) error {
 	if _, err := tx.Exec(`INSERT INTO usage (uid, iss, period_start, bytes_up, bytes_down, seq) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (uid, period_start) DO UPDATE SET bytes_up = bytes_up + excluded.bytes_up,
 			bytes_down = bytes_down + excluded.bytes_down, seq = excluded.seq`, uid, iss, period, up, down, next); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE period_usage SET bytes = bytes + ? WHERE uid = ?`, up+down, uid); err != nil {
 		return err
 	}
 	return tx.Commit()

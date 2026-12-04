@@ -519,9 +519,30 @@ func TestConsoleAPI_UserHardening_EmailAndDirectURLAndSignature(t *testing.T) {
 	}
 	assertSubConforms(t, subRec.Body.Bytes())
 
-	// 3. Record traffic usage and assert signature remains valid
-	if err := srv.subStore.RecordTraffic(slug, 1024*1024*50); err != nil {
-		t.Fatalf("RecordTraffic: %v", err)
+	// 3. 经真实计量路径产生 50MB 用量（创建带上限的用户时计量自动开启）
+	meter := srv.quicServer.usageMeter.Load()
+	if meter == nil {
+		t.Fatal("metering not enabled for local user traffic limit")
+	}
+	userTok, _ := res["token"].(string)
+	if err := srv.accounts.RefreshQuota(meter); err != nil {
+		t.Fatal(err)
+	}
+	srv.quicServer.usageCell(userTok).Add(1024*1024*50, 0)
+	if err := srv.accounts.RefreshQuota(meter); err != nil {
+		t.Fatal(err)
+	}
+	listRec2 := httptest.NewRecorder()
+	srv.ServeHTTP(listRec2, listReq.Clone(listReq.Context()))
+	var list struct {
+		Users []struct {
+			Used   *int64 `json:"traffic_used_bytes"`
+			Status string `json:"status"`
+		} `json:"users"`
+	}
+	if err := json.Unmarshal(listRec2.Body.Bytes(), &list); err != nil || len(list.Users) != 1 || list.Users[0].Used == nil ||
+		*list.Users[0].Used != 1024*1024*50 || list.Users[0].Status != "active" {
+		t.Errorf("console list must show real usage: %s", listRec2.Body.String())
 	}
 
 	subReq2 := httptest.NewRequest(http.MethodGet, "/sub/"+slug, nil)
@@ -538,6 +559,22 @@ func TestConsoleAPI_UserHardening_EmailAndDirectURLAndSignature(t *testing.T) {
 		t.Errorf("expected 50MB used traffic, got %d", doc2.TrafficUsedBytes)
 	}
 	assertSubConforms(t, subRec2.Body.Bytes())
+
+	// 4. 用满 100GB：控制台状态为真实的 quota_exceeded，订阅 403
+	srv.quicServer.usageCell(userTok).Add(100*1024*1024*1024, 0)
+	if err := srv.accounts.RefreshQuota(meter); err != nil {
+		t.Fatal(err)
+	}
+	listRec3 := httptest.NewRecorder()
+	srv.ServeHTTP(listRec3, listReq.Clone(listReq.Context()))
+	if !strings.Contains(listRec3.Body.String(), "quota_exceeded") {
+		t.Errorf("console list must report quota_exceeded from metering: %s", listRec3.Body.String())
+	}
+	subRec3 := httptest.NewRecorder()
+	srv.ServeHTTP(subRec3, httptest.NewRequest(http.MethodGet, "/sub/"+slug, nil))
+	if subRec3.Code != http.StatusForbidden {
+		t.Errorf("over-quota sub fetch: %d", subRec3.Code)
+	}
 }
 
 // 新增：旧管理面鉴权加固（M6）。

@@ -359,7 +359,8 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 		t.Fatalf("bootstrap server address %q contains :443 suffix, violating zero-port mandate", doc.Servers[0].Address)
 	}
 
-	handler := &SubHandler{Store: store}
+	quota := newLocalQuotaHarness(t, store)
+	handler := &SubHandler{Store: store, Quota: quota.srv.localQuota}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/sub/", func(w http.ResponseWriter, r *http.Request) {
 		if !handler.TryServe(w, r) {
@@ -407,11 +408,11 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 		Token:             "user_tok_999",
 		ExpireAt:          time.Now().Add(1 * time.Hour).Unix(),
 		TrafficLimitBytes: 1000,
-		TrafficUsedBytes:  500,
 	}
 	if err := store.UpsertUserSub(userSub); err != nil {
 		t.Fatalf("UpsertUserSub: %v", err)
 	}
+	quota.use(t, userSlug, 500) // 真实计量路径
 
 	// Active user: 200 OK
 	respUser, err := http.Get(ts.URL + "/sub/" + userSlug)
@@ -420,10 +421,8 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 	}
 	_ = respUser.Body.Close()
 
-	// Record traffic up to exact limit: 1000 bytes
-	if err := store.RecordTraffic(userSlug, 500); err != nil {
-		t.Fatalf("RecordTraffic: %v", err)
-	}
+	// 计量达到上限：1000 字节
+	quota.use(t, userSlug, 500)
 
 	// Exceeded user: MUST return HTTP 403 Forbidden
 	respExceeded, err := http.Get(ts.URL + "/sub/" + userSlug)
@@ -440,7 +439,6 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 		Token:             "exp_tok",
 		ExpireAt:          time.Now().Add(-10 * time.Minute).Unix(),
 		TrafficLimitBytes: 0,
-		TrafficUsedBytes:  0,
 	}
 	if err := store.UpsertUserSub(expiredSub); err != nil {
 		t.Fatalf("UpsertUserSub expired: %v", err)
@@ -485,7 +483,7 @@ func TestAdversarial_AdminSubsAPI_DualFieldCompatibility(t *testing.T) {
 		"expire_at": 1893456000,
 		"traffic_limit_bytes": 1073741824,
 		"traffic_used_bytes": 1048576
-	}`
+	}` // traffic_used_bytes 已不接受写入（用量只来自计量），旧调用方带上也不报错
 	req1, _ := http.NewRequest(http.MethodPost, srv.URL+"/admin/subs", strings.NewReader(snakePayload))
 	req1.Header.Set("Authorization", "Bearer "+adminKey)
 	req1.Header.Set("Content-Type", "application/json")
@@ -500,7 +498,7 @@ func TestAdversarial_AdminSubsAPI_DualFieldCompatibility(t *testing.T) {
 	if !ok {
 		t.Fatal("alice123456 not found in store")
 	}
-	if savedAlice.TrafficLimitBytes != 1073741824 || savedAlice.TrafficUsedBytes != 1048576 || savedAlice.ExpireAt != 1893456000 {
+	if savedAlice.TrafficLimitBytes != 1073741824 || savedAlice.ExpireAt != 1893456000 {
 		t.Fatalf("snake_case unmarshaling error: %+v", savedAlice)
 	}
 
@@ -527,7 +525,7 @@ func TestAdversarial_AdminSubsAPI_DualFieldCompatibility(t *testing.T) {
 	if !ok {
 		t.Fatal("bob654321 not found in store")
 	}
-	if savedBob.TrafficLimitBytes != 2147483648 || savedBob.TrafficUsedBytes != 2097152 || savedBob.ExpireAt != 1893456000 {
+	if savedBob.TrafficLimitBytes != 2147483648 || savedBob.ExpireAt != 1893456000 {
 		t.Fatalf("camelCase unmarshaling error: %+v", savedBob)
 	}
 

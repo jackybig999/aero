@@ -90,7 +90,6 @@ type upsertSubsAdminReq struct {
 	Token             string      `json:"token"`
 	ExpireAt          int64       `json:"expire_at"`
 	TrafficLimitBytes int64       `json:"traffic_limit_bytes"`
-	TrafficUsedBytes  int64       `json:"traffic_used_bytes"`
 	Servers           []SubServer `json:"servers"`
 	Subs              []UserSub   `json:"subs"`
 }
@@ -101,7 +100,6 @@ func (r *upsertSubsAdminReq) UnmarshalJSON(data []byte) error {
 		*Alias
 		CamelExpireAt     int64 `json:"expireAt"`
 		CamelTrafficLimit int64 `json:"trafficLimitBytes"`
-		CamelTrafficUsed  int64 `json:"trafficUsedBytes"`
 	}{
 		Alias: (*Alias)(r),
 	}
@@ -113,9 +111,6 @@ func (r *upsertSubsAdminReq) UnmarshalJSON(data []byte) error {
 	}
 	if r.TrafficLimitBytes == 0 && aux.CamelTrafficLimit != 0 {
 		r.TrafficLimitBytes = aux.CamelTrafficLimit
-	}
-	if r.TrafficUsedBytes == 0 && aux.CamelTrafficUsed != 0 {
-		r.TrafficUsedBytes = aux.CamelTrafficUsed
 	}
 	return nil
 }
@@ -138,7 +133,6 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 			Token:             req.Token,
 			ExpireAt:          req.ExpireAt,
 			TrafficLimitBytes: req.TrafficLimitBytes,
-			TrafficUsedBytes:  req.TrafficUsedBytes,
 			Servers:           req.Servers,
 		})
 	}

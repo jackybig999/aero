@@ -9,7 +9,7 @@
 | C1 | 数据面 CONNECT-IP | edge → client | RFC 9484 + 扩展参数 | `api/dataplane.md` | URI 模板、`class`/`env` 参数、地址分配、路由通告、Proxy-Status 错误映射 | 会话：请求中 → 已分配 → 运行 → 断开（按原因细分：吊销 / 过期 / 超配额 / 超设备 / 出口失效 / 网络） |
 | C2 | DoH | edge → client | RFC 8484（POST + GET） | 同上 | 记录类型全覆盖、SERVFAIL/NXDOMAIN 语义、体积上限 | — |
 | C3 | 用户 token | sub、edge（本地签发）→ edge、client | JSON Schema + Ed25519 签名规范 | `api/token.md`、`api/token.schema.json` | 线上格式 `aero1.<payload>.<sig>`（签原始字节，无需规范化）、两个签发方、校验顺序与错误码、`kid` 轮换、迁移 | — |
-| C4 | 吊销列表 | sub → edge | OpenAPI（edge 拉取） | `api/sub-revocation.yaml`（未创建） | 签名、版本号、增量游标 | — |
+| C4 | 账户状态 / 吊销列表（draft，2026-12-03，ADR-0022） | sub → edge | OpenAPI（edge 拉取；“edge 不调用中台”的唯一例外） | `api/sub-revocation.yaml` | 签名（`aero-feed1.`）、全局 rev 增量游标与全量快照、长轮询（≤25 秒，挂起数上限）、账户状态（active/expired/quota_exceeded/disabled）、不透明 token 哈希、按节点渲染的 `used_elsewhere_bytes`、中台不可达沿用最后状态 | 账户：active → expired / quota_exceeded / disabled（续费或重置流量回到 active） |
 | C5 | 订阅文档 | edge → client | JSON Schema | `api/subscription.md`、`api/subscription.schema.json` | 节点、候选端口、档位（标准 / 混淆）、ECH 配置、IPv6 声明、场景能力；签名由 edge 节点密钥完成（不再用 token 当 HMAC 密钥） | — |
 | C6 | edge 只读外部接口 | edge → sub（sub 拉取） | OpenAPI 3.1 `/v1/usage`、`/v1/status` | `api/edge-public.yaml` | 按小时聚合的累计值（按 node_id+uid+period_start 覆盖写入，幂等）、游标分页、独立计量只读密钥、未鉴权返回伪装站、限流 60 次/分钟 | — |
 | C7 | edge 本地管理接口 | edge → CLI（deploy/aero）、控制台 | OpenAPI 3.1（仅 unix socket，SO_PEERCRED 限 root/edge uid） | `api/edge-admin.yaml` | 状态、配置修改（edge 原子写入）、管理密钥轮换、本地用户增删、管理员订阅 URL、geo 刷新；CLI 不再直接改文件 | 配置修改 → restart_required |
