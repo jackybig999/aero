@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	ClientVersion = "1.8.3"
+	ClientVersion = "1.0.0"
 	Protocol      = "aero/3.0"
 )
 
