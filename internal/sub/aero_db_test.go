@@ -166,13 +166,14 @@ func TestDualDatabaseIsolationAndLifecycle(t *testing.T) {
 		t.Errorf("expected income user_id %d, got %d", u.ID, incomes[0].UserID)
 	}
 
-	// Test Settle Batch in aeropay.db
-	outEntry, count, err := payDB.SettleBatch("PingPong", "对公收益归集")
-	if err != nil || count == 0 || outEntry == nil {
-		t.Fatalf("SettleBatch failed: count=%d err=%v", count, err)
+	// Test Settle Batch in aeropay.db（需先配置默认结算账户）
+	configureSettlementTarget(t, payDB)
+	outEntries, count, err := payDB.SettleBatch("PingPong", "对公收益归集", "")
+	if err != nil || count == 0 || len(outEntries) != 1 {
+		t.Fatalf("SettleBatch failed: count=%d entries=%d err=%v", count, len(outEntries), err)
 	}
-	if outEntry.AmountCents != 12999 {
-		t.Errorf("expected settled amount 12999, got %d", outEntry.AmountCents)
+	if outEntries[0].AmountCents != 12999 {
+		t.Errorf("expected settled amount 12999, got %d", outEntries[0].AmountCents)
 	}
 
 	// Verify summary in aeropay.db
