@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -305,6 +306,18 @@ func (c *Client) ActualPort() int {
 	return c.actualPort
 }
 
+// 保活间隔范围：每条连接在 [min, max] 内随机取一个值，避免所有客户端都按固定 10 秒发心跳（时间序列上的规律特征）。
+// 上限必须明显小于常见 UDP NAT 超时（约 30 秒）与 MaxIdleTimeout（90 秒）。
+const (
+	keepAlivePeriodMin = 10 * time.Second
+	keepAlivePeriodMax = 15 * time.Second
+)
+
+// keepAlivePeriod 返回本次拨号使用的保活间隔，范围 [keepAlivePeriodMin, keepAlivePeriodMax)。
+func keepAlivePeriod() time.Duration {
+	return keepAlivePeriodMin + rand.N(keepAlivePeriodMax-keepAlivePeriodMin)
+}
+
 // Dial 建立 QUIC 连接
 func Dial(ctx context.Context, cfg *TransportConfig) (*Client, error) {
 	if cfg.TLSConfig == nil {
@@ -330,7 +343,7 @@ func Dial(ctx context.Context, cfg *TransportConfig) (*Client, error) {
 		Allow0RTT:                      cfg.Enable0RTT,
 		EnableDatagrams:                true,
 		DisablePathMTUDiscovery:        false,
-		KeepAlivePeriod:                10 * time.Second,
+		KeepAlivePeriod:                keepAlivePeriod(),
 		InitialStreamReceiveWindow:     16 * 1024 * 1024,
 		MaxStreamReceiveWindow:         32 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 32 * 1024 * 1024,

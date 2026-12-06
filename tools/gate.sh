@@ -20,6 +20,9 @@ bash tools/check-ui-colors.sh >/dev/null || { bash tools/check-ui-colors.sh | he
 bash tools/check-ui-vars.sh || exit 1
 for f in deploy/aero deploy/aero-midctl deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n "$f" || { echo "bash -n $f FAILED"; exit 1; }; done
 bash tools/test-mid-scripts.sh > tmp/gate-mid-scripts.log 2>&1 || { tail -20 tmp/gate-mid-scripts.log; echo "test-mid-scripts.sh FAILED"; exit 1; }
+bash -n tools/probe-check.sh || { echo "bash -n tools/probe-check.sh FAILED"; exit 1; }
+bash tools/test-probe-check.sh > tmp/gate-probe-check.log 2>&1 || { tail -20 tmp/gate-probe-check.log; echo "test-probe-check.sh FAILED"; exit 1; }
+grep "跳过" tmp/gate-probe-check.log && echo "[gate] 注意：巡检脚本自测被跳过（缺 openssl 或 python3）"
 grep "跳过" tmp/gate-mid-scripts.log && echo "[gate] 注意：中台脚本测试被跳过（需要 root 与 python3），本次 GATE PASS 不含它"
 
 # 两个 fork 有独立的 go.mod，主模块的 ./... 不包含它们（CI 同款）
