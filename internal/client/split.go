@@ -299,7 +299,8 @@ var genericTLDs = map[string]struct{}{
 // neverDirectDomains 是“查本机 IP / 测 DNS 泄漏”类站点：它们的用途就是报告调用者的出口与解析器，
 // 即使上游中国直连名单收录了，也不能直连——否则用户拿它们验证出口会看到本地 IP 与本地 DNS，
 // 把正常的分流误判成泄漏（whoami.akamai.net 在 DNS 层直连时，返回的是运营商解析器的地址）。
-// 只列名单里实际出现、且用途明确的域名；整域按后缀匹配。注意：TUN 模式下直连还取决于目的 IP 是否在中国网段，
+// 只列名单里实际出现、且用途明确的域名；整域按后缀匹配。只过滤域名与 full: 行，不过滤 keyword: 行；
+// 内置规则（builtinChinaDomains）里不得再放这些域名，因为内置规则先于下发名单匹配。注意：TUN 模式下直连还取决于目的 IP 是否在中国网段，
 // 托管在国内网段的站点仍可能按 IP 直连；这里管的是域名这一层（DNS 与本地代理的分流）。
 var neverDirectDomains = []string{
 	"whoami.akamai.net", "ifconfig.cc", "ipinfo.cv", "myip.la", "myiplay.com",
@@ -804,7 +805,9 @@ func builtinChinaDomains() []string {
 		"xinhuanet.com", "people.com.cn", "tianyancha.com", "qcc.com", "eastmoney.com",
 		"mi.com", "xiaomi.com", "huawei.com", "honor.com", "oppo.com", "vivo.com",
 		// 公共 DNS、测速与诊断工具
-		"alidns.com", "dnspod.cn", "114dns.com", "speedtest.cn", "ip138.com", "ip.cn", "chinaz.com",
+		"alidns.com", "dnspod.cn", "114dns.com", "speedtest.cn", "ip.cn", "chinaz.com",
+		// ip138.com 是“查本机 IP”站点，已移到 neverDirectDomains：内置规则先于下发名单匹配，留在这里会让过滤失效
+		// （ip.cn 同类，但 .cn 整个顶级域都在直连规则里，无法单独排除，保持原状）
 	}
 }
 

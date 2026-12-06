@@ -528,3 +528,20 @@ func TestBuildDirectIndexSkipsIPEchoDomains(t *testing.T) {
 		}
 	}
 }
+
+// 内置规则先于下发名单匹配：neverDirectDomains 里的域名不能同时出现在内置直连规则里，否则过滤形同虚设。
+func TestNeverDirectNotInBuiltinChinaRules(t *testing.T) {
+	for _, d := range neverDirectDomains {
+		for _, b := range builtinChinaDomains() {
+			if d == b || strings.HasSuffix(d, "."+b) || strings.HasSuffix(b, "."+d) {
+				t.Errorf("%s 与内置直连域名 %s 重叠", d, b)
+			}
+		}
+	}
+	e := NewSplitEngine()
+	for _, h := range []string{"www.ip138.com"} {
+		if got := e.Match(h, nil); got == DIRECT {
+			t.Errorf("Match(%s) = DIRECT, want not direct", h)
+		}
+	}
+}
