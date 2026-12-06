@@ -1584,17 +1584,16 @@ func bearerToken(r *http.Request) (string, bool) {
 	return token, token != ""
 }
 
-// rejectAuth 记录失败并返回 401（RFC 9209 Proxy-Status）。
+// rejectAuth 记录失败并返回不带产品标识的 401。
 func (s *QUICServer) rejectAuth(w http.ResponseWriter, remoteIP, details string) {
 	if s.authJail != nil {
 		s.authJail.RecordFailure(remoteIP)
 	}
-	w.Header().Set("WWW-Authenticate", `Bearer realm="aero"`)
-	status := "aero; error=proxy_authorization_required"
-	if details != "" {
-		status += fmt.Sprintf("; details=%q", details)
-	}
-	w.Header().Set("Proxy-Status", status)
+	// 无 token 或 token 无效：任何人都能发出这类请求，所以响应里不得出现 aero 字样（主动探测者可据此批量认出节点）。
+	// 状态码仍是 401：客户端只凭它判断“需要新 token”（rejection.go AuthFailure）。details 参数保留（调用点不变），不再写入响应。
+	// 已知 token 的过期/吊销/超额由 rejectKnownToken 处理，保留 Proxy-Status（只有持合法签名的人才能走到那里）。
+	_ = details
+	w.Header().Set("WWW-Authenticate", "Bearer")
 	w.WriteHeader(http.StatusUnauthorized)
 }
 

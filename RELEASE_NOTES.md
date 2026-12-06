@@ -1,3 +1,12 @@
+## AERO 1.0.6
+
+**服务端小加固：减少主动探测可见的特征。客户端与桌面端无变化，服务端升级后客户端无需配合；回退到 1.0.3 / 1.0.5 随时可行。**
+
+- **无 token / 无效 token 的 401**：响应里不再出现 `aero` 字样（原来是 `WWW-Authenticate: Bearer realm="aero"` 加 `Proxy-Status: aero; error=proxy_authorization_required`，任何人发一个无鉴权请求就能认出节点；无效 token 时 `details` 还会回显内部错误文本）。现在只返回 401 与 `WWW-Authenticate: Bearer`。**状态码不变**，客户端只凭 401 判断“需要新 token”，所以旧版客户端不受影响。已知 token 的过期、吊销、超额拒绝（`EDGE_AUTH_TOKEN_EXPIRED` 等）保持原样，客户端据此刷新订阅。
+- **TCP/443 对 `CONNECT` 与 `POST /dns-query` 的 405**：加上 `Allow` 头和伪装页正文（原来是空 body）。状态码不变，TCP 仍然不做任何代理。
+- **订阅路径限速**：IPv6 来源按 /64 归并（与认证失败封禁一致），同一 /64 内换地址不能再绕过限速。
+- **未改**：协议、数据面行为、拥塞控制默认值、ECH、Salamander、伪装页反代。
+
 ## AERO 1.0.5
 
 **节点伪装页去掉产品标识；客户端不再把“查本机 IP/测 DNS”类站点直连。功能与协议无变化，可不急着升级。**

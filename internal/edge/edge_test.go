@@ -1527,7 +1527,7 @@ func TestHTTP3BearerAuth(t *testing.T) {
 	tr := &http3.Transport{EnableDatagrams: true}
 	h3Conn := tr.NewClientConn(qConn)
 
-	// 1. Missing Bearer -> 401 Unauthorized, with WWW-Authenticate and Proxy-Status
+	// 1. Missing Bearer -> 401 Unauthorized, with WWW-Authenticate: Bearer and no Proxy-Status
 	req1, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+"/dns-query", bytes.NewReader([]byte{0, 1, 2, 3}))
 	if err != nil {
 		t.Fatal(err)
@@ -1546,8 +1546,12 @@ func TestHTTP3BearerAuth(t *testing.T) {
 	if !strings.Contains(resp1.Header.Get("WWW-Authenticate"), "Bearer") {
 		t.Fatalf("expected WWW-Authenticate: Bearer, got %q", resp1.Header.Get("WWW-Authenticate"))
 	}
-	if !strings.Contains(resp1.Header.Get("Proxy-Status"), "proxy_authorization_required") {
-		t.Fatalf("expected Proxy-Status proxy_authorization_required, got %q", resp1.Header.Get("Proxy-Status"))
+	// 无 token 的 401 不带任何产品标识（主动探测者可发出同样的请求）。
+	if v := resp1.Header.Get("Proxy-Status"); v != "" {
+		t.Fatalf("missing-token 401 must not carry Proxy-Status, got %q", v)
+	}
+	if strings.Contains(strings.ToLower(resp1.Header.Get("WWW-Authenticate")), "aero") {
+		t.Fatalf("WWW-Authenticate must not mention aero, got %q", resp1.Header.Get("WWW-Authenticate"))
 	}
 
 	// Verify connection remains ALIVE and not closed!
@@ -3576,9 +3580,9 @@ func TestPhase7Gate_MultiHopChaining(t *testing.T) {
 	if respDirect.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 Unauthorized when connecting directly to egress with user token, got %d", respDirect.StatusCode)
 	}
-	proxyStatus := respDirect.Header.Get("Proxy-Status")
-	if !strings.Contains(proxyStatus, "proxy_authorization_required") || !strings.Contains(proxyStatus, "invalid hop credential") {
-		t.Fatalf("expected Proxy-Status to contain proxy_authorization_required and invalid hop credential, got: %q", proxyStatus)
+	// 出口节点对用户 token 的拒绝同样不带产品标识，也不回显 details。
+	if proxyStatus := respDirect.Header.Get("Proxy-Status"); proxyStatus != "" {
+		t.Fatalf("expected no Proxy-Status on direct-to-egress 401, got: %q", proxyStatus)
 	}
 
 	// 2.2 连接 Egress 时使用错误的 HopCredential

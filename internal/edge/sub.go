@@ -669,7 +669,8 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	if clientIP == "" {
 		clientIP = r.RemoteAddr
 	}
-	if !globalSubIPLimiter.allow(clientIP) {
+	// IPv6 按 /64 归并（与 AuthFailureJail 一致）：否则同一 /64 内换地址即可绕过限速。
+	if !globalSubIPLimiter.allow(ipBucketKey(clientIP)) {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return true
 	}

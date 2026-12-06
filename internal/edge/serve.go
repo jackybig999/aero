@@ -816,7 +816,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isQUIC := r.Context().Value(quicConnKey{}) != nil
 	if r.Method == http.MethodConnect {
 		if !isQUIC {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+			s.serveMethodNotAllowed(w)
 			return
 		}
 		s.quicServer.ServeDefault(w, r)
@@ -824,7 +824,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/dns-query" {
 		if !isQUIC {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+			s.serveMethodNotAllowed(w)
 			return
 		}
 		s.quicServer.ServeDefault(w, r)
@@ -955,6 +955,15 @@ func (s *Server) serveCover(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(renderCover(s.cfg.CoverName))
+}
+
+// serveMethodNotAllowed 是 TCP/443 对 CONNECT 与 POST /dns-query 的固定回应（纯 HTTP/3 门禁，TCP 不做代理）：
+// 405 + Allow + 伪装页正文，像普通网站对不支持的方法的自定义错误页，而不是空 body。
+func (s *Server) serveMethodNotAllowed(w http.ResponseWriter) {
+	w.Header().Set("Allow", "GET, HEAD")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusMethodNotAllowed)
 	_, _ = w.Write(renderCover(s.cfg.CoverName))
 }
 
