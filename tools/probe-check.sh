@@ -32,6 +32,8 @@ probe() {
 
 # 产品标识与 Go 默认页：忽略大小写；"404 page not found" 是 Go net/http 默认 404 正文。
 leaks() {
+  # 纯文本的 Go 默认错误正文（http.Error / http.NotFound 的产物）
+  grep -qE '^(method not allowed|too many requests|internal error)$' "$tmp/$1.b" 2>/dev/null && echo "含 Go 默认纯文本错误"
   grep -qiE '(^|[^a-z])aero([^a-z]|$)|proxy-status|ech ready' "$tmp/$1.h" "$tmp/$1.b" 2>/dev/null && echo "含产品标识/Proxy-Status"
   grep -q '404 page not found' "$tmp/$1.b" 2>/dev/null && echo "含 Go 默认 404 页"
   return 0
@@ -56,6 +58,8 @@ probe tcp_nopath --http2 "$url/no-such-path-$RANDOM"
 check tcp_nopath "GET 不存在的路径" '^(200|404)$'
 probe tcp_sub --http2 "$url/sub/x$RANDOM"
 check tcp_sub "GET /sub/ 未命中" '^(200|404)$'
+probe tcp_subpost --http2 -X POST --data-binary 'x' "$url/sub/x$RANDOM"
+check tcp_subpost "POST /sub/（方法不允许）" '^(200|404|405)$'
 probe tcp_doh --http2 -X POST --data-binary 'x' -H 'Content-Type: application/dns-message' "$url/dns-query"
 check tcp_doh "POST /dns-query（TCP 不代理）" '^(404|405)$'
 probe tcp_connect --http2 -X CONNECT "$url/"

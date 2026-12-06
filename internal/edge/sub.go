@@ -660,8 +660,18 @@ type SubHandler struct {
 // notFound 对未命中的 /sub/ 路径返回 404 + 伪装页正文，而不是 Go 默认的纯文本 “404 page not found”
 // （/sub/ 是本系统独有的路径，扫描器一碰到就能凭那 19 个字节认出）。状态码不变，订阅客户端只看状态码。
 func (h *SubHandler) notFound(w http.ResponseWriter) {
+	h.coverStatus(w, http.StatusNotFound, "")
+}
+
+// coverStatus 以指定状态码返回伪装页正文。扫描器可触发的拒绝（未命中、方法不允许、限速）都走这里，
+// 不用 http.Error 的纯文本：别的路径返回的是 HTML 伪装页，纯文本会让 /sub/ 显得与众不同。
+// allow 非空时写入 Allow 头（405 要求）。
+func (h *SubHandler) coverStatus(w http.ResponseWriter, code int, allow string) {
+	if allow != "" {
+		w.Header().Set("Allow", allow)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusNotFound)
+	w.WriteHeader(code)
 	_, _ = w.Write(renderCover(h.CoverName))
 }
 
@@ -681,7 +691,7 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	}
 	// IPv6 按 /64 归并（与 AuthFailureJail 一致）：否则同一 /64 内换地址即可绕过限速。
 	if !globalSubIPLimiter.allow(ipBucketKey(clientIP)) {
-		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		h.coverStatus(w, http.StatusTooManyRequests, "")
 		return true
 	}
 
@@ -692,7 +702,7 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		h.coverStatus(w, http.StatusMethodNotAllowed, "GET, HEAD")
 		return true
 	}
 

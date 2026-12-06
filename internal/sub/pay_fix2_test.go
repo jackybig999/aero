@@ -84,14 +84,14 @@ func TestPayFix2_Creem_StandardWebhookRejected(t *testing.T) {
 	e := newS2Env(t)
 	e.configureCreemSecret(payFix2StdSecret)
 	u, _ := e.user("pf2_std2", false)
-	now := time.Now().Unix()
+	now := time.Now().Unix() // 容差 300 秒：边界值（301）在测试运行跨秒时会落进容差内而偶发失败，所以取 360
 	cases := []struct {
 		name string
 		ts   int64
 		sig  func(body string, ts int64) string
 	}{
-		{"too old", now - 301, func(b string, ts int64) string { return stdWebhookSig(payFix2StdKey, "msg_2", ts, b) }},
-		{"too new", now + 301, func(b string, ts int64) string { return stdWebhookSig(payFix2StdKey, "msg_2", ts, b) }},
+		{"too old", now - 360, func(b string, ts int64) string { return stdWebhookSig(payFix2StdKey, "msg_2", ts, b) }},
+		{"too new", now + 360, func(b string, ts int64) string { return stdWebhookSig(payFix2StdKey, "msg_2", ts, b) }},
 		{"bad signature", now, func(b string, ts int64) string { return stdWebhookSig([]byte("wrong-key"), "msg_2", ts, b) }},
 		{"other message id", now, func(b string, ts int64) string { return stdWebhookSig(payFix2StdKey, "msg_other", ts, b) }},
 	}

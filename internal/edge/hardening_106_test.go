@@ -122,3 +122,50 @@ func TestSubNotFoundServesCoverBody(t *testing.T) {
 		}
 	}
 }
+
+// 扫描器可触发的另外两种拒绝——POST /sub/x 的 405、同一来源狂打 /sub/ 的 429——也必须是伪装页正文，不是纯文本。
+func TestSubScannerRejectionsServeCoverBody(t *testing.T) {
+	orig := globalSubIPLimiter
+	globalSubIPLimiter = &subIPLimiter{buckets: make(map[string]*rate.Limiter)}
+	t.Cleanup(func() { globalSubIPLimiter = orig })
+
+	store, err := NewSubStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &SubHandler{Store: store, CoverName: "Example CDN"}
+	check := func(label string, rec *httptest.ResponseRecorder, want int) {
+		t.Helper()
+		if rec.Code != want {
+			t.Fatalf("%s: 状态码 %d，期望 %d", label, rec.Code, want)
+		}
+		b := rec.Body.String()
+		if !strings.Contains(b, "Example CDN") || strings.Contains(b, "method not allowed") || strings.Contains(b, "too many requests") {
+			t.Fatalf("%s: 正文应为伪装页，实际 %.60q", label, b)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("%s: Content-Type %q", label, ct)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sub/nosuchuser000000", nil)
+	req.RemoteAddr = "203.0.113.5:1234"
+	h.TryServe(rec, req)
+	check("POST /sub/", rec, http.StatusMethodNotAllowed)
+	if rec.Header().Get("Allow") == "" {
+		t.Fatal("405 应带 Allow 头")
+	}
+
+	var last *httptest.ResponseRecorder
+	for i := 0; i < 200; i++ {
+		last = httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/sub/nosuchuser000000", nil)
+		r.RemoteAddr = "203.0.113.6:1234"
+		h.TryServe(last, r)
+		if last.Code == http.StatusTooManyRequests {
+			break
+		}
+	}
+	check("限速 429", last, http.StatusTooManyRequests)
+}
