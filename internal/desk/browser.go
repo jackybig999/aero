@@ -958,12 +958,14 @@ func LaunchFirefox(firefoxPath, dataDir string, profileID int64, proxyCfg *Proxy
 
 	go func() {
 		defer func() {
-			close(inst.ExitChan)
+			// 先摘登记表、后关 ExitChan：等 ExitChan 的一方醒来时，登记表里已经没有这个实例。
+			// 反过来则有一小段窗口，监听者看到“已退出”却仍能在登记表里查到它。
 			activeFirefoxMu.Lock()
 			if activeFirefox[profileID] == inst {
 				delete(activeFirefox, profileID)
 			}
 			activeFirefoxMu.Unlock()
+			close(inst.ExitChan)
 			TrimProfileCaches(dataDir, profileID)
 		}()
 		// 非 Windows：启动器就是浏览器进程本身（脚本包装器也是 exec 过去），Wait 返回即退出。
