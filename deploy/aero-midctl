@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AERO 中台运维命令 v1.0.3
+# AERO 中台运维命令 v1.0.5
 # 与节点的 aero 命令各管各的（ADR-0016：节点与中台独立部署、独立运维）。
 # 用法：aero-midctl help
 set -uo pipefail
