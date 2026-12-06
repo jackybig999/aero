@@ -338,7 +338,8 @@ func (r *browserRelay) handle(c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(r.cfg.HandshakeTimeout)) // 连接已坏时后续读写会直接报错
 	host, port, err := browserRelaySocksAccept(c)
 	if err != nil {
-		return // 握手错误已在 browserRelaySocksAccept 里回复；不记录目标
+		browserRelayDrainClose(c) // 握手错误已在 browserRelaySocksAccept 里回复；不记录目标
+		return
 	}
 
 	up, err := r.dialUpstreamRetry(host, port)
@@ -359,6 +360,17 @@ func (r *browserRelay) handle(c net.Conn) {
 	}
 	_ = c.SetDeadline(time.Time{}) // 清除失败也只会让后续读写更早报错
 	r.pipe(c, up)
+}
+
+// browserRelayDrainClose 在握手被拒绝后体面地结束连接：先半关闭写端（拒绝回复随 FIN 发出），再在短时限内排空对端还没发完的数据。
+// 直接带着未读数据关闭会让内核发 RST，Windows 上浏览器一侧会丢掉已收到的拒绝回复（读到“forcibly closed”），
+// 表现为连接重置而不是明确的 SOCKS5 错误码。
+func browserRelayDrainClose(c net.Conn) {
+	if tc, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = tc.CloseWrite() // 失败说明连接已坏，随后的排空会立刻返回
+	}
+	_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond)) // 连接已坏时排空会直接返回
+	_, _ = io.Copy(io.Discard, io.LimitReader(c, 64<<10))         // 超时、EOF 或上限都只是结束排空
 }
 
 // dialUpstreamRetry 经上游拨目标：受上游并发上限约束，失败且像是暂时性问题（超时、被重置、对端关闭）时再试一次。

@@ -942,3 +942,30 @@ func TestRelayDialQueueRespectsTimeout(t *testing.T) {
 		t.Errorf("排队等待应受 DialTimeout 约束，实际 %v", d)
 	}
 }
+
+// 握手被拒绝（非法域名、不支持的命令）时，浏览器后面可能还有没读完的数据；中继关闭时若直接带着未读数据关闭，
+// 内核会发 RST，Windows 上客户端会丢掉已收到的拒绝回复（读到“forcibly closed”）。拒绝后必须先排空再关。
+func TestRelayRejectKeepsReplyDespiteTrailingBytes(t *testing.T) {
+	r := relayTestStart(t, browserRelayConfig{Upstream: browserRelayUpstream{Scheme: "socks5", Host: "127.0.0.1", Port: 1}})
+	for i := 0; i < 50; i++ {
+		c, err := net.DialTimeout("tcp", r.Addr(), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = c.Write([]byte{5, 1, 0})
+		var sel [2]byte
+		if _, err := io.ReadFull(c, sel[:]); err != nil {
+			t.Fatalf("方法选择: %v", err)
+		}
+		// BIND（不支持）+ 一大段尾随数据，中继不会读它们
+		req := append([]byte{5, 2, 0, 1, 127, 0, 0, 1, 0, 80}, make([]byte, 4096)...)
+		_, _ = c.Write(req)
+		var rep [10]byte
+		if _, err := io.ReadFull(c, rep[:]); err != nil || rep[1] != 7 {
+			_ = c.Close()
+			t.Fatalf("第 %d 次：拒绝回复丢失 rep=%v err=%v", i, rep, err)
+		}
+		_ = c.Close()
+	}
+}
