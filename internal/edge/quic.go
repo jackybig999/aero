@@ -1359,7 +1359,11 @@ func (s *QUICServer) ServeDefault(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(coverHTML)
+		coverName := ""
+		if s.cfg != nil {
+			coverName = s.cfg.CoverName
+		}
+		_, _ = w.Write(renderCover(coverName))
 		return
 	}
 

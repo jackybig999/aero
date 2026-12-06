@@ -296,6 +296,26 @@ var genericTLDs = map[string]struct{}{
 	"mom": {}, "page": {}, "click": {},
 }
 
+// neverDirectDomains 是“查本机 IP / 测 DNS 泄漏”类站点：它们的用途就是报告调用者的出口与解析器，
+// 即使上游中国直连名单收录了，也不能直连——否则用户拿它们验证出口会看到本地 IP 与本地 DNS，
+// 把正常的分流误判成泄漏（whoami.akamai.net 在 DNS 层直连时，返回的是运营商解析器的地址）。
+// 只列名单里实际出现、且用途明确的域名；整域按后缀匹配。注意：TUN 模式下直连还取决于目的 IP 是否在中国网段，
+// 托管在国内网段的站点仍可能按 IP 直连；这里管的是域名这一层（DNS 与本地代理的分流）。
+var neverDirectDomains = []string{
+	"whoami.akamai.net", "ifconfig.cc", "ipinfo.cv", "myip.la", "myiplay.com",
+	"cip.cc", "checkip.pw", "ip138.com", "ipchaxun.com", "ipchaxun.net", "ipip.net",
+}
+
+// isNeverDirect 判断 d（已小写、无尾点）是否为 neverDirectDomains 之一或其子域。
+func isNeverDirect(d string) bool {
+	for _, n := range neverDirectDomains {
+		if d == n || strings.HasSuffix(d, "."+n) {
+			return true
+		}
+	}
+	return false
+}
+
 // NewSplitEngine 创建分流引擎
 func NewSplitEngine() *SplitEngine {
 	e := &SplitEngine{
@@ -555,7 +575,7 @@ func buildDirectIndex(data []byte) *directIndex {
 	var v4 []string
 	addDomain := func(m map[string]struct{}, d string, isSuffix bool) {
 		d = strings.TrimSuffix(strings.ToLower(d), ".")
-		if !validDirectDomain(d) {
+		if !validDirectDomain(d) || isNeverDirect(d) {
 			return
 		}
 		if isSuffix && !strings.Contains(d, ".") {

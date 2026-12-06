@@ -592,8 +592,8 @@ func TestServerCoverAndHealth(t *testing.T) {
 	if recC.Header().Get("Alt-Svc") != "" {
 		t.Fatalf("expected empty Alt-Svc header, got %q", recC.Header().Get("Alt-Svc"))
 	}
-	if !strings.Contains(recC.Body.String(), "AERO Edge Cloud") {
-		t.Fatalf("cover page missing expected text 'AERO Edge Cloud'")
+	if !strings.Contains(recC.Body.String(), "CloudEdge CDN") {
+		t.Fatalf("cover page missing expected text 'CloudEdge CDN'")
 	}
 
 	// 4. Asset endpoint test (返回嵌入的 cover.css)

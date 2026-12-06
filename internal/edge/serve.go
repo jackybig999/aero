@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"math/big"
 	"net"
@@ -954,12 +955,21 @@ func (s *Server) serveCover(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
-	if s.cfg.CoverName != "" && s.cfg.CoverName != "AERO Edge Cloud" {
-		body := bytes.ReplaceAll(coverHTML, []byte("AERO Edge Cloud"), []byte(s.cfg.CoverName))
-		_, _ = w.Write(body)
-		return
+	_, _ = w.Write(renderCover(s.cfg.CoverName))
+}
+
+// defaultCoverName 是 cover.html 里的站点名；与 cmd/edge 的 -cover-name 默认值一致。
+// 伪装页不得出现产品名、版本或“ECH”等字样：主动探测者可以据此批量认出节点。
+const defaultCoverName = "CloudEdge CDN"
+
+// renderCover 返回伪装页；name 非空且不同于默认值时替换页面里的站点名（转义后再替换，避免注入 HTML）。
+// TCP 与 HTTP/3 两条路径共用，两边看到的页面必须一致。
+func renderCover(name string) []byte {
+	name = strings.TrimSpace(name)
+	if name == "" || name == defaultCoverName {
+		return coverHTML
 	}
-	_, _ = w.Write(coverHTML)
+	return bytes.ReplaceAll(coverHTML, []byte(defaultCoverName), []byte(html.EscapeString(name)))
 }
 
 // Close gracefully closes all listeners and servers

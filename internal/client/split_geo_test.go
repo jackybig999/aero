@@ -509,3 +509,22 @@ func TestTunRoutePlanFallsBackWhenDownloadedRangesBlowBudget(t *testing.T) {
 		t.Error("正常的下发网段应并入路由规划")
 	}
 }
+
+// 查本机 IP / 测 DNS 泄漏的站点即使被上游直连名单收录，也不能进直连索引（见 neverDirectDomains）。
+func TestBuildDirectIndexSkipsIPEchoDomains(t *testing.T) {
+	idx := buildDirectIndex([]byte("baidu.com\nwhoami.akamai.net\nfull:ifconfig.cc\nip138.com\nwww.ip138.com\nakamai.com\n"))
+	if idx.count != 2 {
+		t.Fatalf("count = %d, want 2 (baidu.com, akamai.com)", idx.count)
+	}
+	for _, h := range []string{"whoami.akamai.net", "ifconfig.cc", "ip138.com", "www.ip138.com", "x.whoami.akamai.net"} {
+		if idx.matchDomain(h) {
+			t.Errorf("%s must not be direct", h)
+		}
+	}
+	for _, h := range []string{"baidu.com", "www.baidu.com", "akamai.com", "notip138.com"} {
+		want := h != "notip138.com"
+		if idx.matchDomain(h) != want {
+			t.Errorf("%s direct = %v, want %v", h, !want, want)
+		}
+	}
+}
