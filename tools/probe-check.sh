@@ -54,6 +54,8 @@ probe tcp_root --http2 "$url/"
 check tcp_root "GET /" '^200$'
 probe tcp_nopath --http2 "$url/no-such-path-$RANDOM"
 check tcp_nopath "GET 不存在的路径" '^(200|404)$'
+probe tcp_sub --http2 "$url/sub/x$RANDOM"
+check tcp_sub "GET /sub/ 未命中" '^(200|404)$'
 probe tcp_doh --http2 -X POST --data-binary 'x' -H 'Content-Type: application/dns-message' "$url/dns-query"
 check tcp_doh "POST /dns-query（TCP 不代理）" '^(404|405)$'
 probe tcp_connect --http2 -X CONNECT "$url/"
@@ -65,6 +67,8 @@ else
   echo "[HTTP/3]"
   probe h3_root --http3-only "$url/"
   check h3_root "GET /" '^200$'
+  probe h3_sub --http3-only "$url/sub/x$RANDOM"
+  check h3_sub "GET /sub/ 未命中" '^(200|404)$'
   probe h3_doh --http3-only -X POST --data-binary 'x' -H 'Content-Type: application/dns-message' "$url/dns-query"
   check h3_doh "无鉴权 POST /dns-query" '^(401|404|405)$'
   probe h3_bad --http3-only -X POST --data-binary 'x' -H 'Authorization: Bearer garbage' "$url/dns-query"

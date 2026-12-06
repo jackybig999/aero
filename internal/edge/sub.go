@@ -653,6 +653,16 @@ type SubHandler struct {
 	Store *SubStore
 	// Quota 返回本地用户本周期真实用量（metered=false 表示未计量）与是否已超额；nil 视为未计量
 	Quota func(UserSub) (used int64, metered, over bool)
+	// CoverName 是伪装页站点名（与 ServerConfig.CoverName 一致）；未命中的 /sub/ 请求用伪装页作正文。
+	CoverName string
+}
+
+// notFound 对未命中的 /sub/ 路径返回 404 + 伪装页正文，而不是 Go 默认的纯文本 “404 page not found”
+// （/sub/ 是本系统独有的路径，扫描器一碰到就能凭那 19 个字节认出）。状态码不变，订阅客户端只看状态码。
+func (h *SubHandler) notFound(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = w.Write(renderCover(h.CoverName))
 }
 
 // TryServe handles GET /sub/{slug}：用户 {用户名}{6位随机码} 或管理员 {管理员用户名}{3位随机码}
@@ -678,7 +688,7 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	secret := strings.TrimPrefix(path, "/sub/")
 	secret = strings.Trim(secret, "/")
 	if secret == "" || strings.Contains(secret, "/") || strings.Contains(secret, "..") || strings.Contains(secret, "\\") {
-		http.NotFound(w, r)
+		h.notFound(w)
 		return true
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -720,7 +730,7 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	// 2. 管理员订阅（永久、不限量）只经 /sub/{admin}{3random} 提供，恒定时间比较；未初始化时不匹配。
 	adminSlug := h.Store.AdminSlug()
 	if adminSlug == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(adminSlug)) != 1 {
-		http.NotFound(w, r)
+		h.notFound(w)
 		return true
 	}
 	body, err := h.Store.AdminDocumentJSON()

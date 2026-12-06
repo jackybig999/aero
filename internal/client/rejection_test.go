@@ -119,3 +119,32 @@ func TestNodeUnavailableFailsOverSkippingCoolingNodes(t *testing.T) {
 		t.Fatalf("all cooling: active=%s wait=%v", eng.activeAddr, w)
 	}
 }
+
+// 1.0.6 起 edge 对无效 token 只回 401 + WWW-Authenticate: Bearer，不再带 Proxy-Status：
+// 客户端仍须按“认证失败”处理（刷新订阅、15 秒起退避），且不得误判成账户状态、节点不可用或类别拒绝。
+func TestBareUnauthorizedWithoutProxyStatusIsAuthFailure(t *testing.T) {
+	resp := &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{"Www-Authenticate": {"Bearer"}}}
+	r := rejectionFrom("connect", resp)
+	if !r.AuthFailure() {
+		t.Fatalf("无 Proxy-Status 的 401 必须是认证失败：%+v", r)
+	}
+	if r.AccountBlocked() || r.NodeUnavailable() || r.ClassRejected() {
+		t.Fatalf("不得误判为账户状态/节点不可用/类别拒绝：%+v", r)
+	}
+
+	var calls atomic.Int32
+	s := &Session{onAuthFailure: func() { calls.Add(1) }}
+	_ = s.noteRejection(r)
+	if calls.Load() != 1 {
+		t.Fatalf("应触发一次订阅刷新回调，实际 %d", calls.Load())
+	}
+
+	e := &Engine{}
+	e.setRejection(r)
+	if e.lastErrCode != "EDGE_AUTH_INVALID_TOKEN" {
+		t.Fatalf("错误码 %q，期望 EDGE_AUTH_INVALID_TOKEN（与旧版带 details 时一致）", e.lastErrCode)
+	}
+	if w := e.rejectionWait(context.Background(), r, time.Second); w < authRetryMin {
+		t.Fatalf("认证失败的退避 %v 小于 %v", w, authRetryMin)
+	}
+}

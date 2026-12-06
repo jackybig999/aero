@@ -524,7 +524,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	// 6. Admin & Sub HTTP Handlers
 	adminHandler := NewAdminHandler(cfg.AdminKey, validator, tokenStore, subStore)
-	subHandler := &SubHandler{Store: subStore}
+	subHandler := &SubHandler{Store: subStore, CoverName: cfg.CoverName}
 
 	// 7. GeoData Handler
 	geoHandler := NewGeoDataHandler(cfg.DataDir)

@@ -94,3 +94,31 @@ func TestSubLimiterBucketsIPv6By64(t *testing.T) {
 		t.Fatal("同一 /64 内换地址应共用限速桶并最终被限速")
 	}
 }
+
+// 未命中的 /sub/ 路径：状态码仍是 404（订阅客户端只看状态码），正文是伪装页而不是 Go 默认的 “404 page not found”。
+func TestSubNotFoundServesCoverBody(t *testing.T) {
+	store, err := NewSubStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &SubHandler{Store: store, CoverName: "Example CDN"}
+	for _, path := range []string{"/sub/", "/sub/nosuchuser000000", "/sub/a/b", "/sub/.."} {
+		rec := httptest.NewRecorder()
+		if !h.TryServe(rec, httptest.NewRequest(http.MethodGet, path, nil)) {
+			t.Fatalf("%s 应由订阅处理器接管", path)
+		}
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s: 状态码 %d，期望 404", path, rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "404 page not found") {
+			t.Fatalf("%s: 仍是 Go 默认 404 文本", path)
+		}
+		if !strings.Contains(body, "Example CDN") {
+			t.Fatalf("%s: 正文应为伪装页（带自定义站点名）", path)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("%s: Content-Type %q", path, ct)
+		}
+	}
+}
