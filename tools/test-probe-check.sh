@@ -21,6 +21,10 @@ class H(http.server.BaseHTTPRequestHandler):
         if mode == "aerospace": return self._send(200, b"<html>aerospace parts</html>")
         if mode == "leak-body": return self._send(200, b"<html>AERO Edge</html>")
         if mode == "go404" and self.path != "/": return self._send(404, b"404 page not found\n")
+        if mode == "geodata-open" and self.path.startswith("/api/v1/geodata/direct"):
+            self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", "10"); self.end_headers(); self.wfile.write(b"baidu.com\n"); return
+        if mode == "status-differs" and self.path == "/v1/status": return self._send(401, b"<html>CloudEdge CDN</html>")
         self._send(200)
     def do_POST(self):
         extra = [("Proxy-Status", "aero; error=x")] if mode == "leak-header" else []
@@ -52,6 +56,8 @@ run_case leak-body 1 '含产品标识'
 run_case leak-header 1 '含产品标识'
 run_case go404 1 '含 Go 默认 404 页'
 run_case aerospace 0
+run_case geodata-open 1 '与随机路径不同形'
+run_case status-differs 1 '与随机路径不同形'
 
 # 连不上必须算失败，不能当通过
 PROBE_INSECURE=1 PROBE_NO_H3=1 bash tools/probe-check.sh localhost 1 >/dev/null 2>&1
