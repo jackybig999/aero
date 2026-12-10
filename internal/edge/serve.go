@@ -58,7 +58,7 @@ type ServerConfig struct {
 	MaxConnUser                int                           `json:"max_conn_user"`                // max tunnels per user
 	RateIP                     int                           `json:"rate_ip"`                      // new conns/s/IP
 	BWUser                     int                           `json:"bw_user"`                      // bytes/s per token
-	CongestionControl          string                        `json:"congestion_control,omitempty"` // lossy（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制，ADR-0019
+	CongestionControl          string                        `json:"congestion_control,omitempty"` // cubic（默认，ADR-0019 有意灰度）|lossy：下行（服务端发送）的 QUIC 拥塞控制，节点用 aero cc lossy 开启
 	AdvertiseHost              string                        `json:"advertise_host"`               // host in subscription
 	CoverName                  string                        `json:"cover_name"`                   // cover site title
 	LineType                   string                        `json:"line_type,omitempty" yaml:"line_type"`
