@@ -46,41 +46,46 @@ var coverCSS []byte
 
 // ServerConfig configures the AERO edge server
 type ServerConfig struct {
-	Listen                     string                        `json:"listen"`                       // e.g. ":443"
-	Domain                     string                        `json:"domain"`                       // public domain / SNI
-	Token                      string                        `json:"token"`                        // initial auth token (auto if empty)
-	CertFile                   string                        `json:"cert_file"`                    // TLS cert PEM
-	KeyFile                    string                        `json:"key_file"`                     // TLS key PEM
-	DataDir                    string                        `json:"data_dir"`                     // data dir for tokens.json / client-sub.json
-	AdminKey                   string                        `json:"admin_key"`                    // admin auth key
-	Profile                    string                        `json:"profile"`                      // tiny|small|medium
-	MaxConn                    int                           `json:"max_conn"`                     // max tunnels global
-	MaxConnUser                int                           `json:"max_conn_user"`                // max tunnels per user
-	RateIP                     int                           `json:"rate_ip"`                      // new conns/s/IP
-	BWUser                     int                           `json:"bw_user"`                      // bytes/s per token
-	CongestionControl          string                        `json:"congestion_control,omitempty"` // lossy（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制，ADR-0019；节点用 aero cc cubic 回退
-	AdvertiseHost              string                        `json:"advertise_host"`               // host in subscription
-	CoverName                  string                        `json:"cover_name"`                   // cover site title
-	LineType                   string                        `json:"line_type,omitempty" yaml:"line_type"`
-	ISPAffinity                string                        `json:"isp_affinity,omitempty" yaml:"isp_affinity"`
-	IP                         string                        `json:"ip,omitempty" yaml:"ip"`
-	AltPorts                   []int                         `json:"alt_ports,omitempty" yaml:"alt_ports"`
-	AllowSelfSignedCertForTest bool                          `json:"-"`                              // 仅允许单元测试显式开启，生产环境严禁自签
-	Role                       string                        `json:"role,omitempty"`                 // single|ingress|egress, default single
-	ExperimentalIngress        bool                          `json:"experimental_ingress,omitempty"` // role=ingress 生产不启用（api/dataplane.md §8）：必须显式打开此实验开关才允许启动
-	HopCredential              string                        `json:"hop_credential,omitempty"`       // hop credential for multi-hop (strictly distinct from user token)
-	NextHopAddr                string                        `json:"next_hop_addr,omitempty" yaml:"next_hop_addr"`
-	NextHopSNI                 string                        `json:"next_hop_sni,omitempty" yaml:"next_hop_sni"`
-	ECH                        string                        `json:"ech,omitempty" yaml:"ech"`
-	EncryptedClientHelloKeys   []tls.EncryptedClientHelloKey `json:"-"` // ECH server keys (never serialised)
-	ObfsPassword               string                        `json:"obfs_password,omitempty" yaml:"obfs_password"`
-	FallbackObfsPasswords      []string                      `json:"fallback_obfs_passwords,omitempty" yaml:"fallback_obfs_passwords"`
-	PaddingJitter              bool                          `json:"padding_jitter,omitempty" yaml:"padding_jitter"`
-	AltListenPorts             []int                         `json:"alt_listen_ports,omitempty" yaml:"alt_listen_ports"`
-	IPv6Prefix                 string                        `json:"ipv6_prefix,omitempty" yaml:"ipv6_prefix"`
-	GlobalTUNDevice            string                        `json:"global_tun_device,omitempty" yaml:"global_tun_device"`
-	WarpProxy                  string                        `json:"warp_proxy,omitempty" yaml:"warp_proxy"`
-	WarpAll                    bool                          `json:"warp_all,omitempty" yaml:"warp_all"`
+	Listen                     string `json:"listen"`                       // e.g. ":443"
+	Domain                     string `json:"domain"`                       // public domain / SNI
+	Token                      string `json:"token"`                        // initial auth token (auto if empty)
+	CertFile                   string `json:"cert_file"`                    // TLS cert PEM
+	KeyFile                    string `json:"key_file"`                     // TLS key PEM
+	DataDir                    string `json:"data_dir"`                     // data dir for tokens.json / client-sub.json
+	AdminKey                   string `json:"admin_key"`                    // admin auth key
+	Profile                    string `json:"profile"`                      // tiny|small|medium
+	MaxConn                    int    `json:"max_conn"`                     // max tunnels global
+	MaxConnUser                int    `json:"max_conn_user"`                // max tunnels per user
+	RateIP                     int    `json:"rate_ip"`                      // new conns/s/IP
+	BWUser                     int    `json:"bw_user"`                      // bytes/s per token
+	CongestionControl          string `json:"congestion_control,omitempty"` // lossy（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制，ADR-0019；节点用 aero cc cubic 回退
+	AdvertiseHost              string `json:"advertise_host"`               // host in subscription
+	CoverName                  string `json:"cover_name"`                   // cover site title
+	LineType                   string `json:"line_type,omitempty" yaml:"line_type"`
+	ISPAffinity                string `json:"isp_affinity,omitempty" yaml:"isp_affinity"`
+	IP                         string `json:"ip,omitempty" yaml:"ip"`
+	AltPorts                   []int  `json:"alt_ports,omitempty" yaml:"alt_ports"`
+	AllowSelfSignedCertForTest bool   `json:"-"`                              // 仅允许单元测试显式开启，生产环境严禁自签
+	Role                       string `json:"role,omitempty"`                 // single|ingress|egress, default single
+	ExperimentalIngress        bool   `json:"experimental_ingress,omitempty"` // role=ingress 生产不启用（api/dataplane.md §8）：必须显式打开此实验开关才允许启动
+	HopCredential              string `json:"hop_credential,omitempty"`       // hop credential for multi-hop (strictly distinct from user token)
+	NextHopAddr                string `json:"next_hop_addr,omitempty" yaml:"next_hop_addr"`
+	NextHopSNI                 string `json:"next_hop_sni,omitempty" yaml:"next_hop_sni"`
+	ECH                        string `json:"ech,omitempty" yaml:"ech"`
+	// ECH 服务端（默认关）：开启后启动时生成/加载 ech_keys.json，订阅下发 ECH 配置；外层名必须有有效证书。
+	ECHEnabled               bool                          `json:"ech_enabled,omitempty" yaml:"ech_enabled"`
+	ECHPublicName            string                        `json:"ech_public_name,omitempty" yaml:"ech_public_name"`
+	ECHPublicCertFile        string                        `json:"ech_public_cert,omitempty" yaml:"ech_public_cert"` // 可选；缺省在 acme.sh/certbot 目录里按外层名查找
+	ECHPublicKeyFile         string                        `json:"ech_public_key,omitempty" yaml:"ech_public_key"`
+	EncryptedClientHelloKeys []tls.EncryptedClientHelloKey `json:"-"` // ECH server keys (never serialised)
+	ObfsPassword             string                        `json:"obfs_password,omitempty" yaml:"obfs_password"`
+	FallbackObfsPasswords    []string                      `json:"fallback_obfs_passwords,omitempty" yaml:"fallback_obfs_passwords"`
+	PaddingJitter            bool                          `json:"padding_jitter,omitempty" yaml:"padding_jitter"`
+	AltListenPorts           []int                         `json:"alt_listen_ports,omitempty" yaml:"alt_listen_ports"`
+	IPv6Prefix               string                        `json:"ipv6_prefix,omitempty" yaml:"ipv6_prefix"`
+	GlobalTUNDevice          string                        `json:"global_tun_device,omitempty" yaml:"global_tun_device"`
+	WarpProxy                string                        `json:"warp_proxy,omitempty" yaml:"warp_proxy"`
+	WarpAll                  bool                          `json:"warp_all,omitempty" yaml:"warp_all"`
 	// C3 签名 token（api/token.md）：开关与 sub 的签发公钥（kid → 32 字节 Ed25519 公钥 base64）。
 	AuthSignedToken bool              `json:"auth_signed_token,omitempty" yaml:"auth_signed_token"`
 	TokenIssuers    map[string]string `json:"token_issuers,omitempty" yaml:"token_issuers"`
@@ -128,6 +133,7 @@ type Server struct {
 	cancel context.CancelFunc
 
 	certLoader       *DynamicCertLoader
+	ech              *echRuntime // ech_enabled=false 时为 nil
 	tlsCert          *tls.Certificate
 	httpServer       *http.Server
 	tcpListener      net.Listener
@@ -311,6 +317,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		certLoader = NewDynamicCertLoader("", "", c)
 	}
 	cert := certLoader.CurrentCert()
+
+	// 2a. ECH（默认关）：外层名证书与密钥文件都就绪才继续，缺任何一项启动失败。
+	echRT, err := setupECH(&cfg, absDataDir, time.Now())
+	if err != nil {
+		return nil, err
+	}
 
 	// 2b. 端口轮试（ADR-0005）：只在启动时选择一次，按契约列表 StandardCandidatePorts 顺序；
 	// 选定的地址随配置持久化，下次启动优先沿用。
@@ -551,6 +563,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		ctx:              ctx,
 		cancel:           cancel,
 		certLoader:       certLoader,
+		ech:              echRT,
 		tlsCert:          cert,
 		startedAt:        time.Now(),
 	}
@@ -701,7 +714,7 @@ func (s *Server) Start() error {
 		NextProtos: []string{"h2", "http/1.1"},
 	}
 	if s.certLoader != nil {
-		tlsCfg.GetCertificate = s.certLoader.GetCertificate
+		tlsCfg.GetCertificate = s.ech.selectCertificate(s.certLoader.GetCertificate)
 	} else if s.tlsCert != nil {
 		tlsCfg.Certificates = []tls.Certificate{*s.tlsCert}
 	}

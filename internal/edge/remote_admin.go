@@ -271,6 +271,9 @@ func (s *Server) reloadCert() (certInfo, error) {
 	if err := s.certLoader.Reload(certFile, keyFile); err != nil {
 		return certInfo{}, err
 	}
+	if err := s.ech.reload(time.Now()); err != nil { // 外层名证书（ech_enabled 时）一并重载
+		return certInfo{}, fmt.Errorf("reload ECH public certificate: %w", err)
+	}
 	return s.certInfo(), nil
 }
 
