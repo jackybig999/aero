@@ -1235,6 +1235,12 @@ func (e *Engine) startLocked(ticket uint64) error {
 	start := time.Now()
 	cl, err := Dial(probeCtx, cfg)
 	if err != nil {
+		// 判断失败发生在哪一层（只写日志与错误文本，不改连接行为、不改 lastErrCode）；
+		// 此时隧道路由尚未安装，TCP 连通探测走物理网卡。
+		if diag := DiagnoseDialFailure(startCtx, ip, port, err); diag != DiagNone {
+			log.Printf("[DIAG] connect to %s failed: %s（%s）", activeAddr, diag, diag.Describe())
+			err = fmt.Errorf("%w [diag=%s]", err, diag)
+		}
 		if mode == "tun" {
 			// 模式是 tun 而 UDP/443 (QUIC/HTTP/3) 拨号失败时：
 			// 不调用 OpenTunDevice，不装 /1 路由，55555 照常监听，向 UI 返回固定错误码 UDP_UNAVAILABLE。
