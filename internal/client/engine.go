@@ -566,6 +566,8 @@ func (e *Engine) Apply(applied *Applied) error {
 	defer e.mu.Unlock()
 
 	e.appliedSub = applied
+	// 订阅里各节点的 ECH 配置：订阅刷新、直连名单这两条 TCP 请求据此带 ECH（没有配置的节点登记会被清掉）
+	setKnownECHConfigs(applied.ECHConfigs)
 
 	// Feature 18: 在注册新钉扎前强制执行 ClearPins()，消除历史 SPKI 钉扎残留
 	ClearPins()

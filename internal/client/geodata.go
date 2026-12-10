@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,6 +48,9 @@ var (
 	geoNoSourceWait = 10 * time.Second // 订阅尚未载入时的轮询间隔
 )
 
+// geoRootCAsForTest 仅测试使用：自签证书的根池；为 nil（生产）时不改变任何行为，设置后仍做完整的证书与主机名校验，只是信任的根不同。
+var geoRootCAsForTest atomic.Pointer[x509.CertPool]
+
 var (
 	errNoGeoSource = errors.New("no geodata source: subscription has no node yet")
 	errGeoBusy     = errors.New("geodata sync already in progress")
@@ -58,6 +63,8 @@ type geoSource struct {
 	nodeHost   string // 节点真实域名（证书校验的备用名）
 	dialAddr   string // 非空时固定拨号到该 host:port（节点 IP），否则按 URL 主机解析
 	token      string // 该节点的 token；节点的名单接口只给持有效 token 的客户端，没有 token 看到的是伪装站
+	ech        []byte // 订阅里该节点的 ECH 配置（按节点地址取，不是按主机名）；非空时请求带 ECH，节点名不再明文出现
+	echKey     string // 与 Dial 相同的 echOverrides 键（节点地址的主机名）
 }
 
 // geoAuthHeader 返回请求该来源时的 Authorization 头；没有 token 或来源不是 https 时返回空串（不把凭据发到明文链路）。
@@ -134,6 +141,9 @@ func (e *Engine) geoSources() []geoSource {
 			}
 			if src.token == "" && applied.Tokens != nil {
 				src.token = applied.Tokens[s.Address]
+			}
+			if c := applied.ECHConfigs[s.Address]; len(c) > 0 { // 按节点地址取：Host 与 Address 的主机部分可能不同
+				src.ech, src.echKey = c, echOverrideKey(s.Address)
 			}
 			if src.serverName == "" {
 				src.serverName = host
@@ -264,31 +274,47 @@ func (e *Engine) fetchGeoSource(ctx context.Context, src geoSource, currentETag 
 	} else {
 		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS13}
 	}
-	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
-			if src.dialAddr != "" {
-				addr = src.dialAddr
-			}
-			return DialPhysicalDirect(c, network, addr)
-		},
-		TLSClientConfig:       tlsCfg,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          2,
-		IdleConnTimeout:       10 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	if pool := geoRootCAsForTest.Load(); pool != nil { // 仅测试：自签证书的根池，仍做完整的证书与主机名校验
+		tlsCfg.RootCAs = pool
 	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{
-		Transport: tr,
-		Timeout:   geoPerTryLimit,
-		// 不跟随重定向：规则来源固定，避免被带到别处
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-
-	resp, err := client.Do(req)
+	// 订阅里有该节点的 ECH 配置时带上（节点域名不再明文出现在 SNI 里）；被拒时的处理见 doWithECH
+	var transports []*http.Transport
+	defer func() {
+		for _, t := range transports {
+			t.CloseIdleConnections()
+		}
+	}()
+	resp, err := doWithECH(src.echKey, src.ech, func(list []byte) (*http.Response, error) {
+		tc := tlsCfg.Clone()
+		if len(list) > 0 {
+			tc.EncryptedClientHelloConfigList = list
+			tc.ClientSessionCache = nil // 不与别的连接共用会话缓存：缓存以 ServerName 为键，ECH 连接的票据不应被不带 ECH 的连接恢复
+		}
+		tr := &http.Transport{
+			Proxy: nil,
+			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+				if src.dialAddr != "" {
+					addr = src.dialAddr
+				}
+				return DialPhysicalDirect(c, network, addr)
+			},
+			TLSClientConfig:       tc,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          2,
+			IdleConnTimeout:       10 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+		transports = append(transports, tr)
+		client := &http.Client{
+			Transport: tr,
+			Timeout:   geoPerTryLimit,
+			// 不跟随重定向：规则来源固定，避免被带到别处
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		return client.Do(req)
+	})
 	if err != nil {
 		return nil, "", false, fmt.Errorf("network: %w", err)
 	}
