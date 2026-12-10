@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -231,6 +232,12 @@ type SubStore struct {
 	meta          SubMeta
 	adminAccounts AdminAccountStore
 	onUsersChange func() // 用户订阅增删改落盘后调用（不持锁）；本地用户配额据此刷新
+
+	// 本节点条目的 ECH：只有服务端手里有 ECH 私钥时才下发，值只来自私钥对应的配置（SetOwnECH 设置）。
+	// ownECHSet=false（没人调用过 SetOwnECH，如单元测试直接用 SubStore）时保持旧行为。
+	ownECHSet   bool
+	ownECH      string
+	ownECHHosts map[string]bool // 本节点的主机名（小写、不含端口）
 }
 
 // SetOnUsersChange 设置用户订阅变化回调（构造期调用）。
@@ -284,6 +291,82 @@ func NewSubStore(dir string) (*SubStore, error) {
 }
 
 func (s *SubStore) metaPath() string { return filepath.Join(s.dir, "sub_meta.json") }
+
+// hostOnly 取 host[:port] 的主机部分，小写。
+func hostOnly(v string) string {
+	v = strings.TrimSpace(v)
+	if h, _, err := net.SplitHostPort(v); err == nil {
+		v = h
+	}
+	return strings.ToLower(strings.Trim(v, "[]"))
+}
+
+// SetOwnECH 设置本节点条目应下发的 ECH 配置（Base64 的 ECHConfigList；没有私钥传 ""）以及本节点的主机名，
+// 并立刻纠正已落盘的本节点条目（默认条目与所有用户订阅里指向本节点的条目）。必须在 Ensure 之前调用。
+//
+// 背景：订阅里的 ech 若没有对应私钥，客户端握手必然失败且不回退明文。旧版本的配置字符串（edge.json 的 ech）、
+// sub_meta.json 里的旧文档与旧用户订阅都可能带着失效的 ech，只清一处会被另一处写回，所以统一以“私钥是否存在”为准。
+// 别的节点的条目（中台推送的多节点订阅）不是本节点的私钥能担保的，不碰。
+func (s *SubStore) SetOwnECH(hosts []string, ech string) error {
+	s.mu.Lock()
+	s.ownECHSet = true
+	s.ownECH = strings.TrimSpace(ech)
+	s.ownECHHosts = make(map[string]bool)
+	for _, h := range hosts {
+		if h = hostOnly(h); h != "" {
+			s.ownECHHosts[h] = true
+		}
+	}
+	changed := false
+	for i := range s.meta.Document.Servers {
+		if s.meta.Document.Servers[i].ECH != s.ownECH { // 默认条目都是本节点的
+			s.meta.Document.Servers[i].ECH = s.ownECH
+			changed = true
+		}
+	}
+	for slug, u := range s.meta.UserSubs {
+		fixed, c := s.applyOwnECHLocked(u.Servers)
+		if c {
+			u.Servers = fixed
+			s.meta.UserSubs[slug] = u
+			changed = true
+		}
+	}
+	var err error
+	if changed {
+		if err = s.saveLocked(); err == nil {
+			err = s.writeClientSubLocked()
+		}
+	}
+	s.mu.Unlock()
+	return err
+}
+
+func (s *SubStore) isOwnServerLocked(sv SubServer) bool {
+	return s.ownECHHosts[hostOnly(sv.Host)] || s.ownECHHosts[hostOnly(sv.Address)]
+}
+
+// applyOwnECHLocked 返回 servers 的副本，其中本节点的条目 ech 被纠正为 s.ownECH；changed 表示有改动。
+// 未调用过 SetOwnECH 时原样返回。调用者须持有 s.mu。
+func (s *SubStore) applyOwnECHLocked(servers []SubServer) ([]SubServer, bool) {
+	if !s.ownECHSet {
+		return servers, false
+	}
+	var out []SubServer
+	for i, sv := range servers {
+		if sv.ECH != s.ownECH && s.isOwnServerLocked(sv) {
+			if out == nil {
+				out = make([]SubServer, len(servers))
+				copy(out, servers)
+			}
+			out[i].ECH = s.ownECH
+		}
+	}
+	if out == nil {
+		return servers, false
+	}
+	return out, true
+}
 
 // Ensure updates default server, and persists both sub_meta.json and client-sub.json
 func (s *SubStore) Ensure(p EnsureSubParams) error {
@@ -360,6 +443,9 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 	if echVal == "" && len(s.meta.Document.Servers) > 0 {
 		echVal = s.meta.Document.Servers[0].ECH
 	}
+	if s.ownECHSet { // 以私钥为准：没有私钥时一律为空，不再沿用配置字符串或旧文档里的值
+		echVal = s.ownECH
+	}
 
 	srvAddr := p.Address
 	if primaryPort == 443 {
@@ -418,7 +504,9 @@ func (d SubDocument) withTransports() SubDocument {
 }
 
 func (s *SubStore) writeClientSubLocked() error {
-	data, err := json.MarshalIndent(s.meta.Document.withTransports(), "", "  ")
+	doc := s.meta.Document
+	doc.Servers, _ = s.applyOwnECHLocked(doc.Servers)
+	data, err := json.MarshalIndent(doc.withTransports(), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -541,6 +629,7 @@ func (s *SubStore) AdminDocument() SubDocument {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	doc := s.meta.Document
+	doc.Servers, _ = s.applyOwnECHLocked(doc.Servers) // 与用户订阅一样，输出层再纠正一次本节点条目的 ech
 	doc.UserID = "admin"
 	doc.ExpireAt = 0          // permanent validity
 	doc.TrafficLimitBytes = 0 // unlimited traffic
@@ -554,7 +643,9 @@ func (s *SubStore) AdminDocumentJSON() ([]byte, error) {
 	return json.Marshal(doc)
 }
 
-// GetUserSub retrieves a user subscription by slug
+// GetUserSub retrieves a user subscription by slug。
+// 返回的是落盘的原值（机器接口与控制台用，客户端不会拿去连接）；面向客户端的输出（UserDocumentJSON、AdminDocument、
+// client-sub.json）里本节点条目的 ech 已按私钥纠正。
 func (s *SubStore) GetUserSub(slug string) (UserSub, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -606,11 +697,12 @@ func (s *SubStore) deleteUserSub(slug string) error {
 // UserDocumentJSON formats a UserSub into subscription JSON；usedBytes 为本周期真实用量（未计量时 0，仅展示）。
 func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error) {
 	servers := sub.Servers
+	s.mu.RLock()
 	if len(servers) == 0 {
-		s.mu.RLock()
 		servers = s.meta.Document.Servers
-		s.mu.RUnlock()
 	}
+	servers, _ = s.applyOwnECHLocked(servers) // 本节点条目的 ech 以私钥为准（别的节点的不碰）
+	s.mu.RUnlock()
 	if sub.Token != "" && len(servers) > 0 {
 		userServers := make([]SubServer, len(servers))
 		copy(userServers, servers)
@@ -814,6 +906,13 @@ func BootstrapSubscription(cfg ServerConfig, cert *tls.Certificate) (*SubStore, 
 		altPorts = append([]int(nil), StandardCandidatePorts...)
 	}
 
+	// 本节点条目的 ech 只取自私钥（没有私钥为空）；配置里的 ech 字符串不再下发
+	if cfg.ECH != "" && cfg.echConfigList == "" {
+		log.Printf("[EDGE] [WARN] config key \"ech\" is set but this node has no ECH private key (ech_enabled=false); it is ignored and not published")
+	}
+	if err := store.SetOwnECH([]string{cfg.Domain, cfg.AdvertiseHost, host, cfg.IP}, cfg.echConfigList); err != nil {
+		return nil, "", fmt.Errorf("apply ECH to subscription: %w", err)
+	}
 	if err := store.Ensure(EnsureSubParams{
 		Name:        "default",
 		Address:     addr,

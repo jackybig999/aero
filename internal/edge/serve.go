@@ -108,6 +108,9 @@ type ServerConfig struct {
 	// certAutoDiscovered 表示 CertFile/KeyFile 来自系统 acme.sh/certbot 默认位置的自动发现：不写入配置，
 	// 每次启动重新查找（换域名、续期换目录后仍然正确）。
 	certAutoDiscovered bool
+	// echConfigList 是本节点当前的 ECHConfigList（Base64），由 NewServer 在 setupECH 之后填入；
+	// 没有 ECH 私钥时为空，订阅里本节点条目的 ech 也就为空。
+	echConfigList string
 	// ConfigPath 是 edge 持久化自身配置的文件路径，仅由 cmd/edge 显式设置。
 	// 为空时 NewServer 不读写任何宿主配置文件（测试与嵌入使用）。
 	ConfigPath string `json:"-"`
@@ -322,6 +325,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	echRT, err := setupECH(&cfg, absDataDir, time.Now())
 	if err != nil {
 		return nil, err
+	}
+	if echRT != nil {
+		cfg.echConfigList = echRT.keys.ConfigListBase64()
 	}
 
 	// 2b. 端口轮试（ADR-0005）：只在启动时选择一次，按契约列表 StandardCandidatePorts 顺序；
