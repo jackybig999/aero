@@ -13,10 +13,10 @@ import (
 func TestResolveCongestionControl(t *testing.T) {
 	t.Setenv(CongestionControlEnv, "")
 	cases := []struct{ env, cfg, want string }{
-		{"", "", "cubic"}, // 服务端默认（灰度，节点用 aero cc lossy 开启）
+		{"", "", "lossy"}, // 服务端默认（ADR-0019 方案 B；节点用 aero cc cubic 回退）
 		{"", "lossy", "lossy"},
 		{"", "cubic", "cubic"},
-		{"", "bogus", "cubic"},      // 无效配置回落到默认
+		{"", "bogus", "lossy"},      // 无效配置回落到默认
 		{"cubic", "lossy", "cubic"}, // 环境变量优先
 		{"lossy", "cubic", "lossy"},
 		{"bogus", "lossy", "lossy"}, // 无效环境变量被忽略
@@ -54,7 +54,7 @@ func TestCheckNodeReportsCongestionControl(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct{ cfg, level, detail string }{
 		{`{"congestion_control":"lossy"}`, "OK", "lossy"},
-		{`{}`, "OK", "cubic"},
+		{`{}`, "OK", "lossy"},
 		{`{"congestion_control":"bbr"}`, "FAIL", "invalid"},
 	} {
 		p := filepath.Join(dir, "edge.json")
@@ -81,7 +81,7 @@ func TestHopCongestionControlFollowsConfig(t *testing.T) {
 	if got := nilServer.hopCongestionControl(); got != DefaultCongestionControl {
 		t.Errorf("nil server: %q", got)
 	}
-	for cfgValue, want := range map[string]string{"": "cubic", "lossy": "lossy", "cubic": "cubic", "bogus": "cubic"} {
+	for cfgValue, want := range map[string]string{"": "lossy", "lossy": "lossy", "cubic": "cubic", "bogus": "lossy"} {
 		s := &QUICServer{cfg: &ServerConfig{CongestionControl: cfgValue}}
 		if got := s.hopCongestionControl(); got != want {
 			t.Errorf("cfg=%q: got %q, want %q", cfgValue, got, want)

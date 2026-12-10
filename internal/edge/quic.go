@@ -1181,9 +1181,10 @@ func (s *QUICServer) releaseUDPSlot(token string) {
 // CongestionControlEnv 与客户端同名：设置后优先于配置文件（测试与临时回退用）。
 const CongestionControlEnv = "AERO_CONGESTION_CONTROL"
 
-// DefaultCongestionControl 是服务端（下行，由节点发送）的默认值：先保持上游行为，节点用 `aero cc lossy` 单独开启（ADR-0019，灰度）。
-// 客户端的默认值是 lossy（只影响它自己发出的上行）。
-const DefaultCongestionControl = "cubic"
+// DefaultCongestionControl 是服务端（下行，由节点发送）的默认值：lossy（ADR-0019 方案 B）。
+// 依据：本机 netem 矩阵（往返 190ms、20 Mbit/s 瓶颈）无丢包时与 cubic 持平，0.1% 丢包 cubic 约 4 Mbit/s、lossy 约 18 Mbit/s，1% 丢包 cubic 下载超时、lossy 约 18 Mbit/s。
+// 节点用 `aero cc cubic` 回退到上游行为；已显式设置 congestion_control 的节点不受默认值影响。
+const DefaultCongestionControl = "lossy"
 
 // ValidCongestionControl 判断 congestion_control 的取值是否合法。
 func ValidCongestionControl(v string) bool { return v == "lossy" || v == "cubic" }
