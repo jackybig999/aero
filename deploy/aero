@@ -463,7 +463,7 @@ cmd_menu() {
            confirm "关闭全局隧道（只保留 TCP/UDP 代理与 DoH）?" && menu_run tunnel off || true
          fi ;;
       10) if [[ "$(cfg_get congestion_control)" == lossy ]]; then
-            confirm "切换为 cubic（上游默认行为；会重启服务，客户端短暂断开）?" && menu_run cc cubic || true
+            confirm "切换为 cubic（上游行为，用于回退；会重启服务，客户端短暂断开）?" && menu_run cc cubic || true
           else
             confirm "切换为 lossy（对随机丢包不敏感；会重启服务，客户端短暂断开）?" && menu_run cc lossy || true
           fi ;;
