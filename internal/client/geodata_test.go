@@ -6,6 +6,7 @@ package client
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,11 +193,11 @@ func TestGeoSources(t *testing.T) {
 	eng.activeAddr = "b.example.com:8443"
 	eng.savedSubURL = "https://mid.example.com/sub/token"
 	eng.appliedSub = &Applied{Servers: []ServerConfig{
-		{Address: "a.example.com:443", SNI: "a.example.com"},
-		{Address: "b.example.com:8443", Host: "b.example.com", SNI: "cover.example.org", IP: "203.0.113.9"},
-		{Address: "a.example.com:443", SNI: "a.example.com"}, // 重复
-		{Address: "c.example.com"},                           // 缺端口 → 443，缺 SNI → 用主机名
-	}}
+		{Address: "a.example.com:443", SNI: "a.example.com", Token: "tok-a"},
+		{Address: "b.example.com:8443", Host: "b.example.com", SNI: "cover.example.org", IP: "203.0.113.9", Token: "tok-b"},
+		{Address: "a.example.com:443", SNI: "a.example.com", Token: "tok-a"}, // 重复
+		{Address: "c.example.com"}, // 缺端口 → 443，缺 SNI → 用主机名；Token 缺省时取订阅的 Tokens 表
+	}, Tokens: map[string]string{"c.example.com": "tok-c-from-map"}}
 	eng.mu.Unlock()
 
 	got := eng.geoSources()
@@ -218,6 +219,13 @@ func TestGeoSources(t *testing.T) {
 	}
 	if c.url != "https://c.example.com"+geoDataAPIPath || c.serverName != "c.example.com" || c.dialAddr != "" {
 		t.Errorf("缺省端口/SNI 的处理不对: %+v", c)
+	}
+	// 名单接口只给持有效节点 token 的客户端：节点来源带各自节点的 token，订阅主机来源不带（它不是节点，不能把节点 token 发过去）
+	if b.token != "tok-b" || c.token != "tok-c-from-map" {
+		t.Errorf("节点来源应带各自节点的 token: b=%q c=%q", b.token, c.token)
+	}
+	if got[3].token != "" {
+		t.Errorf("订阅主机来源不应带 token: %q", got[3].token)
 	}
 	if last := got[len(got)-1]; last.url != "https://mid.example.com"+geoDataAPIPath {
 		t.Errorf("订阅主机应排最后: %+v", last)
@@ -347,5 +355,42 @@ func TestGeoSourcesDedupesSameHostDefaultPort(t *testing.T) {
 	}
 	if g := geoURLHost("us.example.com", "8443"); g != "us.example.com:8443" {
 		t.Errorf("非默认端口 = %s", g)
+	}
+}
+
+// token 只发给 https 来源；明文 http 或没有 token 时不设 Authorization，避免把凭据发到明文链路。
+func TestGeoAuthHeader(t *testing.T) {
+	cases := []struct {
+		src  geoSource
+		want string
+	}{
+		{geoSource{url: "https://n.example.com" + geoDataAPIPath, token: "t1"}, "Bearer t1"},
+		{geoSource{url: "https://n.example.com" + geoDataAPIPath}, ""},
+		{geoSource{url: "http://n.example.com" + geoDataAPIPath, token: "t1"}, ""},
+	}
+	for _, c := range cases {
+		if got := geoAuthHeader(c.src); got != c.want {
+			t.Errorf("geoAuthHeader(%+v) = %q，期望 %q", c.src, got, c.want)
+		}
+	}
+}
+
+// 实际请求里：明文来源即使有 token 也不带 Authorization。
+func TestFetchGeoSourceDoesNotSendTokenOverPlainHTTP(t *testing.T) {
+	var gotAuth atomic.Value
+	gotAuth.Store("unset")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("baidu.com\n"))
+	}))
+	defer srv.Close()
+	eng := NewEngine()
+	defer eng.Close()
+	if _, _, _, err := eng.fetchGeoSource(context.Background(), geoSource{url: srv.URL + geoDataAPIPath, token: "secret-token"}, ""); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if v := gotAuth.Load().(string); v != "" {
+		t.Fatalf("明文 http 不应发送 token，服务端收到 Authorization=%q", v)
 	}
 }

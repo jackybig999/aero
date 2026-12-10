@@ -847,8 +847,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveCover(w, r)
 		return
 	}
-	if s.geoHandler != nil && s.geoHandler.TryServe(w, r) {
-		return
+	// 国内直连名单：只给持有效节点 token 的客户端。未带、带错、过期、被封来源一律看到伪装站，
+	// 与随机路径同形——这个路径是本系统独有的（仓库公开），无鉴权就能一次 GET 认出节点。
+	if s.geoHandler != nil && isGeoDataPath(r.URL.Path) {
+		if !s.geoDataAuthorized(r) {
+			s.serveCover(w, r)
+			return
+		}
+		if s.geoHandler.TryServe(w, r) {
+			return
+		}
 	}
 	if s.consoleHandler != nil && s.consoleHandler.TryServe(w, r) {
 		return
@@ -904,6 +912,32 @@ func isLegacyAdminPath(p string) bool {
 // legacyAdminGate 对旧管理面做统一鉴权，委托 adminAuth。
 func (s *Server) legacyAdminGate(r *http.Request) bool {
 	return s.adminAuth(r, s.cfg.AdminKey)
+}
+
+// geoDataAuthorized 判断请求是否带了本节点认可的 token（与数据面同一套校验，不绑定连接、不占设备名额）。
+// 带了错误 token 计入认证失败封禁；没带 token（旧客户端、扫描器）不计，免得误封；
+// 已知 token 的过期、吊销、超额只是拒绝，不计封禁（与数据面 rejectKnownToken 一致，客户端会刷新订阅）。
+func (s *Server) geoDataAuthorized(r *http.Request) bool {
+	if s.quicServer == nil {
+		return false
+	}
+	ip := remoteIP(r)
+	jail := s.quicServer.AuthJail()
+	if jail != nil && jail.IsBanned(ip) {
+		return false
+	}
+	token, ok := bearerToken(r)
+	if !ok {
+		return false
+	}
+	if _, err := s.quicServer.checkToken(token); err != nil {
+		known := errors.Is(err, ErrTokenExpired) || errors.Is(err, ErrTokenRevoked) || errors.Is(err, ErrQuotaExceeded)
+		if !known && jail != nil {
+			jail.RecordFailure(ip)
+		}
+		return false
+	}
+	return true
 }
 
 func remoteIP(r *http.Request) string {

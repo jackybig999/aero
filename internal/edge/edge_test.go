@@ -911,9 +911,13 @@ func TestGeoDataDirectListAndETag(t *testing.T) {
 		t.Fatalf("NewServer failed: %v", err)
 	}
 	defer server.Close()
+	// 名单接口只给持有效 token 的客户端（S2）；本测试验证 ETag/304/HEAD/405 等行为，所以每个请求都带 token。
+	const geoTok = "geodata-test-token"
+	server.validator.AddToken(geoTok, "test", time.Hour)
 
 	// 1. First GET /geodata/direct-list: 200 OK with ETag and rules body
 	req1 := httptest.NewRequest(http.MethodGet, "/geodata/direct-list", nil)
+	req1.Header.Set("Authorization", "Bearer "+geoTok)
 	w1 := httptest.NewRecorder()
 	server.ServeHTTP(w1, req1)
 
@@ -941,6 +945,7 @@ func TestGeoDataDirectListAndETag(t *testing.T) {
 
 	// 2. Second GET with matching If-None-Match: 304 Not Modified
 	req2 := httptest.NewRequest(http.MethodGet, "/geodata/direct-list", nil)
+	req2.Header.Set("Authorization", "Bearer "+geoTok)
 	req2.Header.Set("If-None-Match", etag)
 	w2 := httptest.NewRecorder()
 	server.ServeHTTP(w2, req2)
@@ -956,6 +961,7 @@ func TestGeoDataDirectListAndETag(t *testing.T) {
 
 	// 3. GET with unquoted matching If-None-Match
 	req3 := httptest.NewRequest(http.MethodGet, "/geodata/direct-list", nil)
+	req3.Header.Set("Authorization", "Bearer "+geoTok)
 	req3.Header.Set("If-None-Match", strings.Trim(etag, `"`))
 	w3 := httptest.NewRecorder()
 	server.ServeHTTP(w3, req3)
@@ -967,6 +973,7 @@ func TestGeoDataDirectListAndETag(t *testing.T) {
 
 	// 4. GET with mismatched If-None-Match: 200 OK
 	req4 := httptest.NewRequest(http.MethodGet, "/geodata/direct-list", nil)
+	req4.Header.Set("Authorization", "Bearer "+geoTok)
 	req4.Header.Set("If-None-Match", `"outdated-or-mismatched-etag"`)
 	w4 := httptest.NewRecorder()
 	server.ServeHTTP(w4, req4)
@@ -978,6 +985,7 @@ func TestGeoDataDirectListAndETag(t *testing.T) {
 
 	// 5. Method not allowed for non-GET/HEAD
 	req5 := httptest.NewRequest(http.MethodPost, "/geodata/direct-list", nil)
+	req5.Header.Set("Authorization", "Bearer "+geoTok)
 	w5 := httptest.NewRecorder()
 	server.ServeHTTP(w5, req5)
 
@@ -988,6 +996,7 @@ func TestGeoDataDirectListAndETag(t *testing.T) {
 
 	// 6. HEAD /geodata/direct-list: 200 OK, empty body, ETag present
 	req6 := httptest.NewRequest(http.MethodHead, "/geodata/direct-list", nil)
+	req6.Header.Set("Authorization", "Bearer "+geoTok)
 	w6 := httptest.NewRecorder()
 	server.ServeHTTP(w6, req6)
 
@@ -1002,6 +1011,7 @@ func TestGeoDataDirectListAndETag(t *testing.T) {
 
 	// 7. Dual route: GET /api/v1/geodata/direct returns 200 OK with identical body and ETag
 	req7 := httptest.NewRequest(http.MethodGet, "/api/v1/geodata/direct", nil)
+	req7.Header.Set("Authorization", "Bearer "+geoTok)
 	w7 := httptest.NewRecorder()
 	server.ServeHTTP(w7, req7)
 	resp7 := w7.Result()

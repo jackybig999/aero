@@ -24,5 +24,5 @@
 ## 删除的旧接口
 - 2026-12-01（ADR-0021）：订阅 URL 只有两种——用户 `/sub/{用户名}{6位随机码}`、管理员 `/sub/{管理员用户名}{3位随机码}`（管理员用户名来自节点管理员账号，只给维护人员）。`/sub/admin` 匿名访问、32 位十六进制 `/sub/{secret}`、带端口的“直连”订阅 URL 均已删除（返回 404，与未知路径不可区分）；`/admin/subs` 的 `legacy_sub` 字段已删除，`admin_sub` 为 `/sub/{管理员 slug}`（没有管理员账号时为空）。
 - `/sub/admin` 匿名访问、`/sub/{32位hex secret}`、`direct_sub_url`、`legacy_sub`、`/admin/ech` 写入（`/admin/subs` 仍保留：中台写节点用户订阅，机器调用，管理密钥鉴权）、`/console/api/warp/install|uninstall`、`Aero-Timestamp`/`Aero-Nonce`。
-- 2026-12-01 用户裁决（豁免）：`GET /geodata/direct-list`、`GET /api/v1/geodata/direct`（HEAD 同）是公开的直连规则数据，**客户端不带凭据、经物理网卡直接拉取**，不属于“未鉴权只见伪装站”的范围；内容是公共 geo 规则，不含用户或节点信息。其余未鉴权路径仍一律遵守伪装站规则。
+- 2026-12-01 用户裁决（豁免）：`GET /geodata/direct-list`、`GET /api/v1/geodata/direct`（HEAD 同）是公开的直连规则数据，客户端不带凭据、经物理网卡直接拉取。**2026-12-10 用户修订（S2）：撤销该豁免**——这两个路径是本系统独有的（仓库公开），无鉴权时一次 GET 就能认出节点。现在只有带有效节点 token（`Authorization: Bearer`，与数据面同一套校验）的请求能取到名单；未带、带错、过期、被封来源一律返回伪装站，与随机路径同形；带错 token 计入认证失败封禁，已知 token 的过期/吊销/超额不计。客户端仍经物理网卡拉取，只对 https 来源发送节点 token，订阅主机来源不带。1.0.8 及更早的客户端不带 token，取不到新名单，继续使用已落盘的旧副本，升级客户端后恢复。
 - 2026-11-12 已删除（C13 取代）：`/admin/status`、`/admin/version`、`/admin/reload`、`/admin/tokens`、`/admin/ech`；旧 `/admin/*` 未鉴权返回伪装站。`/admin/subs` 保留至签名 token 过渡期结束。

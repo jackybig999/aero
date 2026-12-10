@@ -344,16 +344,21 @@ func (h *GeoDataHandler) tryFetchURL(parentCtx context.Context, client *http.Cli
 	return body, nil
 }
 
+// isGeoDataPath 报告路径是否属于直连名单接口（含旧别名与结尾斜杠）。鉴权在调用方（Server.ServeHTTP）完成。
+func isGeoDataPath(path string) bool {
+	return path == "/geodata/direct-list" || path == "/geodata/direct-list/" ||
+		path == "/api/v1/geodata/direct" || path == "/api/v1/geodata/direct/"
+}
+
 // TryServe intercepts GET/HEAD /geodata/direct-list and /api/v1/geodata/direct:
 // Returns 304 Not Modified if If-None-Match matches etag;
 // Otherwise returns 200 OK with ETag header and rules text.
+// 调用方必须先完成鉴权（Server.ServeHTTP 的 geoDataAuthorized）。
 func (h *GeoDataHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	if h == nil {
 		return false
 	}
-	path := r.URL.Path
-	if path != "/geodata/direct-list" && path != "/geodata/direct-list/" &&
-		path != "/api/v1/geodata/direct" && path != "/api/v1/geodata/direct/" {
+	if !isGeoDataPath(r.URL.Path) {
 		return false
 	}
 

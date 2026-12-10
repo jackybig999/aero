@@ -57,6 +57,15 @@ type geoSource struct {
 	serverName string // TLS ServerName；空表示沿用 URL 主机
 	nodeHost   string // 节点真实域名（证书校验的备用名）
 	dialAddr   string // 非空时固定拨号到该 host:port（节点 IP），否则按 URL 主机解析
+	token      string // 该节点的 token；节点的名单接口只给持有效 token 的客户端，没有 token 看到的是伪装站
+}
+
+// geoAuthHeader 返回请求该来源时的 Authorization 头；没有 token 或来源不是 https 时返回空串（不把凭据发到明文链路）。
+func geoAuthHeader(src geoSource) string {
+	if src.token == "" || !strings.HasPrefix(src.url, "https://") {
+		return ""
+	}
+	return "Bearer " + src.token
 }
 
 // splitHostPortDefault 拆出 host 与端口，缺端口时默认 443。
@@ -121,6 +130,10 @@ func (e *Engine) geoSources() []geoSource {
 				url:        "https://" + geoURLHost(host, port) + geoDataAPIPath,
 				serverName: s.SNI,
 				nodeHost:   host,
+				token:      s.Token,
+			}
+			if src.token == "" && applied.Tokens != nil {
+				src.token = applied.Tokens[s.Address]
 			}
 			if src.serverName == "" {
 				src.serverName = host
@@ -236,6 +249,9 @@ func (e *Engine) fetchGeoSource(ctx context.Context, src geoSource, currentETag 
 		return nil, "", false, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("User-Agent", "AeroClient/2.0")
+	if auth := geoAuthHeader(src); auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
 	if currentETag != "" {
 		req.Header.Set("If-None-Match", currentETag)
 	}
