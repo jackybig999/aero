@@ -231,6 +231,8 @@ func CheckNode(path string) []CheckItem {
 		add("OK", "certificate", "%s (expires %s, %d days)", ci.file, ci.notAfter.UTC().Format("2006-01-02"), int(time.Until(ci.notAfter).Hours()/24))
 	}
 
+	out = append(out, checkECH(cfg, domain, time.Now())...)
+
 	switch {
 	case cfg.AdminKey == "":
 		add("WARN", "admin_key", "not set: edge generates a random key on first start")
