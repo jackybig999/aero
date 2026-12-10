@@ -27,6 +27,9 @@ type echHTTPServer struct {
 	mu    sync.Mutex
 	names []string
 	echOK []bool // 每个请求在服务端看到的 ECHAccepted
+
+	body     string // 响应正文；空表示默认的名单文本
+	redirect string // 非空时所有请求都重定向到它
 }
 
 func (s *echHTTPServer) seen() []string {
@@ -62,6 +65,18 @@ func startECHHTTPServer(t *testing.T, keys []tls.EncryptedClientHelloKey, names 
 		s.mu.Lock()
 		s.echOK = append(s.echOK, r.TLS != nil && r.TLS.ECHAccepted)
 		s.mu.Unlock()
+		s.mu.Lock()
+		body, redirect := s.body, s.redirect
+		s.mu.Unlock()
+		if redirect != "" && r.URL.Path == "/sub/x" { // 只重定向入口路径，目标路径正常响应
+			http.Redirect(w, r, redirect, http.StatusFound)
+			return
+		}
+		if body != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("baidu.com\n"))
 	}))
@@ -280,5 +295,152 @@ func TestECHHTTP_GeoFetchSecondRejectionFails(t *testing.T) {
 	}
 	if echOverrides.len() != 0 {
 		t.Fatal("失败时不应记住映射")
+	}
+}
+
+// ---- 订阅刷新（fetchSingleSubURL）----
+
+// subECHSetup 让订阅拉取指向 s：URL 主机是节点名，解析到回环；registered 非空时登记为该主机的 ECH 配置。
+func subECHSetup(t *testing.T, s *echHTTPServer, registered []byte) string {
+	t.Helper()
+	resetECHOverrides(t)
+	SetPhysicalDialerHook(nil)
+	subRootCAsForTest.Store(s.pool)
+	subAllowLoopbackForTest.Store(true)
+	t.Cleanup(func() { subRootCAsForTest.Store(nil); subAllowLoopbackForTest.Store(false); setKnownECHConfigs(nil) })
+	setSubLookup(t, func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	})
+	if registered != nil {
+		setKnownECHConfigs(map[string][]byte{echRetryInner + ":443": registered})
+	} else {
+		setKnownECHConfigs(nil)
+	}
+	s.mu.Lock()
+	s.body = subJSONFor(echRetryInner+":443", "tok")
+	s.mu.Unlock()
+	return "https://" + echRetryInner + ":" + portOf(s.hostPort()) + "/sub/x"
+}
+
+func fetchSubForTest(target string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_, _, err := fetchSingleSubURL(ctx, target, SubFetchOptions{})
+	return err
+}
+
+// 订阅 URL 的主机在登记表里有 ECH 配置：订阅刷新走 ECH（服务端看到 ECHAccepted=true）。
+func TestECHHTTP_SubFetchUsesKnownConfig(t *testing.T) {
+	cur, curList := newECHRetryKey(t, 7)
+	s := startECHHTTPServer(t, []tls.EncryptedClientHelloKey{cur}, echRetryInner, echRetryPublic)
+	target := subECHSetup(t, s, curList)
+	if err := fetchSubForTest(target); err != nil {
+		t.Fatalf("带 ECH 的订阅拉取失败: %v", err)
+	}
+	if acc := s.accepted(); len(acc) != 1 || !acc[0] {
+		t.Fatalf("订阅请求应经 ECH 到达，得到 %v", acc)
+	}
+}
+
+// 配置过期：先被拒，用 retry 配置重试成功；服务端第一次握手只看到外层名。
+func TestECHHTTP_SubFetchRetriesStaleConfigOnce(t *testing.T) {
+	cur, _ := newECHRetryKey(t, 7)
+	_, stale := newECHRetryKey(t, 9)
+	s := startECHHTTPServer(t, []tls.EncryptedClientHelloKey{cur}, echRetryInner, echRetryPublic)
+	target := subECHSetup(t, s, stale)
+	if err := fetchSubForTest(target); err != nil {
+		t.Fatalf("过期配置应通过 retry 取到订阅: %v", err)
+	}
+	if got := s.seen(); len(got) < 1 || got[0] != echRetryPublic {
+		t.Fatalf("第一次握手只应看到外层名，得到 %v", got)
+	}
+	if acc := s.accepted(); len(acc) != 1 || !acc[0] {
+		t.Fatalf("只有重试后的请求到达处理器，且应经 ECH，得到 %v", acc)
+	}
+}
+
+// 服务端不支持 ECH：失败，绝不回退明文——服务端看不到内层名。
+func TestECHHTTP_SubFetchFailsClosedWithoutRetryConfig(t *testing.T) {
+	_, stale := newECHRetryKey(t, 9)
+	s := startECHHTTPServer(t, nil, echRetryInner, echRetryPublic)
+	target := subECHSetup(t, s, stale)
+	err := fetchSubForTest(target)
+	var rej *tls.ECHRejectionError
+	if err == nil || !errors.As(err, &rej) {
+		t.Fatalf("应返回 ECHRejectionError，得到 %v", err)
+	}
+	for _, n := range s.seen() {
+		if n == echRetryInner {
+			t.Fatalf("内层名以明文 SNI 出现: %v", s.seen())
+		}
+	}
+}
+
+// 没有登记配置的主机：行为不变（普通握手、订阅照常取到）。
+func TestECHHTTP_SubFetchWithoutConfigIsUnchanged(t *testing.T) {
+	s := startECHHTTPServer(t, nil, echRetryInner)
+	target := subECHSetup(t, s, nil)
+	if err := fetchSubForTest(target); err != nil {
+		t.Fatalf("没有 ECH 配置时应照常取订阅: %v", err)
+	}
+	if acc := s.accepted(); len(acc) != 1 || acc[0] {
+		t.Fatalf("应是普通握手，得到 %v", acc)
+	}
+}
+
+// 带 ECH 的请求只允许同主机重定向：ECH 配置属于这一个节点，换到别的主机会被拒或把节点名发给无关服务器。
+func TestECHHTTP_SubFetchWithECHRefusesCrossHostRedirect(t *testing.T) {
+	cur, curList := newECHRetryKey(t, 7)
+	s := startECHHTTPServer(t, []tls.EncryptedClientHelloKey{cur}, echRetryInner, echRetryPublic, "other.example.test")
+	target := subECHSetup(t, s, curList)
+	s.mu.Lock()
+	s.redirect = "https://other.example.test:" + portOf(s.hostPort()) + "/sub/x"
+	s.mu.Unlock()
+	err := fetchSubForTest(target)
+	if err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("带 ECH 的订阅请求跨主机重定向应被拒绝，得到 %v", err)
+	}
+}
+
+// 带 ECH 时同主机的重定向照常跟随，并且仍经 ECH（重定向后的请求复用同一个带 ECH 的 Transport）。
+func TestECHHTTP_SubFetchWithECHFollowsSameHostRedirect(t *testing.T) {
+	cur, curList := newECHRetryKey(t, 7)
+	s := startECHHTTPServer(t, []tls.EncryptedClientHelloKey{cur}, echRetryInner, echRetryPublic)
+	target := subECHSetup(t, s, curList)
+	s.mu.Lock()
+	s.redirect = "/sub/y"
+	s.mu.Unlock()
+	if err := fetchSubForTest(target); err != nil {
+		t.Fatalf("同主机重定向应照常跟随: %v", err)
+	}
+	for i, acc := range s.accepted() {
+		if !acc {
+			t.Fatalf("第 %d 个请求没有经 ECH 到达", i)
+		}
+	}
+}
+
+// 订阅 URL 在中台域名（与节点无关）：登记表里没有它的配置，不带 ECH，行为不变；别的节点的配置不会被误用。
+func TestECHHTTP_SubFetchForMidPlatformHostDoesNotUseNodeConfig(t *testing.T) {
+	_, nodeList := newECHRetryKey(t, 7)
+	const midHost = "mid.example.test"
+	s := startECHHTTPServer(t, nil, midHost)
+	resetECHOverrides(t)
+	SetPhysicalDialerHook(nil)
+	subRootCAsForTest.Store(s.pool)
+	subAllowLoopbackForTest.Store(true)
+	t.Cleanup(func() { subRootCAsForTest.Store(nil); subAllowLoopbackForTest.Store(false); setKnownECHConfigs(nil) })
+	setSubLookup(t, func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	})
+	setKnownECHConfigs(map[string][]byte{echRetryInner + ":443": nodeList}) // 只有节点的配置
+	s.mu.Lock()
+	s.body = subJSONFor(echRetryInner+":443", "tok")
+	s.mu.Unlock()
+	if err := fetchSubForTest("https://" + midHost + ":" + portOf(s.hostPort()) + "/sub/x"); err != nil {
+		t.Fatalf("中台域名的订阅应照常取到: %v", err)
+	}
+	if acc := s.accepted(); len(acc) != 1 || acc[0] {
+		t.Fatalf("中台域名不应带 ECH（普通握手），得到 %v", acc)
 	}
 }

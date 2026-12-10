@@ -1036,25 +1036,60 @@ func fetchSingleSubURL(ctx context.Context, targetURL string, opt SubFetchOption
 	}
 	req.Header.Set("User-Agent", "AeroClient/2.0")
 
-	tr := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           subDialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          10,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-	if pool := subRootCAsForTest.Load(); pool != nil {
-		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
-	}
-	defer tr.CloseIdleConnections() // 每次拉取新建 Transport，结束时关闭空闲连接，避免泄漏
-	client := &http.Client{
-		Transport:     tr,
-		Timeout:       timeout,
-		CheckRedirect: subCheckRedirect,
-	}
-	resp, err := client.Do(req)
+	// 订阅 URL 的主机在登记表（订阅应用时登记）里有 ECH 配置时带上，节点名不再明文出现在 SNI 里；
+	// 被拒时的处理与数据面一致，见 doWithKnownECH。第一次拉订阅时还没有配置，只能明文（固有局限）；
+	// 订阅 URL 用节点域名、而订阅里该节点的 Address 是 IP 时按主机名也查不到，同样按明文（已知局限）。
+	// 超时：http.Client.Timeout 对每次尝试各算一次，带 ECH 且被拒重试时最坏是 2 倍 timeout（调用方的 ctx 截止时间仍然有效）。
+	origHost := u.Hostname()
+	var transports []*http.Transport
+	defer func() { // 每次拉取新建 Transport，结束时关闭空闲连接，避免泄漏
+		for _, t := range transports {
+			t.CloseIdleConnections()
+		}
+	}()
+	resp, err := doWithKnownECH(origHost, func(list []byte) (*http.Response, error) {
+		tr := &http.Transport{
+			Proxy:                 nil,
+			DialContext:           subDialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+		var tc *tls.Config
+		if pool := subRootCAsForTest.Load(); pool != nil {
+			tc = &tls.Config{RootCAs: pool}
+		}
+		checkRedirect := subCheckRedirect
+		if len(list) > 0 {
+			if tc == nil {
+				tc = &tls.Config{}
+			}
+			tc.EncryptedClientHelloConfigList = list
+			tc.ClientSessionCache = nil // 不与别的连接共用会话缓存（缓存以 ServerName 为键）
+			// ECH 配置属于这一个节点：跨主机重定向会让它被别的服务器拒绝，或把节点名交给无关的服务器，只允许同主机
+			checkRedirect = func(req *http.Request, via []*http.Request) error {
+				if err := subCheckRedirect(req, via); err != nil {
+					return err
+				}
+				if !strings.EqualFold(req.URL.Hostname(), origHost) {
+					return fmt.Errorf("subscription redirect to another host %q is not allowed for an ECH-protected node", req.URL.Hostname())
+				}
+				return nil
+			}
+		}
+		if tc != nil {
+			tr.TLSClientConfig = tc
+		}
+		transports = append(transports, tr)
+		client := &http.Client{
+			Transport:     tr,
+			Timeout:       timeout,
+			CheckRedirect: checkRedirect,
+		}
+		return client.Do(req)
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch subscription network error: %w", err)
 	}
