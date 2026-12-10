@@ -726,11 +726,7 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("tcp listen %s: %w", s.cfg.Listen, err)
 	}
-	httpSrv := &http.Server{
-		Handler:           s,
-		TLSConfig:         tlsCfg,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	httpSrv := newHTTPServer(s, tlsCfg)
 
 	// 2. QUIC Listener
 	s.quicServer.SetHandler(s)
@@ -1593,4 +1589,18 @@ func (s *Server) SetWarpEgress(enabled, all bool) error {
 	}
 	log.Printf("[WARP] egress plugin %s (all=%v)", map[bool]string{true: "enabled", false: "disabled"}[enabled], cfg.WarpAll)
 	return nil
+}
+
+// newHTTPServer 构造 TCP/443 的 HTTP 服务（伪装页、订阅、控制台、geodata）。
+// 超时：ReadHeaderTimeout 同时限制 TLS 握手；ReadTimeout 限制整个请求（含请求体）的读取，这里的请求都很小；
+// IdleTimeout 限制 keep-alive 空闲连接——不设的话，完成一次请求后挂着不动的连接会永久占用 fd 与 goroutine。
+// 不设 WriteTimeout：geodata 等响应可能较大，慢速下载不应被截断。
+func newHTTPServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 }
