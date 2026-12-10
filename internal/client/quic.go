@@ -4,6 +4,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/cryptobyte"
 )
 
 var (
@@ -318,8 +320,191 @@ func keepAlivePeriod() time.Duration {
 	return keepAlivePeriodMin + rand.N(keepAlivePeriodMax-keepAlivePeriodMin)
 }
 
-// Dial 建立 QUIC 连接
+// ECH 被拒后的重试（RFC 9849 §6.1.6）：订阅里的 ECH 配置过期（服务端换了密钥或外层名）时，握手会以外层名完成，
+// 客户端验证外层名证书后得到 *tls.ECHRejectionError，其中带服务端当前的 retry 配置。
+//
+// 规则：
+//   - 只用 retry 配置重试一次；仍失败按失败返回。
+//   - 服务端没给 retry 配置（不支持 ECH）也按失败返回，**绝不回退明文 SNI**——那会把节点名发给网络上所有人。
+//   - 成功后记住“订阅里的旧配置 → retry 配置”，同一节点之后的拨号直接用新配置；订阅刷新出不同的配置时丢弃记住的值。
+//   - 只记在内存里，重启后第一次拨号会再被拒一次、再重试一次（多一个往返，不需要持久化订阅）。
+type echOverride struct{ base, retry []byte }
+
+type echOverrideTable struct {
+	mu sync.Mutex
+	m  map[string]echOverride
+}
+
+const echOverrideMax = 64 // 节点数量有限，仍设上限避免无界增长
+
+var echOverrides = &echOverrideTable{}
+
+func (t *echOverrideTable) lookup(host string, base []byte) ([]byte, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	o, ok := t.m[host]
+	if !ok {
+		return nil, false
+	}
+	if !bytes.Equal(o.base, base) { // 订阅已经换了配置：记住的映射失效
+		delete(t.m, host)
+		return nil, false
+	}
+	return o.retry, true
+}
+
+func (t *echOverrideTable) remember(host string, base, retry []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m == nil {
+		t.m = make(map[string]echOverride)
+	}
+	if _, ok := t.m[host]; !ok && len(t.m) >= echOverrideMax {
+		for k := range t.m { // 随便丢一条：只是缓存，丢了最多多重试一次
+			delete(t.m, k)
+			break
+		}
+	}
+	t.m[host] = echOverride{base: append([]byte(nil), base...), retry: append([]byte(nil), retry...)}
+}
+
+func (t *echOverrideTable) len() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.m)
+}
+
+func (t *echOverrideTable) reset() {
+	t.mu.Lock()
+	t.m = nil
+	t.mu.Unlock()
+}
+
+// echConfigPublicName 解析一份 ECHConfig（含 version 与 length 头），返回其 public_name；格式不对或版本不认识返回 false。
+func echConfigPublicName(cfg []byte) (string, bool) {
+	s := cryptobyte.String(cfg)
+	var version uint16
+	var contents cryptobyte.String
+	if !s.ReadUint16(&version) || !s.ReadUint16LengthPrefixed(&contents) || !s.Empty() || version != 0xfe0d {
+		return "", false
+	}
+	var id, maxLen uint8
+	var kem uint16
+	var pub, suites, name cryptobyte.String
+	if !contents.ReadUint8(&id) || !contents.ReadUint16(&kem) || !contents.ReadUint16LengthPrefixed(&pub) ||
+		!contents.ReadUint16LengthPrefixed(&suites) || !contents.ReadUint8(&maxLen) || !contents.ReadUint8LengthPrefixed(&name) {
+		return "", false
+	}
+	return strings.ToLower(string(name)), true
+}
+
+// splitECHConfigList 把 ECHConfigList 拆成一份份 ECHConfig（各自含 version 与 length 头）。
+func splitECHConfigList(list []byte) ([][]byte, bool) {
+	s := cryptobyte.String(list)
+	var body cryptobyte.String
+	if !s.ReadUint16LengthPrefixed(&body) || !s.Empty() {
+		return nil, false
+	}
+	var out [][]byte
+	for !body.Empty() {
+		var version uint16
+		var contents cryptobyte.String
+		start := body
+		if !body.ReadUint16(&version) || !body.ReadUint16LengthPrefixed(&contents) {
+			return nil, false
+		}
+		out = append(out, append([]byte(nil), start[:4+len(contents)]...))
+	}
+	return out, true
+}
+
+// acceptableRetryECH 从服务端给的 retry 配置里挑出可信的部分：只保留 public_name 与当前配置里某一份相同的 ECHConfig，
+// 重新组成 ECHConfigList；没有可用的返回 nil。
+//
+// 为什么要限制 public_name：被拒的握手只验证了“外层名证书有效”，持有任意有效外层名证书又在路径上的人，
+// 可以下发自己的 retry 配置，借此读到之后的内层名（节点名）。换外层名时服务端保留旧密钥继续解密（S4a），
+// 所以真正需要走 retry 的场景里外层名并没有变；外层名变了的 retry 本来就走不通（服务端只能出示新外层名的证书，
+// 客户端按旧外层名校验会失败），限制它不损失任何功能。
+func acceptableRetryECH(current, retry []byte) []byte {
+	curCfgs, ok := splitECHConfigList(current)
+	if !ok {
+		return nil
+	}
+	allowed := map[string]bool{}
+	for _, c := range curCfgs {
+		if n, ok := echConfigPublicName(c); ok {
+			allowed[n] = true
+		}
+	}
+	retryCfgs, ok := splitECHConfigList(retry)
+	if !ok {
+		return nil
+	}
+	b := cryptobyte.NewBuilder(nil)
+	kept := 0
+	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
+		for _, c := range retryCfgs {
+			if n, ok := echConfigPublicName(c); ok && allowed[n] {
+				b.AddBytes(c)
+				kept++
+			}
+		}
+	})
+	if kept == 0 {
+		return nil
+	}
+	return b.BytesOrPanic()
+}
+
+// shouldRetryECH 报告拿到的 retry 配置值不值得重试：必须非空，且与刚用过的配置不同（相同说明服务端异常，重试只会死循环）。
+func shouldRetryECH(current, retry []byte) bool {
+	return len(retry) > 0 && !bytes.Equal(current, retry)
+}
+
+func echOverrideKey(address string) string {
+	h := address
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		h = host
+	}
+	return strings.ToLower(h)
+}
+
+// Dial 建立 QUIC 连接。带 ECH 配置的节点在配置过期被拒时，用服务端给的 retry 配置重试一次（见 echOverride 的说明）。
+// 不论成败，返回时 cfg.ECHConfigList 都还原为调用时的值（订阅里的配置）：Client 持有 cfg 并在重连时复用，
+// 重连再走一遍 Dial，由 echOverrides 决定用哪份配置。
 func Dial(ctx context.Context, cfg *TransportConfig) (*Client, error) {
+	if len(cfg.ECHConfigList) == 0 {
+		return dialOnce(ctx, cfg)
+	}
+	key := echOverrideKey(cfg.Address)
+	base := append([]byte(nil), cfg.ECHConfigList...) // 订阅里的原配置
+	defer func() { cfg.ECHConfigList = base }()
+	if retry, ok := echOverrides.lookup(key, base); ok {
+		cfg.ECHConfigList = retry
+	}
+	cl, err := dialOnce(ctx, cfg)
+	if err == nil {
+		return cl, nil
+	}
+	var rej *tls.ECHRejectionError
+	if !errors.As(err, &rej) {
+		return nil, err
+	}
+	retry := acceptableRetryECH(base, rej.RetryConfigList)
+	if retry == nil || !shouldRetryECH(cfg.ECHConfigList, retry) {
+		return nil, err
+	}
+	cfg.ECHConfigList = retry
+	cl, err2 := dialOnce(ctx, cfg)
+	if err2 != nil {
+		return nil, fmt.Errorf("retry with the ECH config provided by the server failed: %w", err2)
+	}
+	echOverrides.remember(key, base, retry)
+	return cl, nil
+}
+
+// dialOnce 做一次拨号（含多端口竞速）。
+func dialOnce(ctx context.Context, cfg *TransportConfig) (*Client, error) {
 	if cfg.TLSConfig == nil {
 		nodeHost := ""
 		if h, _, err := net.SplitHostPort(cfg.Address); err == nil {
