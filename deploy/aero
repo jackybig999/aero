@@ -186,13 +186,13 @@ cmd_tunnel() {
   check_and_restart
 }
 
-# 拥塞控制（ADR-0019）：lossy 对随机丢包不敏感，适合往返长、有随机丢包的跨境链路（默认的 cubic 在这类链路上
-# 网页、下载、AI 会很慢）；cubic 是上游默认行为。节点发出的数据（客户端的下载方向）由这里的设置决定。
+# 拥塞控制（ADR-0019）：lossy 对随机丢包不敏感，适合往返长、有随机丢包的跨境链路（cubic 在这类链路上
+# 网页、下载、AI 会很慢），2026-12-10 起为服务端默认；cubic 是上游行为，用于回退。节点发出的数据（客户端的下载方向）由这里的设置决定。
 cmd_cc() {
   need_root
   case "${1:-}" in
     lossy|cubic) cfg_set congestion_control "$1" ;;
-    status|"") echo " 拥塞控制: $(cfg_get congestion_control)（aero cc lossy|cubic；lossy 适合往返长、有随机丢包的链路，cubic 为默认）"; return 0 ;;
+    status|"") echo " 拥塞控制: $(cfg_get congestion_control)（aero cc lossy|cubic；lossy 适合往返长、有随机丢包的链路，为默认；cubic 是上游行为，用于回退）"; return 0 ;;
     *) err "用法: aero cc [status|lossy|cubic]"; return 1 ;;
   esac
   check_and_restart && echo " 拥塞控制已设为: $(cfg_get congestion_control)；客户端自己发出的数据用客户端环境变量 AERO_CONGESTION_CONTROL（lossy 默认，cubic 回退）。"
@@ -541,7 +541,7 @@ usage() {
                      WARP 官方客户端（可选插件）与 edge 使用开关
   port [端口]        主端口（默认 443，被占用时自动轮试）
   tunnel [on|off]    全局隧道 CONNECT-IP（关闭后不建 TUN、不改宿主，只提供 TCP/UDP 代理）
-  cc [lossy|cubic]   拥塞控制：lossy 对随机丢包不敏感（长距离、有丢包的链路，网页/下载/AI 慢时用），cubic 为默认
+  cc [lossy|cubic]   拥塞控制：lossy（默认）对随机丢包不敏感，适合长距离、有丢包的链路；cubic 为上游行为，用于回退
   key                生成新的管理密钥（仅供中台与脚本调用）
   admin [init|passwd|show]
                      控制台管理员账号：创建 / 重置密码 / 查看用户名

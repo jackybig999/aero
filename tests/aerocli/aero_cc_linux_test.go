@@ -37,7 +37,7 @@ case "$1" in
     shift; [[ "$1" == -config ]] && shift 2
     op="$1"; key="$2"; val="${3:-}"
     case "$op" in
-      get) v=$(grep "^$key=" "$state" 2>/dev/null | cut -d= -f2-); if [[ "$key" == congestion_control && -z "$v" ]]; then v=cubic; fi; echo "$v" ;;
+      get) v=$(grep "^$key=" "$state" 2>/dev/null | cut -d= -f2-); if [[ "$key" == congestion_control && -z "$v" ]]; then v=lossy; fi; echo "$v" ;;
       set)
         if [[ "$key" == congestion_control && "$val" != lossy && "$val" != cubic ]]; then echo "congestion_control must be lossy or cubic" >&2; exit 1; fi
         grep -v "^$key=" "$state" 2>/dev/null > "$state.new" || true; echo "$key=$val" >> "$state.new"; mv "$state.new" "$state"
@@ -137,7 +137,7 @@ func TestAeroCCStatusShowsDefault(t *testing.T) {
 	h := newHarness(t)
 	for _, args := range [][]string{{"cc"}, {"cc", "status"}} {
 		out, rc := h.run(nil, args...)
-		if rc != 0 || !strings.Contains(out, "拥塞控制: cubic") || !strings.Contains(out, "aero cc lossy|cubic") {
+		if rc != 0 || !strings.Contains(out, "拥塞控制: lossy") || !strings.Contains(out, "aero cc lossy|cubic") {
 			t.Errorf("%v: rc=%d out=%q", args, rc, out)
 		}
 	}

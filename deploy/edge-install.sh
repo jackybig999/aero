@@ -136,7 +136,7 @@ if [[ $UPGRADE -eq 1 ]]; then
       rm -f "$BIN.prev" "$CLI.prev" "$LIBDIR/edge-uninstall.sh.prev" "$UNIT.prev"
       echo "已升级到 v${VERSION}（服务当前未运行，保持停止；需要时执行: aero start）。"
     fi
-    echo "提示：往返长、有随机丢包的链路上网页/下载/AI 很慢时，执行 aero cc lossy 开启对随机丢包不敏感的拥塞控制；aero cc cubic 回退。"
+    echo "提示：拥塞控制默认是对随机丢包不敏感的 lossy（未显式设置的节点升级后即生效）；需要回到上游行为时执行 aero cc cubic。"
   else
     restore_prev
     INSTALL_DONE=1
