@@ -484,6 +484,7 @@ func Dial(ctx context.Context, cfg *TransportConfig) (*Client, error) {
 	}
 	cl, err := dialOnce(ctx, cfg)
 	if err == nil {
+		logECHInUse(cl)
 		return cl, nil
 	}
 	var rej *tls.ECHRejectionError
@@ -500,7 +501,16 @@ func Dial(ctx context.Context, cfg *TransportConfig) (*Client, error) {
 		return nil, fmt.Errorf("retry with the ECH config provided by the server failed: %w", err2)
 	}
 	echOverrides.remember(key, base, retry)
+	logECHInUse(cl)
 	return cl, nil
+}
+
+// logECHInUse 记一行日志说明这条连接是否经 ECH 建立（运维核对 ECH 是否生效用；不含密钥与配置内容）。
+func logECHInUse(cl *Client) {
+	if cl == nil || cl.conn == nil {
+		return
+	}
+	log.Printf("[QUIC] ECH in use: accepted=%v", cl.conn.ConnectionState().TLS.ECHAccepted)
 }
 
 // dialOnce 做一次拨号（含多端口竞速）。

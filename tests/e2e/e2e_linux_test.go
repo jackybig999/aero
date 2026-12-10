@@ -44,8 +44,10 @@ import (
 
 const (
 	roleEnv    = "AERO_E2E_ROLE"
+	echEnv     = "AERO_E2E_ECH" // 非空：edge 开启 ECH，客户端经订阅里的 ECH 配置连接
 	dirEnv     = "AERO_E2E_DIR"
 	nodeDomain = "edge.e2e.test"
+	echOuter   = "cover.e2e.test" // ECH 变体的外层名（网络上看到的名字）
 	edgeOnC    = "46.0.0.1"
 	clientIP   = "46.0.0.2"
 	edgeOnB    = "45.0.0.1"
@@ -90,16 +92,35 @@ func TestEdgeClientEndToEnd(t *testing.T) {
 			t.Fatalf("build %s: %v\n%s", c, err, out)
 		}
 	}
-	cmd := exec.Command("unshare", "-rnmpf", "--mount-proc", os.Args[0], "-test.run=^TestEdgeClientEndToEnd$", "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), roleEnv+"=root", dirEnv+"="+dir)
-	out, err := cmd.CombinedOutput()
-	if err != nil && (bytes.Contains(out, []byte("Operation not permitted")) || bytes.Contains(out, []byte("unshare failed"))) {
-		envSkip(t, "namespaces not permitted: %s", out)
+	// 默认流程跑一遍；再开启 ECH 跑一遍（每遍用各自的工作目录，进程与数据互不影响）。
+	for _, ech := range []string{"", "1"} {
+		runDir := dir
+		if ech != "" {
+			runDir = filepath.Join(dir, "ech")
+			if err := os.MkdirAll(runDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range []string{"edge", "client"} {
+				b, err := os.ReadFile(filepath.Join(dir, c))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(runDir, c), b, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		cmd := exec.Command("unshare", "-rnmpf", "--mount-proc", os.Args[0], "-test.run=^TestEdgeClientEndToEnd$", "-test.v", "-test.count=1")
+		cmd.Env = append(os.Environ(), roleEnv+"=root", dirEnv+"="+runDir, echEnv+"="+ech)
+		out, err := cmd.CombinedOutput()
+		if err != nil && (bytes.Contains(out, []byte("Operation not permitted")) || bytes.Contains(out, []byte("unshare failed"))) {
+			envSkip(t, "namespaces not permitted: %s", out)
+		}
+		if err != nil || !bytes.Contains(out, []byte("--- PASS: TestEdgeClientEndToEnd")) {
+			t.Fatalf("end-to-end run failed (ech=%q): %v\n%s", ech, err, out)
+		}
+		t.Logf("ech=%q:\n%s", ech, out)
 	}
-	if err != nil || !bytes.Contains(out, []byte("--- PASS: TestEdgeClientEndToEnd")) {
-		t.Fatalf("end-to-end run failed: %v\n%s", err, out)
-	}
-	t.Logf("%s", out)
 }
 
 // ---------------- 编排（命名空间 A，edge 所在） ----------------
@@ -122,7 +143,7 @@ func runRoot(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(fakeBin, "resolvectl"), []byte("#!/bin/sh\ntouch "+filepath.Join(dir, "resolvectl-called")+"\nexit 1\n"), 0o755)
 	os.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 
-	caPEM, certFile, keyFile := makeCerts(t, dir)
+	caPEM, certFile, keyFile, outerCert, outerKey := makeCertsWithOuter(t, dir)
 	caFile := filepath.Join(dir, "ca.pem")
 	_ = os.WriteFile(caFile, caPEM, 0o644)
 
@@ -158,6 +179,10 @@ func runRoot(t *testing.T) {
 		"domain": nodeDomain, "advertise_host": nodeDomain, "listen": ":443",
 		"cert_file": certFile, "key_file": keyFile, "data_dir": edgeDataDir,
 		"admin_key": adminKey, "connect_ip": connectIP,
+	}
+	if os.Getenv(echEnv) != "" {
+		cfg["ech_enabled"], cfg["ech_public_name"] = true, echOuter
+		cfg["ech_public_cert"], cfg["ech_public_key"] = outerCert, outerKey
 	}
 	cfgFile := filepath.Join(dir, "edge.json")
 	b, _ := json.Marshal(cfg)
@@ -232,6 +257,24 @@ func runRoot(t *testing.T) {
 		t.Fatalf("client role timed out\n%s", readFile(dir, "role-client.log"))
 	}
 	t.Logf("client role:\n%s", readFile(dir, "role-client.log"))
+	if os.Getenv(echEnv) != "" { // ECH 变体：订阅带 ech、数据面确实经 ECH 建立（含 edge 重启后的重连）
+		fullFile := func(d, name string) string { b, _ := os.ReadFile(filepath.Join(d, name)); return string(b) } // 不截断：要数日志行
+		if sub := fullFile(edgeDataDir, "client-sub.json"); !strings.Contains(sub, `"ech"`) {
+			t.Errorf("订阅里没有 ech 字段:\n%s", sub)
+		}
+		if el := fullFile(dir, "edge.log"); !strings.Contains(el, "ECH enabled") {
+			t.Errorf("edge 日志里没有 ECH enabled")
+		}
+		cl := fullFile(dir, "client.log")
+		n := strings.Count(cl, "ECH in use: accepted=true")
+		t.Logf("ECH 变体：订阅含 ech；客户端经 ECH 建立连接 %d 次（首次 + edge 重启后的重连）", n)
+		if n < 2 {
+			t.Errorf("客户端应至少两次（首次连接与 edge 重启后的重连）经 ECH 建立连接，得到 %d 次\n%s", n, cl)
+		}
+		if strings.Contains(cl, "ECH in use: accepted=false") {
+			t.Errorf("出现了有 ECH 配置却没有被接受的连接:\n%s", cl)
+		}
+	}
 	if os.Getenv("AERO_E2E_LOGS") != "" { // 诊断：把进程日志里的监控行（QSTAT/PROXY/FLOW）带出来
 		for _, name := range []string{"client.log", "edge.log"} {
 			for _, l := range strings.Split(readFile(dir, name), "\n") {
@@ -701,6 +744,12 @@ func socksUDPEcho(target, payload string) (string, error) {
 // ---------------- 工具 ----------------
 
 func makeCerts(t *testing.T, dir string) (caPEM []byte, certFile, keyFile string) {
+	caPEM, certFile, keyFile, _, _ = makeCertsWithOuter(t, dir)
+	return caPEM, certFile, keyFile
+}
+
+// makeCertsWithOuter 在 makeCerts 之外再签一张只含外层名的证书（ECH 变体用；证书里没有节点名）。
+func makeCertsWithOuter(t *testing.T, dir string) (caPEM []byte, certFile, keyFile, outerCert, outerKey string) {
 	t.Helper()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	caTpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "AERO e2e CA"},
@@ -724,7 +773,21 @@ func makeCerts(t *testing.T, dir string) (caPEM []byte, certFile, keyFile string
 	chain := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...)
 	_ = os.WriteFile(certFile, chain, 0o644)
 	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0o600)
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), certFile, keyFile
+
+	okey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	otpl := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: echOuter}, DNSNames: []string{echOuter},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	oder, err := x509.CreateCertificate(rand.Reader, otpl, ca, &okey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okb, _ := x509.MarshalECPrivateKey(okey)
+	outerCert, outerKey = filepath.Join(dir, "outer-fullchain.pem"), filepath.Join(dir, "outer-privkey.pem")
+	ochain := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: oder}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...)
+	_ = os.WriteFile(outerCert, ochain, 0o644)
+	_ = os.WriteFile(outerKey, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: okb}), 0o600)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), certFile, keyFile, outerCert, outerKey
 }
 
 func tlsClient(t *testing.T, caPEM []byte) *http.Client {
