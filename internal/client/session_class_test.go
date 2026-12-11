@@ -48,6 +48,7 @@ type classServer struct {
 	status       int                                                            // 非 0 时直接以该状态拒绝
 	proxyStatus  string
 	seenClass    chan string
+	seenIndex    chan string // 每个请求的 Aero-Class-Index 头（没有则为空串）；缓冲满时丢弃
 }
 
 func startClassServer(t *testing.T, cs *classServer) *Session {
@@ -59,11 +60,16 @@ func startClassServer(t *testing.T, cs *classServer) *Session {
 	t.Cleanup(func() { udp.Close() })
 	template := uritemplate.MustNew("https://node.test/.well-known/masque/ip/*/*/")
 	cs.seenClass = make(chan string, 8)
+	cs.seenIndex = make(chan string, 8)
 	srv := &http3.Server{
 		EnableDatagrams: true,
 		TLSConfig:       &tls.Config{Certificates: []tls.Certificate{selfSignedCert(t)}, NextProtos: []string{"h3"}},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			class := r.Header.Get(headerClassName)
+			select {
+			case cs.seenIndex <- r.Header.Get(headerClassIdx):
+			default:
+			}
 			cs.seenClass <- class
 			if cs.status != 0 {
 				if cs.proxyStatus != "" {
@@ -272,7 +278,7 @@ func TestPinnedSessionStaysOnDefaultSession(t *testing.T) {
 	if m.pinnedSession() != nil {
 		t.Fatal("还没有 default 会话时不应有登记")
 	}
-	if _, _, err := dialAIFn(ctx, nil); !errors.Is(err, errNoPinnedSession) {
+	if _, _, err := dialAIFn(ctx, nil, 0); !errors.Is(err, errNoPinnedSession) {
 		t.Fatalf("没有 Session 时应报 errNoPinnedSession: %v", err)
 	}
 
@@ -298,7 +304,7 @@ func TestPinnedSessionStaysOnDefaultSession(t *testing.T) {
 	if pinned != sessA {
 		t.Fatal("排空期内登记应仍是 default 所在的 A")
 	}
-	connAI, _, err := dialAIFn(ctx, pinned)
+	connAI, _, err := dialAIFn(ctx, pinned, 0)
 	if err != nil {
 		t.Fatalf("排空期内 ai 应仍能在 A 上建立: %v", err)
 	}
@@ -319,7 +325,7 @@ func TestPinnedSessionStaysOnDefaultSession(t *testing.T) {
 
 	// 承载 default 的 Session 关闭后：报错，不改拨到别处（default 也已断开，引擎重连会整体重建）。
 	_ = sessA.Close()
-	if _, _, err := dialAIFn(ctx, pinned); !errors.Is(err, errNoPinnedSession) {
+	if _, _, err := dialAIFn(ctx, pinned, 0); !errors.Is(err, errNoPinnedSession) {
 		t.Fatalf("A 关闭后应报 errNoPinnedSession: %v", err)
 	}
 	select {
@@ -341,5 +347,44 @@ func TestPinnedSessionStaysOnDefaultSession(t *testing.T) {
 	m.Reset()
 	if m.pinnedSession() != nil {
 		t.Fatal("Reset 后应清除登记")
+	}
+}
+
+// ai 类第 k 条会话带 Aero-Class-Index: k；第 0 条不带（与旧节点兼容）；index 只对 ai 类有效，且不能为负。
+func TestDialIPClassIndexHeader(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cs := &classServer{transportFor: func(class string) (string, connectip.DataMode) {
+		if class == classNameAI {
+			return "capsule", connectip.DataModeCapsule
+		}
+		return "datagram", connectip.DataModeDatagram
+	}}
+	s := startClassServer(t, cs)
+	for _, tc := range []struct {
+		idx  int
+		want string
+	}{{0, ""}, {1, "1"}, {15, "15"}} {
+		conn, _, err := s.DialIPClassIndex(ctx, classNameAI, tc.idx)
+		if err != nil {
+			t.Fatalf("idx %d: %v", tc.idx, err)
+		}
+		conn.Close()
+		if got := <-cs.seenIndex; got != tc.want {
+			t.Fatalf("idx %d: server saw index header %q, want %q", tc.idx, got, tc.want)
+		}
+	}
+	for _, bad := range []struct {
+		class string
+		idx   int
+	}{{"", 1}, {classNameAI, -1}} {
+		if _, _, err := s.DialIPClassIndex(ctx, bad.class, bad.idx); err == nil {
+			t.Fatalf("class %q idx %d should be rejected on the client", bad.class, bad.idx)
+		}
+	}
+	select {
+	case got := <-cs.seenIndex:
+		t.Fatalf("a rejected-on-client dial still reached the server (index %q)", got)
+	default:
 	}
 }

@@ -77,7 +77,7 @@ func TestEngineStartLogsAIFailureReason(t *testing.T) {
 	if !strings.Contains(out, "ai=failed(EDGE_CLASS_NOT_ALLOWED)") {
 		t.Errorf("启动日志应带 ai 失败原因码:\n%s", out)
 	}
-	if !strings.Contains(out, "[AI] session dial failed (reason=EDGE_CLASS_NOT_ALLOWED, permanent=true)") {
+	if !strings.Contains(out, "[AI] session 0 dial failed (reason=EDGE_CLASS_NOT_ALLOWED, permanent=true)") {
 		t.Errorf("应有 ai 拨号失败日志:\n%s", out)
 	}
 	if !strings.Contains(out, "[START] done, total") {

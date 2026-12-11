@@ -157,6 +157,16 @@ func (m *ipMux) AIAvailable() bool {
 	return m.set.Load() != nil
 }
 
+// AILinkUp 报告槽位 idx 当前是否有链路。
+func (m *ipMux) AILinkUp(idx int) bool {
+	if idx < 0 || idx >= muxMaxLinks {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.slots[idx] != nil
+}
+
 // publishLocked 按 slots 重新发布可用链路快照；调用方须持有 m.mu。
 func (m *ipMux) publishLocked() {
 	var ls *linkSet

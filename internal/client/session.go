@@ -265,6 +265,7 @@ func (s *Session) DialUDP(ctx context.Context, target string) (net.Conn, error) 
 const (
 	classNameAI     = "ai"
 	headerClassName = "Aero-Class"
+	headerClassIdx  = "Aero-Class-Index" // ai 类的第 k 条会话（ADR-0023）；k=0 不发
 	headerTransport = "Aero-Transport"
 )
 
@@ -273,17 +274,25 @@ var ErrTransportMismatch = errors.New("CLIENT_TRANSPORT_MISMATCH")
 
 // DialIP establishes a CONNECT-IP tunnel session using connect-ip-go.
 func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, error) {
-	return s.dialIPClass(ctx, "")
+	return s.dialIPClass(ctx, "", 0)
 }
 
 // DialIPClass 建立指定类别的 CONNECT-IP 会话："" 为 default（数据报），classNameAI 为 ai（DATAGRAM capsule）。
 func (s *Session) DialIPClass(ctx context.Context, class string) (*connectip.Conn, []netip.Prefix, error) {
-	return s.dialIPClass(ctx, class)
+	return s.dialIPClass(ctx, class, 0)
 }
 
-func (s *Session) dialIPClass(ctx context.Context, class string) (*connectip.Conn, []netip.Prefix, error) {
+// DialIPClassIndex 同 DialIPClass，并指定 ai 类的第 idx 条会话（idx > 0 时带 Aero-Class-Index；只对 ai 类有效）。
+func (s *Session) DialIPClassIndex(ctx context.Context, class string, idx int) (*connectip.Conn, []netip.Prefix, error) {
+	return s.dialIPClass(ctx, class, idx)
+}
+
+func (s *Session) dialIPClass(ctx context.Context, class string, idx int) (*connectip.Conn, []netip.Prefix, error) {
 	if s.closed.Load() {
 		return nil, nil, net.ErrClosed
+	}
+	if idx < 0 || (idx > 0 && class != classNameAI) {
+		return nil, nil, fmt.Errorf("class index %d is only valid for class %q", idx, classNameAI)
 	}
 	mode, wantTransport := connectip.DataModeDatagram, "datagram"
 	if class == classNameAI {
@@ -303,6 +312,9 @@ func (s *Session) dialIPClass(ctx context.Context, class string) (*connectip.Con
 	s.setAuthHeaders(ipReq.Header())
 	if class != "" {
 		ipReq.Header().Set(headerClassName, class)
+	}
+	if idx > 0 {
+		ipReq.Header().Set(headerClassIdx, strconv.Itoa(idx))
 	}
 
 	ipConn, resp, err := dialWithCtx(ctx, func() (*connectip.Conn, *http.Response, error) {

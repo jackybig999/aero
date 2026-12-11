@@ -30,7 +30,33 @@ type aiHarness struct {
 	// dSess[i] 是第 i 次 default 拨号所在的 Session；aiSess 按顺序记录每次 ai 拨号收到的 Session。
 	dSess  []*Session
 	aiSess []*Session
+	// aiIdx 按顺序记录每次 ai 拨号的槽位；slotErr 非空时按槽位决定拨号结果（返回 nil 表示成功）；
+	// perSlot[i] 是槽位 i 最近一次成功拨号得到的连接。
+	aiIdx   []int
+	slotErr atomic.Pointer[func(idx int) error]
+	perSlot map[int]*fakeConn
 }
+
+// dialsOf 返回槽位 idx 被拨号的次数。
+func (h *aiHarness) dialsOf(idx int) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, i := range h.aiIdx {
+		if i == idx {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *aiHarness) slotConn(idx int) *fakeConn {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.perSlot[idx]
+}
+
+func (h *aiHarness) setSlotErr(f func(idx int) error) { h.slotErr.Store(&f) }
 
 func (h *aiHarness) lastAI() *fakeConn {
 	h.mu.Lock()
@@ -80,13 +106,23 @@ func startAIHarness(t *testing.T, transports []string, enabled bool) *aiHarness 
 // startAIHarnessErr 让 ai 会话的拨号在启动时就返回 aiErr（nil 表示成功）。
 func startAIHarnessErr(t *testing.T, transports []string, enabled bool, aiErr error) *aiHarness {
 	t.Helper()
-	h := &aiHarness{aiAddr: natAI, dev: newMockTunDevWithCapture()}
+	return startAIHarnessSlots(t, transports, enabled, aiErr, 0, nil)
+}
+
+// startAIHarnessSlots 同 startAIHarnessErr，并让节点在订阅里声明 r_sessions=nodeR（0 表示不声明）；
+// slotErr 非空时在启动前就装好按槽位的拨号结果。客户端上限由调用方用 t.Setenv(rSessionsEnv, …) 设置。
+func startAIHarnessSlots(t *testing.T, transports []string, enabled bool, aiErr error, nodeR int, slotErr func(idx int) error) *aiHarness {
+	t.Helper()
+	h := &aiHarness{aiAddr: natAI, dev: newMockTunDevWithCapture(), perSlot: map[int]*fakeConn{}}
+	if slotErr != nil {
+		h.setSlotErr(slotErr)
+	}
 	h.setAIErr(aiErr)
 	eng := NewEngine()
 	eng.SetMode("tun")
 	eng.ai.enabled.Store(enabled)
 	if err := eng.Apply(&Applied{
-		Servers: []ServerConfig{{Name: "N1", Address: "198.51.100.1:443", Token: "tok", SNI: "n1.example.com", Transports: transports}},
+		Servers: []ServerConfig{{Name: "N1", Address: "198.51.100.1:443", Token: "tok", SNI: "n1.example.com", Transports: transports, RSessions: nodeR}},
 		Tokens:  map[string]string{"198.51.100.1:443": "tok"},
 		SNIs:    map[string]string{"198.51.100.1:443": "n1.example.com"},
 	}); err != nil {
@@ -115,11 +151,23 @@ func startAIHarnessErr(t *testing.T, transports []string, enabled bool, aiErr er
 		m.mu.Unlock()
 		return c, "10.88.0.2/32", nil
 	}
-	dialAIFn = func(ctx context.Context, sess *Session) (IPPacketConn, netip.Addr, error) {
+	dialAIFn = func(ctx context.Context, sess *Session, idx int) (IPPacketConn, netip.Addr, error) {
 		h.aiDials.Add(1)
 		h.mu.Lock()
 		h.aiSess = append(h.aiSess, sess)
+		h.aiIdx = append(h.aiIdx, idx)
 		h.mu.Unlock()
+		if f := h.slotErr.Load(); f != nil {
+			if err := (*f)(idx); err != nil {
+				return nil, netip.Addr{}, err
+			}
+			c := newFakeConn()
+			h.mu.Lock()
+			h.aiConns = append(h.aiConns, c)
+			h.perSlot[idx] = c
+			h.mu.Unlock()
+			return c, netip.AddrFrom4([4]byte{10, 88, 128, byte(10 + idx)}), nil
+		}
 		if hk := h.aiHook.Load(); hk != nil {
 			return (*hk)(ctx)
 		}
@@ -481,24 +529,24 @@ func TestAIChannelRedialTokenDoesNotRemoveALaterRegistration(t *testing.T) {
 	var a aiChannel
 	m := &ipMux{}
 	a.mux = m
-	first := a.register(m)
-	if first == nil || a.register(m) != nil {
+	first := a.register(m, 0)
+	if first == nil || a.register(m, 0) != nil {
 		t.Fatal("a second goroutine was registered for the same mux")
 	}
-	a.release(m, first) // 第一个协程放开单飞
-	second := a.register(m)
+	a.release(m, 0, first) // 第一个协程放开单飞
+	second := a.register(m, 0)
 	if second == nil {
 		t.Fatal("registration after release failed")
 	}
-	a.release(m, first) // 第一个协程的 defer 迟到：不能删掉第二个的登记
-	if a.register(m) != nil {
+	a.release(m, 0, first) // 第一个协程的 defer 迟到：不能删掉第二个的登记
+	if a.register(m, 0) != nil {
 		t.Fatal("a stale release removed a later registration: two goroutines could dial for one mux")
 	}
-	a.release(m, second)
-	if a.register(m) == nil {
+	a.release(m, 0, second)
+	if a.register(m, 0) == nil {
 		t.Fatal("registration not released by its owner")
 	}
-	if (&aiChannel{}).register(m) != nil {
+	if (&aiChannel{}).register(m, 0) != nil {
 		t.Fatal("registered a mux that is not current")
 	}
 }
@@ -604,4 +652,233 @@ func (e *StackEngine) currentConn() IPPacketConn {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.conn
+}
+
+// ---- ADR-0023 S2b：多槽位 ----
+
+func TestClientRSessionsEnv(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want int
+	}{{"", 1}, {"4", 4}, {" 4 ", 4}, {"0", 1}, {"-3", 1}, {"99", maxNodeRSessions}, {"abc", 1}, {"2.5", 1}} {
+		t.Setenv(rSessionsEnv, tc.env)
+		if got := clientRSessions(); got != tc.want {
+			t.Errorf("%s=%q: got %d, want %d", rSessionsEnv, tc.env, got, tc.want)
+		}
+	}
+}
+
+func (h *aiHarness) waitSlotsUp(t *testing.T, n int) *ipMux {
+	t.Helper()
+	var m *ipMux
+	waitUntil(t, "all ai slots up", func() bool {
+		h.eng.ai.mu.Lock()
+		m = h.eng.ai.mux
+		h.eng.ai.mu.Unlock()
+		if m == nil {
+			return false
+		}
+		for i := 0; i < n; i++ {
+			if !m.AILinkUp(i) {
+				return false
+			}
+		}
+		return true
+	})
+	return m
+}
+
+// 槽位数 = min(客户端上限, 节点 r_sessions)；客户端上限缺省 1，所以不设环境变量时行为与以前完全一致。
+func TestAIChannelSlotCount(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		env   string
+		nodeR int
+		want  int
+	}{
+		{"default env keeps one", "", 4, 1},
+		{"client 4 node 4", "4", 4, 4},
+		{"client 8 node 2", "8", 2, 2},
+		{"client 4 node undeclared", "4", 0, 1},
+		{"client 2 node 16", "2", 16, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(rSessionsEnv, tc.env)
+			h := startAIHarnessSlots(t, bothTransports, true, nil, tc.nodeR, func(int) error { return nil })
+			h.waitState(t, AIChannelUp)
+			h.waitSlotsUp(t, tc.want)
+			time.Sleep(50 * time.Millisecond) // 多出来的槽位不应再被拨
+			for i := 0; i < tc.want; i++ {
+				if got := h.dialsOf(i); got != 1 {
+					t.Errorf("slot %d dialed %d times, want 1", i, got)
+				}
+			}
+			if got := int(h.aiDials.Load()); got != tc.want {
+				t.Errorf("total ai dials %d, want %d (indexes %v)", got, tc.want, h.aiIdx)
+			}
+		})
+	}
+}
+
+// 单个槽位的链路失败：只重拨它，其余槽位不动，状态始终是 up。
+func TestAIChannelOneSlotLossRedialsOnlyThatSlot(t *testing.T) {
+	t.Setenv(rSessionsEnv, "4")
+	h := startAIHarnessSlots(t, bothTransports, true, nil, 4, func(int) error { return nil })
+	h.waitState(t, AIChannelUp)
+	m := h.waitSlotsUp(t, 4)
+	old := h.slotConn(2)
+	old.readErr <- net.ErrClosed
+	waitUntil(t, "slot 2 redialed", func() bool { return h.dialsOf(2) == 2 && m.AILinkUp(2) && h.slotConn(2) != old })
+	for _, i := range []int{0, 1, 3} {
+		if got := h.dialsOf(i); got != 1 {
+			t.Errorf("slot %d was redialed (%d dials)", i, got)
+		}
+	}
+	if s, _ := h.eng.AIChannel(); s != AIChannelUp {
+		t.Fatalf("state %q during a single-slot loss, want up", s)
+	}
+}
+
+// 槽位 k>0 被节点以 unsupported_class_index 拒绝：只丢掉该槽位，不重拨，ai 通道整体保持 up。
+func TestAIChannelUnsupportedClassIndexDropsOnlyThatSlot(t *testing.T) {
+	t.Setenv(rSessionsEnv, "4")
+	rej := &EdgeRejectError{Op: "connect-ip", Status: 400, Code: "unsupported_class_index", Details: "EDGE_UNSUPPORTED_CLASS"}
+	h := startAIHarnessSlots(t, bothTransports, true, nil, 4, func(idx int) error {
+		if idx == 2 {
+			return rej
+		}
+		return nil
+	})
+	h.waitState(t, AIChannelUp)
+	m := h.waitSlotsUp(t, 2)
+	waitUntil(t, "slot 3 up", func() bool { return m.AILinkUp(3) })
+	time.Sleep(150 * time.Millisecond) // 退避只有 10~40ms：若被错误地重拨，这里会看到多次拨号
+	if got := h.dialsOf(2); got != 1 {
+		t.Fatalf("slot 2 dialed %d times after unsupported_class_index, want 1", got)
+	}
+	if m.AILinkUp(2) {
+		t.Fatal("slot 2 should stay empty")
+	}
+	if s, r := h.eng.AIChannel(); s != AIChannelUp || r != "" {
+		t.Fatalf("state %q/%q, want up", s, r)
+	}
+}
+
+// 槽位 0 起初失败（状态 unavailable）：其余槽位等它成功之后才开始拨；恢复后全部到位。
+func TestAIChannelExtraSlotsWaitForSlotZero(t *testing.T) {
+	t.Setenv(rSessionsEnv, "3")
+	var zeroOK atomic.Bool
+	h := startAIHarnessSlots(t, bothTransports, true, nil, 3, func(idx int) error {
+		if idx == 0 && !zeroOK.Load() {
+			return &EdgeRejectError{Op: "connect-ip", Status: 503, Code: "connection_limit_exceeded"}
+		}
+		return nil
+	})
+	h.waitState(t, AIChannelUnavailable)
+	time.Sleep(100 * time.Millisecond)
+	if h.dialsOf(1) != 0 || h.dialsOf(2) != 0 {
+		t.Fatalf("extra slots dialed before slot 0 succeeded: %v", h.aiIdx)
+	}
+	zeroOK.Store(true)
+	h.waitState(t, AIChannelUp)
+	h.waitSlotsUp(t, 3)
+}
+
+// 全部链路都丢失：状态必须变成 unavailable，之后各槽位各自重拨恢复。
+func TestAIChannelAllSlotsLostBecomesUnavailableThenRecovers(t *testing.T) {
+	t.Setenv(rSessionsEnv, "3")
+	var block atomic.Bool
+	h := startAIHarnessSlots(t, bothTransports, true, nil, 3, func(int) error {
+		if block.Load() {
+			return &EdgeRejectError{Op: "connect-ip", Status: 503, Code: "connection_limit_exceeded"}
+		}
+		return nil
+	})
+	h.waitState(t, AIChannelUp)
+	m := h.waitSlotsUp(t, 3)
+	block.Store(true)
+	for i := 0; i < 3; i++ {
+		h.slotConn(i).readErr <- net.ErrClosed
+	}
+	h.waitState(t, AIChannelUnavailable)
+	if m.AIAvailable() {
+		t.Fatal("links remain after all of them failed")
+	}
+	block.Store(false)
+	h.waitState(t, AIChannelUp)
+	h.waitSlotsUp(t, 3)
+}
+
+// 用户关闭再打开：先重拨槽位 0，成功后其余槽位随之回来。
+func TestAIChannelToggleRestoresAllSlots(t *testing.T) {
+	t.Setenv(rSessionsEnv, "3")
+	h := startAIHarnessSlots(t, bothTransports, true, nil, 3, func(int) error { return nil })
+	h.waitState(t, AIChannelUp)
+	m := h.waitSlotsUp(t, 3)
+	h.eng.SetAIChannel(false)
+	h.waitState(t, AIChannelOff)
+	if m.AIAvailable() {
+		t.Fatal("links remain after disabling")
+	}
+	h.eng.SetAIChannel(true)
+	h.waitState(t, AIChannelUp)
+	h.waitSlotsUp(t, 3)
+}
+
+// 重拨登记按槽位区分：同一复用层的不同槽位可以各有一个协程，同一槽位只能有一个；retire 清掉该复用层的全部登记。
+func TestAIChannelRedialRegistrationIsPerSlot(t *testing.T) {
+	var a aiChannel
+	m := &ipMux{}
+	a.mux = m
+	t0, t1 := a.register(m, 0), a.register(m, 1)
+	if t0 == nil || t1 == nil {
+		t.Fatal("different slots must register independently")
+	}
+	if a.register(m, 1) != nil {
+		t.Fatal("a slot got two goroutines")
+	}
+	a.release(m, 0, t1) // 令牌属于槽位 1：不能删掉槽位 0 的登记
+	if a.register(m, 0) != nil {
+		t.Fatal("a token from another slot removed this slot's registration")
+	}
+	a.retire(m)
+	if a.redialingCount() != 0 {
+		t.Fatal("retire left registrations behind")
+	}
+}
+
+// 只剩部分槽位失败时，状态不能被写成 unavailable；没有任何链路时才写。
+func TestAIChannelStateIgnoresPartialSlotFailure(t *testing.T) {
+	f := newMuxFixture(t)
+	var a aiChannel
+	a.mux = f.m
+	a.state = AIChannelUp
+	if err := f.m.AttachAI(1, newFakeConn(), netip.MustParseAddr("10.88.128.11")); err != nil {
+		t.Fatal(err)
+	}
+	if !a.setUnavailable(f.m, "EDGE_X", true) || a.state != AIChannelUp || a.reason != "" {
+		t.Fatalf("a partial failure changed the state: %q %q", a.state, a.reason)
+	}
+	f.m.DetachAI()
+	a.setUnavailable(f.m, "EDGE_X", true)
+	if a.state != AIChannelUnavailable || a.reason != "EDGE_X" {
+		t.Fatalf("no links left but state is %q %q", a.state, a.reason)
+	}
+}
+
+// unsupported_class_index 只丢掉该槽位：即使此刻没有任何链路，也不能覆盖槽位 0 留下的真实原因，也不重拨。
+func TestAIChannelUnsupportedClassIndexNeverTouchesState(t *testing.T) {
+	f := newMuxFixture(t)
+	e := NewEngine()
+	e.ai.enabled.Store(true)
+	e.ai.mux = f.m
+	e.ai.state, e.ai.reason = AIChannelUnavailable, "EDGE_HTTP_503"
+	rej := &EdgeRejectError{Op: "connect-ip", Status: 400, Code: "unsupported_class_index"}
+	e.aiDialFailed(f.m, 3, rej)
+	if s, r := e.ai.snapshot(); s != AIChannelUnavailable || r != "EDGE_HTTP_503" {
+		t.Fatalf("state overwritten by a slot-local error: %q %q", s, r)
+	}
+	if e.ai.redialingCount() != 0 {
+		t.Fatal("a slot rejected with unsupported_class_index was scheduled for redial")
+	}
 }

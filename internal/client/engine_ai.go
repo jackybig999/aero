@@ -10,7 +10,10 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/netip"
+	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,12 +40,30 @@ var (
 
 const transportCap = "capsule"
 
-// dialAIFn 在 sess（承载 default 会话的 Session）上建立 ai 会话并返回它分到的 IPv4 地址；可在测试中替换。
-var dialAIFn = func(ctx context.Context, sess *Session) (IPPacketConn, netip.Addr, error) {
+// rSessionsEnv 是客户端愿意开的 ai 会话数上限（ADR-0023）；缺省 1，取值钳到 1..maxNodeRSessions，无法解析按缺省。
+const rSessionsEnv = "AERO_R_SESSIONS"
+
+// clientRSessions 读取客户端的 ai 会话数上限。
+func clientRSessions() int {
+	v := strings.TrimSpace(os.Getenv(rSessionsEnv))
+	if v == "" {
+		return 1
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		log.Printf("[AI] ignoring %s=%q: not a number, using 1", rSessionsEnv, v)
+		return 1
+	}
+	return clampRSessions(n)
+}
+
+// dialAIFn 在 sess（承载 default 会话的 Session）上建立第 idx 条 ai 会话并返回它分到的 IPv4 地址；可在测试中替换。
+// idx 为 0 时不带 Aero-Class-Index（与旧节点兼容），大于 0 时带该请求头。
+var dialAIFn = func(ctx context.Context, sess *Session, idx int) (IPPacketConn, netip.Addr, error) {
 	if sess == nil || !sess.IsAlive() {
 		return nil, netip.Addr{}, errNoPinnedSession
 	}
-	conn, prefixes, err := sess.DialIPClass(ctx, classNameAI)
+	conn, prefixes, err := sess.DialIPClassIndex(ctx, classNameAI, idx)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
@@ -66,8 +87,15 @@ type aiChannel struct {
 	mu        sync.Mutex
 	state     string
 	reason    string
-	mux       *ipMux                  // 当前隧道的复用层；节点不支持 capsule 或没有隧道时为 nil
-	redialing map[*ipMux]*redialToken // 正在重拨的复用层及其协程的令牌（每个复用层最多一个重拨协程）
+	mux       *ipMux                     // 当前隧道的复用层；节点不支持 capsule 或没有隧道时为 nil
+	slots     int                        // 当前复用层要开的会话数（槽位 0..slots-1）
+	redialing map[redialKey]*redialToken // 正在重拨的槽位及其协程的令牌（每个复用层的每个槽位最多一个重拨协程）
+}
+
+// redialKey 标识一个重拨对象：某个复用层的某个槽位。
+type redialKey struct {
+	m   *ipMux
+	idx int
 }
 
 // redialToken 标识一个重拨协程：协程退出时只删除自己登记的项，不会误删后来者。
@@ -86,34 +114,38 @@ func (a *aiChannel) publish(ctx context.Context, m *ipMux) bool {
 	return true
 }
 
-// register 为 m 登记一个重拨协程；m 已失效或已有协程时返回 nil。
-func (a *aiChannel) register(m *ipMux) *redialToken {
+// register 为 m 的槽位 idx 登记一个重拨协程；m 已失效或该槽位已有协程时返回 nil。
+func (a *aiChannel) register(m *ipMux, idx int) *redialToken {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.mux != m {
 		return nil
 	}
 	if a.redialing == nil {
-		a.redialing = make(map[*ipMux]*redialToken)
+		a.redialing = make(map[redialKey]*redialToken)
 	}
-	if _, running := a.redialing[m]; running {
+	k := redialKey{m, idx}
+	if _, running := a.redialing[k]; running {
 		return nil
 	}
 	tok := &redialToken{}
-	a.redialing[m] = tok
+	a.redialing[k] = tok
 	return tok
 }
 
 // release 只在登记项仍是 tok 时删除它。
-func (a *aiChannel) release(m *ipMux, tok *redialToken) {
+func (a *aiChannel) release(m *ipMux, idx int, tok *redialToken) {
 	a.mu.Lock()
-	if a.redialing[m] == tok {
-		delete(a.redialing, m)
+	k := redialKey{m, idx}
+	if a.redialing[k] == tok {
+		delete(a.redialing, k)
 	}
 	a.mu.Unlock()
 }
 
 // setUnavailable 记录 ai 不可用；用户开关已关闭时记为 off（拨号失败与 SetAIChannel(false) 并发时不显示不可用）。
+// 多条链路时，只要还有链路在用，某一条失败不改变状态（仍是 up）；返回值只表示 m 是否仍是当前复用层。
+// 持 a.mu 时读取 m 的链路状态（锁顺序 a.mu → m.mu，同 setUp）。
 func (a *aiChannel) setUnavailable(m *ipMux, reason string, enabled bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -122,6 +154,9 @@ func (a *aiChannel) setUnavailable(m *ipMux, reason string, enabled bool) bool {
 	}
 	if !enabled {
 		a.state, a.reason = AIChannelOff, ""
+		return true
+	}
+	if m.AIAvailable() {
 		return true
 	}
 	a.state, a.reason = AIChannelUnavailable, reason
@@ -164,9 +199,14 @@ func (a *aiChannel) retire(m *ipMux) {
 	defer a.mu.Unlock()
 	if a.mux == m {
 		a.mux = nil
+		a.slots = 0
 		a.state, a.reason = "", ""
 	}
-	delete(a.redialing, m)
+	for k := range a.redialing {
+		if k.m == m {
+			delete(a.redialing, k)
+		}
+	}
 }
 
 func (a *aiChannel) snapshot() (state, reason string) {
@@ -205,8 +245,21 @@ func (e *Engine) SetAIChannel(enabled bool) {
 	e.aiCls.enabled.Store(true)
 	if !m.AIAvailable() {
 		e.ai.setFor(m, AIChannelConnecting, "")
-		e.startAIRedial(m, 0)
+		e.startAIRedial(m, 0, 0) // 槽位 0 接入后会带起其余槽位
 	}
+}
+
+// aiSlotCount 返回当前隧道要开的 ai 会话数：客户端上限与节点订阅里 r_sessions 的较小者，至少 1。
+func (e *Engine) aiSlotCount() int {
+	node := 1
+	e.mu.RLock()
+	if e.appliedSub != nil {
+		if srv, ok := findActiveServer(e.appliedSub, e.activeAddr); ok {
+			node = clampRSessions(srv.RSessions)
+		}
+	}
+	e.mu.RUnlock()
+	return min(clientRSessions(), node)
 }
 
 // activeNodeSupports 报告当前节点是否在订阅里声明了某种传输方式。
@@ -243,10 +296,16 @@ func (e *Engine) wrapAI(ctx context.Context, d IPPacketConn, prefix netip.Prefix
 	// 此刻刚建立完 default 会话（调用方串行），管理器里记着的就是承载它的 Session；绑定后不再读管理器。
 	// 在 publish 之前设置：重拨协程经 publish 的锁才能看到复用层。
 	m.carrier = e.sessionMgr.pinnedSession()
-	m.SetAIDownHandler(func(_ int, err error) { e.aiLinkLost(m, err) }) // 本步引擎只用槽位 0，槽位序号待 S2b 使用
-	if !e.ai.publish(ctx, m) {                                          // 已取消：不登记也不拨号，交给调用方的中止路径关闭
+	m.SetAIDownHandler(func(idx int, err error) { e.aiLinkLost(m, idx, err) })
+	if !e.ai.publish(ctx, m) { // 已取消：不登记也不拨号，交给调用方的中止路径关闭
 		return m
 	}
+	slots := e.aiSlotCount()
+	e.ai.mu.Lock()
+	if e.ai.mux == m {
+		e.ai.slots = slots
+	}
+	e.ai.mu.Unlock()
 	if !e.ai.enabled.Load() {
 		e.aiCls.enabled.Store(false)
 		e.ai.setFor(m, AIChannelOff, "")
@@ -255,13 +314,15 @@ func (e *Engine) wrapAI(ctx context.Context, d IPPacketConn, prefix netip.Prefix
 	e.aiCls.enabled.Store(true)
 	e.ai.setFor(m, AIChannelConnecting, "")
 	tr := e.startTr.Load()
-	if err := e.dialAIOnce(ctx, m); err != nil {
+	if err := e.dialAIOnce(ctx, m, 0); err != nil {
 		reason, _ := aiReason(err)
 		tr.note("ai=failed(%s)", reason)
-		e.aiDialFailed(m, err)
+		e.aiDialFailed(m, 0, err)
 	} else {
 		tr.note("ai=up")
 		e.aiAttached(m)
+		e.startAIExtraSlots(m)
+		tr.note("ai_slots=%d", slots)
 	}
 	return m
 }
@@ -288,15 +349,29 @@ func (e *Engine) retireAIConn(conn IPPacketConn) {
 	}
 }
 
-// dialAIOnce 建立一次 ai 会话并接入复用层。
-func (e *Engine) dialAIOnce(ctx context.Context, m *ipMux) error {
+// dialAIOnce 建立一次第 idx 条 ai 会话并接入复用层。
+func (e *Engine) dialAIOnce(ctx context.Context, m *ipMux, idx int) error {
 	dctx, cancel := context.WithTimeout(ctx, aiDialTimeout)
 	defer cancel()
-	conn, addr, err := dialAIFn(dctx, m.carrier)
+	conn, addr, err := dialAIFn(dctx, m.carrier, idx)
 	if err != nil {
 		return err
 	}
-	return m.AttachAI(0, conn, addr)
+	return m.AttachAI(idx, conn, addr)
+}
+
+// startAIExtraSlots 为槽位 1..slots-1 各启动一个后台拨号协程（并发建立）。槽位 0 接入成功后调用；
+// 重复调用无害：已有协程的槽位不会再起，已接入的槽位协程一进循环就退出。
+func (e *Engine) startAIExtraSlots(m *ipMux) {
+	e.ai.mu.Lock()
+	n := e.ai.slots
+	if e.ai.mux != m {
+		n = 0
+	}
+	e.ai.mu.Unlock()
+	for idx := 1; idx < n; idx++ {
+		e.startAIRedial(m, idx, 0)
+	}
 }
 
 // aiReason 把拨号错误归为状态里的原因码。permanent 表示重试没有意义（类别被拒绝、传输方式不符），
@@ -312,6 +387,8 @@ func aiReason(err error) (reason string, permanent bool) {
 			return "EDGE_CLASS_NOT_ALLOWED", true
 		case "unsupported_class":
 			return "EDGE_UNSUPPORTED_CLASS", true
+		case "unsupported_class_index": // 序号被节点拒绝：只丢掉该槽位，ai 类整体不受影响（见 aiSlotIsolated）
+			return "EDGE_UNSUPPORTED_CLASS_INDEX", true
 		case "connection_limit_exceeded", "address_pool_exhausted", "connect_ip_disabled":
 			return "EDGE_" + upperSnake(rej.Code), false
 		}
@@ -321,6 +398,12 @@ func aiReason(err error) (reason string, permanent bool) {
 		return fmt.Sprintf("EDGE_HTTP_%d", rej.Status), false
 	}
 	return "AI_DIAL_FAILED", false
+}
+
+// aiSlotIsolated 报告该错误只影响出错的那个槽位，不应改变 ai 通道整体状态。
+func aiSlotIsolated(err error) bool {
+	var rej *EdgeRejectError
+	return errors.As(err, &rej) && rej.Code == "unsupported_class_index"
 }
 
 func upperSnake(s string) string {
@@ -333,38 +416,42 @@ func upperSnake(s string) string {
 	return string(b)
 }
 
-// aiDialFailed 记录 ai 会话建立失败：状态 unavailable；非永久性错误则后台重试。
-func (e *Engine) aiDialFailed(m *ipMux, err error) {
+// aiDialFailed 记录第 idx 条 ai 会话建立失败：没有任何链路可用时状态为 unavailable（只剩部分槽位失败时状态不变）；
+// 非永久性错误则按槽位后台重试。
+func (e *Engine) aiDialFailed(m *ipMux, idx int, err error) {
 	reason, permanent := aiReason(err)
-	log.Printf("[AI] session dial failed (reason=%s, permanent=%v): %v", reason, permanent, err)
+	log.Printf("[AI] session %d dial failed (reason=%s, permanent=%v): %v", idx, reason, permanent, err)
+	if aiSlotIsolated(err) { // 只丢掉该槽位：不写状态，也不重拨
+		return
+	}
 	if !e.ai.setUnavailable(m, reason, e.ai.enabled.Load()) { // 复用层已失效（Stop、重连）：不写状态、不重拨
 		return
 	}
 	if permanent || !e.ai.enabled.Load() {
 		return
 	}
-	e.startAIRedial(m, aiRedialMin)
+	e.startAIRedial(m, idx, aiRedialMin)
 }
 
-// aiLinkLost 是复用层的回调：ai 会话在运行中失败。
-func (e *Engine) aiLinkLost(m *ipMux, err error) {
+// aiLinkLost 是复用层的回调：第 idx 条 ai 会话在运行中失败。
+func (e *Engine) aiLinkLost(m *ipMux, idx int, err error) {
 	e.ai.mu.Lock()
 	current := e.ai.mux == m
 	e.ai.mu.Unlock()
 	if !current || !e.ai.enabled.Load() {
 		return
 	}
-	e.aiDialFailed(m, err)
+	e.aiDialFailed(m, idx, err)
 }
 
-// startAIRedial 为复用层 m 启动后台重拨（同一个 m 同一时刻只有一个协程）。first 是第一次尝试前的等待。
-func (e *Engine) startAIRedial(m *ipMux, first time.Duration) {
-	tok := e.ai.register(m)
-	if tok == nil { // m 已失效，或已有协程在重拨
+// startAIRedial 为复用层 m 的槽位 idx 启动后台拨号/重拨（同一个槽位同一时刻只有一个协程）。first 是第一次尝试前的等待。
+func (e *Engine) startAIRedial(m *ipMux, idx int, first time.Duration) {
+	tok := e.ai.register(m, idx)
+	if tok == nil { // m 已失效，或该槽位已有协程在重拨
 		return
 	}
 	go func() {
-		defer e.ai.release(m, tok)
+		defer e.ai.release(m, idx, tok)
 		// 拨号随复用层关闭而取消：Stop 之后不必再等 aiDialTimeout。
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -392,22 +479,29 @@ func (e *Engine) startAIRedial(m *ipMux, first time.Duration) {
 			e.ai.mu.Lock()
 			current := e.ai.mux == m
 			e.ai.mu.Unlock()
-			if !current || !e.ai.enabled.Load() || m.AIAvailable() {
+			if !current || !e.ai.enabled.Load() || m.AILinkUp(idx) {
 				return
 			}
-			err := e.dialAIOnce(ctx, m)
+			err := e.dialAIOnce(ctx, m, idx)
 			if err == nil {
 				// 先放开单飞再复查：拨号成功到这里之间新链路若已失败，aiLinkLost 看到“正在重拨”会直接返回，
 				// 不放开就会永远断着。放开用本协程的令牌，之后 defer 里的 release 不会误删后来者的登记。
-				e.ai.release(m, tok)
-				if !m.AIAvailable() {
-					e.startAIRedial(m, aiRedialMin)
+				e.ai.release(m, idx, tok)
+				if !m.AILinkUp(idx) {
+					e.startAIRedial(m, idx, aiRedialMin)
 					return
 				}
 				e.aiAttached(m)
+				if idx == 0 { // 槽位 0 起来之后才带起其余槽位（0 先失败再恢复的情形也在这里补上）
+					e.startAIExtraSlots(m)
+				}
 				return
 			}
 			reason, permanent := aiReason(err)
+			log.Printf("[AI] session %d redial failed (reason=%s, permanent=%v): %v", idx, reason, permanent, err)
+			if aiSlotIsolated(err) {
+				return
+			}
 			if !e.ai.setUnavailable(m, reason, e.ai.enabled.Load()) || permanent || !e.ai.enabled.Load() {
 				return
 			}
@@ -421,6 +515,7 @@ func (e *Engine) startAIRedial(m *ipMux, first time.Duration) {
 func (e *Engine) resetAIState() {
 	e.ai.mu.Lock()
 	e.ai.mux = nil
+	e.ai.slots = 0
 	e.ai.state, e.ai.reason = "", ""
 	e.ai.redialing = nil
 	e.ai.mu.Unlock()
