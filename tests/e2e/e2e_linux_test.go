@@ -93,7 +93,11 @@ func TestEdgeClientEndToEnd(t *testing.T) {
 		}
 	}
 	// 默认流程跑一遍；再开启 ECH 跑一遍（每遍用各自的工作目录，进程与数据互不影响）。
-	for _, ech := range []string{"", "1"} {
+	echRuns := []string{"", "1"}
+	if os.Getenv("AERO_E2E_NOECH") != "" { // 诊断：只跑默认流程，省掉第二遍
+		echRuns = echRuns[:1]
+	}
+	for _, ech := range echRuns {
 		runDir := dir
 		if ech != "" {
 			runDir = filepath.Join(dir, "ech")
@@ -569,6 +573,20 @@ func roleClient(t *testing.T) {
 	}
 	t.Log("AI stable channel (DATAGRAM capsule session) established against the real edge: ok")
 
+	// 吞吐测量（诊断用，默认不运行）：TUN 模式下并行下载，普通 TCP 在 ai 会话可用时走 R（capsule 流）。
+	// 用来对照 SOCKS 单流下载（QUIC 流）的结果，定位真机上“总下行远低于链路容量”的原因。
+	if mb := os.Getenv("AERO_E2E_TUNBULK_MB"); mb != "" {
+		var n, par int
+		fmt.Sscan(mb, &n)
+		par = 1
+		fmt.Sscan(os.Getenv("AERO_E2E_TUNBULK_PAR"), &par)
+		for i := 0; i < 2; i++ { // 两次：第二次排除拥塞窗口冷启动
+			total, d, err := tunBulk(internetIP+":80", n, par)
+			t.Logf("TUNBULK run %d: %d flows x %d MiB, %d bytes in %v = %.2f Mbit/s (err=%v) netem=%q",
+				i+1, par, n, total, d.Round(time.Millisecond), float64(total)*8/d.Seconds()/1e6, err, os.Getenv("AERO_E2E_NETEM"))
+		}
+	}
+
 	// 退出后客户端命名空间不得残留（TUN 网卡、路由）
 	_ = cl.Process.Signal(syscall.SIGTERM)
 	_ = cl.Wait()
@@ -679,6 +697,39 @@ func socksBulk(target string, mb int) (int64, time.Duration, error) {
 	defer resp.Body.Close()
 	n, err := io.Copy(io.Discard, resp.Body)
 	return n, time.Since(start), err
+}
+
+// tunBulk 经 TUN（不走 SOCKS）并行下载 par 个 /bulk?mb=N，返回收到的总字节数与总耗时（整体 150 秒截止）。
+func tunBulk(target string, mb, par int) (int64, time.Duration, error) {
+	hc := &http.Client{Timeout: 150 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	type res struct {
+		n   int64
+		err error
+	}
+	ch := make(chan res, par)
+	start := time.Now()
+	for i := 0; i < par; i++ {
+		go func() {
+			resp, err := hc.Get(fmt.Sprintf("http://%s/bulk?mb=%d", target, mb))
+			if err != nil {
+				ch <- res{0, err}
+				return
+			}
+			defer resp.Body.Close()
+			n, err := io.Copy(io.Discard, resp.Body)
+			ch <- res{n, err}
+		}()
+	}
+	var total int64
+	var firstErr error
+	for i := 0; i < par; i++ {
+		r := <-ch
+		total += r.n
+		if r.err != nil && firstErr == nil {
+			firstErr = r.err
+		}
+	}
+	return total, time.Since(start), firstErr
 }
 
 func socksHTTPGet(target string) (string, error) {
