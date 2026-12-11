@@ -125,6 +125,9 @@ type SubServer struct {
 	// Transports 是本节点支持的 CONNECT-IP 传输方式（C5 §3、C1 §4.1）。它由运行中的程序决定，
 	// 不写入 sub_meta.json，只在输出订阅时填入，升级后无需迁移。
 	Transports []string `json:"transports,omitempty"`
+	// RSessions 是本节点允许的 ai 类 capsule 会话数（ADR-0023，1..maxRSessions）。同 Transports：由运行中的程序决定，
+	// 不写入 sub_meta.json，只在输出订阅时填入。客户端取 min(自己的上限, RSessions)。
+	RSessions int `json:"r_sessions,omitempty"`
 }
 
 func (s *SubServer) UnmarshalJSON(data []byte) error {
@@ -238,6 +241,23 @@ type SubStore struct {
 	ownECHSet   bool
 	ownECH      string
 	ownECHHosts map[string]bool // 本节点的主机名（小写、不含端口）
+
+	rSessions int // 订阅里声明的 ai 类会话数（connect_ip_r_sessions）；0 取 defaultRSessions，须与 QUICServer.connectIPRSessions 一致
+}
+
+// SetRSessions 设置订阅里声明的 ai 类会话数（ADR-0023）；构造期调用，须早于首次写 client-sub.json。
+func (s *SubStore) SetRSessions(n int) {
+	s.mu.Lock()
+	s.rSessions = n
+	s.mu.Unlock()
+}
+
+// rSessionsLocked 返回订阅里声明的会话数；调用方须持有 s.mu。
+func (s *SubStore) rSessionsLocked() int {
+	if s.rSessions > 0 {
+		return s.rSessions
+	}
+	return defaultRSessions
 }
 
 // SetOnUsersChange 设置用户订阅变化回调（构造期调用）。
@@ -492,12 +512,13 @@ func (s *SubStore) saveLocked() error {
 	return writeFileAtomic(s.metaPath(), data, 0o600)
 }
 
-// withTransports 返回订阅文档的副本，每个节点都带上本程序支持的传输方式；不修改原文档。
-func (d SubDocument) withTransports() SubDocument {
+// withCapabilities 返回订阅文档的副本，每个节点都带上本程序支持的传输方式与 ai 类会话数；不修改原文档。
+func (d SubDocument) withCapabilities(rSessions int) SubDocument {
 	servers := make([]SubServer, len(d.Servers))
 	copy(servers, d.Servers)
 	for i := range servers {
 		servers[i].Transports = supportedTransports()
+		servers[i].RSessions = rSessions
 	}
 	d.Servers = servers
 	return d
@@ -506,7 +527,7 @@ func (d SubDocument) withTransports() SubDocument {
 func (s *SubStore) writeClientSubLocked() error {
 	doc := s.meta.Document
 	doc.Servers, _ = s.applyOwnECHLocked(doc.Servers)
-	data, err := json.MarshalIndent(doc.withTransports(), "", "  ")
+	data, err := json.MarshalIndent(doc.withCapabilities(s.rSessionsLocked()), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -634,7 +655,7 @@ func (s *SubStore) AdminDocument() SubDocument {
 	doc.ExpireAt = 0          // permanent validity
 	doc.TrafficLimitBytes = 0 // unlimited traffic
 	doc.TrafficUsedBytes = 0
-	return doc.withTransports()
+	return doc.withCapabilities(s.rSessionsLocked())
 }
 
 // AdminDocumentJSON formats the admin subscription document into JSON
@@ -702,6 +723,7 @@ func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error
 		servers = s.meta.Document.Servers
 	}
 	servers, _ = s.applyOwnECHLocked(servers) // 本节点条目的 ech 以私钥为准（别的节点的不碰）
+	rSessions := s.rSessionsLocked()
 	s.mu.RUnlock()
 	if sub.Token != "" && len(servers) > 0 {
 		userServers := make([]SubServer, len(servers))
@@ -720,7 +742,7 @@ func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error
 		Servers:           servers,
 		CreatedAt:         sub.CreatedAt,
 	}
-	return json.Marshal(doc.withTransports())
+	return json.Marshal(doc.withCapabilities(rSessions))
 }
 
 // ExtractSPKIPin extracts SPKI SHA-256 base64 pin from TLS certificate
@@ -863,6 +885,7 @@ func BootstrapSubscription(cfg ServerConfig, cert *tls.Certificate) (*SubStore, 
 	if err != nil {
 		return nil, "", err
 	}
+	store.SetRSessions(cfg.ConnectIPRSessions) // 须早于 Ensure：它会写 client-sub.json
 
 	host := strings.TrimSpace(cfg.AdvertiseHost)
 	if host == "" {

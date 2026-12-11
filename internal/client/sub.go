@@ -57,6 +57,23 @@ type ServerConfig struct {
 	// Transports 是节点支持的 CONNECT-IP 传输方式（C5 §3）：datagram、capsule。缺省表示只支持 datagram，
 	// 客户端不会在这样的节点上开 ai 会话（ADR-0017）。
 	Transports []string `json:"transports,omitempty" yaml:"transports"`
+	// RSessions 是节点允许的 ai 类 capsule 会话数（ADR-0023，1..16）。解码后可能为 0（旧节点没有声明）；ValidateAndNormalize 之后一定在 1..16。
+	RSessions int `json:"r_sessions,omitempty" yaml:"r_sessions"`
+}
+
+// maxNodeRSessions 是订阅里 r_sessions 的上限，与 api/subscription.schema.json 一致（ADR-0023）。
+const maxNodeRSessions = 16
+
+// clampRSessions 把订阅里节点声明的 ai 类会话数规范到 1..maxNodeRSessions：
+// 没有声明（旧节点，0）或为负数按 1 条，超过上限按上限（订阅来自网络，在信任边界处一次处理，§11.6）。
+func clampRSessions(n int) int {
+	if n < 1 {
+		return 1
+	}
+	if n > maxNodeRSessions {
+		return maxNodeRSessions
+	}
+	return n
 }
 
 // UnmarshalJSON 兼容 snake_case 与 camelCase，杜绝跨系统命名失配导致的静默丢弃
@@ -354,6 +371,7 @@ func (s *Subscription) ValidateAndNormalize() error {
 		} else if srv.ECHConfig != "" && srv.ECH == "" {
 			srv.ECH = srv.ECHConfig
 		}
+		srv.RSessions = clampRSessions(srv.RSessions)
 		valid = append(valid, srv)
 	}
 	if len(valid) == 0 {

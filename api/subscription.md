@@ -39,6 +39,7 @@
 | `protocol` | string | 是 | `connect-ip`（HTTP/3 MASQUE；不降级到 TCP） |
 | `alt_ports` | int[] | 否 | 主端口不可用时的候选端口（ADR-0005） |
 | `transports` | string[] | 否 | 节点支持的 CONNECT-IP 传输方式：`datagram`、`capsule`（C1 §4.1）。缺省表示只支持 `datagram`；客户端不得在没有 `capsule` 的节点上开 `ai` 会话 |
+| `r_sessions` | int | 否 | 节点允许的 `ai` 类 capsule 会话数，1..16（ADR-0023）；edge 一律输出，由节点配置 `connect_ip_r_sessions` 决定（缺省 1）。客户端实际开 `min(自己的上限, r_sessions)` 条；没有该字段的旧节点按 1 条 |
 | `pin_spki` | string[] | 否 | 证书公钥固定（base64 SHA-256）；空表示只做常规校验 |
 | `line_type`、`isp_affinity` | string | 否 | 线路类型与运营商亲和，用于排序 |
 | `ech` | string | 否 | ECH 配置（base64）；`ech_config` 为同义旧名 |

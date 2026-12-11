@@ -218,6 +218,41 @@ func TestServerConfigParsesTransports(t *testing.T) {
 	}
 }
 
+// 订阅节点的 r_sessions（ADR-0023）：解析、规范化、应用都保留；没有该字段的旧节点为 0（按 1 条处理）。
+func TestServerConfigParsesRSessions(t *testing.T) {
+	// 声明值原样保留；没有声明（旧节点）与负数按 1；超过上限按上限（信任边界，§11.6）。
+	cases := []struct {
+		raw  string // 节点 JSON 里 r_sessions 的片段（含前导逗号），空表示不带该字段
+		want int
+	}{
+		{`,"r_sessions":4`, 4},
+		{`,"r_sessions":1`, 1},
+		{`,"r_sessions":16`, 16},
+		{``, 1},
+		{`,"r_sessions":0`, 1},
+		{`,"r_sessions":-3`, 1},
+		{`,"r_sessions":17`, 16},
+		{`,"r_sessions":2147483647`, 16},
+	}
+	for _, c := range cases {
+		sub := &Subscription{}
+		body := `{"version":"aero/3.0","servers":[{"name":"a","host":"a.example.com","token":"t","sni":"a.example.com","protocol":"connect-ip","transports":["datagram","capsule"]` + c.raw + `}]}`
+		if err := json.Unmarshal([]byte(body), sub); err != nil {
+			t.Fatalf("%q: %v", c.raw, err)
+		}
+		if err := sub.ValidateAndNormalize(); err != nil {
+			t.Fatalf("%q: %v", c.raw, err)
+		}
+		if got := sub.Servers[0].RSessions; got != c.want {
+			t.Errorf("%q: r_sessions = %d, want %d", c.raw, got, c.want)
+		}
+		applied, err := ApplySubscription(sub)
+		if err != nil || applied.Servers[0].RSessions != c.want {
+			t.Errorf("%q: Apply changed the field: %+v %v", c.raw, applied.Servers, err)
+		}
+	}
+}
+
 // ai 会话必须固定在承载 default CONNECT-IP 会话的同一个 Session 上：切换节点后旧会话处于排空期时，
 // 不得改拨到新会话（那会让两条会话分处两处，并在 edge 上多占设备名额）。
 func TestPinnedSessionStaysOnDefaultSession(t *testing.T) {

@@ -5,7 +5,7 @@ EDGE_AUTH_TOKEN_REVOKED:    {http: 401, desc: "token 已吊销或账户已停用
 EDGE_QUOTA_EXCEEDED:        {http: 403, desc: "账户本周期流量配额用尽（已知 token，不计失败封禁，C4）"}
 EDGE_DEVICE_LIMIT:          {http: 403, desc: "超过同时在线设备数"}
 EDGE_CLASS_NOT_ALLOWED:     {http: 403, desc: "token 未授权该流量场景"}
-EDGE_UNSUPPORTED_CLASS:     {http: 400, desc: "Aero-Class 取值无效或为保留值（browser、game）"}
+EDGE_UNSUPPORTED_CLASS:     {http: 400, desc: "Aero-Class 取值无效或为保留值（browser、game）；Aero-Class-Index 取值非法、越界或用在 ai 以外的类别（ADR-0023）"}
 EDGE_DEST_PROHIBITED:       {http: 403, desc: "目的地址被 ACL 拒绝"}
 EDGE_POOL_EXHAUSTED:        {http: 503, desc: "地址池耗尽"}
 EDGE_CONNECT_IP_DISABLED:   {http: 503, desc: "本节点关闭了 CONNECT-IP（connect_ip=false，只提供 TCP/UDP 代理与 DoH）"}

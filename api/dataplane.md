@@ -40,8 +40,9 @@
 - 响应头 `Aero-Transport: datagram|capsule`，表示本会话的传输方式。客户端必须核对与预期一致，不一致即失败，不得按其他方式使用（客户端错误码 `CLIENT_TRANSPORT_MISMATCH`）。两端必须使用同一方式，方式不在线上协商。
 - 两种方式都要求 QUIC DATAGRAM 已协商。`capsule` 不是没有数据报时的降级路径：未协商 QUIC DATAGRAM 时两种会话都失败。
 - 授权：签名 token 的 `classes` 必须包含该类别，否则 403 `EDGE_CLASS_NOT_ALLOWED`。不透明 token（过渡期，C3 §8）视为授权全部已实现类别。
-- 同一条 QUIC 连接上，同一类别的第二条 CONNECT-IP 请求被拒绝（503 `connection_limit_exceeded`）。`maxDevices` 按不同 QUIC 连接数计，一个设备开两条会话仍算一台；全局会话上限按会话数计。
-- 同一 uid（或不透明 token）重连时，服务端尽量归还该类别的原地址；两个类别的地址互不相同（分属各自子网）。服务端沿用按会话的源地址校验。
+- 请求头 `Aero-Class-Index: k`（ADR-0023）：十进制，不带前导零与符号，0 ≤ k < 节点的 `r_sessions`（订阅 C5，节点配置 `connect_ip_r_sessions`，1..16，缺省 1）。缺省等于 0，旧客户端不发该头，行为不变。只对 `ai` 类有效：`default` 类带该头、出现多个值、取值非法或越界一律 400（`unsupported_class_index`）。同一条连接上 `ai` 类可以开 `r_sessions` 条 capsule 会话，每条是独立的 QUIC 请求流，丢包只拖住落在同一条会话上的连接；每条会话各占一个地址。
+- 同一条 QUIC 连接上，同一类别、同一序号的第二条 CONNECT-IP 请求被拒绝（503 `connection_limit_exceeded`）。`maxDevices` 按不同 QUIC 连接数计，一个设备开两条会话仍算一台；全局会话上限按会话数计。
+- 同一 uid（或不透明 token）重连时，服务端尽量归还该类别（`ai` 类按序号）的原地址；两个类别的地址互不相同（分属各自子网）。服务端沿用按会话的源地址校验。
 - 带宽与流量计量对同一 token 的两条会话合计。
 - 客户端复用层把 `ai` 会话的包源地址改写为该会话地址，下行改回 TUN 地址（客户端内部实现，不属于线上契约）。
 
@@ -75,6 +76,7 @@ edge 以 HTTP 状态 + `Proxy-Status`（未鉴权的 401 除外，见下表；RF
 | 502 | `connection_refused`、`destination_ip_unroutable` | 目标不可达 | 只影响该次请求 |
 | 400 | `http_request_error`（`details="EDGE_BAD_REQUEST"`） | 请求格式错误：缺少目标、端口不是 1-65535 的数字、URI 无法解析 | 只影响该次请求；属于客户端缺陷，不重试 |
 | 400 | `unsupported_class`（`details="EDGE_UNSUPPORTED_CLASS"`） | `Aero-Class` 取值无效或为保留值（`browser`、`game`） | 属于客户端缺陷，不重试；该类别的流量 fail-closed（ADR-0017） |
+| 400 | `unsupported_class_index`（`details="EDGE_UNSUPPORTED_CLASS"`） | `Aero-Class-Index` 取值非法、不小于节点的 `r_sessions`，或用在了 `ai` 以外的类别上 | 属于客户端缺陷，不重试；该条会话不建立，其余会话不受影响（ADR-0023） |
 | 403 | `class_not_allowed`（`details="EDGE_CLASS_NOT_ALLOWED"`） | token 未授权该类别 | 不重试；该类别的流量 fail-closed，刷新订阅后再试 |
 
 客户端把拒绝原因反映到状态的 `error_code`（取 `details` 中的 `EDGE_*` 错误码，或按上表映射，见 `api/errors.yaml`）。
