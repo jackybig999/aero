@@ -40,14 +40,16 @@ var (
 
 const transportCap = "capsule"
 
-// rSessionsEnv 是客户端愿意开的 ai 会话数上限（ADR-0023）；缺省 1，取值钳到 1..maxNodeRSessions，无法解析按缺省。
+// rSessionsEnv 可显式限制客户端的 ai 会话数上限（ADR-0023）。缺省（未设置）不限制：上限取 maxNodeRSessions，
+// 实际条数完全由节点订阅里的 r_sessions 决定，用户无需配置；显式设置时取值钳到 1..maxNodeRSessions（设 1 可强制只用一条），
+// 无法解析的值保守按 1（用户想限制但写错了，不放大）。
 const rSessionsEnv = "AERO_R_SESSIONS"
 
 // clientRSessions 读取客户端的 ai 会话数上限。
 func clientRSessions() int {
 	v := strings.TrimSpace(os.Getenv(rSessionsEnv))
 	if v == "" {
-		return 1
+		return maxNodeRSessions
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {

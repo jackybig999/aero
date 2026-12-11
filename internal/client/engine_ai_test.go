@@ -660,7 +660,7 @@ func TestClientRSessionsEnv(t *testing.T) {
 	for _, tc := range []struct {
 		env  string
 		want int
-	}{{"", 1}, {"4", 4}, {" 4 ", 4}, {"0", 1}, {"-3", 1}, {"99", maxNodeRSessions}, {"abc", 1}, {"2.5", 1}} {
+	}{{"", maxNodeRSessions}, {"4", 4}, {" 4 ", 4}, {"0", 1}, {"-3", 1}, {"99", maxNodeRSessions}, {"abc", 1}, {"2.5", 1}} {
 		t.Setenv(rSessionsEnv, tc.env)
 		if got := clientRSessions(); got != tc.want {
 			t.Errorf("%s=%q: got %d, want %d", rSessionsEnv, tc.env, got, tc.want)
@@ -688,7 +688,7 @@ func (h *aiHarness) waitSlotsUp(t *testing.T, n int) *ipMux {
 	return m
 }
 
-// 槽位数 = min(客户端上限, 节点 r_sessions)；客户端上限缺省 1，所以不设环境变量时行为与以前完全一致。
+// 槽位数 = min(客户端上限, 节点 r_sessions)；客户端上限缺省 16（跟随节点），节点没声明或没改配置时仍是 1 条。
 func TestAIChannelSlotCount(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -696,7 +696,10 @@ func TestAIChannelSlotCount(t *testing.T) {
 		nodeR int
 		want  int
 	}{
-		{"default env keeps one", "", 4, 1},
+		{"default env follows node 4", "", 4, 4},
+		{"default env follows node 16", "", 16, 16},
+		{"default env node undeclared", "", 0, 1},
+		{"client 1 forces one", "1", 4, 1},
 		{"client 4 node 4", "4", 4, 4},
 		{"client 8 node 2", "8", 2, 2},
 		{"client 4 node undeclared", "4", 0, 1},
@@ -880,5 +883,23 @@ func TestAIChannelUnsupportedClassIndexNeverTouchesState(t *testing.T) {
 	}
 	if e.ai.redialingCount() != 0 {
 		t.Fatal("a slot rejected with unsupported_class_index was scheduled for redial")
+	}
+}
+
+// 订阅未加载、或当前地址不在订阅里时必须是 1 条：客户端上限放大后也不能多开（ADR-0023）。
+func TestAISlotCountWithoutNodeDeclaration(t *testing.T) {
+	t.Setenv(rSessionsEnv, "")
+	e := &Engine{}
+	if got := e.aiSlotCount(); got != 1 {
+		t.Errorf("no applied subscription: got %d, want 1", got)
+	}
+	e.appliedSub = &Applied{Servers: []ServerConfig{{Address: "a.example:443", RSessions: 6}}}
+	e.activeAddr = "other.example:443"
+	if got := e.aiSlotCount(); got != 1 {
+		t.Errorf("active node not in subscription: got %d, want 1", got)
+	}
+	e.activeAddr = "a.example:443"
+	if got := e.aiSlotCount(); got != 6 {
+		t.Errorf("active node declares 6: got %d, want 6", got)
 	}
 }

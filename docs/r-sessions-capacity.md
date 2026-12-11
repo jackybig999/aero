@@ -1,6 +1,6 @@
 # 多条 R 会话的容量估算（ADR-0023）
 
-节点配置 `connect_ip_r_sessions`（N，1..16，缺省 1）让节点允许每台设备在同一条 QUIC 连接上开最多 N 条 `ai` 类 capsule 会话；实际条数是 min(客户端 `AERO_R_SESSIONS`，节点 N)，客户端缺省也是 1，所以两边都要设置才生效。
+节点配置 `connect_ip_r_sessions`（N，1..16，缺省 1）让节点允许每台设备在同一条 QUIC 连接上开最多 N 条 `ai` 类 capsule 会话；实际条数是 min(客户端上限，节点 N)。客户端上限缺省不限制（16），所以只需在节点上设 `connect_ip_r_sessions`，所有客户端经订阅自动跟随；客户端环境变量 `AERO_R_SESSIONS` 只用来显式调小（设 1 即强制单条）。旧节点（订阅里没有该字段）一律按 1 条。
 每台设备因此占用：1 条 `default` 会话 + N 条 `ai` 会话，以及 `ai` 地址池里的 N 个地址。
 
 ## 两个上限
