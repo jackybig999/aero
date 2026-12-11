@@ -34,7 +34,7 @@ var (
 const minAdminKeyLen = 32
 
 // configKeys 是允许经命令行修改的配置项（其余配置由 edge 自己维护）。
-var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "token_issuer", "congestion_control", "feed_url", "feed_key"}
+var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "connect_ip_r_sessions", "token_issuer", "congestion_control", "feed_url", "feed_key"}
 
 func readConfigMap(path string) (map[string]any, error) {
 	m := map[string]any{}
@@ -127,6 +127,12 @@ func ConfigSet(path, key, value string) (string, error) {
 			return "", fmt.Errorf("congestion_control must be lossy or cubic")
 		}
 		m[key] = value
+	case "connect_ip_r_sessions": // ADR-0023：ai 类每个连接的 capsule 会话数；1 即与旧行为相同
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || !validRSessions(n) {
+			return "", fmt.Errorf("connect_ip_r_sessions must be an integer 1..%d", maxRSessions)
+		}
+		m[key] = n
 	case "usage_api", "remote_admin_v1", "connect_ip":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -166,6 +172,15 @@ func ConfigGet(path, key string) (string, error) {
 			return v, nil
 		}
 		return DefaultCongestionControl, nil
+	case "connect_ip_r_sessions": // 未设置时返回默认值，方便直接显示当前生效的取值；文件里是非法值时报错（节点不会用它启动）
+		raw, ok := m[key]
+		if v, isNum := raw.(float64); !ok || raw == nil || (isNum && v == 0) { // 0 与启动时一致：视为未配置
+			return strconv.Itoa(defaultRSessions), nil
+		}
+		if v, isNum := raw.(float64); isNum && v == float64(int(v)) && v >= 1 && validRSessions(int(v)) {
+			return strconv.Itoa(int(v)), nil
+		}
+		return "", fmt.Errorf("connect_ip_r_sessions has invalid value %v in %s (must be an integer 1..%d)", raw, path, maxRSessions)
 	case "domain", "listen", "admin_key", "usage_api", "remote_admin_v1", "connect_ip", "metering_key", "node_id", "cert_file", "key_file", "data_dir", "feed_url":
 		if v, ok := m[key]; ok && v != nil {
 			return fmt.Sprint(v), nil
@@ -202,6 +217,13 @@ func CheckNode(path string) []CheckItem {
 		add("FAIL", "congestion_control", "%q is invalid (aero-edge config set congestion_control lossy|cubic)", cc)
 	} else {
 		add("OK", "congestion_control", "%s", ResolveCongestionControl(cc))
+	}
+	if !validRSessions(cfg.ConnectIPRSessions) {
+		add("FAIL", "connect_ip_r_sessions", "%d is invalid (aero-edge config set connect_ip_r_sessions 1..%d)", cfg.ConnectIPRSessions, maxRSessions)
+	} else if cfg.ConnectIPRSessions == 0 {
+		add("OK", "connect_ip_r_sessions", "%d (default)", defaultRSessions)
+	} else {
+		add("OK", "connect_ip_r_sessions", "%d", cfg.ConnectIPRSessions)
 	}
 	isIngress := strings.EqualFold(strings.TrimSpace(cfg.Role), "ingress")
 	if isIngress {

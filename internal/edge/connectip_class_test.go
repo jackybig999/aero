@@ -659,11 +659,11 @@ func TestConnectIPMultipleAISessionsOverOneConnection(t *testing.T) {
 	srv, err := NewServer(ServerConfig{
 		Listen: listenAddr, Domain: host, DataDir: t.TempDir(),
 		Token: "multi_ai_session_token", AllowSelfSignedCertForTest: true,
+		ConnectIPRSessions: 3, // 经配置项生效（connect_ip_r_sessions）
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	srv.quicServer.rSessions = 3
 	if err := srv.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

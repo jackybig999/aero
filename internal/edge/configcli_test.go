@@ -329,3 +329,109 @@ func TestConfigSetFeed(t *testing.T) {
 		t.Fatal("feed_key must not be readable via config get")
 	}
 }
+
+// connect_ip_r_sessions（ADR-0023）：命令行校验、读取默认值、check 报告、启动校验与赋值。
+func TestConnectIPRSessionsConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "edge.json")
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"data_dir":"` + dir + `","metering_key":"mk"}`)
+
+	if v, err := ConfigGet(path, "connect_ip_r_sessions"); err != nil || v != "1" {
+		t.Fatalf("unset get = %q %v, want default 1", v, err)
+	}
+	for _, bad := range []string{"0", "-1", "17", "abc", "", "2.5", "1e1", "0x4", "99999999999999999999"} {
+		if _, err := ConfigSet(path, "connect_ip_r_sessions", bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if v, _ := ConfigGet(path, "connect_ip_r_sessions"); v != "1" {
+		t.Fatalf("rejected values changed the config: %q", v)
+	}
+	for _, good := range []string{"1", "4", "16"} {
+		got, err := ConfigSet(path, "connect_ip_r_sessions", good)
+		if err != nil || got != good {
+			t.Fatalf("set %q: %q %v", good, got, err)
+		}
+		if v, _ := ConfigGet(path, "connect_ip_r_sessions"); v != good {
+			t.Fatalf("get after set %q = %q", good, v)
+		}
+	}
+	// 写入的是数字，且保留其他键。
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["connect_ip_r_sessions"] != float64(16) || m["metering_key"] != "mk" {
+		t.Fatalf("config: %v", m)
+	}
+
+	// check：默认、显式、非法值（手写进文件）。
+	status := func() (string, string) {
+		for _, it := range CheckNode(path) {
+			// 类型不符（2.5、"4"、true）在解码阶段就以 config 项报 FAIL 并提前返回。
+			if it.Name == "connect_ip_r_sessions" || (it.Name == "config" && it.Level == "FAIL") {
+				return it.Level, it.Detail
+			}
+		}
+		return "", ""
+	}
+	if l, d := status(); l != "OK" || d != "16" {
+		t.Fatalf("check explicit: %s %q", l, d)
+	}
+	for _, raw := range []string{"99", "-3", "2.5", `"4"`, "true"} {
+		write(`{"data_dir":"` + dir + `","connect_ip_r_sessions":` + raw + `}`)
+		if l, _ := status(); l != "FAIL" {
+			t.Fatalf("check accepted %s: %s", raw, l)
+		}
+		// 文件里是非法值时 get 报错，不返回会误导运维的默认值。
+		if v, err := ConfigGet(path, "connect_ip_r_sessions"); err == nil || v != "" || !strings.Contains(err.Error(), "invalid value") {
+			t.Fatalf("get of invalid persisted %s = %q err=%v, want an error", raw, v, err)
+		}
+	}
+	// 显式写 0 与启动时一致：视为未配置，check 与 get 都按默认值。
+	write(`{"data_dir":"` + dir + `","connect_ip_r_sessions":0}`)
+	if l, d := status(); l != "OK" || !strings.Contains(d, "default") {
+		t.Fatalf("check explicit 0: %s %q", l, d)
+	}
+	if v, err := ConfigGet(path, "connect_ip_r_sessions"); err != nil || v != "1" {
+		t.Fatalf("get explicit 0 = %q %v, want default 1", v, err)
+	}
+	write(`{"data_dir":"` + dir + `"}`)
+	if l, d := status(); l != "OK" || !strings.Contains(d, "default") {
+		t.Fatalf("check default: %s %q", l, d)
+	}
+
+	// 启动：越界值拒绝启动；合法值与缺省都落到 QUICServer。
+	cf, kf := writeTestCert(t, filepath.Join(dir, "c"), "fullchain.pem", "privkey.pem", time.Now().Add(48*time.Hour), "n.example.com")
+	off := false
+	start := func(n int) (*Server, error) {
+		listen, _ := findTestAddr()
+		return NewServer(ServerConfig{Listen: listen, Domain: "n.example.com", CertFile: cf, KeyFile: kf, DataDir: t.TempDir(), ConnectIP: &off, ConnectIPRSessions: n})
+	}
+	for _, n := range []int{-1, 17} {
+		if srv, err := start(n); err == nil {
+			srv.Close()
+			t.Fatalf("NewServer accepted connect_ip_r_sessions=%d", n)
+		}
+	}
+	for _, c := range []struct{ cfg, want int }{{0, 1}, {1, 1}, {4, 4}, {16, 16}} {
+		srv, err := start(c.cfg)
+		if err != nil {
+			t.Fatalf("NewServer(%d): %v", c.cfg, err)
+		}
+		if got := srv.quicServer.connectIPRSessions(); got != c.want {
+			t.Errorf("config %d: effective sessions = %d, want %d", c.cfg, got, c.want)
+		}
+		srv.Close()
+	}
+}
