@@ -176,7 +176,7 @@ type tcpFlowKey struct {
 type tcpFlowEntry struct {
 	key   tcpFlowKey
 	class flowClass
-	gen   uint64 // 固定到 R 时，当时那条 R 链路的代次（见 aiLink.gen）；default 流为 0
+	gen   uint64 // 固定到 R/AI 时，当时那条链路的代次（见 aiLink.gen）；default 流为 0
 	last  time.Time
 }
 
@@ -282,11 +282,12 @@ func newFlowClassifier() *flowClassifier {
 	return c
 }
 
-// classifyG 返回 pkt 应走的会话；newTCP 表示这是一个纯 SYN（新连接的第一个包）；flowGen 是这条流固定到 R 时的链路代次。
-// gen 是 R 当前链路的代次，0 表示 R 不可用：此时普通 TCP 的新连接留在 default。
-// 复用层据 flowGen 与当前代次是否相等判断流是否还在原来的 R 链路上（R 重拨后地址变了，旧流不能再续传）。
+// classifyG 返回 pkt 应走的会话；newTCP 表示这是一个纯 SYN（新连接的第一个包）；flowGen 是这条流固定到 R/AI 时的链路代次。
+// gens 是当前可用的 ai 链路的代次（ADR-0023，可有多条，空表示 R 不可用）：普通 TCP 的新连接在 gens 为空时留在 default；
+// 新连接固定到哪条由五元组哈希在 gens 里选（pickGen），之后流表记着这个代次，不随链路数量变化而漂移。
+// 复用层据 flowGen 是否仍在当前可用的代次里判断流是否还在原来的链路上（链路重拨后地址变了，旧流不能再续传）。
 // 不是 IPv4 TCP 的一律 default，且不产生任何状态。
-func (c *flowClassifier) classifyG(pkt []byte, gen uint64) (class flowClass, newTCP bool, flowGen uint64) {
+func (c *flowClassifier) classifyG(pkt []byte, gens []uint64) (class flowClass, newTCP bool, flowGen uint64) {
 	ihl := ipv4Header(pkt)
 	if ihl == 0 || pkt[9] != 6 {
 		return flowDefault, false, 0
@@ -334,7 +335,7 @@ func (c *flowClassifier) classifyG(pkt []byte, gen uint64) (class flowClass, new
 	switch {
 	case c.ai.Contains(dst):
 		cl = flowAI
-	case gen != 0 && c.reliableTCP.Load():
+	case len(gens) > 0 && c.reliableTCP.Load():
 		cl = flowReliable
 	}
 	if cl == flowDefault {
@@ -344,8 +345,26 @@ func (c *flowClassifier) classifyG(pkt []byte, gen uint64) (class flowClass, new
 		c.flows.remove(key)
 		return flowDefault, true, 0
 	}
+	var gen uint64 // ai 目的地址在没有链路时也记录（代次 0），复用层据此给新连接回 ICMP 不可达
+	if len(gens) > 0 {
+		gen = pickGen(gens, key)
+	}
 	c.flows.set(key, cl, gen)
 	return cl, true, gen
+}
+
+// pickGen 按五元组哈希在可用链路代次里选一条（gens 非空）。同一条流只在新连接时选一次；
+// 乘法混合后取高位，让相邻端口也均匀地落到各条链路上。
+func pickGen(gens []uint64, k tcpFlowKey) uint64 {
+	if len(gens) == 1 {
+		return gens[0]
+	}
+	d := k.dst.As4()
+	h := binary.BigEndian.Uint32(d[:])*0x9E3779B1 ^ (uint32(k.sport)<<16|uint32(k.dport))*0x85EBCA6B
+	h ^= h >> 15
+	h *= 0x2C1B3C6D
+	h ^= h >> 13
+	return gens[int(uint64(h)*uint64(len(gens))>>32)]
 }
 
 // reliableOn 报告普通 TCP 是否按设置走 R（通道开关与回退开关都开着）。

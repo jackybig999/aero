@@ -14,20 +14,26 @@ import (
 )
 
 // ipMux 把 default 会话与可选的 ai 会话合成一个 IPPacketConn（ADR-0017），数据泵、TUN 和 DNS 不需要改动。
+// ai 会话（R）可以有多条（ADR-0023，槽位 0..muxMaxLinks-1，各是独立的 QUIC 请求流）：新连接按五元组哈希固定到当时可用的某条，
+// 丢包造成的队头阻塞只拖住落在同一条上的连接。
 //
-//   - 上行：flowClassifier 按流选择会话；走 ai 的包先把源地址改成 ai 会话的地址（natUplink）。
-//   - 下行：两个会话的包合并到一个队列；ai 会话的包把目的地址改回 TUN 地址（natDownlink）。
-//   - 隔离：ai 会话的上行有独立队列与写协程，队列满就丢尾（内层 TCP 自己退让），绝不阻塞 default 会话的上行；
-//     ai 会话的任何读写错误只让 ai 降级（回调 onAIDown），不让泵报错；只有 default 会话失败才使整条隧道断线重连。
+//   - 上行：flowClassifier 按流选择会话；走 ai 的包先把源地址改成它所在链路的地址（natUplink）。
+//   - 下行：所有会话的包合并到一个队列；ai 会话的包把目的地址改回 TUN 地址（natDownlink）。
+//   - 隔离：每条 ai 链路的上行有独立队列与写协程，队列满就丢尾（内层 TCP 自己退让），绝不阻塞 default 会话和其他链路的上行；
+//     ai 链路的任何读写错误只让该槽位降级（回调 onAIDown，带槽位序号），不让泵报错；只有 default 会话失败才使整条隧道断线重连。
 //   - fail-closed：ai 会话不可用时，新建的 AI TCP 连接得到 ICMP 不可达，已建立的流静默丢包；不会改走 default。
 //   - 普通 TCP（非 AI 地址）在 ai 会话可用时同样走它（flowReliable，原因见 flowclass.go）；不可用时新连接留在 default。
-//     已固定在 R 上的流，在 R 断开、被替换（重拨后地址变了）或用户关闭通道之后，收到 TCP RST 立即失败，应用重连后按当时状态再选。
+//     已固定在 R 上的流，在它所在的链路断开、被替换（重拨后地址变了）或用户关闭通道之后，收到 TCP RST 立即失败，应用重连后按当时状态再选；
+//     其他链路上的流不受影响。
 
 const (
 	muxRxLen     = 256 // 下行合并队列（包数）
 	muxAITxLen   = 128 // ai 上行队列（包数）；满则丢尾
 	muxBufSize   = 2048
 	muxCloseWait = time.Second
+
+	// muxMaxLinks 是 ai 链路（槽位）数量上限，与订阅 r_sessions 的上限一致（api/subscription.schema.json）。
+	muxMaxLinks = maxNodeRSessions
 )
 
 var muxBufPool = sync.Pool{New: func() any { b := make([]byte, muxBufSize); return &b }}
@@ -50,12 +56,39 @@ func muxPutBuf(b []byte) {
 
 // aiLink 是一条已接入的 ai 会话及其上行队列。
 type aiLink struct {
+	idx  int // 槽位序号（0 是必须成功的那条）；对应请求头 Aero-Class-Index
 	conn IPPacketConn
 	addr netip.Addr // ai 会话的地址（源地址改写的目标）
-	gen  uint64     // 链路代次：每次接入递增，从 1 开始；固定在 R 上的流记着自己的代次，链路被替换后旧流不能续传
+	gen  uint64     // 链路代次：全局递增，从 1 开始；固定在 R 上的流记着自己的代次，链路被替换后旧流不能续传
 	tx   chan []byte
 	done chan struct{}
 	once sync.Once
+	up   atomic.Uint64 // 经这条链路上行的包数（诊断与测试：确认流确实分摊到了各条链路）
+}
+
+// linkSet 是某一时刻可用的 ai 链路快照，创建后不可变，由 ipMux 原子发布：上行热路径无锁读取。
+type linkSet struct {
+	links []*aiLink // 按槽位升序
+	gens  []uint64  // 与 links 同序，交给分类器选链路
+}
+
+func (ls *linkSet) byGen(gen uint64) *aiLink {
+	if ls == nil {
+		return nil
+	}
+	for _, l := range ls.links {
+		if l.gen == gen {
+			return l
+		}
+	}
+	return nil
+}
+
+func (ls *linkSet) genList() []uint64 {
+	if ls == nil {
+		return nil
+	}
+	return ls.gens
 }
 
 func (l *aiLink) stop() { l.once.Do(func() { close(l.done) }) }
@@ -90,8 +123,9 @@ type ipMux struct {
 	linkGen atomic.Uint64 // 下一条 aiLink 的代次来源
 
 	mu     sync.Mutex
-	link   *aiLink
-	aiDown func(error)
+	slots  [muxMaxLinks]*aiLink     // 各槽位当前的链路；受 mu 保护，变化后重新发布 set
+	set    atomic.Pointer[linkSet]  // 当前可用链路快照（无链路时为 nil）
+	aiDown func(idx int, err error) // 某槽位的链路失败时的回调
 	closed bool
 
 	wg    sync.WaitGroup
@@ -111,35 +145,55 @@ func newIPMux(d IPPacketConn, tunAddr netip.Addr, cls *flowClassifier) *ipMux {
 	return m
 }
 
-// SetAIDownHandler 设置 ai 会话失败时的回调（在独立协程中调用，参数是失败原因）。
-func (m *ipMux) SetAIDownHandler(f func(error)) {
+// SetAIDownHandler 设置 ai 链路失败时的回调（在独立协程中调用，参数是槽位序号与失败原因）。
+func (m *ipMux) SetAIDownHandler(f func(idx int, err error)) {
 	m.mu.Lock()
 	m.aiDown = f
 	m.mu.Unlock()
 }
 
-// AIAvailable 报告 ai 会话当前是否已接入。
+// AIAvailable 报告是否至少有一条 ai 链路已接入。
 func (m *ipMux) AIAvailable() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.link != nil
+	return m.set.Load() != nil
 }
 
-// AttachAI 接入（或替换）ai 会话。conn 的所有权转给复用层。复用层已关闭时关闭 conn 并返回错误。
-func (m *ipMux) AttachAI(conn IPPacketConn, addr netip.Addr) error {
+// publishLocked 按 slots 重新发布可用链路快照；调用方须持有 m.mu。
+func (m *ipMux) publishLocked() {
+	var ls *linkSet
+	for _, l := range m.slots {
+		if l == nil {
+			continue
+		}
+		if ls == nil {
+			ls = &linkSet{}
+		}
+		ls.links = append(ls.links, l)
+		ls.gens = append(ls.gens, l.gen)
+	}
+	m.set.Store(ls)
+}
+
+// AttachAI 在槽位 idx 接入（或替换）一条 ai 会话。conn 的所有权转给复用层。
+// 槽位越界或复用层已关闭时关闭 conn 并返回错误。被替换的旧链路立即丢弃，固定在它上面的流之后收到 RST。
+func (m *ipMux) AttachAI(idx int, conn IPPacketConn, addr netip.Addr) error {
+	if idx < 0 || idx >= muxMaxLinks {
+		_ = conn.Close()
+		return errors.New("ai link slot out of range")
+	}
 	if !addr.Is4() {
 		_ = conn.Close()
 		return errors.New("ai session address is not IPv4")
 	}
-	l := &aiLink{conn: conn, addr: addr, gen: m.linkGen.Add(1), tx: make(chan []byte, muxAITxLen), done: make(chan struct{})}
+	l := &aiLink{idx: idx, conn: conn, addr: addr, gen: m.linkGen.Add(1), tx: make(chan []byte, muxAITxLen), done: make(chan struct{})}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		_ = conn.Close()
 		return net.ErrClosed
 	}
-	old := m.link
-	m.link = l
+	old := m.slots[idx]
+	m.slots[idx] = l
+	m.publishLocked()
 	m.wg.Add(2)
 	m.mu.Unlock()
 	if old != nil {
@@ -150,14 +204,17 @@ func (m *ipMux) AttachAI(conn IPPacketConn, addr netip.Addr) error {
 	return nil
 }
 
-// DetachAI 主动断开 ai 会话，不触发 onAIDown 回调。
+// DetachAI 主动断开全部 ai 链路，不触发 onAIDown 回调。
 func (m *ipMux) DetachAI() {
 	m.mu.Lock()
-	l := m.link
-	m.link = nil
+	olds := m.slots
+	m.slots = [muxMaxLinks]*aiLink{}
+	m.publishLocked()
 	m.mu.Unlock()
-	if l != nil {
-		m.dropLink(l)
+	for _, l := range olds {
+		if l != nil {
+			m.dropLink(l)
+		}
 	}
 }
 
@@ -175,12 +232,13 @@ func (m *ipMux) dropLink(l *aiLink) {
 	}
 }
 
-// aiFailed 处理 ai 会话的读写错误：只让 ai 降级，并通知引擎重拨。
+// aiFailed 处理一条 ai 链路的读写错误：只让该槽位降级（其他链路不受影响），并通知引擎重拨该槽位。
 func (m *ipMux) aiFailed(l *aiLink, err error) {
 	m.mu.Lock()
-	current := m.link == l
+	current := m.slots[l.idx] == l
 	if current {
-		m.link = nil
+		m.slots[l.idx] = nil
+		m.publishLocked()
 	}
 	closed := m.closed
 	cb := m.aiDown
@@ -191,7 +249,7 @@ func (m *ipMux) aiFailed(l *aiLink, err error) {
 	m.stats.aiLinksFailed.Add(1)
 	m.dropLink(l)
 	if cb != nil && !closed {
-		go cb(err)
+		go cb(l.idx, err)
 	}
 }
 
@@ -314,22 +372,16 @@ func (m *ipMux) ReadPacket(b []byte) (int, error) {
 // WritePacket 实现 IPPacketConn：按流选择会话。ai 会话的任何问题都不会作为错误返回给泵
 // （否则泵会断开整条隧道）；需要通知应用的情况（新连接被拒）通过返回的 ICMP 包回写到 TUN。
 func (m *ipMux) WritePacket(b []byte) ([]byte, error) {
-	m.mu.Lock()
-	l := m.link
-	m.mu.Unlock()
-	var gen uint64 // 0 表示 R 不可用
-	if l != nil {
-		gen = l.gen
-	}
-	class, newTCP, flowGen := m.cls.classifyG(b, gen)
+	ls := m.set.Load() // 本次判断全程用同一份快照：分类器选的代次一定在里面
+	class, newTCP, flowGen := m.cls.classifyG(b, ls.genList())
 	if class == flowDefault {
-		if newTCP && l == nil && m.cls.reliableOn() {
+		if newTCP && ls == nil && m.cls.reliableOn() {
 			m.stats.reliableFallbackD.Add(1) // 普通 TCP 新连接遇到 R 不可用，留在 default
 		}
 		m.meter.up(b, "D")
 		return m.d.WritePacket(b)
 	}
-	if l == nil {
+	if ls == nil {
 		m.stats.aiUnavailable.Add(1)
 		if class == flowReliable {
 			// 普通 TCP 的新连接在 R 不可用时留在 default，所以走到这里的一定是已固定在 R 上的流：
@@ -342,8 +394,10 @@ func (m *ipMux) WritePacket(b []byte) ([]byte, error) {
 		}
 		return nil, nil
 	}
-	if !newTCP && flowGen != l.gen {
-		// 流固定在一条已经被替换的 R 链路上（R 重拨后地址变了）：用新地址续传会让对端看到陌生四元组，只会挂到超时。
+	l := ls.byGen(flowGen)
+	if l == nil {
+		// 流固定在一条已经不在的链路上（那条链路断开，或重拨后地址变了）：用别的地址续传会让对端看到陌生四元组，
+		// 只会挂到超时。回 RST 让应用立刻重连；其他链路上的流不受影响。
 		m.stats.reliableReset.Add(1)
 		return buildTCPReset(b), nil
 	}
@@ -362,6 +416,7 @@ func (m *ipMux) WritePacket(b []byte) ([]byte, error) {
 	select {
 	case l.tx <- p:
 		m.stats.aiPacketsUp.Add(1)
+		l.up.Add(1)
 	default:
 		m.stats.aiTxDropped.Add(1)
 		muxPutBuf(p)
@@ -374,16 +429,19 @@ func (m *ipMux) Close() error {
 	m.mu.Lock()
 	already := m.closed
 	m.closed = true
-	l := m.link
-	m.link = nil
+	olds := m.slots
+	m.slots = [muxMaxLinks]*aiLink{}
+	m.publishLocked()
 	m.mu.Unlock()
 	if already {
 		return nil
 	}
 	defer m.meter.stop() // 输出还没结束的连接
 	m.closeOnce.Do(func() { close(m.closeCh) })
-	if l != nil {
-		m.dropLink(l)
+	for _, l := range olds {
+		if l != nil {
+			m.dropLink(l)
+		}
 	}
 	err := m.d.Close()
 	done := make(chan struct{})

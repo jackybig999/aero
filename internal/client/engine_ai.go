@@ -243,8 +243,8 @@ func (e *Engine) wrapAI(ctx context.Context, d IPPacketConn, prefix netip.Prefix
 	// 此刻刚建立完 default 会话（调用方串行），管理器里记着的就是承载它的 Session；绑定后不再读管理器。
 	// 在 publish 之前设置：重拨协程经 publish 的锁才能看到复用层。
 	m.carrier = e.sessionMgr.pinnedSession()
-	m.SetAIDownHandler(func(err error) { e.aiLinkLost(m, err) })
-	if !e.ai.publish(ctx, m) { // 已取消：不登记也不拨号，交给调用方的中止路径关闭
+	m.SetAIDownHandler(func(_ int, err error) { e.aiLinkLost(m, err) }) // 本步引擎只用槽位 0，槽位序号待 S2b 使用
+	if !e.ai.publish(ctx, m) {                                          // 已取消：不登记也不拨号，交给调用方的中止路径关闭
 		return m
 	}
 	if !e.ai.enabled.Load() {
@@ -296,7 +296,7 @@ func (e *Engine) dialAIOnce(ctx context.Context, m *ipMux) error {
 	if err != nil {
 		return err
 	}
-	return m.AttachAI(conn, addr)
+	return m.AttachAI(0, conn, addr)
 }
 
 // aiReason 把拨号错误归为状态里的原因码。permanent 表示重试没有意义（类别被拒绝、传输方式不符），

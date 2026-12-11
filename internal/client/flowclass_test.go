@@ -24,11 +24,11 @@ func (c *flowClassifier) classify(pkt []byte) (class flowClass, newTCP bool) {
 }
 
 func (c *flowClassifier) classifyR(pkt []byte, rUp bool) (class flowClass, newTCP bool) {
-	var gen uint64
+	var gens []uint64
 	if rUp {
-		gen = 1
+		gens = []uint64{1}
 	}
-	class, newTCP, _ = c.classifyG(pkt, gen)
+	class, newTCP, _ = c.classifyG(pkt, gens)
 	return class, newTCP
 }
 

@@ -128,7 +128,7 @@ func newMuxFixture(t *testing.T) *muxFixture {
 func (f *muxFixture) attachAI(t *testing.T) *fakeConn {
 	t.Helper()
 	a := newFakeConn()
-	if err := f.m.AttachAI(a, natAI); err != nil {
+	if err := f.m.AttachAI(0, a, natAI); err != nil {
 		t.Fatal(err)
 	}
 	return a
@@ -282,7 +282,7 @@ func TestMuxAIBackpressureNeverBlocksDefault(t *testing.T) {
 	f := newMuxFixture(t)
 	a := newFakeConn()
 	a.blockWrite = make(chan struct{})
-	if err := f.m.AttachAI(a, natAI); err != nil {
+	if err := f.m.AttachAI(0, a, natAI); err != nil {
 		t.Fatal(err)
 	}
 	f.m.WritePacket(tcpWithFlags(natTun, aiHost, 50003, 443, fSYN, 0)) // 只有 SYN 才能开始一条 ai 流
@@ -321,7 +321,7 @@ func TestMuxAIFailureDegradesOnly(t *testing.T) {
 			f := newMuxFixture(t)
 			var calls atomic.Int32
 			downErr := make(chan error, 4)
-			f.m.SetAIDownHandler(func(err error) { calls.Add(1); downErr <- err })
+			f.m.SetAIDownHandler(func(_ int, err error) { calls.Add(1); downErr <- err })
 			a := f.attachAI(t)
 			boom := errors.New("ai stream reset")
 			if mode == "read" {
@@ -364,7 +364,7 @@ func TestMuxAIFailureDegradesOnly(t *testing.T) {
 func TestMuxAttachReplacesAndDetachIsSilent(t *testing.T) {
 	f := newMuxFixture(t)
 	var calls atomic.Int32
-	f.m.SetAIDownHandler(func(error) { calls.Add(1) })
+	f.m.SetAIDownHandler(func(int, error) { calls.Add(1) })
 	a1 := f.attachAI(t)
 	a2 := f.attachAI(t) // 替换：旧的被关闭，不触发回调
 	time.Sleep(50 * time.Millisecond)
@@ -399,7 +399,7 @@ func TestMuxDefaultFailureAndClose(t *testing.T) {
 	if f.d.closeCalls.Load() != 1 || a.closeCalls.Load() == 0 {
 		t.Fatalf("closes: default=%d ai=%d", f.d.closeCalls.Load(), a.closeCalls.Load())
 	}
-	if err := f.m.AttachAI(newFakeConn(), natAI); !errors.Is(err, net.ErrClosed) {
+	if err := f.m.AttachAI(0, newFakeConn(), natAI); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("attach after close: %v", err)
 	}
 	if _, err := f.m.ReadPacket(buf); !errors.Is(err, boom) {
@@ -415,7 +415,7 @@ func TestMuxCloseUnblocksReaderAndLeaksNoGoroutines(t *testing.T) {
 		m := newIPMux(d, natTun, newFlowClassifier())
 		a := newFakeConn()
 		a.blockWrite = make(chan struct{})
-		_ = m.AttachAI(a, natAI)
+		_ = m.AttachAI(0, a, natAI)
 		m.cls.ai.Add(aiHost, time.Hour)
 		m.WritePacket(tcpWithFlags(natTun, aiHost, 50007, 443, fSYN, 0))
 		for j := 0; j < 300; j++ {
@@ -446,7 +446,7 @@ func TestMuxCloseUnblocksReaderAndLeaksNoGoroutines(t *testing.T) {
 // -race 下并发：多个写者、一个读者、反复接入/断开/失败。
 func TestMuxConcurrentStress(t *testing.T) {
 	f := newMuxFixture(t)
-	f.m.SetAIDownHandler(func(error) {})
+	f.m.SetAIDownHandler(func(int, error) {})
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
@@ -491,7 +491,7 @@ func TestMuxConcurrentStress(t *testing.T) {
 	}()
 	for i := 0; i < 50; i++ {
 		a := newFakeConn()
-		if err := f.m.AttachAI(a, natAI); err != nil {
+		if err := f.m.AttachAI(0, a, natAI); err != nil {
 			t.Fatal(err)
 		}
 		a.in <- tcpWithFlags(aiHost, natAI, 443, 51000, fACK, 10)
@@ -660,7 +660,7 @@ func TestMuxReliableFlowResetAfterRReplaced(t *testing.T) {
 	// 链路被替换（新地址）。
 	a2 := newFakeConn()
 	newAddr := netip.MustParseAddr("10.88.128.9")
-	if err := f.m.AttachAI(a2, newAddr); err != nil {
+	if err := f.m.AttachAI(0, a2, newAddr); err != nil {
 		t.Fatal(err)
 	}
 	rst, err := f.m.WritePacket(tcpWithFlags(natTun, otherHost, 53000, 443, fACK, 200))
@@ -743,7 +743,7 @@ func TestMuxReliableConcurrentWritesAndLinkChanges(t *testing.T) {
 			lmu.Unlock()
 			wg.Add(1)
 			go drain(c)
-			_ = f.m.AttachAI(c, netip.MustParseAddr("10.88.128.7"))
+			_ = f.m.AttachAI(0, c, netip.MustParseAddr("10.88.128.7"))
 			time.Sleep(time.Millisecond)
 			if i%3 == 0 {
 				f.m.DetachAI()
