@@ -36,6 +36,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -43,17 +44,19 @@ import (
 )
 
 const (
-	roleEnv    = "AERO_E2E_ROLE"
-	echEnv     = "AERO_E2E_ECH" // 非空：edge 开启 ECH，客户端经订阅里的 ECH 配置连接
-	dirEnv     = "AERO_E2E_DIR"
-	nodeDomain = "edge.e2e.test"
-	echOuter   = "cover.e2e.test" // ECH 变体的外层名（网络上看到的名字）
-	edgeOnC    = "46.0.0.1"
-	clientIP   = "46.0.0.2"
-	edgeOnB    = "45.0.0.1"
-	internetIP = "45.0.0.2"
-	socksAddr  = "127.0.0.1:55555"
-	clientAPI  = "127.0.0.1:19877"
+	roleEnv = "AERO_E2E_ROLE"
+	echEnv  = "AERO_E2E_ECH" // 非空：edge 开启 ECH，客户端经订阅里的 ECH 配置连接
+	dirEnv  = "AERO_E2E_DIR"
+	// rSessionsE2EEnv：非空时节点配置 connect_ip_r_sessions=N，客户端同时用 AERO_R_SESSIONS=N（ADR-0023 对照实验）。
+	rSessionsE2EEnv = "AERO_E2E_R_SESSIONS"
+	nodeDomain      = "edge.e2e.test"
+	echOuter        = "cover.e2e.test" // ECH 变体的外层名（网络上看到的名字）
+	edgeOnC         = "46.0.0.1"
+	clientIP        = "46.0.0.2"
+	edgeOnB         = "45.0.0.1"
+	internetIP      = "45.0.0.2"
+	socksAddr       = "127.0.0.1:55555"
+	clientAPI       = "127.0.0.1:19877"
 )
 
 // TestEdgeClientEndToEnd 是入口：编译程序后在新命名空间中重新执行自身（role=root）完成编排。
@@ -183,6 +186,13 @@ func runRoot(t *testing.T) {
 		"domain": nodeDomain, "advertise_host": nodeDomain, "listen": ":443",
 		"cert_file": certFile, "key_file": keyFile, "data_dir": edgeDataDir,
 		"admin_key": adminKey, "connect_ip": connectIP,
+	}
+	if n := os.Getenv(rSessionsE2EEnv); n != "" { // ADR-0023 验收：节点允许的 ai 类会话数
+		v, err := strconv.Atoi(n)
+		if err != nil || v < 1 {
+			t.Fatalf("%s=%q: want a positive integer", rSessionsE2EEnv, n)
+		}
+		cfg["connect_ip_r_sessions"] = v
 	}
 	if os.Getenv(echEnv) != "" {
 		cfg["ech_enabled"], cfg["ech_public_name"] = true, echOuter
@@ -438,7 +448,7 @@ func roleClient(t *testing.T) {
 
 	logf, _ := os.Create(filepath.Join(dir, "client.log"))
 	cl := exec.Command(filepath.Join(dir, "client"), "-headless", "-mode", "socks", "-listen", socksAddr, "-api", clientAPI, "-sub", os.Getenv("AERO_E2E_SUB"))
-	cl.Env = append(os.Environ(), "SSL_CERT_FILE="+os.Getenv("AERO_E2E_CA"), "AERO_DATA_DIR="+filepath.Join(dir, "client-data"), "HOME="+dir)
+	cl.Env = clientEnv(dir)
 	cl.Stdout, cl.Stderr = logf, logf
 	if err := cl.Start(); err != nil {
 		t.Fatal(err)
@@ -507,7 +517,7 @@ func roleClient(t *testing.T) {
 	_ = cl.Wait()
 	logf2, _ := os.Create(filepath.Join(dir, "client-tun.log"))
 	cl = exec.Command(filepath.Join(dir, "client"), "-headless", "-mode", "tun", "-listen", socksAddr, "-api", clientAPI, "-sub", os.Getenv("AERO_E2E_SUB"))
-	cl.Env = append(os.Environ(), "SSL_CERT_FILE="+os.Getenv("AERO_E2E_CA"), "AERO_DATA_DIR="+filepath.Join(dir, "client-data"), "HOME="+dir)
+	cl.Env = clientEnv(dir)
 	cl.Stdout, cl.Stderr = logf2, logf2
 	if err := cl.Start(); err != nil {
 		t.Fatal(err)
@@ -584,6 +594,14 @@ func roleClient(t *testing.T) {
 			total, d, err := tunBulk(internetIP+":80", n, par)
 			t.Logf("TUNBULK run %d: %d flows x %d MiB, %d bytes in %v = %.2f Mbit/s (err=%v) netem=%q",
 				i+1, par, n, total, d.Round(time.Millisecond), float64(total)*8/d.Seconds()/1e6, err, os.Getenv("AERO_E2E_NETEM"))
+		}
+	}
+
+	if os.Getenv("AERO_E2E_LOGS") != "" { // 诊断：TUN 客户端日志里的启动摘要、ai 会话事件与逐连接监控行
+		for _, l := range strings.Split(readFile(dir, "client-tun.log"), "\n") {
+			if strings.Contains(l, "[START]") || strings.Contains(l, "ai_slots=") || strings.Contains(l, "[AI]") || strings.Contains(l, "[FLOW]") {
+				t.Logf("client-tun.log: %s", l)
+			}
 		}
 	}
 
@@ -909,4 +927,13 @@ func envSkip(t *testing.T, format string, a ...any) {
 		t.Fatalf("required environment missing (AERO_REQUIRE_NETNS=1): "+format, a...)
 	}
 	t.Skipf(format, a...)
+}
+
+// clientEnv 是客户端进程的环境；设置了 rSessionsE2EEnv 时让客户端也愿意开 N 条 ai 会话。
+func clientEnv(dir string) []string {
+	env := append(os.Environ(), "SSL_CERT_FILE="+os.Getenv("AERO_E2E_CA"), "AERO_DATA_DIR="+filepath.Join(dir, "client-data"), "HOME="+dir)
+	if n := os.Getenv(rSessionsE2EEnv); n != "" {
+		env = append(env, "AERO_R_SESSIONS="+n)
+	}
+	return env
 }
