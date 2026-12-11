@@ -8,6 +8,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"sync"
 	"time"
@@ -236,16 +237,42 @@ func (h *windowsTunHost) ApplyRoutes(plan RoutePlan) error {
 func (h *windowsTunHost) applyLocked(ipv4 netip.Prefix, plan RoutePlan) error {
 	want := h.filterFamily(tunRoutes(ipv4, plan))
 	add, del := diffPrefixes(h.routes, want)
+	start := time.Now()
 	if err := h.addRoutes(add); err != nil {
 		return err
 	}
 	for _, p := range del {
-		if err := h.luid.DeleteRoute(p, unspecifiedFor(p)); err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
+		if err := deleteRoute(h.luid, p, unspecifiedFor(p)); err != nil && !routeAbsent(err) {
 			return fmt.Errorf("delete route %s: %w", p, err)
 		}
 	}
 	h.routes = want
+	if len(add)+len(del) > 0 { // 路由有变化才写日志（耗时含增与删两部分）；启动时的首次下发走 addRoutes，不经过这里
+		log.Printf("[TUN] routes updated: +%d -%d (now %d) in %v", len(add), len(del), len(want), time.Since(start).Round(time.Millisecond))
+	}
 	return nil
+}
+
+// routeAbsent 判断删除路由返回的错误是否表示“这条路由已经不在了”。
+func routeAbsent(err error) bool {
+	return errors.Is(err, windows.ERROR_NOT_FOUND) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND)
+}
+
+// deleteRoute 直接按键（网卡、前缀、下一跳）删除一条路由。winipcfg 的 LUID.DeleteRoute 会先调
+// GetIpForwardEntry2 查一遍再删；路由表有一万条左右时每次查询要几毫秒，直连名单更新后成千上万条的重排
+// 因此要持续几十秒、占满一个核（CPU 剖析里 DeleteRoute 的耗时几乎全在这次查询上）。
+// DeleteIpForwardEntry2 只需要这三个键；路由已不存在的错误码由 routeAbsent 判定，调用方忽略它（与原来一样）。
+func deleteRoute(luid winipcfg.LUID, dest netip.Prefix, nextHop netip.Addr) error {
+	row := &winipcfg.MibIPforwardRow2{}
+	row.Init()
+	row.InterfaceLUID = luid
+	if err := row.DestinationPrefix.SetPrefix(dest); err != nil {
+		return err
+	}
+	if err := row.NextHop.SetAddr(nextHop); err != nil {
+		return err
+	}
+	return row.Delete()
 }
 
 func (h *windowsTunHost) addRoutes(ps []netip.Prefix) error {

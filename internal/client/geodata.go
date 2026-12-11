@@ -486,6 +486,9 @@ func (e *Engine) StartGeoDataAutoSync() {
 			log.Printf("[GEODATA] load local copy failed: %v", err)
 		} else if n > 0 {
 			log.Printf("[GEODATA] loaded local copy: %d rules", n)
+		} else {
+			// 没有本地副本：隧道起来后第一次同步会重排路由（排查“每次启动都重排”时看这行）
+			log.Printf("[GEODATA] no local copy in %s; using built-in rules until the first sync", geoDataDir())
 		}
 
 		ctx := e.daemonCtx
