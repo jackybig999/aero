@@ -112,3 +112,38 @@ func TestConfigGetCongestionControlDefault(t *testing.T) {
 		t.Errorf("设置后: %q", got)
 	}
 }
+
+// check 要给出 ai 会话数对设备容量的影响（ADR-0023）：全局会话上限按“1+N”折算，ai 地址池按 N 折算，取小。
+func TestCheckNodeReportsRSessionsCapacity(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ cfg, want string }{
+		{`{}`, "N=1：约可容纳 2048 台"},                                      // 4096/(1+1)
+		{`{"connect_ip_r_sessions":6}`, "N=6：约可容纳 585 台"},              // 4096/7
+		{`{"connect_ip_r_sessions":6,"max_conn":100000}`, "受ai 地址池限制"}, // 池 32766/6=5461 < 100000/7
+	} {
+		p := filepath.Join(dir, "edge.json")
+		if err := os.WriteFile(p, []byte(tc.cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var found *CheckItem
+		for _, it := range CheckNode(p) {
+			if it.Name == "r_sessions_capacity" {
+				it := it
+				found = &it
+			}
+		}
+		if found == nil || found.Level != "OK" || !strings.Contains(found.Detail, tc.want) {
+			t.Errorf("cfg=%s: got %+v, want OK containing %q", tc.cfg, found, tc.want)
+		}
+	}
+	// 非法的会话数不输出容量（已由 connect_ip_r_sessions 项报 FAIL）。
+	p := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(p, []byte(`{"connect_ip_r_sessions":99}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range CheckNode(p) {
+		if it.Name == "r_sessions_capacity" {
+			t.Errorf("invalid N should not report capacity: %+v", it)
+		}
+	}
+}

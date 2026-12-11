@@ -195,6 +195,32 @@ type CheckItem struct {
 	Level, Name, Detail string
 }
 
+// rSessionsCapacity 估算在当前 connect_ip_r_sessions 下节点能同时容纳多少台设备（ADR-0023）。
+// 每台设备占 1 条 default 会话和 N 条 ai 会话（N=0 取默认值）：全局会话上限（max_conn，默认 DefaultMaxGlobal）
+// 按“1+N”折算，ai 地址池按 N 折算；两者取小。只做估算，不看当前在线数。
+func rSessionsCapacity(cfg ServerConfig) string {
+	n := cfg.ConnectIPRSessions
+	if n <= 0 {
+		n = defaultRSessions
+	}
+	global := cfg.MaxConn
+	if global <= 0 {
+		global = DefaultMaxGlobal
+	}
+	poolHosts := 0
+	if pool, err := NewIPPool(edgeAIPoolCIDR); err == nil {
+		poolHosts = int(pool.maxHost) - 1 // 可分配主机号为 [2, maxHost]
+	}
+	byGlobal := global / (1 + n)
+	byPool := poolHosts / n
+	limit, by := byGlobal, "全局会话上限"
+	if byPool < limit {
+		limit, by = byPool, "ai 地址池"
+	}
+	return fmt.Sprintf("N=%d：约可容纳 %d 台设备同时在线（受%s限制；全局会话上限 %d 按每台 %d 条会话折算得 %d，ai 地址池 %d 个地址得 %d）；全局上限由配置文件的 max_conn 决定",
+		n, limit, by, global, 1+n, byGlobal, poolHosts, byPool)
+}
+
 // CheckNode 检查节点是否可以（重新）启动并对外服务：配置、域名、证书、管理密钥、端口、防火墙工具、TUN、WARP。
 // 只读：不修改宿主与配置。有 FAIL 时运维不应重启服务。
 func CheckNode(path string) []CheckItem {
@@ -224,6 +250,9 @@ func CheckNode(path string) []CheckItem {
 		add("OK", "connect_ip_r_sessions", "%d (default)", defaultRSessions)
 	} else {
 		add("OK", "connect_ip_r_sessions", "%d", cfg.ConnectIPRSessions)
+	}
+	if validRSessions(cfg.ConnectIPRSessions) {
+		add("OK", "r_sessions_capacity", "%s", rSessionsCapacity(cfg))
 	}
 	isIngress := strings.EqualFold(strings.TrimSpace(cfg.Role), "ingress")
 	if isIngress {
