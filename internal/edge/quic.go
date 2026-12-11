@@ -474,6 +474,7 @@ type QUICServer struct {
 	validator         *Validator
 	tokenVerifier     *TokenVerifier               // 非 nil 即启用 C3 签名 token（auth_signed_token）
 	connectIPDisabled bool                         // connect_ip=false：CONNECT-IP 返回 503，不使用 TUN
+	rSessions         int                          // ai 类每个连接允许的 capsule 会话数（ADR-0023）；0 取 defaultRSessions
 	usageMeter        atomic.Pointer[UsageMeter]   // C6 计量；nil 表示不计量
 	accounts          atomic.Pointer[AccountTable] // C4 账户状态（ADR-0022）；nil 表示未开启
 	connLimiter       *ConnLimiter
@@ -2150,6 +2151,11 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 		rejectClassNotAllowed(w)
 		return
 	}
+	// 会话序号（ADR-0023）：缺省 0；非法、越界、非 ai 类带序号 400。
+	classIdx, ok := parseClassIndex(w, r, class.name, s.connectIPRSessions())
+	if !ok {
+		return
+	}
 
 	origHost := r.Host
 	r.Host = "placeholder"
@@ -2182,17 +2188,18 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 
 	// 会话数上限（L0 §9.2）：每个会话占用地址、64KB 缓冲与多个 goroutine，
 	// 单 QUIC 连接最多可开 1000 个请求流，不加限制可被一个用户耗尽节点资源。
-	sess, ok := s.connectIPSessions.acquireClass(qc, leaseKey, class.name, perKeyLimit, s.connectIPGlobalLimit())
+	sess, ok := s.connectIPSessions.acquireClass(qc, leaseKey, classSlot(class.name, classIdx), perKeyLimit, s.connectIPGlobalLimit())
 	if !ok {
 		rejectLimitExceeded(w)
 		return
 	}
 	defer s.connectIPSessions.release(sess)
 
-	// 地址租约键：default 保持原键（升级后行为不变），其他类别加类别后缀，两个类别的地址互不相同。
+	// 地址租约键：default 保持原键（升级后行为不变），其他类别加类别后缀，两个类别的地址互不相同；
+	// ai 类第 k（k≥1）条会话再加 "#k"，第 0 条保持原键（ADR-0023）。
 	addrKey := leaseKey
 	if class.name != classDefault {
-		addrKey += "/" + class.name
+		addrKey += "/" + classSlot(class.name, classIdx)
 	}
 	assignedPrefix, err := pool.AllocateFor(addrKey)
 	if err != nil {
@@ -2242,9 +2249,9 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 运维可见性（aero log）：哪类会话、什么传输、分到哪个子网的地址。不记录 token 与 uid。
 	sessionStart := time.Now()
-	log.Printf("[CONNECT-IP] session up class=%s transport=%s addr=%s", class.name, class.transport, assignedPrefix.Addr())
+	log.Printf("[CONNECT-IP] session up class=%s idx=%d transport=%s addr=%s", class.name, classIdx, class.transport, assignedPrefix.Addr())
 	defer func() {
-		log.Printf("[CONNECT-IP] session down class=%s transport=%s addr=%s after=%s", class.name, class.transport, assignedPrefix.Addr(), time.Since(sessionStart).Round(time.Second))
+		log.Printf("[CONNECT-IP] session down class=%s idx=%d transport=%s addr=%s after=%s", class.name, classIdx, class.transport, assignedPrefix.Addr(), time.Since(sessionStart).Round(time.Second))
 	}()
 	if err := conn.AdvertiseRoute([]connectip.IPRoute{
 		{
@@ -2307,12 +2314,12 @@ func (s *QUICServer) connectIPGlobalLimit() int {
 type connectIPSession struct {
 	conn     *quic.Conn // 可为 nil（测试中没有 QUIC 连接）
 	key      string
-	class    string
+	class    string // 槽位键（见 acquireClass）
 	released bool
 }
 
 // connectIPSessionTable 登记活动的 CONNECT-IP 会话并执行三层上限（ADR-0017 决定 7）：
-// 每个 QUIC 连接每个类别 1 个；每个 uid/token（key）不超过 perKey 个设备（按不同 QUIC 连接计，
+// 每个 QUIC 连接每个槽位（类别，或 ai 类的“类别#序号”，ADR-0023）1 个；每个 uid/token（key）不超过 perKey 个设备（按不同 QUIC 连接计，
 // 同一连接上的两条类别会话算一台）；全局不超过 global 个会话。
 type connectIPSessionTable struct {
 	mu     sync.Mutex
@@ -2351,6 +2358,7 @@ func (t *connectIPSessionTable) hasConnLocked(key string, conn *quic.Conn) bool 
 }
 
 // acquireClass 登记一个会话；任一上限已满返回 false。成功后调用方必须在 defer 中 release。
+// class 是会话在同一连接上的槽位键（classSlot 的结果：类别名或 "类别#序号"），同一连接上同一槽位只能有一条会话。
 func (t *connectIPSessionTable) acquireClass(conn *quic.Conn, key, class string, perKey, global int) (*connectIPSession, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

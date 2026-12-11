@@ -24,8 +24,8 @@
 5. `curl -s http://127.0.0.1:19877/api/v1/status`（端口以 `-api` 参数为准）。
    预期：`"connected":true`，`"ai_channel":"up"`，`"ai_channel_reason"` 为空，`"ai_channel_enabled":true`。
 6. 服务端日志预期两行（地址只是示例）：
-   - `[CONNECT-IP] session up class=default transport=datagram addr=10.88.0.x … 10.88.127.x`
-   - `[CONNECT-IP] session up class=ai transport=capsule addr=10.88.128.x … 10.88.255.x`
+   - `[CONNECT-IP] session up class=default idx=0 transport=datagram addr=10.88.0.x … 10.88.127.x`
+   - `[CONNECT-IP] session up class=ai idx=0 transport=capsule addr=10.88.128.x … 10.88.255.x`
    两个地址必须一个在前半、一个在后半，且互不相同。
 
 ## C. 分流是否生效

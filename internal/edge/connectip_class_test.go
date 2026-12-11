@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -494,5 +495,316 @@ func TestConnectIPDualSessionsOverOneConnection(t *testing.T) {
 			t.Fatalf("ai session not re-established after close: %v", err)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestParseClassIndex(t *testing.T) {
+	cases := []struct {
+		name   string
+		class  string
+		values []string
+		max    int
+		want   int // -1 表示拒绝
+	}{
+		{"absent means 0", classAI, nil, 4, 0},
+		{"absent on default", classDefault, nil, 4, 0},
+		{"zero", classAI, []string{"0"}, 4, 0},
+		{"last valid", classAI, []string{"3"}, 4, 3},
+		{"equal to max", classAI, []string{"4"}, 4, -1},
+		{"max=1 only index 0", classAI, []string{"1"}, 1, -1},
+		{"default class with index", classDefault, []string{"0"}, 4, -1},
+		{"empty", classAI, []string{""}, 4, -1},
+		{"leading zero", classAI, []string{"01"}, 4, -1},
+		{"leading space", classAI, []string{" 1"}, 4, -1},
+		{"plus sign", classAI, []string{"+1"}, 4, -1},
+		{"negative", classAI, []string{"-1"}, 4, -1},
+		{"hex", classAI, []string{"0x1"}, 4, -1},
+		{"too long", classAI, []string{"0001"}, 4, -1},
+		{"huge", classAI, []string{"99999999999999999999"}, 4, -1},
+		{"two header lines", classAI, []string{"1", "2"}, 4, -1},
+		{"comma list", classAI, []string{"1,2"}, 4, -1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodConnect, "https://example.com/", nil)
+			for _, v := range c.values {
+				req.Header.Add(headerClassIndex, v)
+			}
+			rec := httptest.NewRecorder()
+			got, ok := parseClassIndex(rec, req, c.class, c.max)
+			if c.want < 0 {
+				if ok || rec.Code != http.StatusBadRequest ||
+					!strings.Contains(rec.Header().Get("Proxy-Status"), "error=unsupported_class_index") {
+					t.Fatalf("ok=%v code=%d proxy-status=%q", ok, rec.Code, rec.Header().Get("Proxy-Status"))
+				}
+				return
+			}
+			if !ok || got != c.want {
+				t.Fatalf("got %d ok=%v, want %d", got, ok, c.want)
+			}
+		})
+	}
+}
+
+func TestClassSlot(t *testing.T) {
+	if classSlot(classAI, 0) != "ai" || classSlot(classAI, 1) != "ai#1" || classSlot(classAI, 12) != "ai#12" {
+		t.Fatal("slot naming changed")
+	}
+	// 槽位键不会与类别名冲突：第 0 条始终是类别名本身（旧客户端行为不变）。
+	if classSlot(classDefault, 0) != classDefault {
+		t.Fatal("default slot must stay the class name")
+	}
+}
+
+// 同一连接上 ai 类的多个槽位：同一台设备（perKey=1 也放行），槽位唯一，全局上限按会话数计。
+func TestConnectIPSessionTableAISlots(t *testing.T) {
+	withAliveConns(t, func(*quic.Conn) bool { return true })
+	var tbl connectIPSessionTable
+	c1, c2 := &quic.Conn{}, &quic.Conn{}
+
+	var held []*connectIPSession
+	for k := 0; k < 4; k++ {
+		s, ok := tbl.acquireClass(c1, "uid:a", classSlot(classAI, k), 1, 10)
+		if !ok {
+			t.Fatalf("slot %d rejected (same device, perKey=1)", k)
+		}
+		held = append(held, s)
+	}
+	if _, ok := tbl.acquireClass(c1, "uid:a", classSlot(classAI, 2), 1, 10); ok {
+		t.Fatal("duplicate slot on one connection accepted")
+	}
+	// default 与 ai 的槽位互不影响。
+	d, ok := tbl.acquireClass(c1, "uid:a", classDefault, 1, 10)
+	if !ok {
+		t.Fatal("default session rejected next to ai slots")
+	}
+	if tbl.active() != 5 {
+		t.Fatalf("active = %d, want 5", tbl.active())
+	}
+	// 另一台设备（另一条连接）仍受设备数上限约束。
+	if _, ok := tbl.acquireClass(c2, "uid:a", classSlot(classAI, 1), 1, 10); ok {
+		t.Fatal("second device accepted beyond perKey=1")
+	}
+	// 释放第 2 槽位后可以重新登记（断线重建的情形）。
+	tbl.release(held[2])
+	again, ok := tbl.acquireClass(c1, "uid:a", classSlot(classAI, 2), 1, 10)
+	if !ok {
+		t.Fatal("slot not reusable after release")
+	}
+	tbl.release(again)
+	tbl.release(d)
+	for _, s := range held {
+		tbl.release(s)
+	}
+	if tbl.active() != 0 || len(tbl.byConn) != 0 || len(tbl.byKey) != 0 {
+		t.Fatalf("table not empty: active=%d byConn=%d byKey=%d", tbl.active(), len(tbl.byConn), len(tbl.byKey))
+	}
+
+	// 全局上限按会话数计：多槽位会各占一个名额。
+	var small connectIPSessionTable
+	for k := 0; k < 3; k++ {
+		if _, ok := small.acquireClass(c1, "uid:b", classSlot(classAI, k), 5, 3); !ok {
+			t.Fatalf("slot %d rejected below the global limit", k)
+		}
+	}
+	if _, ok := small.acquireClass(c1, "uid:b", classSlot(classAI, 3), 5, 3); ok {
+		t.Fatal("global limit not enforced across slots")
+	}
+}
+
+// 经 serveConnectIP：序号检查发生在认证与类别授权之后、占用任何名额之前。
+func TestServeConnectIPClassIndexRejections(t *testing.T) {
+	withAliveConns(t, func(*quic.Conn) bool { return true })
+	qs := newDPServer(t, nil)
+	qs.rSessions = 2
+
+	withIndex := func(class, idx string) *http.Request {
+		req := classReq(&quic.Conn{}, class)
+		req.Header.Set(headerClassIndex, idx)
+		return req
+	}
+	// 未认证：先 401。
+	req := withIndex("ai", "9")
+	req.Header.Del("Authorization")
+	rec := httptest.NewRecorder()
+	qs.serveConnectIP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated: %d, want 401", rec.Code)
+	}
+	// 越界、非法、default 类带序号：400，且不占名额。
+	for _, c := range [][2]string{{"ai", "2"}, {"ai", "x"}, {"default", "0"}} {
+		rec = httptest.NewRecorder()
+		qs.serveConnectIP(rec, withIndex(c[0], c[1]))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Header().Get("Proxy-Status"), "unsupported_class_index") {
+			t.Fatalf("class %q index %q: %d %q", c[0], c[1], rec.Code, rec.Header().Get("Proxy-Status"))
+		}
+	}
+	if n := qs.connectIPSessions.active(); n != 0 {
+		t.Fatalf("rejected requests left %d sessions", n)
+	}
+	// 合法序号通过检查，在没有地址池处停下。
+	qs.aiPool = nil
+	rec = httptest.NewRecorder()
+	qs.serveConnectIP(rec, withIndex("ai", "1"))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Header().Get("Proxy-Status"), "address_pool_exhausted") {
+		t.Fatalf("valid index did not pass the gate: %d %q", rec.Code, rec.Header().Get("Proxy-Status"))
+	}
+}
+
+// 真实 HTTP/3：同一条连接上 ai 类开满 N 条 capsule 会话，地址互不相同、都在 ai 子网内；
+// 第 0 条不带头也成立（旧客户端）；重复序号 503；越界序号 400；各条会话各自 UDP 往返；
+// 释放一条后同一序号可重建，并拿回原地址。
+func TestConnectIPMultipleAISessionsOverOneConnection(t *testing.T) {
+	listenAddr, host := findTestAddr()
+	srv, err := NewServer(ServerConfig{
+		Listen: listenAddr, Domain: host, DataDir: t.TempDir(),
+		Token: "multi_ai_session_token", AllowSelfSignedCertForTest: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.quicServer.rSessions = 3
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	qConn, err := quic.DialAddr(ctx, srv.quicListener.Addr().String(),
+		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, DefaultQUICConfig())
+	if err != nil {
+		t.Fatalf("DialAddr: %v", err)
+	}
+	defer qConn.CloseWithError(0, "done")
+	cc := connectip.NewClientConn((&http3.Transport{EnableDatagrams: true}).NewClientConn(qConn))
+	tmpl := uritemplate.MustNew("https://" + host + "/.well-known/masque/ip/*/*/")
+
+	// idx 为空表示不带 Aero-Class-Index（旧客户端）。
+	dial := func(class, idx string) (*connectip.Conn, *http.Response, error) {
+		req, err := connectip.NewRequest(ctx, tmpl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header().Set("Authorization", "Bearer multi_ai_session_token")
+		req.Header().Set(headerClass, class)
+		if idx != "" {
+			req.Header().Set(headerClassIndex, idx)
+		}
+		return cc.DialWithMode(req, connectip.DataModeCapsule)
+	}
+	aiNet := netip.MustParsePrefix(edgeAIPoolCIDR)
+	addrOf := func(c *connectip.Conn) netip.Addr {
+		as, err := c.ReceiveAddressAssignment(ctx)
+		if err != nil || len(as) == 0 {
+			t.Fatalf("assignment: %v %v", as, err)
+		}
+		return as[0].IPPrefix.Addr()
+	}
+
+	conns := make([]*connectip.Conn, 3)
+	addrs := make([]netip.Addr, 3)
+	for k, idx := range []string{"", "1", "2"} { // 第 0 条不带头
+		c, resp, err := dial("ai", idx)
+		if err != nil {
+			t.Fatalf("slot %d dial: %v", k, err)
+		}
+		if resp.Header.Get(headerTransport) != transportCapsule {
+			t.Fatalf("slot %d transport = %q", k, resp.Header.Get(headerTransport))
+		}
+		defer c.Close()
+		conns[k], addrs[k] = c, addrOf(c)
+		if !aiNet.Contains(addrs[k]) {
+			t.Fatalf("slot %d address %s outside %s", k, addrs[k], aiNet)
+		}
+		for j := 0; j < k; j++ {
+			if addrs[j] == addrs[k] {
+				t.Fatalf("slots %d and %d share address %s", j, k, addrs[k])
+			}
+		}
+	}
+	routerDeadline := time.Now().Add(5 * time.Second)
+	for srv.quicServer.globalRouter.Size() != 3 {
+		if time.Now().After(routerDeadline) {
+			t.Fatalf("router has %d bindings, want 3", srv.quicServer.globalRouter.Size())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 重复序号 503（第 0 条用显式 "0" 也算重复）；越界 400；default 类带序号 400。
+	for _, idx := range []string{"0", "1", "2"} {
+		if _, resp, err := dial("ai", idx); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("duplicate index %s: resp=%v err=%v, want 503", idx, resp, err)
+		}
+	}
+	if _, resp, err := dial("ai", "3"); err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("out-of-range index: resp=%v err=%v, want 400", resp, err)
+	}
+	if _, resp, err := dial("default", "0"); err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("default with index: resp=%v err=%v, want 400", resp, err)
+	}
+
+	// 每条会话各自 UDP 往返（内存设备回显）：包按源地址回到发起它的那条会话。
+	for k, c := range conns {
+		payload := []byte("payload-via-slot-" + strconv.Itoa(k))
+		done := make(chan []byte, 1)
+		go func(c *connectip.Conn) {
+			buf := make([]byte, 65535)
+			for {
+				n, err := c.ReadPacket(buf)
+				if err != nil {
+					return
+				}
+				if n >= 28 && buf[9] == 17 {
+					done <- append([]byte(nil), buf[28:n]...)
+					return
+				}
+			}
+		}(c)
+		if _, err := c.WritePacket(udpEchoPacket(addrs[k], payload)); err != nil {
+			t.Fatalf("slot %d write: %v", k, err)
+		}
+		select {
+		case got := <-done:
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("slot %d echo mismatch: %q", k, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("slot %d: timeout waiting for echo", k)
+		}
+	}
+
+	// 关掉第 1 条后，同一序号可重建并拿回原地址（地址租约按键保持）。
+	conns[1].Close()
+	var again *connectip.Conn
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, _, err := dial("ai", "1")
+		if err == nil {
+			again = c
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot 1 not reusable after close: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer again.Close()
+	if got := addrOf(again); got != addrs[1] {
+		t.Fatalf("rebuilt slot 1 address = %s, want %s", got, addrs[1])
+	}
+}
+
+// 默认值未变：节点没有配置会话数时只允许第 0 条，升级不改变任何节点的行为（ADR-0023 默认值待用户决定）。
+func TestConnectIPRSessionsDefaultIsOne(t *testing.T) {
+	var qs QUICServer
+	if got := qs.connectIPRSessions(); got != 1 {
+		t.Fatalf("default r sessions = %d, want 1", got)
+	}
+	req := httptest.NewRequest(http.MethodConnect, "https://example.com/", nil)
+	req.Header.Set(headerClassIndex, "1")
+	rec := httptest.NewRecorder()
+	if _, ok := parseClassIndex(rec, req, classAI, qs.connectIPRSessions()); ok || rec.Code != http.StatusBadRequest {
+		t.Fatalf("index 1 accepted under the default: ok=%v code=%d", ok, rec.Code)
 	}
 }
