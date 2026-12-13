@@ -21,7 +21,7 @@
 设备数上限（按 uid 统计不同 QUIC 连接）、按 token 的限速与用量都不随 N 变化：同一设备多开会话不增加设备数，N 条会话共用同一个限速桶。
 
 ## 怎么办
-- 设置会话数：`aero rs`（查看当前值与容量估算）、`aero rs 6`（设置并重启，先检查通过才重启）；`aero` 菜单第 18 项同样可用。（该命令在 1.5.1 之后的版本提供；1.5.1 上用 `aero-edge config -config /etc/aero/edge.json set connect_ip_r_sessions 6` 后重启。）
+- 设置会话数：`aero rs`（查看当前值与容量估算）、`aero rs 6`（设置并重启，先检查通过才重启）；`aero` 菜单第 18 项同样可用。（该命令自 1.5.2 起提供；1.5.1 上用 `aero-edge config -config /etc/aero/edge.json set connect_ip_r_sessions 6` 后重启。）
 - `aero-edge check` 的 `r_sessions_capacity` 项按当前配置给出估算（只读，不看在线数）。
 - 想提高 N 又要保持设备容量：调大配置文件里的 `max_conn`（目前没有 `config set` 子命令，须直接改配置文件并重启，属改服务器配置，须先备份），并留意内存：每条会话占 64KB 缓冲和若干协程，N=6 时每台设备约多占 5 套。
 - 容量估算不含真机压力数据；S4 部署后用在线会话数与内存实测校正。
