@@ -415,12 +415,32 @@ menu_warp() {
     esac
   done
 }
+# 多条 R 会话数（ADR-0023，节点配置 connect_ip_r_sessions，1..16，缺省 1）：
+# 同一条 QUIC 连接上开 N 条 ai 类会话，网页 TCP 按连接分摊到各条上，缓解丢包造成的队头阻塞（页面转圈、定格）。
+# 订阅会把这个值下发给客户端，客户端自动跟随（旧客户端仍用 1 条），用户无需配置。
+# 代价：每台设备占 1+N 条会话，全局会话上限 max_conn（缺省 4096）按 1+N 折算（N=6 约容纳 585 台设备）。
+# 建议：丢包较多的跨境链路设 4~6；设用户很多的节点时先看 aero check 里的 r_sessions_capacity 容量估算。
+cmd_rs() {
+  need_root
+  case "${1:-}" in
+    status|"")
+      echo " 多条 R 会话数: $(cfg_get connect_ip_r_sessions)（aero rs <1..16>；1 即单条会话，与旧版相同；建议 4~6，修改后会重启服务）"
+      "$EDGE" check -config "$CONFIG" 2>/dev/null | grep r_sessions_capacity || true
+      return 0 ;;
+    *[!0-9]*) err "用法: aero rs [status|1..16]"; return 1 ;;
+    *) local n=$((10#${1:0:4}))   # 按十进制算（避免 08、010 被当成八进制），最多取 4 位防溢出
+       if (( ${#1} > 4 || n < 1 || n > 16 )); then err "会话数必须在 1..16 之间"; return 1; fi
+       cfg_set connect_ip_r_sessions "$n" ;;
+  esac
+  check_and_restart && echo " 多条 R 会话数已设为: $(cfg_get connect_ip_r_sessions)；订阅会下发给客户端，客户端自动跟随（需要客户端为 1.5.1 及以上）。"
+}
+
 cmd_menu() {
   if [[ ! -t 0 || ! -t 1 ]]; then usage; return 0; fi   # 非交互（管道、自动化）只打印用法，不挂起等待输入
   need_root
   MENU_SELF=$(readlink -f "${BASH_SOURCE[0]}")
   trap ':' INT
-  local c
+  local c n
   while true; do
     menu_header
     menu_title "【快速开始】"
@@ -436,6 +456,7 @@ cmd_menu() {
     menu_item 8 "修改主端口"
     menu_item 9 "全局隧道开关（CONNECT-IP）"
     menu_item 10 "拥塞控制开关（lossy / cubic，长距离有丢包的链路选 lossy）"
+    menu_item 18 "多条 R 会话数（缓解丢包造成的页面转圈；订阅下发，客户端自动跟随）"
     menu_item 11 "WARP 管理"
     menu_item 12 "重置管理密钥（中台与脚本调用用）"
     menu_item 17 "控制台管理员账号（查看用户名 / 重置密码）"
@@ -447,7 +468,7 @@ cmd_menu() {
     printf " ${R}%3s.${N} ${R}%s${N}\n" 16 "卸载 AERO Edge"
     menu_item 0 "退出"
     echo
-    read -r -p "请选择 [0-17]: " c </dev/tty || { echo; return 0; }
+    read -r -p "请选择 [0-18]: " c </dev/tty || { echo; return 0; }
     case "$c" in
       1) menu_run setup ;;
       2) menu_run status ;;
@@ -468,6 +489,9 @@ cmd_menu() {
             confirm "切换为 lossy（对随机丢包不敏感；会重启服务，客户端短暂断开）?" && menu_run cc lossy || true
           fi ;;
       11) menu_warp ;;
+      18) echo " 当前: $(cfg_get connect_ip_r_sessions)（1 即单条；建议 4~6；每台设备占 1+N 条会话，N=6 时约容纳 585 台）"
+          read -r -p "新的会话数 [1-16，直接回车取消]: " n </dev/tty || n=""
+          [[ -n "$n" ]] && menu_run rs "$n" || true ;;
       12) confirm "重置管理密钥（旧密钥立即失效，已登记该节点的中台需同步）?" && menu_run key || true ;;
       13) menu_run info ;;
       14) menu_run net ;;
@@ -542,6 +566,7 @@ usage() {
   port [端口]        主端口（默认 443，被占用时自动轮试）
   tunnel [on|off]    全局隧道 CONNECT-IP（关闭后不建 TUN、不改宿主，只提供 TCP/UDP 代理）
   cc [lossy|cubic]   拥塞控制：lossy（默认）对随机丢包不敏感，适合长距离、有丢包的链路；cubic 为上游行为，用于回退
+  rs [1..16]         多条 R 会话数：同一连接上开 N 条会话分摊网页 TCP，缓解丢包造成的页面转圈（缺省 1；建议 4~6；订阅下发给客户端）
   key                生成新的管理密钥（仅供中台与脚本调用）
   admin [init|passwd|show]
                      控制台管理员账号：创建 / 重置密码 / 查看用户名
@@ -569,6 +594,7 @@ case "${1:-menu}" in
   port) cmd_port "${2:-}" ;;
   tunnel) cmd_tunnel "${2:-}" ;;
   cc) cmd_cc "${2:-}" ;;
+  rs) cmd_rs "${2:-}" ;;
   key) cmd_key ;;
   admin) cmd_admin "${@:2}" ;;
   start|restart) need_root; check_and_restart ;;
