@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,50 +118,105 @@ func (l *ConnLimiter) MaxPerTok() int64 { return l.maxPerTok }
 // 2. Bandwidth Limiter (Token Bucket per Token)
 // ==========================================
 
-// BandwidthLimiter limits bandwidth per token in bytes/second. 0 = unlimited.
+// BandwidthLimiter 限制带宽（字节/秒），有两种互相独立、可叠加的限制：
+//   - 固定上限 rate（bw_user，每个桶键各一份，0 = 不限）；
+//   - 自适应公平 total（bw_total，节点出口带宽，0 = 不启用，ADR-0024）：聚合速率低于触发线时不限任何人，
+//     达到触发线后按活跃用户最大最小公平分配，回落到释放线以下撤销。
+//
+// 桶键见 QUICServer.bwKey；"adm:" 前缀的键（管理员）只计量、从不限速。
 type BandwidthLimiter struct {
 	mu      sync.Mutex
-	rate    float64 // bytes per second
+	rate    float64 // 固定上限，bytes per second；0 = 无
 	burst   float64
 	buckets map[string]*bandwidthBucket
 	// lastSweep / maxBuckets：token 24h 轮换，桶表以完整 token 为键，必须定期清扫并设容量上限（持 mu）
 	lastSweep  time.Time
 	maxBuckets int
+
+	total float64 // 自适应公平的节点出口带宽，bytes per second；0 = 不启用
+	fair  fairState
+}
+
+// fairState 是自适应公平控制器的状态（持 mu）。
+type fairState struct {
+	lastTick  time.Time
+	congested bool
+	aggRate   float64 // 上一个统计周期的聚合速率（含管理员，上下行合计）
+	active    int     // 上一个统计周期的活跃用户数（不含管理员）
+	level     float64 // 拥塞时每个普通用户的速率水位（bytes/s）；新建的桶直接按它限速
+	overTicks int     // 连续达到触发线的周期数
+	scratch   []*bandwidthBucket
+}
+
+// FairStats 是自适应公平控制器的只读快照（供状态接口）。
+type FairStats struct {
+	Congested   bool
+	AggRate     float64
+	ActiveUsers int
 }
 
 const (
 	defaultMaxBandwidthBuckets = 65536
 	bandwidthSweepInterval     = 30 * time.Second
+
+	fairTick         = time.Second      // 统计与重算周期
+	fairActiveWin    = 5 * time.Second  // 最近这段时间有流量才算活跃用户
+	fairTriggerFrac  = 0.85             // 聚合速率达到 total 的 85% 进入公平模式
+	fairReleaseFrac  = 0.70             // 回落到 70% 以下撤销（迟滞，避免来回抖动）
+	fairEnterTicks   = 2                // 连续这么多个周期达到触发线才进入公平模式（一次测速或单秒突发不触发）
+	fairSlack        = 0.95             // 用量低于水位的 95% 视为不受水位约束（水位填充的判定）
+	fairMinAvailFrac = 0.2              // 管理员占用再多，普通用户仍至少共享 total 的 20%
+	adminKeyPrefix   = "adm:"           // 管理员桶键前缀：只计量，不限速
+	idleBucketTTL    = 30 * time.Second // 没有有限速率的桶，空闲这么久后清扫
 )
 
 type bandwidthBucket struct {
 	tokens float64
-	last   time.Time
+	last   time.Time // 最近一次调用（既是补充令牌的基准，也是活跃判定）
+	// curRate 是当前生效的有限速率（0 = 当前不限速）；速率变化时按新速率重置/截断突发额度。
+	curRate  float64
+	fairRate float64 // 公平模式分配给该桶的速率（0 = 不限）
+	bytes    float64 // 当前统计周期已通过的字节
+	usage    float64 // 上一个统计周期的速率（bytes/s）
+	exempt   bool
 }
 
-// NewBandwidthLimiter creates a BandwidthLimiter; bytesPerSec <= 0 disables limiting.
+// NewBandwidthLimiter creates a BandwidthLimiter; bytesPerSec <= 0 disables the fixed limit.
 func NewBandwidthLimiter(bytesPerSec int) *BandwidthLimiter {
-	if bytesPerSec <= 0 {
-		return &BandwidthLimiter{rate: 0, buckets: make(map[string]*bandwidthBucket), maxBuckets: defaultMaxBandwidthBuckets}
-	}
-	r := float64(bytesPerSec)
-	return &BandwidthLimiter{
-		rate:    r,
-		burst:   r * 2, // 2s burst capacity
-		buckets: make(map[string]*bandwidthBucket),
-
-		maxBuckets: defaultMaxBandwidthBuckets,
-	}
+	return NewFairBandwidthLimiter(bytesPerSec, 0)
 }
 
-// Enabled returns true if bandwidth limiting is active
+// NewFairBandwidthLimiter 在固定上限之外启用自适应公平（totalBytesPerSec>0）。
+func NewFairBandwidthLimiter(bytesPerSec, totalBytesPerSec int) *BandwidthLimiter {
+	l := &BandwidthLimiter{buckets: make(map[string]*bandwidthBucket), maxBuckets: defaultMaxBandwidthBuckets}
+	if bytesPerSec > 0 {
+		l.rate = float64(bytesPerSec)
+		l.burst = l.rate * 2 // 2s burst capacity
+	}
+	if totalBytesPerSec > 0 {
+		l.total = float64(totalBytesPerSec)
+	}
+	return l
+}
+
+// Enabled returns true if bandwidth limiting or metering is active
 func (l *BandwidthLimiter) Enabled() bool {
-	return l != nil && l.rate > 0
+	return l != nil && (l.rate > 0 || l.total > 0)
+}
+
+// FairStats 返回公平控制器的快照；未启用时全为零值。
+func (l *BandwidthLimiter) FairStats() FairStats {
+	if l == nil || l.total <= 0 {
+		return FairStats{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return FairStats{Congested: l.fair.congested, AggRate: l.fair.aggRate, ActiveUsers: l.fair.active}
 }
 
 // TakeContext deducts n bytes; sleeps until the debt is repaid or until ctx is canceled
 func (l *BandwidthLimiter) TakeContext(ctx context.Context, token string, n int) error {
-	if l == nil || l.rate <= 0 || n <= 0 || token == "" {
+	if l == nil || !l.Enabled() || n <= 0 || token == "" {
 		return nil
 	}
 	wait := l.tryTake(token, n)
@@ -179,12 +235,12 @@ func (l *BandwidthLimiter) TakeContext(ctx context.Context, token string, n int)
 	}
 }
 
-// refund 退还 n 字节额度（不超过 burst）。
+// refund 退还 n 字节额度（不超过该桶的突发上限）。
 func (l *BandwidthLimiter) refund(token string, n int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if b, ok := l.buckets[token]; ok {
-		b.tokens = min(b.tokens+float64(n), l.burst)
+	if b, ok := l.buckets[token]; ok && b.curRate > 0 {
+		b.tokens = min(b.tokens+float64(n), 2*b.curRate)
 	}
 }
 
@@ -193,36 +249,149 @@ func (l *BandwidthLimiter) Take(token string, n int) {
 	_ = l.TakeContext(context.Background(), token, n)
 }
 
+// effectiveRateLocked 返回桶当前应遵守的速率（0 = 不限）：固定上限与公平份额取较小者；管理员不限。
+func (l *BandwidthLimiter) effectiveRateLocked(b *bandwidthBucket) float64 {
+	if b.exempt {
+		return 0
+	}
+	r := l.rate
+	if l.fair.congested && b.fairRate > 0 && (r == 0 || b.fairRate < r) {
+		r = b.fairRate
+	}
+	return r
+}
+
 // tryTake 扣减 n 字节并返回需要等待的时间；令牌不足时余额记为负数（欠账），后来的调用者排在欠账之后，
 // 总速率因此严格等于 rate。若像以前那样把余额清零再整额重试，余额永远凑不够 n，实际速率会掉到 rate 的一小部分。
 func (l *BandwidthLimiter) tryTake(token string, n int) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	if l.total > 0 {
+		l.tickLocked(now)
+	}
 	b, ok := l.buckets[token]
 	if !ok {
 		l.sweepLocked(now)
-		b = &bandwidthBucket{tokens: l.burst, last: now}
+		b = &bandwidthBucket{last: now, exempt: strings.HasPrefix(token, adminKeyPrefix)}
+		if l.fair.congested && !b.exempt {
+			b.fairRate = l.fair.level // 拥塞期间新加入的用户不能先跑满一个周期
+		}
 		l.buckets[token] = b
 	}
-	elapsed := now.Sub(b.last).Seconds()
-	b.tokens += elapsed * l.rate
-	if b.tokens > l.burst {
-		b.tokens = l.burst
+	r := l.effectiveRateLocked(b)
+	// 速率变化：从不限变为有限时给满额突发；有限速率之间变化时截断到新的突发上限。
+	if r != b.curRate {
+		if b.curRate == 0 {
+			b.tokens = 2 * r
+			if r != l.rate {
+				b.tokens = r // 由公平模式引起的限速：只给 1 秒突发，避免进入拥塞时头一秒总量冲过 total
+			}
+		} else if b.tokens > 2*r {
+			b.tokens = 2 * r
+		}
+		b.curRate = r
 	}
+	elapsed := now.Sub(b.last).Seconds()
 	b.last = now
+	b.bytes += float64(n)
+	if r <= 0 {
+		return 0
+	}
+	b.tokens += elapsed * r
+	if b.tokens > 2*r {
+		b.tokens = 2 * r
+	}
 	b.tokens -= float64(n)
 	if b.tokens >= 0 {
 		return 0
 	}
-	sec := -b.tokens / l.rate
+	sec := -b.tokens / r
 	if sec < 0.001 {
 		sec = 0.001
 	}
 	return time.Duration(sec * float64(time.Second))
 }
 
-// sweepLocked 清理桶表（持 mu）：空闲超过“补满时间 + 余量”的桶与新建桶等价，删除无损；
+// tickLocked 每个统计周期重算一次公平分配（持 mu）。
+// 聚合速率（含管理员，上下行合计）连续 fairEnterTicks 个周期达到触发线才进入公平模式，低于释放线撤销；
+// 未拥塞时所有 fairRate 清零，即不限任何人。拥塞时把扣除管理员用量的可用带宽做最大最小公平的水位填充：
+// 按用量从小到大，用量低于“剩余带宽/剩余人数”的用户视为不受约束（扣掉其用量），其余用户共享剩余带宽，
+// 得到统一水位 level；之后所有普通用户（含轻载与新建的桶）都按 level 限速——轻载用户本来用不到 level，不受影响，
+// 突然加量也不能超过水位。
+func (l *BandwidthLimiter) tickLocked(now time.Time) {
+	if l.fair.lastTick.IsZero() {
+		l.fair.lastTick = now
+		return
+	}
+	dt := now.Sub(l.fair.lastTick)
+	if dt < fairTick {
+		return
+	}
+	l.fair.lastTick = now
+	sec := dt.Seconds()
+
+	var agg, adminUse float64
+	users := l.fair.scratch[:0]
+	for _, b := range l.buckets {
+		b.usage = b.bytes / sec
+		b.bytes = 0
+		agg += b.usage
+		if b.exempt {
+			adminUse += b.usage
+		} else if now.Sub(b.last) <= fairActiveWin {
+			users = append(users, b)
+		}
+	}
+	l.fair.aggRate = agg
+	l.fair.active = len(users)
+	if agg >= l.total*fairTriggerFrac {
+		l.fair.overTicks++
+		if l.fair.overTicks >= fairEnterTicks {
+			l.fair.congested = true
+		}
+	} else {
+		l.fair.overTicks = 0
+		if agg < l.total*fairReleaseFrac {
+			l.fair.congested = false
+		}
+	}
+	if !l.fair.congested || len(users) == 0 {
+		l.fair.level = 0
+		for _, b := range l.buckets {
+			b.fairRate = 0
+		}
+		l.fair.scratch = users[:0]
+		return
+	}
+
+	avail := max(l.total-adminUse, l.total*fairMinAvailFrac)
+	sort.Slice(users, func(i, j int) bool { return users[i].usage < users[j].usage })
+	remaining := avail
+	level := avail // 所有人都低于水位时等于不限
+	for i, u := range users {
+		fair := remaining / float64(len(users)-i)
+		// 正被自己的限速压着的用户（用量贴着当前速率）测得的用量被截断，不能当作“不受约束”，
+		// 否则周期抖动会让水位在“全员受限”与“全员不限”之间振荡。
+		selfLimited := u.curRate > 0 && u.usage >= fairSlack*u.curRate
+		if u.usage < fair*fairSlack && !selfLimited {
+			remaining -= u.usage
+			continue
+		}
+		level = fair
+		break
+	}
+	l.fair.level = level
+	for _, b := range l.buckets {
+		if !b.exempt {
+			b.fairRate = level
+		}
+	}
+	l.fair.scratch = users[:0]
+}
+
+// sweepLocked 清理桶表（持 mu）：已补满（或不限速且空闲）的桶与新建桶等价，删除无损；
+// 仍有欠账的桶必须保留，否则后来者拿到满额突发、欠账被免掉；
 // 仍超过容量上限（大量并发活跃 token）时淘汰最久未用的桶，宁可让其重新得到一次突发额度，也不让表无限增长。
 func (l *BandwidthLimiter) sweepLocked(now time.Time) {
 	maxB := l.maxBuckets
@@ -233,9 +402,13 @@ func (l *BandwidthLimiter) sweepLocked(now time.Time) {
 		return
 	}
 	l.lastSweep = now
-	// 只删除已经补满的桶（与新建桶等价）：仍有欠账的桶即使很久没人调用也要保留，否则后来者拿到满额突发，欠账被免掉。
 	for k, b := range l.buckets {
-		if b.tokens+now.Sub(b.last).Seconds()*l.rate >= l.burst {
+		idle := now.Sub(b.last)
+		if b.curRate == 0 {
+			if idle > idleBucketTTL {
+				delete(l.buckets, k)
+			}
+		} else if b.tokens+idle.Seconds()*b.curRate >= 2*b.curRate {
 			delete(l.buckets, k)
 		}
 	}
