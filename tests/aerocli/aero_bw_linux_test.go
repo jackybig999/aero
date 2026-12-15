@@ -10,14 +10,18 @@ package aerocli
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
-// fakeCurl 读完标准输入（模拟上传），按 -w 的 "%{http_code} %{speed_upload}" 输出 $FAKE_CURL_CODE 与 $FAKE_CURL_SPEED。
+// fakeCurl 读完标准输入（模拟上传），按 -w 的 "%{http_code} %{speed_upload} %{time_total}" 输出 $FAKE_CURL_CODE、$FAKE_CURL_SPEED、$FAKE_CURL_TIME；
+// FAKE_CURL_SLEEP 模拟传输持续的秒数。
 const fakeCurl = `#!/usr/bin/env bash
 cat >/dev/null
-printf '%s %s' "${FAKE_CURL_CODE:-200}" "${FAKE_CURL_SPEED:-0}"
+sleep "${FAKE_CURL_SLEEP:-0}"
+printf '%s %s %s' "${FAKE_CURL_CODE:-200}" "${FAKE_CURL_SPEED:-0}" "${FAKE_CURL_TIME:-1}"
 `
 
 func (h *harness) addFakeCurl() {
@@ -76,7 +80,7 @@ func TestAeroBWRejectsInvalidValue(t *testing.T) {
 func TestAeroBWMeasureWritesNinetyPercent(t *testing.T) {
 	h := newHarness(t)
 	h.addFakeCurl()
-	out, rc := h.run([]string{"FAKE_CURL_SPEED=625000.000"}, "bw", "measure")
+	out, rc := h.run([]string{"AERO_BW_FORCE=1", "AERO_BW_SECS=4", "FAKE_CURL_SPEED=625000.000"}, "bw", "measure")
 	if rc != 0 || !strings.Contains(out, "实测上行约 18 Mbit/s") {
 		t.Fatalf("rc=%d out=%q", rc, out)
 	}
@@ -89,7 +93,7 @@ func TestAeroBWMeasureWritesNinetyPercent(t *testing.T) {
 func TestAeroBWMeasureFailureLeavesConfigAlone(t *testing.T) {
 	h := newHarness(t)
 	h.addFakeCurl()
-	out, rc := h.run([]string{"FAKE_CURL_SPEED=0"}, "bw", "measure")
+	out, rc := h.run([]string{"AERO_BW_FORCE=1", "AERO_BW_SECS=4", "FAKE_CURL_SPEED=0"}, "bw", "measure")
 	if rc == 0 || !strings.Contains(out, "测速失败") {
 		t.Fatalf("rc=%d out=%q，应报告测速失败", rc, out)
 	}
@@ -110,7 +114,7 @@ func TestAeroBWMeasureRejectsHTTPErrorsAcceptsTimeout(t *testing.T) {
 	h := newHarness(t)
 	h.addFakeCurl()
 	for _, code := range []string{"404", "500", "302"} {
-		out, rc := h.run([]string{"FAKE_CURL_CODE=" + code, "FAKE_CURL_SPEED=625000"}, "bw", "measure")
+		out, rc := h.run([]string{"AERO_BW_FORCE=1", "AERO_BW_SECS=4", "FAKE_CURL_CODE=" + code, "FAKE_CURL_SPEED=625000"}, "bw", "measure")
 		if rc == 0 || !strings.Contains(out, "测速失败") {
 			t.Errorf("HTTP %s: rc=%d out=%q，应报告测速失败", code, rc, out)
 		}
@@ -118,7 +122,7 @@ func TestAeroBWMeasureRejectsHTTPErrorsAcceptsTimeout(t *testing.T) {
 	if got := strings.Join(h.calls(), "|"); strings.Contains(got, "set ") {
 		t.Errorf("HTTP 错误不应写配置: %q", got)
 	}
-	if out, rc := h.run([]string{"FAKE_CURL_CODE=000", "FAKE_CURL_SPEED=625000"}, "bw", "measure"); rc != 0 || !strings.Contains(out, "约 18 Mbit/s") {
+	if out, rc := h.run([]string{"AERO_BW_FORCE=1", "AERO_BW_SECS=4", "FAKE_CURL_CODE=000", "FAKE_CURL_SPEED=625000"}, "bw", "measure"); rc != 0 || !strings.Contains(out, "约 18 Mbit/s") {
 		t.Errorf("超时中断的速率应可用: rc=%d out=%q", rc, out)
 	}
 }
@@ -127,7 +131,98 @@ func TestAeroBWMeasureRejectsHTTPErrorsAcceptsTimeout(t *testing.T) {
 func TestAeroBWMeasureCapsAtMax(t *testing.T) {
 	h := newHarness(t)
 	h.addFakeCurl()
-	if out, rc := h.run([]string{"FAKE_CURL_SPEED=999999999999999"}, "bw", "measure"); rc != 0 || !strings.Contains(out, "约 1000000 Mbit/s") {
+	if out, rc := h.run([]string{"AERO_BW_FORCE=1", "AERO_BW_SECS=4", "FAKE_CURL_SPEED=999999999999999"}, "bw", "measure"); rc != 0 || !strings.Contains(out, "约 1000000 Mbit/s") {
 		t.Errorf("rc=%d out=%q", rc, out)
+	}
+}
+
+// 节点有流量时拒绝测速（不拖慢在线用户）；空闲时放行。网卡统计用临时目录里的 rx_bytes/tx_bytes 模拟，
+// 后台协程持续累加来模拟流量。
+func TestAeroBWMeasureRefusesWhenNodeBusy(t *testing.T) {
+	h := newHarness(t)
+	h.addFakeCurl()
+	stat := t.TempDir()
+	write := func(rx, tx int64) {
+		_ = os.WriteFile(filepath.Join(stat, "rx_bytes"), []byte(strconv.FormatInt(rx, 10)+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(stat, "tx_bytes"), []byte(strconv.FormatInt(tx, 10)+"\n"), 0o644)
+	}
+	write(1000, 1000)
+
+	// 空闲：计数不变 → 放行
+	if out, rc := h.run([]string{"AERO_BW_SECS=4", "AERO_BW_STAT_DIR=" + stat, "FAKE_CURL_SPEED=625000"}, "bw", "measure"); rc != 0 || !strings.Contains(out, "约 18 Mbit/s") {
+		t.Fatalf("空闲时应放行：rc=%d out=%q", rc, out)
+	}
+
+	// 忙：后台每 50ms 累加 100KB（≈2MB/s）→ 拒绝，不写配置
+	h.run(nil, "bw", "off") // 清掉上一次写入，便于判断
+	before := len(h.calls())
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var n int64
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+				n += 100_000
+				write(1000+n, 1000)
+			}
+		}
+	}()
+	out, rc := h.run([]string{"AERO_BW_SECS=4", "AERO_BW_STAT_DIR=" + stat, "FAKE_CURL_SPEED=625000"}, "bw", "measure")
+	close(stop)
+	<-done
+	if rc == 0 || !strings.Contains(out, "节点现在有流量") {
+		t.Fatalf("节点有流量时应拒绝测速：rc=%d out=%q", rc, out)
+	}
+	for _, c := range h.calls()[before:] {
+		if strings.HasPrefix(c, "set bw_total_mbps") && !strings.HasSuffix(c, " 0") {
+			t.Errorf("被拒绝后不应写入测速结果: %q", c)
+		}
+	}
+
+	// AERO_BW_FORCE=1 跳过保护
+	if out, rc := h.run([]string{"AERO_BW_FORCE=1", "AERO_BW_SECS=4", "AERO_BW_STAT_DIR=" + stat, "FAKE_CURL_SPEED=625000"}, "bw", "measure"); rc != 0 {
+		t.Errorf("AERO_BW_FORCE=1 应跳过保护：rc=%d out=%q", rc, out)
+	}
+}
+
+// 限速网络（先突发、后限速）：curl 的平均速率被突发抬高，必须用测速期间网卡发送字节的稳态速率。
+// 这里 curl 平均速率报 10MB/s（突发抬高），网卡稳态 2.5MB/s = 20 Mbit/s → 应写入 18，而不是 72×4。
+func TestAeroBWMeasureUsesSteadyNICRateWhenTransferRunsFullWindow(t *testing.T) {
+	h := newHarness(t)
+	h.addFakeCurl()
+	stat := t.TempDir()
+	write := func(tx int64) {
+		_ = os.WriteFile(filepath.Join(stat, "rx_bytes"), []byte("1000\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(stat, "tx_bytes"), []byte(strconv.FormatInt(tx, 10)+"\n"), 0o644)
+	}
+	write(0)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { // 稳态 2.5MB/s：每 100ms 累加 250KB
+		defer close(done)
+		var n int64
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+				n += 250_000
+				write(n)
+			}
+		}
+	}()
+	out, rc := h.run([]string{
+		"AERO_BW_FORCE=1", "AERO_BW_SECS=4", "AERO_BW_STAT_DIR=" + stat,
+		"FAKE_CURL_SPEED=10000000", "FAKE_CURL_TIME=4.0", "FAKE_CURL_SLEEP=4", "FAKE_CURL_CODE=100",
+	}, "bw", "measure")
+	close(stop)
+	<-done
+	// 窗口只有 2 秒，采样有 ±1 的抖动；关键是不能取 curl 被突发抬高的平均速率（那样会是 288 以上）
+	if rc != 0 || !(strings.Contains(out, "约 17 Mbit/s") || strings.Contains(out, "约 18 Mbit/s") || strings.Contains(out, "约 19 Mbit/s")) {
+		t.Fatalf("应按网卡稳态速率写入约 18：rc=%d out=%q", rc, out)
 	}
 }
