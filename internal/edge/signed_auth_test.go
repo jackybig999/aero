@@ -285,3 +285,27 @@ func TestLocalDeviceLimitEvictsOldest(t *testing.T) {
 		t.Fatalf("无账户条目的 token 不应触发设备数限制，evicted=%d", len(evicted))
 	}
 }
+
+// 带宽令牌桶的键：有 uid 的用户所有连接共用一个桶（与 token 轮换、设备数无关）；没有 uid 的退回按 token。
+func TestBandwidthKeyIsPerUID(t *testing.T) {
+	f := newSignedAuthFixture(t)
+	liveConns(t, map[*quic.Conn]bool{})
+	req := func(c *quic.Conn) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/x", nil)
+		return r.WithContext(context.WithValue(r.Context(), quicConnKey{}, c))
+	}
+	c1, c2, c3 := new(quic.Conn), new(quic.Conn), new(quic.Conn)
+	f.qs.connTracker.BindOrVerify(c1, "tok-a", "user_a", 3)
+	f.qs.connTracker.BindOrVerify(c2, "tok-b", "user_a", 3) // 同一用户换了 token（轮换）与设备
+	f.qs.connTracker.BindOrVerify(c3, "tok-c", "", 0)       // 没有 uid 的不透明 token
+	k1, k2 := f.qs.bwKey(req(c1), "tok-a"), f.qs.bwKey(req(c2), "tok-b")
+	if k1 != "uid:user_a" || k1 != k2 {
+		t.Fatalf("同一用户的两条连接应共用一个桶：%q %q", k1, k2)
+	}
+	if k := f.qs.bwKey(req(c3), "tok-c"); k != "tok:tok-c" {
+		t.Fatalf("无 uid 的 token 应按 token 建桶，实际 %q", k)
+	}
+	if k := f.qs.bwKey(httptest.NewRequest(http.MethodGet, "/x", nil), "tok-d"); k != "tok:tok-d" {
+		t.Fatalf("请求没有 QUIC 连接时应按 token，实际 %q", k)
+	}
+}

@@ -1666,6 +1666,7 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 		return
 	}
 	usage := s.usageCell(token) // relay 计 payload 字节（不含 IP/传输层头）
+	bwKey := s.bwKey(r, token)
 
 	target := strings.TrimPrefix(r.RequestURI, "//")
 	if target == "" || !strings.Contains(target, ":") {
@@ -1778,7 +1779,7 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 			if n > 0 {
 				touch()
 				if s.bandwidthLimiter != nil {
-					s.bandwidthLimiter.Take(token, n)
+					_ = s.bandwidthLimiter.TakeContext(relayCtx, bwKey, n)
 				}
 				usage.Add(int64(n), 0)
 				_ = targetConn.SetWriteDeadline(time.Now().Add(idle))
@@ -1817,7 +1818,7 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 			if n > 0 {
 				touch()
 				if s.bandwidthLimiter != nil {
-					s.bandwidthLimiter.Take(token, n)
+					_ = s.bandwidthLimiter.TakeContext(relayCtx, bwKey, n)
 				}
 				usage.Add(0, int64(n))
 				// 写超时：客户端长时间不读流（流控窗口满）时 Write 会一直阻塞，用空闲上限兜底。
@@ -1869,6 +1870,7 @@ func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usage := s.usageCell(token) // relay 计 payload 字节（不含 IP/传输层头）
+	bwKey := s.bwKey(r, token)
 
 	origHost := r.Host
 	r.Host = "placeholder"
@@ -2066,7 +2068,7 @@ func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
 				}
 				lastActive.Store(time.Now().UnixNano())
 				if s.bandwidthLimiter != nil {
-					s.bandwidthLimiter.Take(token, len(payload))
+					_ = s.bandwidthLimiter.TakeContext(ctx, bwKey, len(payload))
 				}
 				usage.Add(int64(len(payload)), 0)
 				if _, err := targetUDP.Write(payload); err != nil {
@@ -2094,7 +2096,7 @@ func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
 				}
 				lastActive.Store(time.Now().UnixNano())
 				if s.bandwidthLimiter != nil {
-					s.bandwidthLimiter.Take(token, n)
+					_ = s.bandwidthLimiter.TakeContext(ctx, bwKey, n)
 				}
 				usage.Add(0, int64(n))
 				if serr := str.SendDatagram(buf[:1+n]); serr != nil {
@@ -2268,8 +2270,8 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	// 同一份 binding 先登记到路由表（下行按目的地址查到它），再交给 reader（上行）。
 	var packetConn IPPacketConn = conn
 	if s.bandwidthLimiter.Enabled() {
-		// 与 TCP/UDP 相同：按 token 限速，上下行都计入同一个令牌桶。
-		packetConn = &limitedIPConn{IPPacketConn: conn, ctx: r.Context(), token: token, limiter: s.bandwidthLimiter}
+		// 与 TCP/UDP 相同：按 bwKey 限速，上下行都计入同一个令牌桶。
+		packetConn = &limitedIPConn{IPPacketConn: conn, ctx: r.Context(), token: s.bwKey(r, token), limiter: s.bandwidthLimiter}
 	}
 	binding := GlobalTunnelBinding{Token: token, IPv4: assignedPrefix.Addr(), Conn: packetConn, usage: s.usageCell(token)}
 	if assignedIPv6.IsValid() {
@@ -2291,6 +2293,17 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	<-r.Context().Done()
+}
+
+// bwKey 返回带宽令牌桶的键：连接已绑定 uid 时所有设备与连接共用 "uid:<uid>" 一个桶（每用户限速，
+// 签名 token 24 小时轮换、多设备也不会各得一份额度）；没有 uid 的不透明 token 退回按 token（键加 "tok:" 前缀）。
+func (s *QUICServer) bwKey(r *http.Request, token string) string {
+	if qc, _ := r.Context().Value(quicConnKey{}).(*quic.Conn); qc != nil && s.connTracker != nil {
+		if uid, _ := s.connTracker.Limits(qc); uid != "" {
+			return "uid:" + uid
+		}
+	}
+	return "tok:" + token // 与 "uid:" 前缀分开命名空间，不透明 token 的内容不可能撞上用户桶
 }
 
 // defaultLocalMaxDevices 是独立模式（节点控制台创建的本地用户，不透明 token）的缺省设备数上限。
@@ -2459,13 +2472,13 @@ func (t *connectIPSessionTable) active() int {
 	return t.total
 }
 
-// limitedIPConn 给 CONNECT-IP 会话套上 bandwidthLimiter（与 TCP/UDP 同一个按 token 的令牌桶）。
+// limitedIPConn 给 CONNECT-IP 会话套上 bandwidthLimiter（与 TCP/UDP 同一个令牌桶，键见 bwKey）。
 // 上行在读到报文后扣减（拖慢后续读取，QUIC 流控向客户端反压），下行在写出前扣减；
 // 等待随会话上下文取消而结束，Close 之后不会卡住发送协程。
 type limitedIPConn struct {
 	IPPacketConn
 	ctx     context.Context
-	token   string
+	token   string // 令牌桶的键（bwKey 的结果）
 	limiter *BandwidthLimiter
 }
 

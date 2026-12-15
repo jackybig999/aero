@@ -158,21 +158,33 @@ func (l *BandwidthLimiter) Enabled() bool {
 	return l != nil && l.rate > 0
 }
 
-// TakeContext deducts n bytes; sleeps until available or until ctx is canceled
+// TakeContext deducts n bytes; sleeps until the debt is repaid or until ctx is canceled
 func (l *BandwidthLimiter) TakeContext(ctx context.Context, token string, n int) error {
 	if l == nil || l.rate <= 0 || n <= 0 || token == "" {
 		return nil
 	}
-	for {
-		wait := l.tryTake(token, n)
-		if wait <= 0 {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
-		}
+	wait := l.tryTake(token, n)
+	if wait <= 0 {
+		return nil
+	}
+	// 本次额度已作为欠账扣掉，睡满欠账时间即可，不必再重试（重试会再扣一次）。
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		l.refund(token, n) // 没有真正放行：把本次欠账退还，避免后来者被多罚
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// refund 退还 n 字节额度（不超过 burst）。
+func (l *BandwidthLimiter) refund(token string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b, ok := l.buckets[token]; ok {
+		b.tokens = min(b.tokens+float64(n), l.burst)
 	}
 }
 
@@ -181,6 +193,8 @@ func (l *BandwidthLimiter) Take(token string, n int) {
 	_ = l.TakeContext(context.Background(), token, n)
 }
 
+// tryTake 扣减 n 字节并返回需要等待的时间；令牌不足时余额记为负数（欠账），后来的调用者排在欠账之后，
+// 总速率因此严格等于 rate。若像以前那样把余额清零再整额重试，余额永远凑不够 n，实际速率会掉到 rate 的一小部分。
 func (l *BandwidthLimiter) tryTake(token string, n int) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -197,14 +211,11 @@ func (l *BandwidthLimiter) tryTake(token string, n int) time.Duration {
 		b.tokens = l.burst
 	}
 	b.last = now
-	need := float64(n)
-	if b.tokens >= need {
-		b.tokens -= need
+	b.tokens -= float64(n)
+	if b.tokens >= 0 {
 		return 0
 	}
-	deficit := need - b.tokens
-	b.tokens = 0
-	sec := deficit / l.rate
+	sec := -b.tokens / l.rate
 	if sec < 0.001 {
 		sec = 0.001
 	}
@@ -222,9 +233,9 @@ func (l *BandwidthLimiter) sweepLocked(now time.Time) {
 		return
 	}
 	l.lastSweep = now
-	idle := time.Duration(l.burst/l.rate*float64(time.Second)) + 5*time.Second
+	// 只删除已经补满的桶（与新建桶等价）：仍有欠账的桶即使很久没人调用也要保留，否则后来者拿到满额突发，欠账被免掉。
 	for k, b := range l.buckets {
-		if now.Sub(b.last) > idle {
+		if b.tokens+now.Sub(b.last).Seconds()*l.rate >= l.burst {
 			delete(l.buckets, k)
 		}
 	}
