@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -62,6 +63,16 @@ func (v *Validator) Validate(token string) bool {
 	}
 
 	return time.Now().Before(info.ExpiresAt)
+}
+
+// IsOwnerToken 报告 token 是否是未过期的“节点主人”token（管理员订阅/引导 token）：在校验器里，且标签不是用户订阅的
+// "user:" 前缀（控制台与远程管理接口为用户创建的 token 都带这个前缀）。用于带宽公平分配里的管理员豁免（ADR-0024）；
+// 这是兜底：用户 token 正常情况下有本地 uid，不会走到这里，但同步异常留下的孤儿用户 token 也不能因此永久不限速。
+func (v *Validator) IsOwnerToken(token string) bool {
+	v.mu.RLock()
+	info, ok := v.tokens[token]
+	v.mu.RUnlock()
+	return ok && time.Now().Before(info.ExpiresAt) && !strings.HasPrefix(info.Label, "user:")
 }
 
 // Lookup 区分“不存在”与“已过期”：过期的已知 token 返回 known=true、valid=false（不计入失败封禁，C1 §7）。

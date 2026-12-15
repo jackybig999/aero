@@ -2295,10 +2295,12 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	<-r.Context().Done()
 }
 
-// bwKey 返回带宽令牌桶的键，由本次请求验签得到的载荷决定（不读连接绑定表）：
-//   - 管理员（签名 token 的 tier=="admin"）："adm:<uid>"，只计量、从不限速（ADR-0024）；
-//   - 有 uid 的用户："uid:<uid>"，所有设备与连接共用一个桶（签名 token 24 小时轮换、多设备也不会各得一份额度）；
-//   - 没有 uid 的不透明 token 与出口的跳间凭证："tok:<token>"（出口上整个入口计为一个“用户”，不做用户间公平）。
+// bwKey 返回带宽令牌桶的键，由本次请求验签后的载荷与 token 决定（不读连接绑定表）：
+//   - 管理员："adm:…"，只计量、从不限速（ADR-0024）：签名 token 的 tier=="admin"；以及独立模式的管理员订阅/引导 token
+//     （在校验器里、没有账户条目、没有 uid、标签不是 "user:"——节点主人自己的 token，用户订阅的 token 都有本地 uid）；
+//   - 有 uid 的用户："uid:<uid>"，所有设备与连接共用一个桶：签名 token、控制台本地用户、sub 签发的不透明 token
+//     （签名 token 24 小时轮换、多设备也不会各得一份额度）；
+//   - 其他（出口的跳间凭证等不在校验器里的 token）："tok:<token>"（出口上整个入口计为一个“用户”，不做用户间公平）。
 //
 // 三种前缀分开命名空间，token 的内容不可能撞上用户桶。
 func (s *QUICServer) bwKey(token string, claims *TokenClaims) string {
@@ -2306,11 +2308,16 @@ func (s *QUICServer) bwKey(token string, claims *TokenClaims) string {
 		return "" // 限速未启用：不必为每个请求计算键（TakeContext 对空键直接放行）
 	}
 	uid, _ := s.deviceIdentity(token, claims)
+	if uid == "" && claims == nil { // sub 签发的不透明 token：按账户共享，不限设备数（设备数由中台负责）
+		uid, _ = s.accounts.Load().UIDForToken(token)
+	}
 	switch {
 	case uid != "" && claims != nil && claims.Tier == adminTier:
 		return adminKeyPrefix + uid
 	case uid != "":
 		return "uid:" + uid
+	case claims == nil && s.validator != nil && s.validator.IsOwnerToken(token):
+		return adminKeyPrefix + "owner:" + token // 节点主人的管理员订阅/引导 token：不限
 	}
 	return "tok:" + token
 }

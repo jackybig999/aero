@@ -310,9 +310,34 @@ func TestBandwidthKeyIsPerUID(t *testing.T) {
 	if k := f.qs.bwKey("bare", nil); k != "tok:bare" {
 		t.Fatalf("无 uid 的 token 应按 token 建桶，实际 %q", k)
 	}
-	// 出口的跳间凭证没有载荷：整个入口按凭证计为一个“用户”
+	// 出口的跳间凭证没有载荷、也不在校验器里：整个入口按凭证计为一个“用户”
 	if k := f.qs.bwKey("hop-credential", nil); k != "tok:hop-credential" {
 		t.Fatalf("跳间凭证应按 token 建桶，实际 %q", k)
+	}
+	// 独立模式的管理员订阅/引导 token：在校验器里、没有账户条目 → 管理员，不限
+	f.qs.validator.AddToken("owner-bootstrap-token", "admin", time.Hour)
+	if k := f.qs.bwKey("owner-bootstrap-token", nil); !strings.HasPrefix(k, adminKeyPrefix) {
+		t.Fatalf("管理员引导 token 应使用 adm: 前缀，实际 %q", k)
+	}
+	// 用户订阅的 token（标签 "user:"）即使在校验器里、暂时没有本地 uid（同步异常的孤儿 token）也不得豁免
+	f.qs.validator.AddToken("orphan-user-token", "user:bob123", time.Hour)
+	if k := f.qs.bwKey("orphan-user-token", nil); k != "tok:orphan-user-token" {
+		t.Fatalf("孤儿用户 token 不应豁免，应按 token 限速，实际 %q", k)
+	}
+	// 本地用户的 token 在真实环境里一定也在校验器里：必须仍按本地 uid 建桶（uid 判断先于管理员兜底）
+	f.qs.validator.AddToken("local-token-alice", "user:alice", time.Hour)
+	if k := f.qs.bwKey("local-token-alice", nil); !strings.HasPrefix(k, "uid:edge_") {
+		t.Fatalf("本地用户在校验器里时仍应按 uid 建桶，实际 %q", k)
+	}
+	// 已过期的校验器 token 不再享受豁免
+	f.qs.validator.AddToken("expired-owner-token", "admin", -time.Hour)
+	if k := f.qs.bwKey("expired-owner-token", nil); strings.HasPrefix(k, adminKeyPrefix) {
+		t.Fatalf("过期 token 不应豁免，实际 %q", k)
+	}
+	// sub 签发的不透明 token 按账户 uid 共享一个桶（同一账户的两个 token 同桶）
+	applyEntries(t, table, acctEntry("u_sub_account", 1, acctActive, 0, -1, 0, 0, "sub-opaque-1", "sub-opaque-2"))
+	if k1, k2 := f.qs.bwKey("sub-opaque-1", nil), f.qs.bwKey("sub-opaque-2", nil); k1 != "uid:u_sub_account" || k1 != k2 {
+		t.Fatalf("sub 签发的不透明 token 应按账户共享：%q %q", k1, k2)
 	}
 	f.qs.bandwidthLimiter = NewBandwidthLimiter(0)
 	if k := f.qs.bwKey("tok-a", user); k != "" {
