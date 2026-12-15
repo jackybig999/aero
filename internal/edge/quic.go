@@ -247,7 +247,7 @@ var connAlive = func(c *quic.Conn) bool {
 // connBinding 是连接绑定的 token 与（签名 token 的）uid；uid 用于本节点设备数计数（C3 §3 第 7 步）。
 type connBinding struct {
 	token, uid string
-	maxDevices int // 签名 token 的 max_devices；0 表示未限制或不透明 token
+	maxDevices int // 签名 token 的 max_devices，或本地用户的缺省上限；0 表示未限制（没有账户条目的不透明 token）
 	seq        uint64
 }
 
@@ -256,7 +256,7 @@ func NewConnTracker() *ConnTracker {
 	return &ConnTracker{conns: make(map[*quic.Conn]connBinding)}
 }
 
-// Limits 返回 c 绑定的 uid 与其设备数上限（不透明 token 或未绑定时为 "", 0）。
+// Limits 返回 c 绑定的 uid 与其设备数上限（无账户条目的不透明 token 或未绑定时为 "", 0）。
 func (ct *ConnTracker) Limits(c *quic.Conn) (uid string, maxDevices int) {
 	if c == nil {
 		return "", 0
@@ -1459,10 +1459,7 @@ func (s *QUICServer) authRequestClaims(w http.ResponseWriter, r *http.Request) (
 	}
 	// 同一 QUIC 连接上的请求必须使用首次请求绑定的 token；首次绑定时执行本节点设备数限制（C3 §3 第 7 步）。
 	if qc, _ := r.Context().Value(quicConnKey{}).(*quic.Conn); qc != nil && s.connTracker != nil {
-		uid, maxDevices := "", 0
-		if claims != nil {
-			uid, maxDevices = claims.UID, claims.MaxDevices
-		}
+		uid, maxDevices := s.deviceIdentity(token, claims)
 		evicted, ok := s.connTracker.BindOrVerify(qc, token, uid, maxDevices)
 		if !ok {
 			s.rejectAuth(w, remoteIP, "token differs from the one bound to this connection")
@@ -2174,7 +2171,7 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 地址租约键：签名 token 按 uid（token 每 24 小时轮换，地址保持不变，隧道内 TCP 不中断）；
-	// 旧的不透明 token 按 token 本身。
+	// 控制台本地用户的不透明 token 同样按其本地 uid（上限缺省 3）；没有账户条目的旧不透明 token 按 token 本身。
 	leaseKey := token
 	perKeyLimit := connectIPMaxSessionsOpaque
 	if qc != nil && s.connTracker != nil {
@@ -2294,6 +2291,25 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	<-r.Context().Done()
+}
+
+// defaultLocalMaxDevices 是独立模式（节点控制台创建的本地用户，不透明 token）的缺省设备数上限。
+// 与中台签发 token 的缺省值一致（internal/sub defaultMaxDevices）；用户要求每个用户最多 3 台设备。
+const defaultLocalMaxDevices = 3
+
+// deviceIdentity 返回连接绑定用的 uid 与设备数上限。
+// 签名 token 取载荷；控制台本地用户的不透明 token 取本地 uid 与缺省上限；
+// 其他不透明 token（没有账户条目）没有 uid，不做设备数限制（会话数仍受 connectIPMaxSessionsOpaque 约束）。
+// sub 签发的不透明 token（AccountTable.UIDForToken）不纳入：账户条目没有 max_devices，设备数由中台策略负责。
+// 同一 token 若同时出现在 sub 表与本地表，checkToken 按 sub 账户判定，这里仍按本地 uid 计数（实际几乎不会发生）。
+func (s *QUICServer) deviceIdentity(token string, claims *TokenClaims) (uid string, maxDevices int) {
+	if claims != nil {
+		return claims.UID, claims.MaxDevices
+	}
+	if uid, ok := s.accounts.Load().LocalUIDForToken(token); ok {
+		return uid, defaultLocalMaxDevices
+	}
+	return "", 0
 }
 
 // connectIPMaxSessionsOpaque 是不透明 token（没有 max_devices）与未设置设备数上限的签名 token 的

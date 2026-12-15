@@ -808,3 +808,24 @@ func TestConnectIPRSessionsDefaultIsOne(t *testing.T) {
 		t.Fatalf("index 1 accepted under the default: ok=%v code=%d", ok, rec.Code)
 	}
 }
+
+// 独立模式本地用户：perKey=3（缺省设备数）按“不同连接”计设备；同一连接上的多条 R 会话（ai#k）只算一台设备。
+func TestConnectIPSessionTableLocalUserDeviceLimit(t *testing.T) {
+	withAliveConns(t, func(*quic.Conn) bool { return true })
+	var tbl connectIPSessionTable
+	const key = "uid:edge_local"
+	c1 := &quic.Conn{}
+	for _, slot := range []string{classDefault, classAI, classSlot(classAI, 1), classSlot(classAI, 2), classSlot(classAI, 3), classSlot(classAI, 4)} {
+		if _, ok := tbl.acquireClass(c1, key, slot, defaultLocalMaxDevices, 100); !ok {
+			t.Fatalf("同一设备的槽位 %q 被误拒", slot)
+		}
+	}
+	for i := 2; i <= defaultLocalMaxDevices; i++ {
+		if _, ok := tbl.acquireClass(&quic.Conn{}, key, classDefault, defaultLocalMaxDevices, 100); !ok {
+			t.Fatalf("第 %d 台设备被拒", i)
+		}
+	}
+	if _, ok := tbl.acquireClass(&quic.Conn{}, key, classDefault, defaultLocalMaxDevices, 100); ok {
+		t.Fatal("第 4 台设备应被拒")
+	}
+}

@@ -239,3 +239,49 @@ func TestConnectIPDisabledReturns503(t *testing.T) {
 		t.Fatalf("got %d %q", rec.Code, rec.Header().Get("Proxy-Status"))
 	}
 }
+
+// 独立模式：控制台本地用户的不透明 token 同样限制设备数（缺省 3），超限时断开最早的连接；
+// 没有账户条目的不透明 token 不限设备数。
+func TestLocalDeviceLimitEvictsOldest(t *testing.T) {
+	f := newSignedAuthFixture(t)
+	dead := map[*quic.Conn]bool{}
+	liveConns(t, dead)
+	var evicted []*quic.Conn
+	prevClose := closeEvictedConn
+	closeEvictedConn = func(c *quic.Conn) { evicted = append(evicted, c) }
+	t.Cleanup(func() { closeEvictedConn = prevClose })
+
+	table, err := NewAccountTable("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.SetLocal(localAccountEntries([]UserSub{
+		{Slug: "alice", Token: "local-token-alice", ExpireAt: time.Now().Add(time.Hour).Unix(), CreatedAt: time.Now().Unix()},
+	}))
+	f.qs.SetAccountTable(table)
+	f.qs.validator.AddToken("local-token-alice", "alice", time.Hour)
+	f.qs.validator.AddToken("bare-token", "static", time.Hour)
+
+	conns := make([]*quic.Conn, 4)
+	for i := range conns {
+		conns[i] = new(quic.Conn)
+		if ok, rec := f.auth("local-token-alice", conns[i], "203.0.113.40"); !ok {
+			t.Fatalf("connection %d rejected: %d", i+1, rec.Code)
+		}
+		if want := 0; i < defaultLocalMaxDevices && len(evicted) != want {
+			t.Fatalf("connection %d: 未超限却踢了 %d 条", i+1, len(evicted))
+		}
+	}
+	if len(evicted) != 1 || evicted[0] != conns[0] {
+		t.Fatalf("第 4 台设备应只踢掉最早的连接，实际 evicted=%v", evicted)
+	}
+	// 没有账户条目的不透明 token：不限设备数
+	for i := 0; i < 5; i++ {
+		if ok, _ := f.auth("bare-token", new(quic.Conn), "203.0.113.41"); !ok {
+			t.Fatalf("bare token connection %d rejected", i+1)
+		}
+	}
+	if len(evicted) != 1 {
+		t.Fatalf("无账户条目的 token 不应触发设备数限制，evicted=%d", len(evicted))
+	}
+}
