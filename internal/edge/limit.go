@@ -150,8 +150,9 @@ type fairState struct {
 
 // FairStats 是自适应公平控制器的只读快照（供状态接口）。
 type FairStats struct {
+	TotalRate   float64 // 配置的节点出口带宽（bytes/s）；0 = 未启用
 	Congested   bool
-	AggRate     float64
+	AggRate     float64 // 上一个统计周期的聚合速率（bytes/s，上下行合计）
 	ActiveUsers int
 }
 
@@ -211,7 +212,7 @@ func (l *BandwidthLimiter) FairStats() FairStats {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return FairStats{Congested: l.fair.congested, AggRate: l.fair.aggRate, ActiveUsers: l.fair.active}
+	return FairStats{TotalRate: l.total, Congested: l.fair.congested, AggRate: l.fair.aggRate, ActiveUsers: l.fair.active}
 }
 
 // TakeContext deducts n bytes; sleeps until the debt is repaid or until ctx is canceled

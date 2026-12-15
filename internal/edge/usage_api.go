@@ -27,6 +27,16 @@ type nodeStatus struct {
 	Ready          bool         `json:"ready"`
 	ActiveSessions int          `json:"active_sessions"`
 	SessionsByUID  []uidSession `json:"sessions_by_uid,omitempty"`
+	// Bandwidth 仅在节点配置了 bw_total_mbps（带宽共享，ADR-0024）时出现；只有聚合数，不含任何用户标识。
+	Bandwidth *bandwidthStatus `json:"bandwidth,omitempty"`
+}
+
+// bandwidthStatus 对应契约 NodeStatus.bandwidth。
+type bandwidthStatus struct {
+	TotalMbps     float64 `json:"total_mbps"`
+	Congested     bool    `json:"congested"`
+	AggregateMbps float64 `json:"aggregate_mbps"`
+	ActiveUsers   int     `json:"active_users"`
 }
 
 type uidSession struct {

@@ -231,3 +231,72 @@ func TestServerUsageAPILifecycle(t *testing.T) {
 		t.Fatal("usage API reachable while usage_api is off")
 	}
 }
+
+// /v1/status 的 bandwidth 字段（ADR-0024）：只在配置了 bw_total_mbps 时出现，只有聚合数、没有用户标识。
+func TestNodeStatusBandwidthField(t *testing.T) {
+	mk := func(mbps int) *Server {
+		t.Helper()
+		dir := t.TempDir()
+		listen, host := findTestAddr()
+		srv, err := NewServer(ServerConfig{Listen: listen, Domain: host, DataDir: filepath.Join(dir, "data"), ConfigPath: filepath.Join(dir, "edge.json"), AllowSelfSignedCertForTest: true, BWTotalMbps: mbps})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	off := mk(0).nodeStatus()
+	if off.Bandwidth != nil {
+		t.Fatalf("未配置 bw_total_mbps 时不应有 bandwidth 字段：%+v", off.Bandwidth)
+	}
+	if b, _ := json.Marshal(off); strings.Contains(string(b), "bandwidth") {
+		t.Fatalf("JSON 不应含 bandwidth：%s", b)
+	}
+	on := mk(21).nodeStatus()
+	if on.Bandwidth == nil || on.Bandwidth.TotalMbps != 21 || on.Bandwidth.Congested || on.Bandwidth.ActiveUsers != 0 || on.Bandwidth.AggregateMbps != 0 {
+		t.Fatalf("配置 21 Mbit/s 后应报告 total_mbps=21、未拥塞：%+v", on.Bandwidth)
+	}
+	b, _ := json.Marshal(on)
+	var m map[string]any
+	_ = json.Unmarshal(b, &m)
+	bw, _ := m["bandwidth"].(map[string]any)
+	if len(bw) != 4 {
+		t.Fatalf("bandwidth 应恰有 4 个聚合字段（total_mbps/congested/aggregate_mbps/active_users）：%v", bw)
+	}
+	// 与契约一致：bandwidth 的字段集合 == api/edge-public.yaml 里 NodeStatus.bandwidth 的 properties
+	raw, err := os.ReadFile(filepath.Join("..", "..", "api", "edge-public.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas struct {
+				NodeStatus struct {
+					Properties struct {
+						Bandwidth struct {
+							Required   []string       `yaml:"required"`
+							Properties map[string]any `yaml:"properties"`
+						} `yaml:"bandwidth"`
+					} `yaml:"properties"`
+				} `yaml:"NodeStatus"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	spec := doc.Components.Schemas.NodeStatus.Properties.Bandwidth
+	if len(spec.Properties) != len(bw) {
+		t.Fatalf("契约 bandwidth 有 %d 个字段，实现输出 %d 个", len(spec.Properties), len(bw))
+	}
+	for f := range bw {
+		if _, ok := spec.Properties[f]; !ok {
+			t.Errorf("实现输出的 bandwidth.%s 不在契约里", f)
+		}
+	}
+	for _, f := range spec.Required {
+		if _, ok := bw[f]; !ok {
+			t.Errorf("契约要求的 bandwidth.%s 没有输出", f)
+		}
+	}
+}

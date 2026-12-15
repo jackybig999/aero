@@ -110,6 +110,17 @@ components:
           type: array
           items: { type: string, enum: [default, ai, browser, game] }
           description: 本节点当前可用的流量场景（取决于出口模块健康）。
+        bandwidth:
+          type: object
+          description: >-
+            节点出口带宽共享状态（ADR-0024）；仅在节点配置了 bw_total_mbps 时出现（追加字段，1.5.5），只有聚合数，不含任何用户标识。
+            未拥塞（聚合速率低于 total_mbps 的 85%）时任何用户都不限速；连续达到后才按活跃用户公平分配，管理员不限。
+          required: [total_mbps, congested, aggregate_mbps, active_users]
+          properties:
+            total_mbps: { type: number, description: 配置的节点出口带宽（Mbit/s，上下行合计）。 }
+            congested: { type: boolean, description: 是否处于公平分配模式（正在按活跃用户限速）。 }
+            aggregate_mbps: { type: number, minimum: 0, description: 上一个统计周期（1 秒）的聚合速率（Mbit/s，含管理员）。 }
+            active_users: { type: integer, minimum: 0, description: 最近 5 秒有流量的普通用户数（不含管理员）。 }
     Problem:
       type: object
       description: RFC 9457 problem details；code 取自 api/errors.yaml。

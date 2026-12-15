@@ -29,7 +29,7 @@
 ## 实施步骤
 A. 限速器核心（`BandwidthLimiter` 的 fair 模式 + 单测，已完成）。
 B. 接线（已完成）：配置项 `bw_total_mbps`（flag `--bw-total-mbps`，缺省 0 不启用）；`bwKey` 由 `authRequestClaims` 的载荷决定（`adm:`/`uid:`/`tok:` 三种前缀；TCP/UDP/CONNECT-IP 三条数据面共用），不再读连接绑定表；进入/撤销公平模式时各打一行 `[BW] fair sharing ON/OFF` 日志。
-   **不扩展 `/v1/status`**：它是 C6 公开契约（api/edge-public.yaml），加字段属契约变更，另行决定；`FairStats()` 已备好。
+   `/v1/status` 追加可选字段 `bandwidth`（2026-12-15 用户裁决，1.5.5；C6 契约追加字段，旧中台忽略它）：仅在配置了 `bw_total_mbps` 时出现，含 `total_mbps`、`congested`、`aggregate_mbps`、`active_users`，只有聚合数、不含用户标识。
    出口节点收到的是同一个跳间凭证（键为 `tok:<凭证>`），整个入口计为一个“用户”，不做用户间公平；用户级公平在入口执行。
 
 ## 已知的一个周期瞬态

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -323,5 +324,45 @@ func TestClassifyStartError(t *testing.T) {
 	}
 	if _, vpn := classifyStartError(&ErrConflictingTUN{VPNName: "foo"}); vpn != "foo" {
 		t.Errorf("冲突 VPN 名 = %q", vpn)
+	}
+}
+
+// 引擎层：TUN 模式下启动过程中被同账号较新设备顶替（熔断）：不能被归类成 UDP_UNAVAILABLE，
+// 不做网络诊断（探测 TCP），错误码是 EDGE_DEVICE_LIMIT，错误里带 ErrDeviceKicked。
+func TestEngineStartInTUNWhileKickedIsNotUDPUnavailable(t *testing.T) {
+	t.Cleanup(ResetDeviceKick)
+	origDetect := detectThirdPartyTUN
+	defer func() { detectThirdPartyTUN = origDetect }()
+	detectThirdPartyTUN = func() (bool, string, error) { return false, "", nil }
+	probes := stubTCPProbe(t, true)
+
+	eng := NewEngine()
+	eng.SetMode("tun")
+	eng.SetListenAddr("127.0.0.1:0")
+	eng.activeAddr = "127.0.0.1:443"
+	eng.activeToken = "test-token-kick"
+	eng.activeSNI = "127.0.0.1"
+
+	ticket := eng.RequestStart() // 用户点“连接”（会解除熔断）……
+	deviceKicked.Store(true)     // ……启动过程中被同账号较新设备顶替
+	err := eng.StartWith(ticket)
+	defer eng.Close()
+	if err == nil {
+		t.Fatal("启动过程中被顶替，StartWith 应失败")
+	}
+	if !errors.Is(err, ErrDeviceKicked) {
+		t.Fatalf("错误应带 ErrDeviceKicked：%v", err)
+	}
+	if errors.Is(err, ErrUDPUnavailable) || strings.Contains(err.Error(), "diag=") {
+		t.Fatalf("被顶替不是网络问题，不应归类为 UDP 不可用或带网络诊断：%v", err)
+	}
+	if *probes != 0 {
+		t.Fatalf("被顶替时不应做 TCP 网络探测，探测了 %d 次", *probes)
+	}
+	eng.lastErrMu.RLock()
+	code := eng.lastErrCode
+	eng.lastErrMu.RUnlock()
+	if code != "EDGE_DEVICE_LIMIT" {
+		t.Fatalf("lastErrCode = %q，want EDGE_DEVICE_LIMIT", code)
 	}
 }

@@ -1589,6 +1589,12 @@ func (s *Server) nodeStatus() nodeStatus {
 		st.SessionsByUID = append(st.SessionsByUID, uidSession{UID: uid, Sessions: n})
 	}
 	sort.Slice(st.SessionsByUID, func(i, j int) bool { return st.SessionsByUID[i].UID < st.SessionsByUID[j].UID })
+	if fs := s.quicServer.bandwidthLimiter.FairStats(); fs.TotalRate > 0 {
+		const mbps = 1e6 / 8 // bytes/s → Mbit/s
+		st.Bandwidth = &bandwidthStatus{
+			TotalMbps: fs.TotalRate / mbps, Congested: fs.Congested, AggregateMbps: fs.AggRate / mbps, ActiveUsers: fs.ActiveUsers,
+		}
+	}
 	return st
 }
 

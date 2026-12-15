@@ -260,6 +260,7 @@ cmd_admin() {
 
 cmd_setup() {
   need_root
+  local fresh=0; [[ -z "$(cfg_get domain)" ]] && fresh=1   # 全新节点：开始时还没有域名；已在运行的节点重跑 setup 不改它的取值
   echo -e "${C}== 1/7 域名${N}"
   local d; d=$(cfg_get domain)
   if [[ -z "$d" || -n "${AERO_DOMAIN:-}" && "${AERO_DOMAIN:-}" != "$d" ]]; then cmd_domain "" norestart; else ok "域名: $d（修改: aero domain <域名>）"; fi
@@ -273,6 +274,12 @@ cmd_setup() {
   echo -e "${C}== 4/7 端口${N}"
   [[ -n "$(cfg_get listen)" ]] || cfg_set listen 443
   echo " 主端口 $(cfg_get listen)（被其他程序占用时自动轮试 2083/2087/8443/...）"
+  # 多条 R 会话数（ADR-0023/0025）：全新安装缺省 6（只在全新节点且配置里没有这个键时写；已有节点重跑 setup 不动，
+  # 否则一直用隐含缺省 1 的旧节点会被静默改成 6）。1.5.5 起新客户端按连接数自动增减，空闲设备回收到最少 3 条；
+  # 1.5.1~1.5.4 的老客户端仍会按 6 条开满，每台设备占 1+6 条会话。
+  if (( fresh )) && ! grep -q '"connect_ip_r_sessions"' "$CONFIG" 2>/dev/null; then
+    cfg_set connect_ip_r_sessions 6 && ok "多条 R 会话数: 6（全新节点缺省；1.5.5 起的客户端自动增减；修改: aero rs）" || warn "写入 connect_ip_r_sessions 失败：稍后执行 aero rs 6"
+  fi
   echo -e "${C}== 5/7 管理密钥${N}"
   local k; k=$(cfg_get admin_key)
   if [[ ${#k} -lt 32 ]]; then cmd_key norestart; else ok "已有管理密钥（${#k} 位，仅供中台与脚本调用，不用于登录控制台）"; fi
