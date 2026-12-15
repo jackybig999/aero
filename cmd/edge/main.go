@@ -4,14 +4,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aero-protocol/aero/internal/edge"
@@ -26,6 +30,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "config" {
 		os.Exit(configCmd(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "bw" {
+		os.Exit(bwCmd(os.Args[2:]))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "console-url" {
 		os.Exit(consoleURLCmd(os.Args[2:]))
@@ -223,6 +230,53 @@ func configCmd(args []string) int {
 	default:
 		fmt.Fprintln(os.Stderr, "usage: aero-edge config [-config FILE] get <key> | set <key> <value>")
 		return 2
+	}
+	return 0
+}
+
+// bwCmd 实现 `aero-edge bw measure [-config FILE] [-force] [-write]`（ADR-0024）：
+// 测量本机出口带宽（4 条并发上传，取稳态上行的 90%），输出建议的 bw_total_mbps（Mbit/s）；-write 同时写入配置。
+// 节点有流量时拒绝测量，测量期间有人上线立即中止（-force 只跳过开始前的检查）；写入后需 `aero-edge check` 通过再重启服务生效。
+func bwCmd(args []string) int {
+	if len(args) == 0 || args[0] != "measure" {
+		fmt.Fprintln(os.Stderr, "usage: aero-edge bw measure [-config FILE] [-force] [-write]")
+		return 2
+	}
+	fs := flag.NewFlagSet("bw measure", flag.ContinueOnError)
+	path := fs.String("config", defaultConfigPath, "edge config file")
+	force := fs.Bool("force", false, "skip the idle check before measuring (the abort-on-new-traffic guard stays on)")
+	write := fs.Bool("write", false, "write the result to bw_total_mbps in the config file")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if *write { // 先确认配置存在、可解析、可写，免得测完 15 秒和 200MB 流量才发现写不进去
+		if _, err := edge.ConfigGet(*path, "bw_total_mbps"); err != nil {
+			fmt.Fprintln(os.Stderr, "bw:", err)
+			return 1
+		}
+		f, err := os.OpenFile(*path, os.O_WRONLY, 0)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bw: config file is not writable:", err)
+			return 1
+		}
+		_ = f.Close()
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	mbps, err := edge.MeasureUplinkMbps(ctx, edge.BWMeasureOptions{
+		Force: *force,
+		Logf:  func(f string, a ...any) { fmt.Fprintf(os.Stderr, "bw: "+f+"\n", a...) },
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bw:", err)
+		return 1
+	}
+	fmt.Println(mbps)
+	if *write {
+		if _, err := edge.ConfigSet(*path, "bw_total_mbps", strconv.Itoa(mbps)); err != nil {
+			fmt.Fprintln(os.Stderr, "bw:", err)
+			return 1
+		}
 	}
 	return 0
 }

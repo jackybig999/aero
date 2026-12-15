@@ -33,6 +33,16 @@ case "$1" in
               if [[ "$1" == -stdin ]]; then read -r _ || true; exit 0; fi   # -stdin：密码由调用者给，不输出 ADMIN_PASSWORD
               echo "ADMIN_PASSWORD=pw-random" ;;
     esac ;;
+  bw)
+    shift; [[ "$1" == measure ]] && shift
+    echo "bw measure $*" >> "$FAKE_LOG"
+    if [[ -n "${FAKE_BW_ERR:-}" ]]; then echo "bw: $FAKE_BW_ERR" >&2; exit 1; fi
+    m="${FAKE_BW_MBPS:-18}"
+    if [[ " $* " == *" -write "* ]]; then
+      grep -v "^bw_total_mbps=" "$state" 2>/dev/null > "$state.new" || true; echo "bw_total_mbps=$m" >> "$state.new"; mv "$state.new" "$state"
+      echo "set bw_total_mbps $m" >> "$FAKE_LOG"
+    fi
+    echo "$m" ;;
   config)
     shift; [[ "$1" == -config ]] && shift 2
     op="$1"; key="$2"; val="${3:-}"

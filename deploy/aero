@@ -288,10 +288,8 @@ cmd_setup() {
   elif [[ "${AERO_BW:-}" =~ ^[1-9][0-9]{0,6}$ ]] && (( AERO_BW <= 1000000 )); then
     cfg_set bw_total_mbps "$AERO_BW" && ok "带宽共享: ${AERO_BW} Mbit/s（来自 AERO_BW；修改: aero bw）" || warn "写入带宽配置失败：稍后执行 aero bw"
   elif [[ "$(cfg_get bw_total_mbps)" =~ ^0?$ ]]; then
-    if confirm "测一次本机上行带宽并写入配置（约 12 秒，至多消耗 200MB 流量，节点有流量时会自动取消；用户很多、带宽吃紧时才会按活跃用户公平限速，管理员不限）?"; then
-      local m; if m=$(measure_bw); then
-        cfg_set bw_total_mbps "$m" && ok "带宽共享: ${m} Mbit/s（实测的 90%，偏保守；修改: aero bw）" || warn "写入带宽配置失败：稍后执行 aero bw"
-      fi
+    if confirm "测一次本机上行带宽并写入配置（约 15 秒，至多消耗 200MB 流量，节点有流量时自动取消；用户很多、带宽吃紧时才会按活跃用户公平限速，管理员不限）?"; then
+      local m; if m=$(bw_measure); then ok "带宽共享: ${m} Mbit/s（实测稳态速率的 90%；修改: aero bw）"; else warn "测速未完成：稍后在节点空闲时执行 aero bw measure"; fi
     else
       echo " 已跳过；稍后可执行 aero bw measure"
     fi
@@ -453,80 +451,12 @@ cmd_rs() {
 
 # 节点出口带宽（ADR-0024，节点配置 bw_total_mbps，Mbit/s，上下行合计，0 = 关闭）：
 # 用户很少时谁都不限速；聚合速率连续达到该带宽的 85% 才开始按活跃用户公平分配，管理员不限。
-# 装好后测一次上行带宽写进配置即可（aero bw measure）；VPS 换套餐或带宽变了再测一次。
-# measure_bw：4 条并发连接各自向测速站上传（每条至多 10 秒、50MB），把各条速率相加，按 90% 取整输出 Mbit/s；失败返回 1。
-# 并发且按时间封顶，避免单条连接还在慢启动就传完而测低（测低会让单个用户在较低速率就触发限速）。
-# 只测上行：代理的下行与上行载荷最后都从 VPS 网卡发出，出口带宽才是瓶颈，所以用上行作为“上下行合计”的口径。
-# 流量上限 4×50MB=200MB；20~100 Mbit/s 的 VPS 实际约 25~125MB。结果偏保守时用 aero bw <Mbit/s> 手动设置。
-# net_total_bytes [tx]：默认网卡累计收发字节之和；带参数 tx 时只取发送字节
-# （AERO_BW_STAT_DIR 可指向含 rx_bytes、tx_bytes 的目录，供测试）。
-net_total_bytes() {
-  local dir="${AERO_BW_STAT_DIR:-}" ifc rx tx
-  if [[ -z "$dir" ]]; then
-    ifc=$(ip route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
-    [[ -n "$ifc" ]] && dir="/sys/class/net/$ifc/statistics"
-  fi
-  [[ -n "$dir" && -r "$dir/rx_bytes" && -r "$dir/tx_bytes" ]] || return 1
-  read -r rx <"$dir/rx_bytes" && read -r tx <"$dir/tx_bytes" || return 1
-  [[ "$rx" =~ ^[0-9]+$ && "$tx" =~ ^[0-9]+$ ]] || return 1
-  if [[ "${1:-}" == tx ]]; then echo "$tx"; else echo $((rx + tx)); fi
-}
-
-# 测速会占满上行约 10 秒，会拖慢在线用户：先采样 3 秒，节点有流量（合计 >125KB/s ≈ 1 Mbit/s）就不测。
-# AERO_BW_FORCE=1 跳过这道保护。读不到网卡统计时放行（只告警）。
-bw_node_idle() {
-  [[ "${AERO_BW_FORCE:-}" == 1 ]] && return 0
-  local a b
-  if ! a=$(net_total_bytes); then warn "读不到网卡统计，无法确认节点是否空闲；测速会短暂占满上行"; return 0; fi
-  sleep 3
-  b=$(net_total_bytes) || return 0
-  if (( (b - a) / 3 > 125000 )); then
-    err "节点现在有流量（约 $(( (b - a) * 8 / 3 / 1000000 )) Mbit/s），测速会拖慢在线用户，已取消。请在空闲时再测，或手动设置: aero bw <Mbit/s>（AERO_BW_FORCE=1 可强制测）"
-    return 1
-  fi
-}
-
-# measure_bw：4 条并发连接各自向测速站上传（每条至多 12 秒、50MB），输出稳态上行速率的 90%（Mbit/s）；失败返回 1。
-# 很多 VPS 的限速是“先放行一小段突发、之后限到套餐带宽”，所以不取 curl 的平均速率，而是采样网卡发送字节，
-# 只统计第 3~10 秒（跳过突发）；传输在 12 秒内就结束的快链路（没有限速可看）才用 curl 报告的速率相加。
-# 只测上行：代理的下行与上行载荷最后都从 VPS 网卡发出，出口带宽才是瓶颈，所以用上行作为“上下行合计”的口径。
-# 流量上限 4×50MB=200MB。结果偏保守时用 aero bw <Mbit/s> 手动设置。
-# AERO_BW_SECS 可缩短总时长（测试用，默认 12）。
-measure_bw() {
-  command -v curl >/dev/null 2>&1 || { err "需要 curl 才能测速；也可手动设置: aero bw <Mbit/s>"; return 1; }
-  bw_node_idle || return 1
-  local url="${AERO_BW_UP_URL:-https://speed.cloudflare.com/__up}" n=4 i tmp bps=0 code sp tt long=0 ok=0 mbps
-  local secs="${AERO_BW_SECS:-12}"; [[ "$secs" =~ ^[0-9]+$ ]] && (( secs >= 4 && secs <= 60 )) || secs=12
-  local warm=$((secs / 4)) win=$((secs * 7 / 12)) a="" b=""
-  tmp=$(mktemp -d) || { err "无法创建临时目录"; return 1; }
-  for ((i = 0; i < n; i++)); do
-    # 超时（curl 退出码 28）时仍会给出已传部分的平均速率，所以不因退出码失败；HTTP 状态码单独判断。
-    # 去掉 Expect: 100-continue，否则大请求体超时会得到状态码 100。
-    ( head -c 50000000 /dev/zero 2>/dev/null \
-        | curl -q -sS -m "$secs" -H 'Expect:' -o /dev/null -w '%{http_code} %{speed_upload} %{time_total}' -X POST --data-binary @- "$url" >"$tmp/$i" 2>/dev/null || true ) &
-  done
-  sleep "$warm"; a=$(net_total_bytes tx) || a=""
-  sleep "$win";  b=$(net_total_bytes tx) || b=""
-  wait
-  for ((i = 0; i < n; i++)); do
-    code="" sp="" tt=""; read -r code sp tt <"$tmp/$i" || true   # curl -w 的输出没有换行，read 读到末尾会返回非零但变量已赋值
-    sp=${sp%%.*}; tt=${tt%%.*}
-    [[ "$sp" =~ ^[0-9]+$ && "$tt" =~ ^[0-9]+$ ]] || continue
-    case "$code" in 000 | 100 | 2??) ;; *) continue ;; esac   # 000/100 = 超时中断；3xx/4xx/5xx 的结果没有意义
-    ok=$((ok + 1)); bps=$((bps + sp))
-    (( tt >= secs - 1 )) && long=$((long + 1))
-  done
-  rm -rf "$tmp"
-  if (( ok > 0 && long == ok )) && [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] && (( b > a )); then
-    bps=$(( (b - a) / win ))   # 全程都在传：用网卡稳态速率（含 TLS/TCP 头，略高于载荷，已被 90% 抵消）
-  fi
-  if (( bps <= 0 )); then
-    err "测速失败（本机无法访问测速站？）。可手动设置: aero bw <Mbit/s>"; return 1
-  fi
-  mbps=$(( bps * 8 * 9 / 10 / 1000000 ))
-  (( mbps < 1 )) && mbps=1
-  (( mbps > 1000000 )) && mbps=1000000
-  echo "$mbps"
+# 测速、空闲检查、测速中有人上线即中止等逻辑都在服务端程序里（aero-edge bw measure），这里只是调用：
+# 节点有流量时拒绝测，测速期间有用户上线立即中止；AERO_BW_FORCE=1 只跳过“开始前”的空闲检查。
+bw_measure() {
+  local force=()
+  [[ "${AERO_BW_FORCE:-}" == 1 ]] && force=(-force)
+  "$EDGE" bw measure -config "$CONFIG" -write "${force[@]}"
 }
 
 cmd_bw() {
@@ -542,9 +472,9 @@ cmd_bw() {
       return 0 ;;
     off) cfg_set bw_total_mbps 0 ;;
     measure)
-      local m; m=$(measure_bw) || return 1
-      echo " 实测上行约 ${m} Mbit/s（4 条并发上传的稳态速率的 90%，偏保守；不准可用 aero bw <Mbit/s> 手动设置）"
-      cfg_set bw_total_mbps "$m" ;;
+      echo " 测速中（约 15 秒，至多 200MB 流量；节点有流量或测速中有人上线会自动取消，不写配置）..."
+      local m; m=$(bw_measure) || { err "测速未完成，配置未改动。可手动设置: aero bw <Mbit/s>"; return 1; }
+      echo " 实测上行约 ${m} Mbit/s（稳态速率的 90%，已写入配置；不准可用 aero bw <Mbit/s> 手动设置）" ;;
     *[!0-9]*) err "用法: aero bw [status|off|measure|<Mbit/s>]"; return 1 ;;
     *) local n=$((10#${1:0:8}))   # 按十进制算，最多取 8 位防溢出
        if (( ${#1} > 8 || n < 1 || n > 1000000 )); then err "带宽必须在 1..1000000 Mbit/s 之间（关闭用 aero bw off）"; return 1; fi
