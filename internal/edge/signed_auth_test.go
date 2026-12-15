@@ -286,26 +286,51 @@ func TestLocalDeviceLimitEvictsOldest(t *testing.T) {
 	}
 }
 
-// 带宽令牌桶的键：有 uid 的用户所有连接共用一个桶（与 token 轮换、设备数无关）；没有 uid 的退回按 token。
+// 带宽令牌桶的键：有 uid 的用户所有连接共用一个桶（与 token 轮换无关）；管理员加 adm: 前缀；没有 uid 的退回按 token。
 func TestBandwidthKeyIsPerUID(t *testing.T) {
 	f := newSignedAuthFixture(t)
-	liveConns(t, map[*quic.Conn]bool{})
-	req := func(c *quic.Conn) *http.Request {
-		r := httptest.NewRequest(http.MethodGet, "/x", nil)
-		return r.WithContext(context.WithValue(r.Context(), quicConnKey{}, c))
+	table, err := NewAccountTable("")
+	if err != nil {
+		t.Fatal(err)
 	}
-	c1, c2, c3 := new(quic.Conn), new(quic.Conn), new(quic.Conn)
-	f.qs.connTracker.BindOrVerify(c1, "tok-a", "user_a", 3)
-	f.qs.connTracker.BindOrVerify(c2, "tok-b", "user_a", 3) // 同一用户换了 token（轮换）与设备
-	f.qs.connTracker.BindOrVerify(c3, "tok-c", "", 0)       // 没有 uid 的不透明 token
-	k1, k2 := f.qs.bwKey(req(c1), "tok-a"), f.qs.bwKey(req(c2), "tok-b")
-	if k1 != "uid:user_a" || k1 != k2 {
-		t.Fatalf("同一用户的两条连接应共用一个桶：%q %q", k1, k2)
+	table.SetLocal(localAccountEntries([]UserSub{{Slug: "alice", Token: "local-token-alice", CreatedAt: time.Now().Unix()}}))
+	f.qs.SetAccountTable(table)
+
+	user := &TokenClaims{UID: "user_a", Tier: "standard"}
+	f.qs.bandwidthLimiter = NewFairBandwidthLimiter(0, 1_000_000) // 限速启用时才计算键
+	if k1, k2 := f.qs.bwKey("tok-a", user), f.qs.bwKey("tok-b", user); k1 != "uid:user_a" || k1 != k2 {
+		t.Fatalf("同一用户轮换 token 后应共用一个桶：%q %q", k1, k2)
 	}
-	if k := f.qs.bwKey(req(c3), "tok-c"); k != "tok:tok-c" {
+	if k := f.qs.bwKey("tok-c", &TokenClaims{UID: "user_boss", Tier: "admin"}); k != "adm:user_boss" {
+		t.Fatalf("管理员应使用 adm: 前缀，实际 %q", k)
+	}
+	if k := f.qs.bwKey("local-token-alice", nil); !strings.HasPrefix(k, "uid:edge_") {
+		t.Fatalf("本地用户应按本地 uid 建桶，实际 %q", k)
+	}
+	if k := f.qs.bwKey("bare", nil); k != "tok:bare" {
 		t.Fatalf("无 uid 的 token 应按 token 建桶，实际 %q", k)
 	}
-	if k := f.qs.bwKey(httptest.NewRequest(http.MethodGet, "/x", nil), "tok-d"); k != "tok:tok-d" {
-		t.Fatalf("请求没有 QUIC 连接时应按 token，实际 %q", k)
+	// 出口的跳间凭证没有载荷：整个入口按凭证计为一个“用户”
+	if k := f.qs.bwKey("hop-credential", nil); k != "tok:hop-credential" {
+		t.Fatalf("跳间凭证应按 token 建桶，实际 %q", k)
+	}
+	f.qs.bandwidthLimiter = NewBandwidthLimiter(0)
+	if k := f.qs.bwKey("tok-a", user); k != "" {
+		t.Fatalf("限速未启用时不应计算键，实际 %q", k)
+	}
+}
+
+// bw_total_mbps 的换算与取值范围。
+func TestBWTotalMbpsConfig(t *testing.T) {
+	if got := bwTotalBytesPerSec(20); got != 2_500_000 {
+		t.Fatalf("20 Mbit/s = %d B/s，want 2500000", got)
+	}
+	if got := bwTotalBytesPerSec(0); got != 0 {
+		t.Fatalf("0 应保持不启用，got %d", got)
+	}
+	for _, bad := range []int{-1, maxBWTotalMbps + 1} {
+		if _, err := NewServer(ServerConfig{BWTotalMbps: bad}); err == nil || !strings.Contains(err.Error(), "bw_total_mbps") {
+			t.Fatalf("bw_total_mbps=%d 应被拒绝，err=%v", bad, err)
+		}
 	}
 }

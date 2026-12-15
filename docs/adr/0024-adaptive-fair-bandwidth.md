@@ -28,7 +28,9 @@
 
 ## 实施步骤
 A. 限速器核心（`BandwidthLimiter` 的 fair 模式 + 单测，已完成）。
-B. 接线：配置项 `bw_total`、`bwKey` 带管理员前缀（TCP/UDP 处理函数改用 `authRequestClaims` 的载荷）、`/v1/status` 暴露公平状态。
+B. 接线（已完成）：配置项 `bw_total_mbps`（flag `--bw-total-mbps`，缺省 0 不启用）；`bwKey` 由 `authRequestClaims` 的载荷决定（`adm:`/`uid:`/`tok:` 三种前缀；TCP/UDP/CONNECT-IP 三条数据面共用），不再读连接绑定表；进入/撤销公平模式时各打一行 `[BW] fair sharing ON/OFF` 日志。
+   **不扩展 `/v1/status`**：它是 C6 公开契约（api/edge-public.yaml），加字段属契约变更，另行决定；`FairStats()` 已备好。
+   出口节点收到的是同一个跳间凭证（键为 `tok:<凭证>`），整个入口计为一个“用户”，不做用户间公平；用户级公平在入口执行。
 
 ## 已知的一个周期瞬态
 - 超过 5 秒不活跃的用户回来时，水位里没有算它，其桶在最多 1 个统计周期内可能超额；若水位等于全部可用带宽（独占大户的情形），新来或回来的用户第一秒可拿到约 `avail` 的突发。接受这个瞬态：下一个统计周期重算后收敛，不影响稳态公平。

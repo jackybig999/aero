@@ -49,6 +49,7 @@ func main() {
 	maxConnUser := flag.Int("max-conn-user", 0, "max active tunnels per user token (0=default)")
 	rateIP := flag.Int("rate-ip", 0, "max incoming connections/s/IP (0=default)")
 	bwUser := flag.Int("bw-user", 0, "max bandwidth bytes/s per user (0=unlimited)")
+	bwTotalMbps := flag.Int("bw-total-mbps", 0, "node egress bandwidth in Mbit/s (both directions); >0 enables adaptive fair sharing, admins exempt (0=off)")
 	advHost := flag.String("advertise-host", "", "public advertise host in subscription")
 	coverName := flag.String("cover-name", "CloudEdge CDN", "cover site title")
 	configPath := flag.String("config", "", "path to JSON configuration file")
@@ -83,6 +84,7 @@ func main() {
 		MaxConnUser:     *maxConnUser,
 		RateIP:          *rateIP,
 		BWUser:          *bwUser,
+		BWTotalMbps:     *bwTotalMbps,
 		AdvertiseHost:   *advHost,
 		CoverName:       *coverName,
 		WarpProxy:       *warpProxy,

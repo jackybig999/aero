@@ -345,6 +345,7 @@ func (l *BandwidthLimiter) tickLocked(now time.Time) {
 	}
 	l.fair.aggRate = agg
 	l.fair.active = len(users)
+	was := l.fair.congested
 	if agg >= l.total*fairTriggerFrac {
 		l.fair.overTicks++
 		if l.fair.overTicks >= fairEnterTicks {
@@ -355,6 +356,10 @@ func (l *BandwidthLimiter) tickLocked(now time.Time) {
 		if agg < l.total*fairReleaseFrac {
 			l.fair.congested = false
 		}
+	}
+	if was != l.fair.congested { // 只在进入/撤销时各打一行，便于运维判断是否在限速
+		log.Printf("[BW] fair sharing %s: aggregate %.0f B/s of %.0f B/s, %d active user(s)",
+			map[bool]string{true: "ON", false: "OFF"}[l.fair.congested], agg, l.total, len(users))
 	}
 	if !l.fair.congested || len(users) == 0 {
 		l.fair.level = 0

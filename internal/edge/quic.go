@@ -1661,12 +1661,12 @@ var relayBufPool = sync.Pool{
 }
 
 func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request) {
-	token, ok := s.authRequest(w, r)
+	token, claims, ok := s.authRequestClaims(w, r)
 	if !ok {
 		return
 	}
 	usage := s.usageCell(token) // relay 计 payload 字节（不含 IP/传输层头）
-	bwKey := s.bwKey(r, token)
+	bwKey := s.bwKey(token, claims)
 
 	target := strings.TrimPrefix(r.RequestURI, "//")
 	if target == "" || !strings.Contains(target, ":") {
@@ -1865,12 +1865,12 @@ func closeWriteSide(c net.Conn) {
 }
 
 func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
-	token, ok := s.authRequest(w, r)
+	token, claims, ok := s.authRequestClaims(w, r)
 	if !ok {
 		return
 	}
 	usage := s.usageCell(token) // relay 计 payload 字节（不含 IP/传输层头）
-	bwKey := s.bwKey(r, token)
+	bwKey := s.bwKey(token, claims)
 
 	origHost := r.Host
 	r.Host = "placeholder"
@@ -2271,7 +2271,7 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	var packetConn IPPacketConn = conn
 	if s.bandwidthLimiter.Enabled() {
 		// 与 TCP/UDP 相同：按 bwKey 限速，上下行都计入同一个令牌桶。
-		packetConn = &limitedIPConn{IPPacketConn: conn, ctx: r.Context(), token: s.bwKey(r, token), limiter: s.bandwidthLimiter}
+		packetConn = &limitedIPConn{IPPacketConn: conn, ctx: r.Context(), token: s.bwKey(token, claims), limiter: s.bandwidthLimiter}
 	}
 	binding := GlobalTunnelBinding{Token: token, IPv4: assignedPrefix.Addr(), Conn: packetConn, usage: s.usageCell(token)}
 	if assignedIPv6.IsValid() {
@@ -2295,16 +2295,28 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	<-r.Context().Done()
 }
 
-// bwKey 返回带宽令牌桶的键：连接已绑定 uid 时所有设备与连接共用 "uid:<uid>" 一个桶（每用户限速，
-// 签名 token 24 小时轮换、多设备也不会各得一份额度）；没有 uid 的不透明 token 退回按 token（键加 "tok:" 前缀）。
-func (s *QUICServer) bwKey(r *http.Request, token string) string {
-	if qc, _ := r.Context().Value(quicConnKey{}).(*quic.Conn); qc != nil && s.connTracker != nil {
-		if uid, _ := s.connTracker.Limits(qc); uid != "" {
-			return "uid:" + uid
-		}
+// bwKey 返回带宽令牌桶的键，由本次请求验签得到的载荷决定（不读连接绑定表）：
+//   - 管理员（签名 token 的 tier=="admin"）："adm:<uid>"，只计量、从不限速（ADR-0024）；
+//   - 有 uid 的用户："uid:<uid>"，所有设备与连接共用一个桶（签名 token 24 小时轮换、多设备也不会各得一份额度）；
+//   - 没有 uid 的不透明 token 与出口的跳间凭证："tok:<token>"（出口上整个入口计为一个“用户”，不做用户间公平）。
+//
+// 三种前缀分开命名空间，token 的内容不可能撞上用户桶。
+func (s *QUICServer) bwKey(token string, claims *TokenClaims) string {
+	if !s.bandwidthLimiter.Enabled() {
+		return "" // 限速未启用：不必为每个请求计算键（TakeContext 对空键直接放行）
 	}
-	return "tok:" + token // 与 "uid:" 前缀分开命名空间，不透明 token 的内容不可能撞上用户桶
+	uid, _ := s.deviceIdentity(token, claims)
+	switch {
+	case uid != "" && claims != nil && claims.Tier == adminTier:
+		return adminKeyPrefix + uid
+	case uid != "":
+		return "uid:" + uid
+	}
+	return "tok:" + token
 }
+
+// adminTier 是不受带宽限制的签名 token 档位（中台给员工签发的 tier，internal/sub token_issuer）。
+const adminTier = "admin"
 
 // defaultLocalMaxDevices 是独立模式（节点控制台创建的本地用户，不透明 token）的缺省设备数上限。
 // 与中台签发 token 的缺省值一致（internal/sub defaultMaxDevices）；用户要求每个用户最多 3 台设备。

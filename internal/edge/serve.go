@@ -58,6 +58,7 @@ type ServerConfig struct {
 	MaxConnUser                int    `json:"max_conn_user"`                // max tunnels per user
 	RateIP                     int    `json:"rate_ip"`                      // new conns/s/IP
 	BWUser                     int    `json:"bw_user"`                      // bytes/s per token
+	BWTotalMbps                int    `json:"bw_total_mbps,omitempty"`      // 节点出口可用带宽（Mbit/s，上下行合计）；>0 启用自适应公平（ADR-0024），缺省 0 不启用
 	CongestionControl          string `json:"congestion_control,omitempty"` // lossy（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制，ADR-0019；节点用 aero cc cubic 回退
 	AdvertiseHost              string `json:"advertise_host"`               // host in subscription
 	CoverName                  string `json:"cover_name"`                   // cover site title
@@ -192,9 +193,18 @@ const maxRSessions = 16
 func validRSessions(n int) bool { return n >= 0 && n <= maxRSessions }
 
 // NewServer creates a new Server instance from ServerConfig
+// maxBWTotalMbps 是 bw_total_mbps 的上限（Mbit/s，即 1 Tbit/s）：拒绝明显的误配，也保证换算不溢出。
+const maxBWTotalMbps = 1_000_000
+
+// bwTotalBytesPerSec 把 bw_total_mbps（Mbit/s）换算成字节/秒（1 Mbit/s = 125000 B/s）；0 表示不启用。
+func bwTotalBytesPerSec(mbps int) int { return mbps * 125_000 }
+
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if !validRSessions(cfg.ConnectIPRSessions) {
 		return nil, fmt.Errorf("invalid connect_ip_r_sessions %d: must be 1..%d (or unset)", cfg.ConnectIPRSessions, maxRSessions)
+	}
+	if cfg.BWTotalMbps < 0 || cfg.BWTotalMbps > maxBWTotalMbps {
+		return nil, fmt.Errorf("invalid bw_total_mbps %d: must be 0 (off) or 1..%d", cfg.BWTotalMbps, maxBWTotalMbps)
 	}
 	// 0. Multi-hop Role 与跳间凭证校验 (P7 规范)
 	role := strings.ToLower(strings.TrimSpace(cfg.Role))
@@ -423,7 +433,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		maxConnUser = maxConn
 	}
 	connLimit := NewConnLimiter(maxConn, maxConnUser)
-	bwLimit := NewBandwidthLimiter(cfg.BWUser)
+	bwLimit := NewFairBandwidthLimiter(cfg.BWUser, bwTotalBytesPerSec(cfg.BWTotalMbps))
 	dialGuard := NewDialGuard(256)
 	if role == "egress" {
 		dialGuard.perTokMax = 256 // 同上：共用凭证下按 token 的拨号上限放宽到并发总量
