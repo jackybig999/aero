@@ -435,3 +435,47 @@ func TestConnectIPRSessionsConfig(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// bw_total_mbps（ADR-0024）：命令行校验、读取默认值、check 报告。
+func TestBWTotalMbpsConfigCLI(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "edge.json")
+	if err := os.WriteFile(path, []byte(`{"data_dir":"`+dir+`","metering_key":"mk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := ConfigGet(path, "bw_total_mbps"); err != nil || v != "0" {
+		t.Fatalf("未设置时应为 0（关闭）：%q %v", v, err)
+	}
+	for _, bad := range []string{"-1", "abc", "1.5", "1000001", ""} {
+		if _, err := ConfigSet(path, "bw_total_mbps", bad); err == nil {
+			t.Errorf("bw_total_mbps=%q 应被拒绝", bad)
+		}
+	}
+	if v, _ := ConfigGet(path, "bw_total_mbps"); v != "0" {
+		t.Fatalf("非法取值不应写入：%q", v)
+	}
+	for _, good := range []string{"20", "0", "1000000"} {
+		if _, err := ConfigSet(path, "bw_total_mbps", good); err != nil {
+			t.Fatalf("bw_total_mbps=%s: %v", good, err)
+		}
+		if v, _ := ConfigGet(path, "bw_total_mbps"); v != good {
+			t.Fatalf("写入 %s 后读到 %q", good, v)
+		}
+	}
+	// 文件里是非法值：读取报错，check 报 FAIL
+	if err := os.WriteFile(path, []byte(`{"data_dir":"`+dir+`","bw_total_mbps":-3}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfigGet(path, "bw_total_mbps"); err == nil {
+		t.Fatal("文件里的非法值应报错")
+	}
+	var failed bool
+	for _, it := range CheckNode(path) {
+		if it.Name == "bw_total_mbps" && it.Level == "FAIL" {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatal("check 应对非法 bw_total_mbps 报 FAIL")
+	}
+}

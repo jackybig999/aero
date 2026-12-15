@@ -34,7 +34,7 @@ var (
 const minAdminKeyLen = 32
 
 // configKeys 是允许经命令行修改的配置项（其余配置由 edge 自己维护）。
-var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "connect_ip_r_sessions", "token_issuer", "congestion_control", "feed_url", "feed_key"}
+var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "congestion_control", "feed_url", "feed_key"}
 
 func readConfigMap(path string) (map[string]any, error) {
 	m := map[string]any{}
@@ -133,6 +133,12 @@ func ConfigSet(path, key, value string) (string, error) {
 			return "", fmt.Errorf("connect_ip_r_sessions must be an integer 1..%d", maxRSessions)
 		}
 		m[key] = n
+	case "bw_total_mbps": // ADR-0024：节点出口可用带宽（Mbit/s，上下行合计）；0 关闭自适应公平
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 || n > maxBWTotalMbps {
+			return "", fmt.Errorf("bw_total_mbps must be an integer 0..%d (0 = off)", maxBWTotalMbps)
+		}
+		m[key] = n
 	case "usage_api", "remote_admin_v1", "connect_ip":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -181,6 +187,15 @@ func ConfigGet(path, key string) (string, error) {
 			return strconv.Itoa(int(v)), nil
 		}
 		return "", fmt.Errorf("connect_ip_r_sessions has invalid value %v in %s (must be an integer 1..%d)", raw, path, maxRSessions)
+	case "bw_total_mbps": // 未设置视为 0（关闭）；文件里是非法值时报错（节点不会用它启动）
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			return "0", nil
+		}
+		if v, isNum := raw.(float64); isNum && v == float64(int(v)) && v >= 0 && int(v) <= maxBWTotalMbps {
+			return strconv.Itoa(int(v)), nil
+		}
+		return "", fmt.Errorf("bw_total_mbps has invalid value %v in %s (must be an integer 0..%d)", raw, path, maxBWTotalMbps)
 	case "domain", "listen", "admin_key", "usage_api", "remote_admin_v1", "connect_ip", "metering_key", "node_id", "cert_file", "key_file", "data_dir", "feed_url":
 		if v, ok := m[key]; ok && v != nil {
 			return fmt.Sprint(v), nil
@@ -250,6 +265,14 @@ func CheckNode(path string) []CheckItem {
 		add("OK", "connect_ip_r_sessions", "%d (default)", defaultRSessions)
 	} else {
 		add("OK", "connect_ip_r_sessions", "%d", cfg.ConnectIPRSessions)
+	}
+	switch {
+	case cfg.BWTotalMbps < 0 || cfg.BWTotalMbps > maxBWTotalMbps:
+		add("FAIL", "bw_total_mbps", "%d is invalid (aero-edge config set bw_total_mbps 0..%d)", cfg.BWTotalMbps, maxBWTotalMbps)
+	case cfg.BWTotalMbps == 0:
+		add("OK", "bw_total_mbps", "off (no bandwidth sharing; aero bw measure to enable)")
+	default:
+		add("OK", "bw_total_mbps", "%d Mbit/s (fair sharing starts above 85%% utilisation; admins exempt)", cfg.BWTotalMbps)
 	}
 	if validRSessions(cfg.ConnectIPRSessions) {
 		add("OK", "r_sessions_capacity", "%s", rSessionsCapacity(cfg))

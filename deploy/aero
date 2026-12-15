@@ -260,27 +260,43 @@ cmd_admin() {
 
 cmd_setup() {
   need_root
-  echo -e "${C}== 1/6 域名${N}"
+  echo -e "${C}== 1/7 域名${N}"
   local d; d=$(cfg_get domain)
   if [[ -z "$d" || -n "${AERO_DOMAIN:-}" && "${AERO_DOMAIN:-}" != "$d" ]]; then cmd_domain "" norestart; else ok "域名: $d（修改: aero domain <域名>）"; fi
-  echo -e "${C}== 2/6 证书${N}"
+  echo -e "${C}== 2/7 证书${N}"
   cmd_cert || true
-  echo -e "${C}== 3/6 WARP（可选）${N}"
+  echo -e "${C}== 3/7 WARP（可选）${N}"
   if command -v warp-cli >/dev/null || confirm "是否安装官方 WARP（用于保护出口 IP，可稍后用 aero warp install）?"; then
     warp_install || true
     if command -v warp-cli >/dev/null && confirm "让 edge 使用 WARP（仅 AI 场景）?"; then cfg_set warp ai; fi
   fi
-  echo -e "${C}== 4/6 端口${N}"
+  echo -e "${C}== 4/7 端口${N}"
   [[ -n "$(cfg_get listen)" ]] || cfg_set listen 443
   echo " 主端口 $(cfg_get listen)（被其他程序占用时自动轮试 2083/2087/8443/...）"
-  echo -e "${C}== 5/6 管理密钥${N}"
+  echo -e "${C}== 5/7 管理密钥${N}"
   local k; k=$(cfg_get admin_key)
   if [[ ${#k} -lt 32 ]]; then cmd_key norestart; else ok "已有管理密钥（${#k} 位，仅供中台与脚本调用，不用于登录控制台）"; fi
-  echo -e "${C}== 6/6 控制台管理员账号${N}"
+  echo -e "${C}== 6/7 控制台管理员账号${N}"
   if "$EDGE" admin show -config "$CONFIG" >/dev/null 2>&1; then
     ok "已有控制台管理员账号（查看: aero admin show；重置密码: aero admin passwd）"
   else
     cmd_admin init || warn "创建失败：稍后执行 aero admin init"
+  fi
+  echo -e "${C}== 7/7 带宽（可选）${N}"
+  if [[ "${AERO_BW:-}" == off ]]; then
+    echo " 已按 AERO_BW=off 跳过；稍后可执行 aero bw measure"
+  elif [[ "${AERO_BW:-}" =~ ^[1-9][0-9]{0,6}$ ]] && (( AERO_BW <= 1000000 )); then
+    cfg_set bw_total_mbps "$AERO_BW" && ok "带宽共享: ${AERO_BW} Mbit/s（来自 AERO_BW；修改: aero bw）" || warn "写入带宽配置失败：稍后执行 aero bw"
+  elif [[ "$(cfg_get bw_total_mbps)" =~ ^0?$ ]]; then
+    if confirm "测一次本机上行带宽并写入配置（约 10 秒，至多消耗 200MB 流量；用户很多、带宽吃紧时才会按活跃用户公平限速，管理员不限）?"; then
+      local m; if m=$(measure_bw); then
+        cfg_set bw_total_mbps "$m" && ok "带宽共享: ${m} Mbit/s（实测的 90%，偏保守；修改: aero bw）" || warn "写入带宽配置失败：稍后执行 aero bw"
+      fi
+    else
+      echo " 已跳过；稍后可执行 aero bw measure"
+    fi
+  else
+    ok "带宽共享: $(cfg_get bw_total_mbps) Mbit/s（修改: aero bw）"
   fi
   check_and_restart
 }
@@ -435,6 +451,63 @@ cmd_rs() {
   check_and_restart && echo " 多条 R 会话数已设为: $(cfg_get connect_ip_r_sessions)；订阅会下发给客户端，客户端自动跟随（需要客户端为 1.5.2 及以上）。"
 }
 
+# 节点出口带宽（ADR-0024，节点配置 bw_total_mbps，Mbit/s，上下行合计，0 = 关闭）：
+# 用户很少时谁都不限速；聚合速率连续达到该带宽的 85% 才开始按活跃用户公平分配，管理员不限。
+# 装好后测一次上行带宽写进配置即可（aero bw measure）；VPS 换套餐或带宽变了再测一次。
+# measure_bw：4 条并发连接各自向测速站上传（每条至多 10 秒、50MB），把各条速率相加，按 90% 取整输出 Mbit/s；失败返回 1。
+# 并发且按时间封顶，避免单条连接还在慢启动就传完而测低（测低会让单个用户在较低速率就触发限速）。
+# 只测上行：代理的下行与上行载荷最后都从 VPS 网卡发出，出口带宽才是瓶颈，所以用上行作为“上下行合计”的口径。
+# 流量上限 4×50MB=200MB；20~100 Mbit/s 的 VPS 实际约 25~125MB。结果偏保守时用 aero bw <Mbit/s> 手动设置。
+measure_bw() {
+  command -v curl >/dev/null 2>&1 || { err "需要 curl 才能测速；也可手动设置: aero bw <Mbit/s>"; return 1; }
+  local url="${AERO_BW_UP_URL:-https://speed.cloudflare.com/__up}" n=4 i tmp bps=0 code sp mbps
+  tmp=$(mktemp -d) || { err "无法创建临时目录"; return 1; }
+  for ((i = 0; i < n; i++)); do
+    # 超时（curl 退出码 28）时仍会给出已传部分的平均速率，所以不因退出码失败；HTTP 状态码单独判断
+    ( head -c 50000000 /dev/zero 2>/dev/null \
+        | curl -q -sS -m 10 -o /dev/null -w '%{http_code} %{speed_upload}' -X POST --data-binary @- "$url" >"$tmp/$i" 2>/dev/null || true ) &
+  done
+  wait
+  for ((i = 0; i < n; i++)); do
+    code="" sp=""; read -r code sp <"$tmp/$i" || true   # curl -w 的输出没有换行，read 读到末尾会返回非零但变量已赋值
+    sp=${sp%%.*}
+    [[ "$sp" =~ ^[0-9]+$ ]] || continue
+    case "$code" in 000 | 2??) bps=$((bps + sp)) ;; esac   # 000 = 超时中断；3xx/4xx/5xx 的结果没有意义
+  done
+  rm -rf "$tmp"
+  if (( bps <= 0 )); then
+    err "测速失败（本机无法访问测速站？）。可手动设置: aero bw <Mbit/s>"; return 1
+  fi
+  mbps=$(( bps * 8 * 9 / 10 / 1000000 ))
+  (( mbps < 1 )) && mbps=1
+  (( mbps > 1000000 )) && mbps=1000000
+  echo "$mbps"
+}
+
+cmd_bw() {
+  need_root
+  case "${1:-}" in
+    status|"")
+      local v; v=$(cfg_get bw_total_mbps)
+      if [[ "${v:-0}" == 0 ]]; then
+        echo " 带宽共享: 关闭（不限速）。aero bw measure 测一次上行带宽并启用，或 aero bw <Mbit/s> 手动设置"
+      else
+        echo " 带宽共享: 节点出口 ${v} Mbit/s（聚合速率连续达到 85% 才按活跃用户公平分配，管理员不限；aero bw measure 重新测速，aero bw off 关闭）"
+      fi
+      return 0 ;;
+    off) cfg_set bw_total_mbps 0 ;;
+    measure)
+      local m; m=$(measure_bw) || return 1
+      echo " 实测上行约 ${m} Mbit/s（4 条并发上传 10 秒的 90%，偏保守；不准可用 aero bw <Mbit/s> 手动设置）"
+      cfg_set bw_total_mbps "$m" ;;
+    *[!0-9]*) err "用法: aero bw [status|off|measure|<Mbit/s>]"; return 1 ;;
+    *) local n=$((10#${1:0:8}))   # 按十进制算，最多取 8 位防溢出
+       if (( ${#1} > 8 || n < 1 || n > 1000000 )); then err "带宽必须在 1..1000000 Mbit/s 之间（关闭用 aero bw off）"; return 1; fi
+       cfg_set bw_total_mbps "$n" ;;
+  esac
+  check_and_restart && echo " 带宽共享已设为: $(cfg_get bw_total_mbps) Mbit/s（0 为关闭）。"
+}
+
 cmd_menu() {
   if [[ ! -t 0 || ! -t 1 ]]; then usage; return 0; fi   # 非交互（管道、自动化）只打印用法，不挂起等待输入
   need_root
@@ -457,6 +530,7 @@ cmd_menu() {
     menu_item 9 "全局隧道开关（CONNECT-IP）"
     menu_item 10 "拥塞控制开关（lossy / cubic，长距离有丢包的链路选 lossy）"
     menu_item 18 "多条 R 会话数（缓解丢包造成的页面转圈；订阅下发，客户端自动跟随）"
+    menu_item 19 "节点出口带宽（用户很少时不限速，带宽吃紧时才公平分配；可自动测速）"
     menu_item 11 "WARP 管理"
     menu_item 12 "重置管理密钥（中台与脚本调用用）"
     menu_item 17 "控制台管理员账号（查看用户名 / 重置密码）"
@@ -468,7 +542,7 @@ cmd_menu() {
     printf " ${R}%3s.${N} ${R}%s${N}\n" 16 "卸载 AERO Edge"
     menu_item 0 "退出"
     echo
-    read -r -p "请选择 [0-18]: " c </dev/tty || { echo; return 0; }
+    read -r -p "请选择 [0-19]: " c </dev/tty || { echo; return 0; }
     case "$c" in
       1) menu_run setup ;;
       2) menu_run status ;;
@@ -492,6 +566,9 @@ cmd_menu() {
       18) echo " 当前: $(cfg_get connect_ip_r_sessions)（1 即单条；建议 4~6；每台设备占 1+N 条会话，N=6 时约容纳 585 台）"
           read -r -p "新的会话数 [1-16，直接回车取消]: " n </dev/tty || n=""
           [[ -n "$n" ]] && menu_run rs "$n" || true ;;
+      19) echo " 当前: $(cfg_get bw_total_mbps) Mbit/s（0 为关闭）"
+          read -r -p "输入 Mbit/s、measure（自动测速）、off（关闭），回车取消: " n </dev/tty || n=""
+          [[ -n "$n" ]] && menu_run bw "$n" || true ;;
       12) confirm "重置管理密钥（旧密钥立即失效，已登记该节点的中台需同步）?" && menu_run key || true ;;
       13) menu_run info ;;
       14) menu_run net ;;
@@ -567,6 +644,8 @@ usage() {
   tunnel [on|off]    全局隧道 CONNECT-IP（关闭后不建 TUN、不改宿主，只提供 TCP/UDP 代理）
   cc [lossy|cubic]   拥塞控制：lossy（默认）对随机丢包不敏感，适合长距离、有丢包的链路；cubic 为上游行为，用于回退
   rs [1..16]         多条 R 会话数：同一连接上开 N 条会话分摊网页 TCP，缓解丢包造成的页面转圈（缺省 1；建议 4~6；订阅下发给客户端）
+  bw [status|measure|off|<Mbit/s>]
+                     节点出口带宽：measure 测一次上行并写入配置；用户很少时不限速，聚合速率连续达到该带宽的 85% 才按活跃用户公平分配，管理员不限
   key                生成新的管理密钥（仅供中台与脚本调用）
   admin [init|passwd|show]
                      控制台管理员账号：创建 / 重置密码 / 查看用户名
@@ -595,6 +674,7 @@ case "${1:-menu}" in
   tunnel) cmd_tunnel "${2:-}" ;;
   cc) cmd_cc "${2:-}" ;;
   rs) cmd_rs "${2:-}" ;;
+  bw) cmd_bw "${2:-}" ;;
   key) cmd_key ;;
   admin) cmd_admin "${@:2}" ;;
   start|restart) need_root; check_and_restart ;;
