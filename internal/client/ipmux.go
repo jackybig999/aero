@@ -56,20 +56,21 @@ func muxPutBuf(b []byte) {
 
 // aiLink 是一条已接入的 ai 会话及其上行队列。
 type aiLink struct {
-	idx  int // 槽位序号（0 是必须成功的那条）；对应请求头 Aero-Class-Index
-	conn IPPacketConn
-	addr netip.Addr // ai 会话的地址（源地址改写的目标）
-	gen  uint64     // 链路代次：全局递增，从 1 开始；固定在 R 上的流记着自己的代次，链路被替换后旧流不能续传
-	tx   chan []byte
-	done chan struct{}
-	once sync.Once
-	up   atomic.Uint64 // 经这条链路上行的包数（诊断与测试：确认流确实分摊到了各条链路）
+	idx      int // 槽位序号（0 是必须成功的那条）；对应请求头 Aero-Class-Index
+	conn     IPPacketConn
+	addr     netip.Addr // ai 会话的地址（源地址改写的目标）
+	draining bool       // 正在被回收（ADR-0025）：不再接新连接（不在 linkSet.gens 里），已固定在它上面的流照常走；受 ipMux.mu 保护
+	gen      uint64     // 链路代次：全局递增，从 1 开始；固定在 R 上的流记着自己的代次，链路被替换后旧流不能续传
+	tx       chan []byte
+	done     chan struct{}
+	once     sync.Once
+	up       atomic.Uint64 // 经这条链路上行的包数（诊断与测试：确认流确实分摊到了各条链路）
 }
 
 // linkSet 是某一时刻可用的 ai 链路快照，创建后不可变，由 ipMux 原子发布：上行热路径无锁读取。
 type linkSet struct {
-	links []*aiLink // 按槽位升序
-	gens  []uint64  // 与 links 同序，交给分类器选链路
+	links []*aiLink // 按槽位升序，含正在回收的链路（已固定的流要靠它找到链路）
+	gens  []uint64  // 可接新连接的链路代次（不含正在回收的），交给分类器选链路
 }
 
 func (ls *linkSet) byGen(gen uint64) *aiLink {
@@ -178,7 +179,9 @@ func (m *ipMux) publishLocked() {
 			ls = &linkSet{}
 		}
 		ls.links = append(ls.links, l)
-		ls.gens = append(ls.gens, l.gen)
+		if !l.draining {
+			ls.gens = append(ls.gens, l.gen)
+		}
 	}
 	m.set.Store(ls)
 }

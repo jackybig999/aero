@@ -394,3 +394,59 @@ func TestPickGenStableAndBalanced(t *testing.T) {
 		}
 	}
 }
+
+// ADR-0025：回收中的链路不接新连接，但已固定在它上面的流照常收发（不 RST）；撤下之后那些流才收到 RST。
+func TestMuxDrainingLinkKeepsExistingFlowsButTakesNoNewOnes(t *testing.T) {
+	f := newMultiLinkFixture(t, 3)
+	// 先让一批流固定下来
+	pinned := map[uint16]int{}
+	for i := 0; i < 90; i++ {
+		sport := uint16(46000 + i)
+		slot, _ := f.send(t, tcpWithFlags(natTun, otherHost, sport, 443, fSYN, 0))
+		pinned[sport] = slot
+	}
+	if !f.m.SetDraining(2, true) {
+		t.Fatal("SetDraining 找不到槽位 2")
+	}
+	// 新连接一条也不会去槽位 2
+	for i := 0; i < 120; i++ {
+		slot, _ := f.send(t, tcpWithFlags(natTun, otherHost, uint16(47000+i), 443, fSYN, 0))
+		if slot == 2 || slot < 0 {
+			t.Fatalf("新连接 %d 落到了 %d（回收中的槽位 2 不应接新连接）", i, slot)
+		}
+	}
+	// 已固定在槽位 2 上的流照常走，不 RST
+	n := 0
+	for sport, slot := range pinned {
+		if slot != 2 {
+			continue
+		}
+		n++
+		if got, reply := f.send(t, tcpWithFlags(natTun, otherHost, sport, 443, fACK, 100)); got != 2 || reply != nil {
+			t.Fatalf("回收中槽位上的流 %d 被改道或 RST：slot=%d reply=%v", sport, got, reply)
+		}
+	}
+	if n == 0 {
+		t.Fatal("夹具里没有流落在槽位 2 上，用例无效")
+	}
+	// 恢复后又能接新连接
+	f.m.SetDraining(2, false)
+	got2 := false
+	for i := 0; i < 200 && !got2; i++ {
+		slot, _ := f.send(t, tcpWithFlags(natTun, otherHost, uint16(48000+i), 443, fSYN, 0))
+		got2 = slot == 2
+	}
+	if !got2 {
+		t.Fatal("恢复后槽位 2 应重新接新连接")
+	}
+	// 撤下之后，固定在它上面的老流收到 RST（这就是为什么撤下前必须确认没有固定的流）
+	f.m.RemoveSlot(2)
+	for sport, slot := range pinned {
+		if slot == 2 {
+			if _, reply := f.send(t, tcpWithFlags(natTun, otherHost, sport, 443, fACK, 100)); !isRST(reply) {
+				t.Fatalf("撤下后老流 %d 应收到 RST", sport)
+			}
+			break
+		}
+	}
+}

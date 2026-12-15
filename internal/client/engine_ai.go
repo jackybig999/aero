@@ -40,6 +40,9 @@ var (
 
 const transportCap = "capsule"
 
+// errSlotRemoved 表示拨号完成时该槽位已被自动回收（ADR-0025），拨到的连接已关闭，不是故障。
+var errSlotRemoved = errors.New("ai slot removed by auto-scale")
+
 // rSessionsEnv 可显式限制客户端的 ai 会话数上限（ADR-0023）。缺省（未设置）不限制：上限取 maxNodeRSessions，
 // 实际条数完全由节点订阅里的 r_sessions 决定，用户无需配置；显式设置时取值钳到 1..maxNodeRSessions（设 1 可强制只用一条），
 // 无法解析的值保守按 1（用户想限制但写错了，不放大）。
@@ -90,7 +93,8 @@ type aiChannel struct {
 	state     string
 	reason    string
 	mux       *ipMux                     // 当前隧道的复用层；节点不支持 capsule 或没有隧道时为 nil
-	slots     int                        // 当前复用层要开的会话数（槽位 0..slots-1）
+	slots     int                        // 当前复用层要开的会话数（槽位 0..slots-1）；自动模式下随连接数增减，不超过 cap
+	cap       int                        // 会话数上限：客户端上限与节点订阅 r_sessions 的较小者（ADR-0025）
 	redialing map[redialKey]*redialToken // 正在重拨的槽位及其协程的令牌（每个复用层的每个槽位最多一个重拨协程）
 }
 
@@ -302,12 +306,17 @@ func (e *Engine) wrapAI(ctx context.Context, d IPPacketConn, prefix netip.Prefix
 	if !e.ai.publish(ctx, m) { // 已取消：不登记也不拨号，交给调用方的中止路径关闭
 		return m
 	}
-	slots := e.aiSlotCount()
+	capN := e.aiSlotCount()
+	slots := capN                                     // 连上时按上限开满；空闲久了由自动增减回收（ADR-0025）
+	auto := autoRSessionsEnabled() && capN > autoMinR // 上限不超过回收下限时没有可回收的
 	e.ai.mu.Lock()
 	if e.ai.mux == m {
-		e.ai.slots = slots
+		e.ai.slots, e.ai.cap = slots, capN
 	}
 	e.ai.mu.Unlock()
+	if auto { // 控制协程在槽位 0 接入前、用户开关关闭时自己跳过，所以这里无条件启动：首拨失败后靠重拨恢复、隧道建立后再打开通道也都会生效
+		e.startAIAutoScale(m)
+	}
 	if !e.ai.enabled.Load() {
 		e.aiCls.enabled.Store(false)
 		e.ai.setFor(m, AIChannelOff, "")
@@ -324,7 +333,7 @@ func (e *Engine) wrapAI(ctx context.Context, d IPPacketConn, prefix netip.Prefix
 		tr.note("ai=up")
 		e.aiAttached(m)
 		e.startAIExtraSlots(m)
-		tr.note("ai_slots=%d", slots)
+		tr.note("ai_slots=%d ai_cap=%d auto=%v", slots, capN, auto)
 	}
 	return m
 }
@@ -358,6 +367,13 @@ func (e *Engine) dialAIOnce(ctx context.Context, m *ipMux, idx int) error {
 	conn, addr, err := dialAIFn(dctx, m.carrier, idx)
 	if err != nil {
 		return err
+	}
+	e.ai.mu.Lock()
+	stale := idx > 0 && (e.ai.mux != m || idx >= e.ai.slots)
+	e.ai.mu.Unlock()
+	if stale { // 拨号期间槽位被自动回收：不接入（接入再撤下会让刚固定上去的流收到 RST）
+		_ = conn.Close()
+		return errSlotRemoved
 	}
 	return m.AttachAI(idx, conn, addr)
 }
@@ -480,11 +496,15 @@ func (e *Engine) startAIRedial(m *ipMux, idx int, first time.Duration) {
 			}
 			e.ai.mu.Lock()
 			current := e.ai.mux == m
+			within := idx < e.ai.slots // 自动回收（ADR-0025）后超出当前条数的槽位不再拨
 			e.ai.mu.Unlock()
-			if !current || !e.ai.enabled.Load() || m.AILinkUp(idx) {
+			if !current || !within || !e.ai.enabled.Load() || m.AILinkUp(idx) {
 				return
 			}
 			err := e.dialAIOnce(ctx, m, idx)
+			if errors.Is(err, errSlotRemoved) {
+				return
+			}
 			if err == nil {
 				// 先放开单飞再复查：拨号成功到这里之间新链路若已失败，aiLinkLost 看到“正在重拨”会直接返回，
 				// 不放开就会永远断着。放开用本协程的令牌，之后 defer 里的 release 不会误删后来者的登记。
@@ -518,6 +538,7 @@ func (e *Engine) resetAIState() {
 	e.ai.mu.Lock()
 	e.ai.mux = nil
 	e.ai.slots = 0
+	e.ai.cap = 0
 	e.ai.state, e.ai.reason = "", ""
 	e.ai.redialing = nil
 	e.ai.mu.Unlock()

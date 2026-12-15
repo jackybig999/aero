@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -114,6 +115,9 @@ func startAIHarnessErr(t *testing.T, transports []string, enabled bool, aiErr er
 func startAIHarnessSlots(t *testing.T, transports []string, enabled bool, aiErr error, nodeR int, slotErr func(idx int) error) *aiHarness {
 	t.Helper()
 	h := &aiHarness{aiAddr: natAI, dev: newMockTunDevWithCapture(), perSlot: map[int]*fakeConn{}}
+	if os.Getenv(rAutoEnv) == "" {
+		t.Setenv(rAutoEnv, "0") // 缺省关闭自动增减：旧用例按“开满上限”断言；自动增减的用例自己先设 AERO_R_AUTO=1
+	}
 	if slotErr != nil {
 		h.setSlotErr(slotErr)
 	}
