@@ -57,6 +57,16 @@ func (e *Engine) startReconnector(ctx context.Context, stack *StackEngine, host 
 				if ctx.Err() != nil || errors.Is(err, errReconnectAborted) {
 					return
 				}
+				if errors.Is(err, ErrDeviceKicked) {
+					// 被同用户较新设备顶替：停止自动重连（再拨会反过来顶掉别的设备），等用户手动重连解除熔断。
+					e.setDeviceKickedError()
+					log.Printf("[ENGINE] reconnect paused: %v", err)
+					if !waitDeviceKickCleared(ctx) {
+						return
+					}
+					backoff = reconnectMinBackoff
+					continue
+				}
 				// 抖动避免 edge 重启后大量客户端同时重连
 				wait := backoff/2 + rand.N(backoff/2+1)
 				if rej, ok := asRejection(err); ok {
@@ -181,4 +191,29 @@ func (e *Engine) rejectionWait(ctx context.Context, r *EdgeRejectError, wait tim
 		return max(wait, nodeUnavailableRetry)
 	}
 	return wait
+}
+
+// setDeviceKickedError 把“被较新设备顶替”写入最后错误，界面据此提示手动重连。
+func (e *Engine) setDeviceKickedError() {
+	e.lastErrMu.Lock()
+	e.lastErr = ErrDeviceKicked.Error()
+	e.lastErrCode = "EDGE_DEVICE_LIMIT"
+	e.lastErrMu.Unlock()
+}
+
+// deviceKickPoll 是等待熔断解除时的检查间隔。
+const deviceKickPoll = 500 * time.Millisecond
+
+// waitDeviceKickCleared 阻塞到熔断被解除（用户手动启动）；ctx 结束返回 false。
+func waitDeviceKickCleared(ctx context.Context) bool {
+	t := time.NewTicker(deviceKickPoll)
+	defer t.Stop()
+	for DeviceKicked() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+		}
+	}
+	return true
 }

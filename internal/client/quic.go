@@ -473,6 +473,9 @@ func echOverrideKey(address string) string {
 // 不论成败，返回时 cfg.ECHConfigList 都还原为调用时的值（订阅里的配置）：Client 持有 cfg 并在重连时复用，
 // 重连再走一遍 Dial，由 echOverrides 决定用哪份配置。
 func Dial(ctx context.Context, cfg *TransportConfig) (*Client, error) {
+	if err := checkDeviceKick(); err != nil {
+		return nil, err
+	}
 	if len(cfg.ECHConfigList) == 0 {
 		return dialOnce(ctx, cfg)
 	}
@@ -770,6 +773,7 @@ dialDone:
 	}
 	client.lastActive.Store(time.Now().UnixMilli())
 	startQUICStats(conn, "client", actualPort)
+	watchDeviceKick(conn)
 	return client, nil
 }
 

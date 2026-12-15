@@ -102,6 +102,9 @@ func NewSession(client *Client, token, addr, sni string) (*Session, error) {
 // MarkDraining marks the session as draining (no new streams accepted, existing streams continue).
 func (s *Session) MarkDraining() {
 	s.draining.Store(true)
+	if s.client != nil {
+		forgetDeviceKick(s.client.Conn()) // 排空中的旧连接被服务端淘汰不算“被别的设备顶替”
+	}
 }
 
 // IsDraining reports whether the session is currently in draining mode.
@@ -625,6 +628,9 @@ func (m *SessionManager) completeDial(d *sessionDial, sess *Session, adopted fun
 
 // dialActiveEdgeSession 按当前活动 edge 配置建立新会话。返回的 adopted（可选）只应在会话被采用后调用。
 func dialActiveEdgeSession(ctx context.Context) (*Session, func(), error) {
+	if err := checkDeviceKick(); err != nil { // 被同用户较新设备顶替后不自动拨号（见 devicekick.go）
+		return nil, nil, err
+	}
 	addr, tok, sni, ip := getActiveEdge()
 	if addr == "" {
 		return nil, nil, errors.New("no active edge address configured")

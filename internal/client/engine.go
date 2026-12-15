@@ -450,6 +450,7 @@ func (e *Engine) RequestStart() uint64 {
 	if e.closed.Load() {
 		return 0
 	}
+	ResetDeviceKick() // 用户手动启动/重连：解除互踢熔断
 	e.startEpoch++
 	e.startPending.Store(true)
 	e.pendingMode = ""
