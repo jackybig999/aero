@@ -200,6 +200,18 @@ func (e *Engine) setDeviceKickedError() {
 	e.lastErr = ErrDeviceKicked.Error()
 	e.lastErrCode = "EDGE_DEVICE_LIMIT"
 	e.lastErrMu.Unlock()
+	if f := e.onDeviceKicked.Load(); f != nil {
+		(*f)() // 通知界面（如刷新托盘图标）：熔断发生时没有别的事件会触发刷新
+	}
+}
+
+// SetOnDeviceKicked 登记熔断发生时的回调（在重连协程里调用，须快速返回、不得阻塞）；nil 取消。
+func (e *Engine) SetOnDeviceKicked(f func()) {
+	if f == nil {
+		e.onDeviceKicked.Store(nil)
+		return
+	}
+	e.onDeviceKicked.Store(&f)
 }
 
 // clearDeviceKickedError 在重连成功后清掉遗留的“被顶替”错误；其他错误码不动。

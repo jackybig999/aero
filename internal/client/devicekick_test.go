@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -282,5 +283,45 @@ func TestRequestStartClearsKickedErrorAndStartWithRunning(t *testing.T) {
 	}
 	if err := e.StartWith(ticket); err != nil {
 		t.Fatalf("running 态 StartWith 应返回 nil，实际 %v", err)
+	}
+}
+
+// 熔断发生时通知界面（托盘刷新）；取消登记后不再回调。
+func TestDeviceKickNotifiesUI(t *testing.T) {
+	t.Cleanup(ResetDeviceKick)
+	e := NewEngine()
+	var called atomic.Int32
+	e.SetOnDeviceKicked(func() { called.Add(1) })
+	e.setDeviceKickedError()
+	if called.Load() != 1 {
+		t.Fatalf("回调次数 %d，期望 1", called.Load())
+	}
+	e.SetOnDeviceKicked(nil)
+	e.setDeviceKickedError()
+	if called.Load() != 1 {
+		t.Fatal("取消登记后不应再回调")
+	}
+}
+
+// 启动失败的错误码映射：被顶替优先于 UDP 不可用（TUN 模式拨号失败会被包成 UDP_UNAVAILABLE，但被顶替不是网络问题）。
+func TestClassifyStartError(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("connect failed: %w", ErrDeviceKicked), "EDGE_DEVICE_LIMIT"},
+		{fmt.Errorf("%w: connect to x failed", ErrUDPUnavailable), "UDP_UNAVAILABLE"},
+		{fmt.Errorf("%w: %w", ErrUDPUnavailable, ErrDeviceKicked), "EDGE_DEVICE_LIMIT"}, // 同时匹配时被顶替优先
+		{errors.New("something UDP_UNAVAILABLE happened"), "UDP_UNAVAILABLE"},
+		{&ErrConflictingTUN{VPNName: "foo"}, "CONFLICT_TUN"},
+		{errors.New("boom"), "CONNECT_ERROR"},
+	}
+	for _, c := range cases {
+		if got, _ := classifyStartError(c.err); got != c.want {
+			t.Errorf("%v → %q，期望 %q", c.err, got, c.want)
+		}
+	}
+	if _, vpn := classifyStartError(&ErrConflictingTUN{VPNName: "foo"}); vpn != "foo" {
+		t.Errorf("冲突 VPN 名 = %q", vpn)
 	}
 }

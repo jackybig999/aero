@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aero-protocol/aero/internal/client"
 )
 
 // 改变状态的接口只接受 POST：GET/HEAD/PUT 返回 405 且不执行处理器。
@@ -132,5 +136,38 @@ console.log('ui login helpers ok')
 	out, err := exec.CommandContext(ctx, node, tmp).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ui login helpers ok") {
 		t.Fatalf("node 测试失败: %v\n%s", err, out)
+	}
+}
+
+// 模式切换失败的回滚：被顶替（熔断）时只恢复模式，不重新启动；其他失败照旧回滚并重启；中止/取消/关闭不回滚。
+type fakeSwitcher struct {
+	mode            string
+	starts, startWs int
+}
+
+func (f *fakeSwitcher) SetMode(m string)         { f.mode = m }
+func (f *fakeSwitcher) RequestStart() uint64     { f.starts++; return 1 }
+func (f *fakeSwitcher) StartWith(t uint64) error { f.startWs++; return nil }
+
+func TestRollbackFailedModeSwitch(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantMode   string
+		wantStarts int
+	}{
+		{"成功", nil, "", 0},
+		{"被顶替不重拨", fmt.Errorf("dial: %w", client.ErrDeviceKicked), "sysproxy", 0},
+		{"其他失败回滚并重启", errors.New("boom"), "sysproxy", 1},
+		{"被中止不回滚", client.ErrStartAborted, "", 0},
+		{"被取消不回滚", context.Canceled, "", 0},
+		{"引擎已关闭不回滚", client.ErrEngineClosed, "", 0},
+	}
+	for _, c := range cases {
+		f := &fakeSwitcher{}
+		rollbackFailedModeSwitch(f, "sysproxy", c.err)
+		if f.mode != c.wantMode || f.starts != c.wantStarts || f.startWs != c.wantStarts {
+			t.Errorf("%s: mode=%q starts=%d/%d，期望 mode=%q starts=%d", c.name, f.mode, f.starts, f.startWs, c.wantMode, c.wantStarts)
+		}
 	}
 }

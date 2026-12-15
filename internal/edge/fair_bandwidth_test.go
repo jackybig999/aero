@@ -4,7 +4,11 @@
 package edge
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -388,4 +392,55 @@ func TestFairSelfLimitedUsersAreConstrained(t *testing.T) {
 			t.Fatalf("level = %.0f，期望 500000（自限速用户按受约束处理）", level)
 		}
 	})
+}
+
+// 进入/撤销公平模式各打一行日志（只含聚合数，不含用户标识），状态不变时不重复打印。
+func TestFairLogsOnlyOnTransitions(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	synctest.Test(t, func(t *testing.T) {
+		l := NewFairBandwidthLimiter(0, 1_000_000)
+		heavy := &fairLoad{key: "uid:secret-user-id", perSec: 3_000_000}
+		var wg sync.WaitGroup
+		heavy.run(l, 12*time.Second, 0, &wg)
+		time.Sleep(20 * time.Second) // 负载在 12 秒时结束，之后空闲
+		l.tryTake("uid:other", 1)    // 触发一次统计，撤销公平模式
+		time.Sleep(2 * time.Second)
+		l.tryTake("uid:other", 1)
+		wg.Wait()
+	})
+	out := buf.String()
+	if n := strings.Count(out, "fair sharing ON"); n != 1 {
+		t.Errorf("ON 日志 %d 行，期望 1：\n%s", n, out)
+	}
+	if n := strings.Count(out, "fair sharing OFF"); n != 1 {
+		t.Errorf("OFF 日志 %d 行，期望 1：\n%s", n, out)
+	}
+	if strings.Contains(out, "secret-user-id") {
+		t.Errorf("日志不得含用户标识：\n%s", out)
+	}
+}
+
+// 65536 个桶（容量上限）时一次统计周期的耗时（持全局锁）：基准测试，用来确认每秒一次的遍历开销可以接受。
+func BenchmarkFairTick65536Buckets(b *testing.B) {
+	l := NewFairBandwidthLimiter(0, 70_000_000) // 65536 个用户各 1000 B/s ≈ 65.5MB/s，保持在拥塞态
+	now := time.Now()
+	for i := 0; i < defaultMaxBandwidthBuckets; i++ {
+		l.buckets["uid:"+strconv.Itoa(i)] = &bandwidthBucket{last: now, bytes: float64(i % 5000)}
+	}
+	l.fair.lastTick = now
+	l.fair.congested = true
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		now = now.Add(time.Second)
+		for _, bk := range l.buckets {
+			bk.last = now
+			bk.bytes = 1000
+		}
+		l.mu.Lock()
+		l.tickLocked(now)
+		l.mu.Unlock()
+	}
 }

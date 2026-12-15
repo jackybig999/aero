@@ -205,6 +205,7 @@ type Engine struct {
 	lastErr            string
 	lastErrCode        string
 	lastErrConflictVPN string
+	onDeviceKicked     atomic.Pointer[func()] // 熔断（被同账号较新设备顶替）时的界面通知，见 SetOnDeviceKicked
 
 	// AI 稳定通道（ADR-0017）：ai 是通道状态，aiCls 由 DNS 处理器登记 AI 地址、供复用层分类（跨重连保留）。
 	ai    aiChannel
@@ -1073,15 +1074,7 @@ func (e *Engine) startLocked(ticket uint64) error {
 		e.lastErrMu.Lock()
 		if err != nil {
 			e.lastErr = err.Error()
-			var conflictErr *ErrConflictingTUN
-			if errors.As(err, &conflictErr) {
-				e.lastErrCode = "CONFLICT_TUN"
-				e.lastErrConflictVPN = conflictErr.VPNName
-			} else if errors.Is(err, ErrUDPUnavailable) || strings.Contains(err.Error(), "UDP_UNAVAILABLE") {
-				e.lastErrCode = "UDP_UNAVAILABLE"
-			} else {
-				e.lastErrCode = "CONNECT_ERROR"
-			}
+			e.lastErrCode, e.lastErrConflictVPN = classifyStartError(err)
 		} else {
 			e.lastErr = ""
 			e.lastErrCode = ""
@@ -1242,6 +1235,10 @@ func (e *Engine) startLocked(ticket uint64) error {
 	start := time.Now()
 	cl, err := Dial(probeCtx, cfg)
 	if err != nil {
+		// 被同账号较新设备顶替（熔断）：不是网络问题，不做网络诊断，也不能被归类成 UDP 不可用（见 classifyStartError）
+		if errors.Is(err, ErrDeviceKicked) {
+			return failStart(fmt.Errorf("connect to %s failed: %w", activeAddr, err))
+		}
 		// 判断失败发生在哪一层（只写日志与错误文本，不改连接行为、不改 lastErrCode）；
 		// 此时隧道路由尚未安装，TCP 连通探测走物理网卡。
 		if diag := DiagnoseDialFailure(startCtx, ip, port, err); diag != DiagNone {
@@ -2768,4 +2765,18 @@ func (e *Engine) ProbeAllNodes(ctx context.Context) []NodeInfo {
 	}
 
 	return results
+}
+
+// classifyStartError 把启动失败映射为界面用的错误码（与需要展示的冲突 VPN 名）。
+func classifyStartError(err error) (code, conflictVPN string) {
+	var conflictErr *ErrConflictingTUN
+	switch {
+	case errors.As(err, &conflictErr):
+		return "CONFLICT_TUN", conflictErr.VPNName
+	case errors.Is(err, ErrDeviceKicked):
+		return "EDGE_DEVICE_LIMIT", "" // 被同账号较新设备顶替：界面提示手动重连
+	case errors.Is(err, ErrUDPUnavailable) || strings.Contains(err.Error(), "UDP_UNAVAILABLE"):
+		return "UDP_UNAVAILABLE", ""
+	}
+	return "CONNECT_ERROR", ""
 }

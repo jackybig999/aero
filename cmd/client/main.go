@@ -80,6 +80,11 @@ func main() {
 	eng := client.NewEngine()
 	eng.SetListenAddr(*listenAddr)
 	eng.SetMode(*mode)
+	// 被同账号较新设备顶替而熔断时，没有别的事件会刷新托盘图标，这里主动刷新
+	eng.SetOnDeviceKicked(func() {
+		st := eng.GetState()
+		UpdateTrayIcon(st.Mode, st.Connected)
+	})
 
 	// 启动 127.0.0.1:55555 进程级常驻混合代理 (SOCKS5/HTTP CONNECT)，不随 VPN 建连断开而变动
 	if err := eng.StartResidentMixedProxy(*listenAddr); err != nil {
@@ -331,12 +336,7 @@ func main() {
 				}
 			}()
 			err := eng.Restart(ticket)
-			if err != nil && !errors.Is(err, client.ErrStartAborted) && !errors.Is(err, context.Canceled) && !errors.Is(err, client.ErrEngineClosed) {
-				log.Printf("[CLIENT] mode switch failed: %v, rolling back to %s", err, prevMode)
-				eng.SetMode(prevMode)
-				t2 := eng.RequestStart()
-				_ = eng.StartWith(t2)
-			}
+			rollbackFailedModeSwitch(eng, prevMode, err)
 			st := eng.GetState()
 			UpdateTrayIcon(st.Mode, st.Connected)
 		}()
@@ -803,4 +803,29 @@ func stopAfterPanic(eng *client.Engine) {
 	if err := eng.Stop(); err != nil {
 		log.Printf("[CLIENT] stop engine after panic failed: %v", err)
 	}
+}
+
+// modeSwitcher 是模式切换回滚用到的引擎能力（便于测试）。
+type modeSwitcher interface {
+	SetMode(string)
+	RequestStart() uint64
+	StartWith(uint64) error
+}
+
+// rollbackFailedModeSwitch 在模式切换失败后回滚到原模式并重新启动。
+// 例外：失败原因是“被同账号较新设备顶替”（熔断）时只恢复模式、不重新启动——RequestStart 会解除熔断并重拨，
+// 用户没有点“连接”就去顶替另一台设备，正是熔断要避免的互踢；界面会提示手动重连。
+// 被中止、被取消、引擎已关闭不算失败，不回滚。
+func rollbackFailedModeSwitch(eng modeSwitcher, prevMode string, err error) {
+	if err == nil || errors.Is(err, client.ErrStartAborted) || errors.Is(err, context.Canceled) || errors.Is(err, client.ErrEngineClosed) {
+		return
+	}
+	log.Printf("[CLIENT] mode switch failed: %v, rolling back to %s", err, prevMode)
+	eng.SetMode(prevMode)
+	if errors.Is(err, client.ErrDeviceKicked) {
+		log.Printf("[CLIENT] not restarting after rollback: this device was replaced by a newer device; reconnect manually")
+		return
+	}
+	t2 := eng.RequestStart()
+	_ = eng.StartWith(t2)
 }
