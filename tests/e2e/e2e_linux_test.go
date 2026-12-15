@@ -194,6 +194,13 @@ func runRoot(t *testing.T) {
 		}
 		cfg["connect_ip_r_sessions"] = v
 	}
+	if n := os.Getenv("AERO_E2E_BW_TOTAL_MBPS"); n != "" { // ADR-0024：节点出口带宽（Mbit/s），启用自适应公平限速
+		v, err := strconv.Atoi(n)
+		if err != nil || v < 1 {
+			t.Fatalf("AERO_E2E_BW_TOTAL_MBPS=%q: want a positive integer", n)
+		}
+		cfg["bw_total_mbps"] = v
+	}
 	if os.Getenv(echEnv) != "" {
 		cfg["ech_enabled"], cfg["ech_public_name"] = true, echOuter
 		cfg["ech_public_cert"], cfg["ech_public_key"] = outerCert, outerKey
