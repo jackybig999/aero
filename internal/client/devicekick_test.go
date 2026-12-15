@@ -224,6 +224,9 @@ func TestEngineReconnectPausesWhileDeviceKicked(t *testing.T) {
 	if code != "EDGE_DEVICE_LIMIT" {
 		t.Fatalf("lastErrCode = %q，want EDGE_DEVICE_LIMIT", code)
 	}
+	if st := h.eng.GetState(); st.Connected || st.ErrorCode != "EDGE_DEVICE_LIMIT" {
+		t.Fatalf("熔断期间应报告未连接并带错误码：connected=%v code=%q", st.Connected, st.ErrorCode)
+	}
 
 	ResetDeviceKick()
 	deadline := time.Now().Add(3 * time.Second)
@@ -232,5 +235,52 @@ func TestEngineReconnectPausesWhileDeviceKicked(t *testing.T) {
 			t.Fatal("熔断解除后重连没有恢复")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	// 重连成功后残留的“被顶替”错误应被清掉，界面不再显示旧错误
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		st := h.eng.GetState()
+		if st.Connected && st.ErrorCode == "" && st.LastError == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("重连成功后状态未恢复：connected=%v code=%q err=%q", st.Connected, st.ErrorCode, st.LastError)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// clearDeviceKickedError 只清“被顶替”的错误，其他错误码保持不动。
+func TestClearDeviceKickedErrorKeepsOtherCodes(t *testing.T) {
+	e := NewEngine()
+	e.lastErrMu.Lock()
+	e.lastErr, e.lastErrCode = "quota used up", "EDGE_QUOTA_EXCEEDED"
+	e.lastErrMu.Unlock()
+	e.clearDeviceKickedError()
+	st := e.GetState()
+	if st.ErrorCode != "EDGE_QUOTA_EXCEEDED" || st.LastError == "" {
+		t.Fatalf("其他错误被误清：code=%q err=%q", st.ErrorCode, st.LastError)
+	}
+}
+
+// RequestStart 解除熔断时同时清掉“被顶替”错误；/connect 在 running 态下 StartWith 直接返回 nil。
+func TestRequestStartClearsKickedErrorAndStartWithRunning(t *testing.T) {
+	t.Cleanup(ResetDeviceKick)
+	e := NewEngine()
+	e.state.Store(stateRunning)
+	deviceKicked.Store(true)
+	e.setDeviceKickedError()
+	if st := e.GetState(); st.Connected {
+		t.Fatal("熔断期间应报告未连接")
+	}
+	ticket := e.RequestStart()
+	if DeviceKicked() {
+		t.Fatal("RequestStart 应解除熔断")
+	}
+	if st := e.GetState(); st.ErrorCode != "" || st.LastError != "" || !st.Connected {
+		t.Fatalf("解除后状态不对：connected=%v code=%q err=%q", st.Connected, st.ErrorCode, st.LastError)
+	}
+	if err := e.StartWith(ticket); err != nil {
+		t.Fatalf("running 态 StartWith 应返回 nil，实际 %v", err)
 	}
 }

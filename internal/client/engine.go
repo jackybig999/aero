@@ -450,7 +450,11 @@ func (e *Engine) RequestStart() uint64 {
 	if e.closed.Load() {
 		return 0
 	}
-	ResetDeviceKick() // 用户手动启动/重连：解除互踢熔断
+	// 用户手动启动/重连：解除互踢熔断，并清掉“被顶替”的旧错误，避免已解除后界面仍带着旧错误
+	if DeviceKicked() {
+		ResetDeviceKick()
+		e.clearDeviceKickedError()
+	}
 	e.startEpoch++
 	e.startPending.Store(true)
 	e.pendingMode = ""
@@ -1719,7 +1723,8 @@ func (e *Engine) GetState() AppState {
 
 	aiState, aiReasonText := e.ai.snapshot()
 	return AppState{
-		Connected:    e.state.Load() == stateRunning,
+		// 熔断期间隧道已断且不再自动重拨，对外报告未连接，界面才会让用户点“连接”来解除熔断
+		Connected:    e.state.Load() == stateRunning && !DeviceKicked(),
 		Starting:     e.state.Load() == stateStarting || e.startPending.Load(),
 		Stopping:     e.state.Load() == stateStopping,
 		LastError:    lastErr,

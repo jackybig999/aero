@@ -252,6 +252,8 @@ async function refreshStatus() {
     }
     if ($('stRtt')) $('stRtt').textContent = rtt ? rtt + ' ms' : on ? '…' : '—'
     paintGeo(st)
+    // 被同账号较新设备顶替后引擎不再自动重连，状态变为未连接；在这里说明原因，用户点“连接”即可解除
+    if (!on && st.error_code === 'EDGE_DEVICE_LIMIT') msg(friendlyConnectError(st.last_error), 'err')
     if (st.sub_url && !$('subUrl').value) $('subUrl').value = st.sub_url
     updateOnboard(st)
     if (st.probe_ok === true || st.probe_ok === false) {
@@ -313,6 +315,7 @@ function friendlyConnectError(raw) {
   if (raw.includes('EDGE_QUOTA_EXCEEDED')) return t('errQuotaExceeded')
   if (raw.includes('EDGE_AUTH_TOKEN_REVOKED')) return t('errAccountDisabled')
   if (raw.includes('EDGE_AUTH_TOKEN_EXPIRED')) return t('errAccountExpired')
+  if (raw.includes('EDGE_DEVICE_LIMIT')) return t('errDeviceKicked') // 被同账号较新设备顶替，需手动重连
   return raw
 }
 

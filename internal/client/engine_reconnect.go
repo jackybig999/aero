@@ -51,6 +51,7 @@ func (e *Engine) startReconnector(ctx context.Context, stack *StackEngine, host 
 				p, err := e.reconnectOnce(ctx, stack, host, prefix)
 				if err == nil {
 					prefix = p
+					e.clearDeviceKickedError()
 					log.Printf("[ENGINE] tunnel restored (%s)", prefix)
 					break
 				}
@@ -198,6 +199,16 @@ func (e *Engine) setDeviceKickedError() {
 	e.lastErrMu.Lock()
 	e.lastErr = ErrDeviceKicked.Error()
 	e.lastErrCode = "EDGE_DEVICE_LIMIT"
+	e.lastErrMu.Unlock()
+}
+
+// clearDeviceKickedError 在重连成功后清掉遗留的“被顶替”错误；其他错误码不动。
+func (e *Engine) clearDeviceKickedError() {
+	e.lastErrMu.Lock()
+	if e.lastErrCode == "EDGE_DEVICE_LIMIT" {
+		e.lastErr = ""
+		e.lastErrCode = ""
+	}
 	e.lastErrMu.Unlock()
 }
 
