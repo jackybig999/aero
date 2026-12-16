@@ -46,6 +46,12 @@ func isSendMsgSizeErr(err error) bool {
 	return errors.Is(err, windows.WSAEMSGSIZE)
 }
 
+// isTransientSendErr 判断发包错误是否只是系统发送缓冲暂时用尽（WSAENOBUFS）。
+// AERO 修改：上游把它当致命错误拆连接；这里只丢这一个包，QUIC 会自行重传。
+func isTransientSendErr(err error) bool {
+	return errors.Is(err, windows.WSAENOBUFS)
+}
+
 func isRecvMsgSizeErr(err error) bool {
 	// https://docs.microsoft.com/en-us/windows/win32/winsock/windows-sockets-error-codes-2
 	return errors.Is(err, windows.WSAEMSGSIZE)

@@ -71,6 +71,11 @@ func isSendMsgSizeErr(err error) bool {
 	return errors.Is(err, unix.EMSGSIZE)
 }
 
+// isTransientSendErr：系统缓冲暂时用尽（ENOBUFS）。AERO 修改，见 send_queue.go。
+func isTransientSendErr(err error) bool {
+	return errors.Is(err, unix.ENOBUFS)
+}
+
 func isRecvMsgSizeErr(error) bool { return false }
 
 func getMacOSVersion() (int, error) {

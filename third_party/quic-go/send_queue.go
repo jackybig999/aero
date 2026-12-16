@@ -92,7 +92,9 @@ func (h *sendQueue) Run() error {
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
-				if !isSendMsgSizeErr(err) {
+				// AERO 修改：系统发送缓冲暂时用尽（Windows WSAENOBUFS 等）只丢这一个包，
+				// 不拆连接；上游把它当致命错误，会让整条隧道和全部 R 会话一起断开。
+				if !isSendMsgSizeErr(err) && !isTransientSendErr(err) {
 					return err
 				}
 			}

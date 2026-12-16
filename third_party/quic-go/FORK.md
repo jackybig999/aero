@@ -25,6 +25,8 @@ IP 数据报（DATAGRAM 帧）同样受它约束，所以经 TUN 与经 SOCKS（
 | `interface.go`、`config.go` | 修改 | `Config.CongestionControl string`（`""`/`"cubic"` 为上游行为，`"lossy"` 为新行为，未知值按 `"cubic"`）；`populateConfig` 拷贝该字段 |
 | `config_test.go` | 修改 | `configWithNonZeroNonFunctionFields` 给新字段赋非零值（Clone 往返测试） |
 | `internal/congestion/loss_tolerant_test.go` | 新增 | 随机丢包不降窗口（对照上游行为窗口被压低）、RTT 膨胀时降窗口、高丢包率时按原行为降窗口、轻降的具体幅度与“一个往返后不弹回”、同批严重丢包升级为原行为降窗、ECN 始终降窗、默认关闭时与上游一致、构造函数用 CUBIC 增长曲线 |
+| `send_queue.go`、`sys_conn_df*.go` | 修改 | 发送循环遇到“系统发送缓冲暂时用尽”（Windows `WSAENOBUFS`、Linux/macOS `ENOBUFS`，新增 `isTransientSendErr`）只丢这一个包，不再当致命错误拆连接；上游只放过 `EMSGSIZE`。真机现象（2026-12-16）：Windows 偶发 `wsasendto: ... lacked sufficient buffer space`，整条隧道和全部 R 会话被拆，重连后地址还变了，网页转圈 |
+| `send_queue_transient_test.go`（及 `_linux/_windows/_darwin_test.go`） | 新增 | 瞬时发送错误后发送循环继续运行、后一个包照常发出；还原修改后该测试失败（2026-12-16 变异回测：去掉 `&& !isTransientSendErr(err)` 后 `go test -run TransientWrite .` 退出码 1，缺少第二次 Write；还原后 `go test -race -run SendQueue .` 通过） |
 
 ## 运行测试
 fork 目录有自己的 `go.mod`，主模块的 `go test ./...` 不会包含它；CI 另有一步运行下面的命令（只跑被改动的包与编译检查，上游全量测试体积大且部分依赖不在离线缓存里）：
