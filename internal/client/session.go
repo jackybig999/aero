@@ -264,46 +264,18 @@ func (s *Session) DialUDP(ctx context.Context, target string) (net.Conn, error) 
 	return newMasqueNetConn(mconn, target), nil
 }
 
-// 场景类别与传输方式（ADR-0017、api/dataplane.md §4.1）。
-const (
-	classNameAI     = "ai"
-	headerClassName = "Aero-Class"
-	headerClassIdx  = "Aero-Class-Index" // ai 类的第 k 条会话（ADR-0023）；k=0 不发
-	headerTransport = "Aero-Transport"
-)
+// 传输方式（ADR-0017、ADR-0028、api/dataplane.md §4.1）：客户端只建立 default 会话（QUIC DATAGRAM），
+// 不再建立 ai 会话。节点仍可能认识 Aero-Class: ai（兼容 ≤1.5.5 的旧客户端），但新客户端不请求它。
+const headerTransport = "Aero-Transport"
 
-// ErrTransportMismatch 表示节点返回的 Aero-Transport 与请求的类别不符。按设计不降级、不按其他方式使用。
+// ErrTransportMismatch 表示节点返回的 Aero-Transport 不是 datagram。按设计不降级、不按其他方式使用。
 var ErrTransportMismatch = errors.New("CLIENT_TRANSPORT_MISMATCH")
 
-// DialIP establishes a CONNECT-IP tunnel session using connect-ip-go.
+// DialIP establishes a CONNECT-IP tunnel session using connect-ip-go（数据报模式）。
 func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, error) {
-	return s.dialIPClass(ctx, "", 0)
-}
-
-// DialIPClass 建立指定类别的 CONNECT-IP 会话："" 为 default（数据报），classNameAI 为 ai（DATAGRAM capsule）。
-func (s *Session) DialIPClass(ctx context.Context, class string) (*connectip.Conn, []netip.Prefix, error) {
-	return s.dialIPClass(ctx, class, 0)
-}
-
-// DialIPClassIndex 同 DialIPClass，并指定 ai 类的第 idx 条会话（idx > 0 时带 Aero-Class-Index；只对 ai 类有效）。
-func (s *Session) DialIPClassIndex(ctx context.Context, class string, idx int) (*connectip.Conn, []netip.Prefix, error) {
-	return s.dialIPClass(ctx, class, idx)
-}
-
-func (s *Session) dialIPClass(ctx context.Context, class string, idx int) (*connectip.Conn, []netip.Prefix, error) {
 	if s.closed.Load() {
 		return nil, nil, net.ErrClosed
 	}
-	if idx < 0 || (idx > 0 && class != classNameAI) {
-		return nil, nil, fmt.Errorf("class index %d is only valid for class %q", idx, classNameAI)
-	}
-	mode, wantTransport := connectip.DataModeDatagram, "datagram"
-	if class == classNameAI {
-		mode, wantTransport = connectip.DataModeCapsule, "capsule"
-	} else if class != "" {
-		return nil, nil, fmt.Errorf("unsupported class %q", class)
-	}
-
 	if err := s.checkRejected(); err != nil {
 		return nil, nil, err
 	}
@@ -313,15 +285,9 @@ func (s *Session) dialIPClass(ctx context.Context, class string, idx int) (*conn
 		return nil, nil, fmt.Errorf("create connect-ip request: %w", err)
 	}
 	s.setAuthHeaders(ipReq.Header())
-	if class != "" {
-		ipReq.Header().Set(headerClassName, class)
-	}
-	if idx > 0 {
-		ipReq.Header().Set(headerClassIdx, strconv.Itoa(idx))
-	}
 
 	ipConn, resp, err := dialWithCtx(ctx, func() (*connectip.Conn, *http.Response, error) {
-		return s.connectIPConn.DialWithMode(ipReq, mode)
+		return s.connectIPConn.DialWithMode(ipReq, connectip.DataModeDatagram)
 	}, func(c *connectip.Conn) { _ = c.Close() })
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusOK { // 库在非 2xx 时返回响应与错误：保留拒绝原因
@@ -333,12 +299,10 @@ func (s *Session) dialIPClass(ctx context.Context, class string, idx int) (*conn
 		_ = ipConn.Close()
 		return nil, nil, s.noteRejection(rejectionFrom("connect-ip", resp))
 	}
-	// 核对节点实际使用的传输方式：ai 必须是 capsule（旧节点不认识类别头，会回数据报且没有该头，也算不符）；
-	// default 对旧节点没有该头是正常的，但出现了就必须是 datagram。
-	got := resp.Header.Get(headerTransport)
-	if got != wantTransport && !(class == "" && got == "") {
+	// 核对节点实际使用的传输方式：旧节点没有该头是正常的，但出现了就必须是 datagram（不降级、不按其他方式使用）。
+	if got := resp.Header.Get(headerTransport); got != "" && got != "datagram" {
 		_ = ipConn.Close()
-		return nil, nil, fmt.Errorf("%w: node answered %q, want %q", ErrTransportMismatch, got, wantTransport)
+		return nil, nil, fmt.Errorf("%w: node answered %q, want %q", ErrTransportMismatch, got, "datagram")
 	}
 
 	assignCtx, assignCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -471,7 +435,6 @@ type SessionManager struct {
 	mu               sync.Mutex
 	dial             *sessionDial // 在途拨号（单飞）；nil 表示没有拨号
 	currentSession   *Session
-	ipSession        *Session // 承载 default CONNECT-IP 会话的 Session；ai 会话必须与它在同一个 QUIC 连接上
 	dialHook         func(ctx context.Context) (*Session, error)
 	drainingMu       sync.Mutex
 	drainingSessions []*Session
@@ -709,7 +672,6 @@ func (m *SessionManager) DialUDP(ctx context.Context, target string) (net.Conn, 
 }
 
 // DialIP establishes a CONNECT-IP tunnel using the active session.
-// 成功后记住承载它的 Session：ai 会话要固定在同一个 QUIC 连接上（pinnedSession）。
 func (m *SessionManager) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, error) {
 	sess, err := m.GetSession(ctx)
 	if err != nil {
@@ -719,27 +681,7 @@ func (m *SessionManager) DialIP(ctx context.Context) (*connectip.Conn, []netip.P
 	if err != nil {
 		return nil, nil, err
 	}
-	m.mu.Lock()
-	m.ipSession = sess
-	m.mu.Unlock()
 	return conn, prefixes, nil
-}
-
-// errNoPinnedSession 表示还没有 default CONNECT-IP 会话，或承载它的 Session 已经关闭。
-var errNoPinnedSession = errors.New("no live session carrying the default CONNECT-IP session")
-
-// pinnedSession 返回最近一次 default CONNECT-IP 会话所在的 Session（可能已关闭或处于排空期）。
-// 引擎在建立 default 会话后立即读取它并绑定到复用层：ai 会话只能建在这个 Session 上，
-// 不经 GetSession——切换节点后旧会话处于排空期（约 20 秒）时，GetSession 会改拨到新的 QUIC 连接甚至新节点，
-// 让 ai 会话与 default 会话分处两处，并在 edge 上多占一个设备名额。
-// 绑定到复用层而不是每次重拨时再读，是为了旧复用层的重拨协程不会在重连窗口里用到新连接的 Session。
-func (m *SessionManager) pinnedSession() *Session {
-	if m == nil {
-		return nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.ipSession
 }
 
 // DoHQuery performs a DNS query via POST /dns-query using the active session.
@@ -774,7 +716,6 @@ func (m *SessionManager) Reset() {
 		_ = m.currentSession.Close()
 		m.currentSession = nil
 	}
-	m.ipSession = nil // 其 Session 随 currentSession 或排空列表关闭；不再保留引用
 	m.mu.Unlock()
 
 	m.drainingMu.Lock()

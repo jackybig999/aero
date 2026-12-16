@@ -321,3 +321,43 @@ func (m *flowMeter) line(k flowKey, r *flowRec, now time.Time, state string) str
 		state, proto, r.path, host, k.remote, k.rport, dur.Seconds(), r.up/1024, r.down/1024,
 		float64(r.down)/1024/dur.Seconds(), float64(peak)/1024, syn, r.retxUp, r.retxDown, r.pktsUp, r.pktsDown)
 }
+
+// dnsNameOf 把远端地址反查成最近解析过的域名（只用于日志）。
+func (e *Engine) dnsNameOf(a netip.Addr) string {
+	if e.dnsHandler == nil {
+		return ""
+	}
+	return e.dnsHandler.NameOf(a)
+}
+
+// wrapMeter 在 AERO_FLOWLOG 打开时给连接加上逐连接监控（只读，只写日志）；否则原样返回，零额外开销。
+func (e *Engine) wrapMeter(d IPPacketConn) IPPacketConn {
+	if meter := newFlowMeter(e.dnsNameOf); meter != nil {
+		return &meterConn{IPPacketConn: d, meter: meter}
+	}
+	return d
+}
+
+// meterConn 给连接加上逐连接监控：所有流量都走 D 会话，路径记为 D。
+type meterConn struct {
+	IPPacketConn
+	meter *flowMeter
+}
+
+func (c *meterConn) ReadPacket(b []byte) (int, error) {
+	n, err := c.IPPacketConn.ReadPacket(b)
+	if err == nil {
+		c.meter.down(b[:n])
+	}
+	return n, err
+}
+
+func (c *meterConn) WritePacket(b []byte) ([]byte, error) {
+	c.meter.up(b, "D")
+	return c.IPPacketConn.WritePacket(b)
+}
+
+func (c *meterConn) Close() error {
+	defer c.meter.stop()
+	return c.IPPacketConn.Close()
+}

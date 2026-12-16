@@ -110,60 +110,51 @@ func startClassServer(t *testing.T, cs *classServer) *Session {
 	return &Session{connectIPConn: cc, token: "tok", addr: "node.test:443", sni: "node.test"}
 }
 
-func TestDialIPClassTransportNegotiation(t *testing.T) {
+// 测试用的请求头名（模拟 edge 一侧；客户端自己不再请求任何类别，ADR-0028）。
+const (
+	headerClassName = "Aero-Class"
+	headerClassIdx  = "Aero-Class-Index"
+)
+
+func TestDialIPTransportNegotiation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	t.Run("ai gets capsule", func(t *testing.T) {
-		cs := &classServer{transportFor: func(class string) (string, connectip.DataMode) {
-			if class == "ai" {
-				return "capsule", connectip.DataModeCapsule
-			}
-			return "datagram", connectip.DataModeDatagram
-		}}
-		s := startClassServer(t, cs)
-		conn, prefixes, err := s.DialIPClass(ctx, classNameAI)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		if got := <-cs.seenClass; got != "ai" {
-			t.Fatalf("server saw class %q", got)
-		}
-		if conn.DataMode() != connectip.DataModeCapsule || len(prefixes) != 1 || prefixes[0].Addr() != netip.MustParseAddr("10.88.130.9") {
-			t.Fatalf("mode=%v prefixes=%v", conn.DataMode(), prefixes)
-		}
-	})
 
 	t.Run("default sends no class header and tolerates an old node", func(t *testing.T) {
 		for _, answer := range []string{"", "datagram"} { // 旧节点不回 Aero-Transport
 			cs := &classServer{transportFor: func(string) (string, connectip.DataMode) { return answer, connectip.DataModeDatagram }}
 			s := startClassServer(t, cs)
-			conn, _, err := s.DialIP(ctx)
+			conn, prefixes, err := s.DialIP(ctx)
 			if err != nil {
 				t.Fatalf("answer %q: %v", answer, err)
 			}
 			if got := <-cs.seenClass; got != "" {
 				t.Fatalf("default session sent class %q", got)
 			}
+			if got := <-cs.seenIndex; got != "" {
+				t.Fatalf("default session sent class index %q", got)
+			}
+			if conn.DataMode() != connectip.DataModeDatagram || len(prefixes) != 1 {
+				t.Fatalf("mode=%v prefixes=%v", conn.DataMode(), prefixes)
+			}
 			conn.Close()
 		}
 	})
 
+	// 不降级：节点回了不是 datagram 的传输方式，一律失败，绝不按其他方式使用。
 	t.Run("mismatch is an error and never used", func(t *testing.T) {
 		cases := []struct {
-			name, class, answer string
-			mode                connectip.DataMode
+			name, answer string
+			mode         connectip.DataMode
 		}{
-			{"ai answered datagram", classNameAI, "datagram", connectip.DataModeDatagram},
-			{"ai old node without header", classNameAI, "", connectip.DataModeDatagram},
-			{"default answered capsule", "", "capsule", connectip.DataModeCapsule},
+			{"default answered capsule", "capsule", connectip.DataModeCapsule},
+			{"default answered unknown", "tcp", connectip.DataModeDatagram},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
 				cs := &classServer{transportFor: func(string) (string, connectip.DataMode) { return c.answer, c.mode }}
 				s := startClassServer(t, cs)
-				conn, _, err := s.DialIPClass(ctx, c.class)
+				conn, _, err := s.DialIP(ctx)
 				if !errors.Is(err, ErrTransportMismatch) || conn != nil {
 					t.Fatalf("conn=%v err=%v, want ErrTransportMismatch", conn, err)
 				}
@@ -171,7 +162,7 @@ func TestDialIPClassTransportNegotiation(t *testing.T) {
 		}
 	})
 
-	t.Run("class rejections are recognized", func(t *testing.T) {
+	t.Run("edge rejections are recognized", func(t *testing.T) {
 		for _, c := range []struct {
 			status int
 			ps     string
@@ -182,21 +173,11 @@ func TestDialIPClassTransportNegotiation(t *testing.T) {
 		} {
 			cs := &classServer{status: c.status, proxyStatus: c.ps}
 			s := startClassServer(t, cs)
-			_, _, err := s.DialIPClass(ctx, classNameAI)
+			_, _, err := s.DialIP(ctx)
 			var rej *EdgeRejectError
 			if !errors.As(err, &rej) || rej.Code != c.code || !rej.ClassRejected() || rej.AuthFailure() {
 				t.Fatalf("status %d: err=%v", c.status, err)
 			}
-			if reason, permanent := aiReason(err); !permanent || reason == "" {
-				t.Fatalf("aiReason(%v) = %q permanent=%v", err, reason, permanent)
-			}
-		}
-	})
-
-	t.Run("unknown class is refused locally", func(t *testing.T) {
-		s := startClassServer(t, &classServer{transportFor: func(string) (string, connectip.DataMode) { return "datagram", connectip.DataModeDatagram }})
-		if _, _, err := s.DialIPClass(ctx, "game"); err == nil {
-			t.Fatal("a reserved class must not be dialed")
 		}
 	})
 }
@@ -256,135 +237,5 @@ func TestServerConfigParsesRSessions(t *testing.T) {
 		if err != nil || applied.Servers[0].RSessions != c.want {
 			t.Errorf("%q: Apply changed the field: %+v %v", c.raw, applied.Servers, err)
 		}
-	}
-}
-
-// ai 会话必须固定在承载 default CONNECT-IP 会话的同一个 Session 上：切换节点后旧会话处于排空期时，
-// 不得改拨到新会话（那会让两条会话分处两处，并在 edge 上多占设备名额）。
-func TestPinnedSessionStaysOnDefaultSession(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	mk := func() (*classServer, *Session) {
-		cs := &classServer{transportFor: func(class string) (string, connectip.DataMode) {
-			if class == classNameAI {
-				return "capsule", connectip.DataModeCapsule
-			}
-			return "datagram", connectip.DataModeDatagram
-		}}
-		return cs, startClassServer(t, cs)
-	}
-
-	m := NewSessionManager()
-	if m.pinnedSession() != nil {
-		t.Fatal("还没有 default 会话时不应有登记")
-	}
-	if _, _, err := dialAIFn(ctx, nil, 0); !errors.Is(err, errNoPinnedSession) {
-		t.Fatalf("没有 Session 时应报 errNoPinnedSession: %v", err)
-	}
-
-	csA, sessA := mk()
-	csB, sessB := mk()
-	m.SetSession(sessA)
-	connD, _, err := m.DialIP(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connD.Close()
-	if got := <-csA.seenClass; got != "" {
-		t.Fatalf("default 应不带类别头: %q", got)
-	}
-	if m.pinnedSession() != sessA {
-		t.Fatal("DialIP 成功后应登记承载它的 Session")
-	}
-
-	// 切换节点：A 进入排空期，B 成为当前会话。登记仍是 A，ai 拨到 A。
-	sessA.MarkDraining()
-	m.SetSession(sessB)
-	pinned := m.pinnedSession()
-	if pinned != sessA {
-		t.Fatal("排空期内登记应仍是 default 所在的 A")
-	}
-	connAI, _, err := dialAIFn(ctx, pinned, 0)
-	if err != nil {
-		t.Fatalf("排空期内 ai 应仍能在 A 上建立: %v", err)
-	}
-	defer connAI.Close()
-	select {
-	case got := <-csA.seenClass:
-		if got != classNameAI {
-			t.Fatalf("A 收到的类别 %q", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("ai 会话没有建立在 default 所在的 A 上")
-	}
-	select {
-	case got := <-csB.seenClass:
-		t.Fatalf("B 不应收到任何请求，却收到类别 %q", got)
-	default:
-	}
-
-	// 承载 default 的 Session 关闭后：报错，不改拨到别处（default 也已断开，引擎重连会整体重建）。
-	_ = sessA.Close()
-	if _, _, err := dialAIFn(ctx, pinned, 0); !errors.Is(err, errNoPinnedSession) {
-		t.Fatalf("A 关闭后应报 errNoPinnedSession: %v", err)
-	}
-	select {
-	case got := <-csB.seenClass:
-		t.Fatalf("B 不应收到任何请求，却收到类别 %q", got)
-	default:
-	}
-
-	// Reset 清掉登记。
-	m.SetSession(sessB)
-	if c, _, err := m.DialIP(ctx); err != nil {
-		t.Fatal(err)
-	} else {
-		defer c.Close()
-	}
-	if m.pinnedSession() != sessB {
-		t.Fatal("再次 DialIP 后登记应更新为 B")
-	}
-	m.Reset()
-	if m.pinnedSession() != nil {
-		t.Fatal("Reset 后应清除登记")
-	}
-}
-
-// ai 类第 k 条会话带 Aero-Class-Index: k；第 0 条不带（与旧节点兼容）；index 只对 ai 类有效，且不能为负。
-func TestDialIPClassIndexHeader(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cs := &classServer{transportFor: func(class string) (string, connectip.DataMode) {
-		if class == classNameAI {
-			return "capsule", connectip.DataModeCapsule
-		}
-		return "datagram", connectip.DataModeDatagram
-	}}
-	s := startClassServer(t, cs)
-	for _, tc := range []struct {
-		idx  int
-		want string
-	}{{0, ""}, {1, "1"}, {15, "15"}} {
-		conn, _, err := s.DialIPClassIndex(ctx, classNameAI, tc.idx)
-		if err != nil {
-			t.Fatalf("idx %d: %v", tc.idx, err)
-		}
-		conn.Close()
-		if got := <-cs.seenIndex; got != tc.want {
-			t.Fatalf("idx %d: server saw index header %q, want %q", tc.idx, got, tc.want)
-		}
-	}
-	for _, bad := range []struct {
-		class string
-		idx   int
-	}{{"", 1}, {classNameAI, -1}} {
-		if _, _, err := s.DialIPClassIndex(ctx, bad.class, bad.idx); err == nil {
-			t.Fatalf("class %q idx %d should be rejected on the client", bad.class, bad.idx)
-		}
-	}
-	select {
-	case got := <-cs.seenIndex:
-		t.Fatalf("a rejected-on-client dial still reached the server (index %q)", got)
-	default:
 	}
 }

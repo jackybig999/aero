@@ -72,9 +72,6 @@ type DNSHandler struct {
 	cacheGen  atomic.Uint64 // Flush 时递增，防止在途 DoH 结果回填已清空缓存
 	dohFlight singleflight.Group
 
-	// aiRecorder 在 AI 域名的 A 记录应答（含缓存命中）时被调用，登记地址与最小 TTL（ADR-0017 决定 4）。
-	aiRecorder atomic.Pointer[func([]netip.Addr, time.Duration)]
-
 	// names 是地址 → 最近解析的域名，只用于日志（逐连接监控）；表满时整体清空，不影响解析。
 	namesMu sync.Mutex
 	names   map[netip.Addr]string
@@ -108,29 +105,6 @@ func (h *DNSHandler) NameOf(a netip.Addr) string {
 	h.namesMu.Lock()
 	defer h.namesMu.Unlock()
 	return h.names[a]
-}
-
-// SetAIRecorder 设置 AI 域名应答的登记回调；nil 取消。
-func (h *DNSHandler) SetAIRecorder(f func(addrs []netip.Addr, ttl time.Duration)) {
-	if f == nil {
-		h.aiRecorder.Store(nil)
-		return
-	}
-	h.aiRecorder.Store(&f)
-}
-
-// noteAIAnswer 把 AI 域名 A 记录应答里的地址交给登记回调；其他记录类型与无答案的应答忽略。
-func (h *DNSHandler) noteAIAnswer(qtype uint16, resp []byte) {
-	if qtype != dnsTypeA {
-		return
-	}
-	rec := h.aiRecorder.Load()
-	if rec == nil || *rec == nil {
-		return
-	}
-	if addrs, ttl, ok := dnsAnswerIPv4s(resp); ok {
-		(*rec)(addrs, ttl)
-	}
 }
 
 // dnsConfig 是 HandleQuery 入口取得的配置快照。
@@ -297,17 +271,12 @@ func (h *DNSHandler) handleQuery(pkt []byte, srcIP net.IP, srcPort uint16) []byt
 
 	// 命中本地 DNS 缓存：0ms 极速响应，消灭重复解析网络延迟（缓存的是 DoH 返回的完整应答）
 	if resp := h.cacheGet(qnameLower, qtype, pkt); resp != nil {
-		if isAI {
-			h.noteAIAnswer(qtype, resp) // 缓存命中也要续期登记：应用可能在 TTL 内反复使用同一地址
-		}
 		return resp
 	}
 
 	// 阶段一：AI 优先通道（走真·DoH 远程解析获取真实公网 IP，彻底消灭纯三层黑洞）
 	if isAI {
-		resp := h.resolveViaDoH(cfg, pkt, qname, qnameLower, qtype)
-		h.noteAIAnswer(qtype, resp)
-		return resp
+		return h.resolveViaDoH(cfg, pkt, qname, qnameLower, qtype)
 	}
 
 	// 阶段二：.cn 顶级域或分流规则判定的纯国内直连域名走直连物理 DNS
@@ -826,4 +795,50 @@ func encodeDNSName(domain string) []byte {
 	}
 	buf = append(buf, 0x00)
 	return buf
+}
+
+// dnsAnswerIPv4s 返回 NOERROR 应答里所有 A 记录的地址与最小 TTL（含 CNAME 链末端的 A 记录）。
+func dnsAnswerIPv4s(resp []byte) (addrs []netip.Addr, ttl time.Duration, ok bool) {
+	if len(resp) < 12 || resp[2]&0x80 == 0 || resp[3]&0x0F != 0 {
+		return nil, 0, false
+	}
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	an := int(binary.BigEndian.Uint16(resp[6:8]))
+	off := 12
+	for i := 0; i < qd; i++ {
+		var good bool
+		if off, good = skipDNSName(resp, off); !good {
+			return nil, 0, false
+		}
+		off += 4
+		if off > len(resp) {
+			return nil, 0, false
+		}
+	}
+	minTTL := uint32(0)
+	for i := 0; i < an; i++ {
+		var good bool
+		if off, good = skipDNSName(resp, off); !good || off+10 > len(resp) {
+			return nil, 0, false
+		}
+		rtype := binary.BigEndian.Uint16(resp[off : off+2])
+		rclass := binary.BigEndian.Uint16(resp[off+2 : off+4])
+		rttl := binary.BigEndian.Uint32(resp[off+4 : off+8])
+		rdlen := int(binary.BigEndian.Uint16(resp[off+8 : off+10]))
+		off += 10
+		if off+rdlen > len(resp) {
+			return nil, 0, false
+		}
+		if rtype == 1 && rclass == 1 && rdlen == 4 {
+			addrs = append(addrs, netip.AddrFrom4([4]byte(resp[off:off+4])))
+			if len(addrs) == 1 || rttl < minTTL {
+				minTTL = rttl
+			}
+		}
+		off += rdlen
+	}
+	if len(addrs) == 0 {
+		return nil, 0, false
+	}
+	return addrs, time.Duration(minTTL) * time.Second, true
 }

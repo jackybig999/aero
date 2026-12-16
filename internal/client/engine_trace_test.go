@@ -52,36 +52,22 @@ func TestStartTraceFailAndCancelAreDistinguishable(t *testing.T) {
 	}
 }
 
-// 真实启动流程会输出各阶段耗时、ai 会话结果与总耗时（连接慢时靠它定位）。
+// 真实启动流程会输出各阶段耗时与总耗时（连接慢时靠它定位）。
 func TestEngineStartLogsStageTimings(t *testing.T) {
 	buf := captureLog(t)
-	h := startAIHarness(t, bothTransports, true)
-	h.waitState(t, AIChannelUp)
+	h := startReconnectHarness(t, "10.88.0.2/32")
+	defer h.eng.Stop()
 	out := buf.String()
-	for _, want := range []string{"[START] begin", "[START] quic-dial ok", "[START] connect-ip ok", "[START] ai-session ok", "ai=up", "[START] tun-open ok", "[START] data-plane ok", "[START] done, total"} {
+	for _, want := range []string{"[START] begin", "[START] connect-ip ok", "[START] tun-open ok", "[START] data-plane ok", "[START] done, total"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("启动日志缺少 %q", want)
+			t.Errorf("启动日志缺少 %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "ai-session") || strings.Contains(out, "ai=") {
+		t.Errorf("取消 R 之后启动日志不应再有 ai 阶段:\n%s", out)
 	}
 	if strings.Contains(out, "FAILED") || strings.Contains(out, "CANCELLED") {
 		t.Errorf("成功的启动不应出现失败/取消记录")
-	}
-}
-
-// ai 会话建立失败时，启动日志带上原因码（不影响隧道），运行期的拨号失败也有日志。
-func TestEngineStartLogsAIFailureReason(t *testing.T) {
-	buf := captureLog(t)
-	h := startAIHarnessErr(t, bothTransports, true, &EdgeRejectError{Status: 403, Code: "class_not_allowed"})
-	h.waitState(t, AIChannelUnavailable)
-	out := buf.String()
-	if !strings.Contains(out, "ai=failed(EDGE_CLASS_NOT_ALLOWED)") {
-		t.Errorf("启动日志应带 ai 失败原因码:\n%s", out)
-	}
-	if !strings.Contains(out, "[AI] session 0 dial failed (reason=EDGE_CLASS_NOT_ALLOWED, permanent=true)") {
-		t.Errorf("应有 ai 拨号失败日志:\n%s", out)
-	}
-	if !strings.Contains(out, "[START] done, total") {
-		t.Errorf("ai 失败不应让启动失败")
 	}
 }
 

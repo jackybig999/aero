@@ -54,10 +54,11 @@ type ServerConfig struct {
 	Country     string   `json:"country,omitempty" yaml:"country"`
 	WarpActive  bool     `json:"warp_active,omitempty" yaml:"warp_active"`
 	Tags        []string `json:"tags,omitempty" yaml:"tags"`
-	// Transports 是节点支持的 CONNECT-IP 传输方式（C5 §3）：datagram、capsule。缺省表示只支持 datagram，
-	// 客户端不会在这样的节点上开 ai 会话（ADR-0017）。
+	// Transports 是节点支持的 CONNECT-IP 传输方式（C5 §3）：datagram、capsule。
+	// deprecated（ADR-0028）：只为解析旧订阅与兼容旧节点保留，客户端不再使用它（不再建立 ai 会话）。
 	Transports []string `json:"transports,omitempty" yaml:"transports"`
 	// RSessions 是节点允许的 ai 类 capsule 会话数（ADR-0023，1..16）。解码后可能为 0（旧节点没有声明）；ValidateAndNormalize 之后一定在 1..16。
+	// deprecated（ADR-0028）：只为解析旧订阅保留，客户端不再使用它。
 	RSessions int `json:"r_sessions,omitempty" yaml:"r_sessions"`
 }
 

@@ -51,7 +51,7 @@ func startSilentServer(t *testing.T) *Session {
 	}
 }
 
-// 节点不回应时，DialMASQUE / DialIPClass 必须在 ctx 到期后及时返回（此前要等约 4 秒，
+// 节点不回应时，DialMASQUE / DialIP 必须在 ctx 到期后及时返回（此前要等约 4 秒，
 // 使重连的 8 秒时限、aiDialTimeout、SOCKS UDP 主循环的超时全部失效）。
 func TestDialHonorsContextDeadline(t *testing.T) {
 	s := startSilentServer(t)
@@ -62,10 +62,6 @@ func TestDialHonorsContextDeadline(t *testing.T) {
 		},
 		"DialIP": func(ctx context.Context) error {
 			_, _, err := s.DialIP(ctx)
-			return err
-		},
-		"DialIPClass(ai)": func(ctx context.Context) error {
-			_, _, err := s.DialIPClass(ctx, classNameAI)
 			return err
 		},
 	}

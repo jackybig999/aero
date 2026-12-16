@@ -104,8 +104,7 @@ func (e *Engine) reconnectOnce(ctx context.Context, stack *StackEngine, host tun
 		return cur, fmt.Errorf("assigned prefix %q: %w", prefixStr, err)
 	}
 
-	// ai 会话在持锁之前建立（最长 aiDialTimeout），不阻塞 Stop；中止路径关闭的是复用层，两个会话一起关。
-	conn = e.wrapAI(ctx, conn, p)
+	conn = e.wrapMeter(conn)
 
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
@@ -113,19 +112,17 @@ func (e *Engine) reconnectOnce(ctx context.Context, stack *StackEngine, host tun
 	curStack := e.stackEngine
 	e.mu.RUnlock()
 	if ctx.Err() != nil || !e.running.Load() || curStack != stack {
-		e.retireAIConn(conn)
 		_ = conn.Close()
 		return cur, errReconnectAborted
 	}
 	if p != cur {
 		if err := host.SetIPv4(p); err != nil {
-			e.retireAIConn(conn)
 			_ = conn.Close()
 			return cur, fmt.Errorf("update TUN address to %s: %w", p, err)
 		}
 	}
 	if err := stack.RestartWithConn(conn); err != nil {
-		e.retireAIConn(conn) // RestartWithConn 失败时没有人接管 conn：关闭它（含 ai 会话），不留泄漏
+		// RestartWithConn 失败时没有人接管 conn：关闭它，不留泄漏
 		_ = conn.Close()
 		return p, err
 	}

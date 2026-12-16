@@ -114,11 +114,6 @@ type AppState struct {
 	// DegradedReason 是原因（引擎原始错误文本，界面再翻译）。
 	Degraded       bool   `json:"degraded"`
 	DegradedReason string `json:"degraded_reason,omitempty"`
-	// AIChannel 是 AI 稳定通道状态（off、unsupported、connecting、up、unavailable，隧道未建立时为空），
-	// AIChannelReason 是 unavailable 时的原因码；AIChannelEnabled 是用户开关（ADR-0017）。
-	AIChannel        string `json:"ai_channel,omitempty"`
-	AIChannelReason  string `json:"ai_channel_reason,omitempty"`
-	AIChannelEnabled bool   `json:"ai_channel_enabled"`
 }
 
 // Engine 客户端核心引擎
@@ -212,10 +207,6 @@ type Engine struct {
 	lastErrConflictVPN string
 	onDeviceKicked     atomic.Pointer[func()] // 熔断（被同账号较新设备顶替）时的界面通知，见 SetOnDeviceKicked
 
-	// AI 稳定通道（ADR-0017）：ai 是通道状态，aiCls 由 DNS 处理器登记 AI 地址、供复用层分类（跨重连保留）。
-	ai    aiChannel
-	aiCls *flowClassifier
-
 	// rootMu 保护 rootCtx 的跨协程读取（getContext）与 Start 的重写。
 	rootMu sync.RWMutex
 }
@@ -248,13 +239,6 @@ func NewEngine() *Engine {
 		packetConnFactory: ListenPhysicalPacket,
 		vpsDial:           sessMgr.DialTCP,
 	}
-	eng.aiCls = newFlowClassifier()
-	eng.ai.enabled.Store(true)
-	dns.SetAIRecorder(func(addrs []netip.Addr, ttl time.Duration) {
-		for _, a := range addrs {
-			eng.aiCls.ai.Add(a, ttl)
-		}
-	})
 	eng.daemonCtx, eng.daemonCancel = context.WithCancel(context.Background())
 	eng.tokenRefreshKick = make(chan struct{}, 1)
 	sessMgr.SetAuthFailureHook(eng.refreshAfterAuthFailure)
@@ -1723,7 +1707,6 @@ func (e *Engine) GetState() AppState {
 	conflictVPN := e.lastErrConflictVPN
 	e.lastErrMu.RUnlock()
 
-	aiState, aiReasonText := e.ai.snapshot()
 	return AppState{
 		// 熔断期间隧道已断且不再自动重拨，对外报告未连接，界面才会让用户点“连接”来解除熔断
 		Connected:    e.state.Load() == stateRunning && !DeviceKicked(),
@@ -1754,10 +1737,6 @@ func (e *Engine) GetState() AppState {
 		ResidentListening: e.mixedListener != nil,
 		Degraded:          degraded,
 		DegradedReason:    degradedReason,
-
-		AIChannel:        aiState,
-		AIChannelReason:  aiReasonText,
-		AIChannelEnabled: e.ai.enabled.Load(),
 	}
 }
 

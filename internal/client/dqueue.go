@@ -38,7 +38,28 @@ const (
 
 // prioCloseWait 是 Close 等待发送协程退出的上限：D 会话与 Session 共用 QUIC 连接，关底层不一定能唤醒
 // 卡在 quic-go 数据报队列里的写入（路径已断、连接未到空闲超时时），不能无限等（L0 §8.1/§9.2）。
-const prioCloseWait = muxCloseWait
+const prioCloseWait = time.Second
+
+// 发送队列的缓冲池：包缓冲 2048 字节（TUN MTU 1280 以内都放得下），更大的包直接分配。
+const prioBufSize = 2048
+
+var prioBufPool = sync.Pool{New: func() any { b := make([]byte, prioBufSize); return &b }}
+
+// prioGetBuf 返回长度为 n 的缓冲；n 不超过 prioBufSize 时来自池。
+func prioGetBuf(n int) []byte {
+	if n <= prioBufSize {
+		b := *(prioBufPool.Get().(*[]byte))
+		return b[:n]
+	}
+	return make([]byte, n)
+}
+
+func prioPutBuf(b []byte) {
+	if cap(b) == prioBufSize {
+		b = b[:prioBufSize]
+		prioBufPool.Put(&b)
+	}
+}
 
 // prioConn 在 IPPacketConn 外加两级发送队列。读方向不变。
 type prioConn struct {
@@ -132,7 +153,7 @@ func (q *prioConn) WritePacket(b []byte) ([]byte, error) {
 		return nil, net.ErrClosed
 	default:
 	}
-	p := muxGetBuf(len(b))
+	p := prioGetBuf(len(b))
 	copy(p, b)
 	ch, dropped := q.lo, &q.loDropped
 	bulk := q.bulkFlow(b) // 先登记（大包会登记它所在的流），再决定优先级
@@ -147,7 +168,7 @@ func (q *prioConn) WritePacket(b []byte) ([]byte, error) {
 	case ch <- p:
 	default:
 		dropped.Add(1)
-		muxPutBuf(p)
+		prioPutBuf(p)
 	}
 	select {
 	case ic := <-q.icmp:
@@ -227,7 +248,7 @@ func (q *prioConn) run() {
 			}
 		}
 		ic, err := q.inner.WritePacket(p)
-		muxPutBuf(p)
+		prioPutBuf(p)
 		if err != nil {
 			q.failMu.Lock()
 			q.failErr = err
@@ -261,7 +282,7 @@ func (q *prioConn) Close() error {
 			for drained := false; !drained; {
 				select {
 				case p := <-ch:
-					muxPutBuf(p)
+					prioPutBuf(p)
 				default:
 					drained = true
 				}

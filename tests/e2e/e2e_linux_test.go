@@ -44,19 +44,17 @@ import (
 )
 
 const (
-	roleEnv = "AERO_E2E_ROLE"
-	echEnv  = "AERO_E2E_ECH" // 非空：edge 开启 ECH，客户端经订阅里的 ECH 配置连接
-	dirEnv  = "AERO_E2E_DIR"
-	// rSessionsE2EEnv：非空时节点配置 connect_ip_r_sessions=N，客户端同时用 AERO_R_SESSIONS=N（ADR-0023 对照实验）。
-	rSessionsE2EEnv = "AERO_E2E_R_SESSIONS"
-	nodeDomain      = "edge.e2e.test"
-	echOuter        = "cover.e2e.test" // ECH 变体的外层名（网络上看到的名字）
-	edgeOnC         = "46.0.0.1"
-	clientIP        = "46.0.0.2"
-	edgeOnB         = "45.0.0.1"
-	internetIP      = "45.0.0.2"
-	socksAddr       = "127.0.0.1:55555"
-	clientAPI       = "127.0.0.1:19877"
+	roleEnv    = "AERO_E2E_ROLE"
+	echEnv     = "AERO_E2E_ECH" // 非空：edge 开启 ECH，客户端经订阅里的 ECH 配置连接
+	dirEnv     = "AERO_E2E_DIR"
+	nodeDomain = "edge.e2e.test"
+	echOuter   = "cover.e2e.test" // ECH 变体的外层名（网络上看到的名字）
+	edgeOnC    = "46.0.0.1"
+	clientIP   = "46.0.0.2"
+	edgeOnB    = "45.0.0.1"
+	internetIP = "45.0.0.2"
+	socksAddr  = "127.0.0.1:55555"
+	clientAPI  = "127.0.0.1:19877"
 )
 
 // TestEdgeClientEndToEnd 是入口：编译程序后在新命名空间中重新执行自身（role=root）完成编排。
@@ -187,13 +185,6 @@ func runRoot(t *testing.T) {
 		"cert_file": certFile, "key_file": keyFile, "data_dir": edgeDataDir,
 		"admin_key": adminKey, "connect_ip": connectIP,
 	}
-	if n := os.Getenv(rSessionsE2EEnv); n != "" { // ADR-0023 验收：节点允许的 ai 类会话数
-		v, err := strconv.Atoi(n)
-		if err != nil || v < 1 {
-			t.Fatalf("%s=%q: want a positive integer", rSessionsE2EEnv, n)
-		}
-		cfg["connect_ip_r_sessions"] = v
-	}
 	if n := os.Getenv("AERO_E2E_BW_TOTAL_MBPS"); n != "" { // ADR-0024：节点出口带宽（Mbit/s），启用自适应公平限速
 		v, err := strconv.Atoi(n)
 		if err != nil || v < 1 {
@@ -278,6 +269,13 @@ func runRoot(t *testing.T) {
 		t.Fatalf("client role timed out\n%s", readFile(dir, "role-client.log"))
 	}
 	t.Logf("client role:\n%s", readFile(dir, "role-client.log"))
+	// ADR-0028：客户端不再请求 ai（R）会话。证据在 edge 一侧：edge 日志里有 default 会话建立（TUN 模式确实连上了），
+	// 且没有任何 class=ai 的会话（包括 edge 重启后的重连）。
+	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "[CONNECT-IP] session up class=default") {
+		t.Errorf("edge 日志里没有 default 会话建立记录，无法证明 TUN 数据面：\n%s", readFile(dir, "edge.log"))
+	} else if strings.Contains(string(el), "class=ai") {
+		t.Errorf("取消 R 之后客户端不应请求 ai 会话，edge 日志里却有 class=ai：\n%s", readFile(dir, "edge.log"))
+	}
 	if os.Getenv(echEnv) != "" { // ECH 变体：订阅带 ech、数据面确实经 ECH 建立（含 edge 重启后的重连）
 		fullFile := func(d, name string) string { b, _ := os.ReadFile(filepath.Join(d, name)); return string(b) } // 不截断：要数日志行
 		if sub := fullFile(edgeDataDir, "client-sub.json"); !strings.Contains(sub, `"ech"`) {
@@ -584,13 +582,7 @@ func roleClient(t *testing.T) {
 	}
 	t.Log("UDP through CONNECT-IP (TUN mode): ok")
 
-	// 订阅里节点声明了 capsule（C5 transports）：客户端应已向真实 edge 建立 ai 会话（ADR-0017）。
-	if !waitTrue(t, 20*time.Second, func() bool { return clientAIChannel(api) == "up" }) {
-		failTun("AI stable channel did not come up against the real edge: state=%q", clientAIChannel(api))
-	}
-	t.Log("AI stable channel (DATAGRAM capsule session) established against the real edge: ok")
-
-	// 吞吐测量（诊断用，默认不运行）：TUN 模式下并行下载，普通 TCP 在 ai 会话可用时走 R（capsule 流）。
+	// 吞吐测量（诊断用，默认不运行）：TUN 模式下并行下载，TCP 与 UDP 都走 default 会话（QUIC DATAGRAM）。
 	// 用来对照 SOCKS 单流下载（QUIC 流）的结果，定位真机上“总下行远低于链路容量”的原因。
 	if mb := os.Getenv("AERO_E2E_TUNBULK_MB"); mb != "" {
 		var n, par int
@@ -604,9 +596,9 @@ func roleClient(t *testing.T) {
 		}
 	}
 
-	if os.Getenv("AERO_E2E_LOGS") != "" { // 诊断：TUN 客户端日志里的启动摘要、ai 会话事件与逐连接监控行
+	if os.Getenv("AERO_E2E_LOGS") != "" { // 诊断：TUN 客户端日志里的启动摘要与逐连接监控行
 		for _, l := range strings.Split(readFile(dir, "client-tun.log"), "\n") {
-			if strings.Contains(l, "[START]") || strings.Contains(l, "ai_slots=") || strings.Contains(l, "[AI]") || strings.Contains(l, "[FLOW]") {
+			if strings.Contains(l, "[START]") || strings.Contains(l, "[FLOW]") {
 				t.Logf("client-tun.log: %s", l)
 			}
 		}
@@ -625,22 +617,6 @@ func roleClient(t *testing.T) {
 		t.Fatal("client called resolvectl (would touch the host's systemd-resolved)")
 	}
 	t.Log("no residue after client exit: ok")
-}
-
-// clientAIChannel 返回客户端状态里的 AI 稳定通道状态（读取失败返回空串）。
-func clientAIChannel(api *http.Client) string {
-	r, err := api.Get("http://" + clientAPI + "/api/v1/status")
-	if err != nil {
-		return ""
-	}
-	defer r.Body.Close()
-	var st struct {
-		AIChannel string `json:"ai_channel"`
-	}
-	if json.NewDecoder(r.Body).Decode(&st) != nil {
-		return ""
-	}
-	return st.AIChannel
 }
 
 func clientConnected(api *http.Client) bool {
@@ -939,8 +915,5 @@ func envSkip(t *testing.T, format string, a ...any) {
 // clientEnv 是客户端进程的环境；设置了 rSessionsE2EEnv 时让客户端也愿意开 N 条 ai 会话。
 func clientEnv(dir string) []string {
 	env := append(os.Environ(), "SSL_CERT_FILE="+os.Getenv("AERO_E2E_CA"), "AERO_DATA_DIR="+filepath.Join(dir, "client-data"), "HOME="+dir)
-	if n := os.Getenv(rSessionsE2EEnv); n != "" {
-		env = append(env, "AERO_R_SESSIONS="+n)
-	}
 	return env
 }

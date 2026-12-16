@@ -29,6 +29,8 @@
 - 节点配置 `connect_ip=false` 时返回 503 `connect_ip_disabled`（该节点只提供 TCP/UDP 与 DoH）。
 
 ### 4.1 场景会话（class）与传输方式（ADR-0017）
+
+> **兼容说明（ADR-0028，2026-12-16）**：2.0.0 起客户端只建立 `default` 会话（QUIC DATAGRAM），不再请求 `ai` 类别与 `Aero-Class-Index`。下面关于 `ai` 会话的规则**仅为兼容 ≤1.5.5 的旧客户端**由服务端继续接受（契约兼容性门禁不允许破坏性删除），标记 deprecated，不再扩展。客户端必须仍核对 `Aero-Transport`：出现且不是 `datagram` 一律失败（不降级）。
 同一条 QUIC 连接上可以有两条 CONNECT-IP 会话，各有自己的地址与传输方式：
 
 | `Aero-Class` | 传输方式（`Aero-Transport`） | IPv4 子网 | 说明 |

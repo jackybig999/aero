@@ -151,12 +151,10 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 		return errors.Join(fmt.Errorf("CONNECT-IP assigned prefix %q: %w", prefixStr, err), ipConn.Close())
 	}
 
-	// 节点声明了 capsule 时接入 ai 会话（失败不影响隧道，见 wrapAI）；否则 ipConn 原样使用。
-	// 放在路由下发之前：拨号最长 aiDialTimeout，期间不能让整机流量落进还没有数据面的 TUN。
-	tr.enter("ai-session")
-	ipConn = e.wrapAI(startCtx, ipConn, prefix)
+	// 逐连接监控（AERO_FLOWLOG，只写日志）；默认关闭时原样使用。
+	ipConn = e.wrapMeter(ipConn)
 	tr.enter("tun-open")
-	closeConn := func() error { e.retireAIConn(ipConn); return ipConn.Close() }
+	closeConn := ipConn.Close
 
 	e.mu.RLock()
 	in := e.tunPlanInputLocked(nodeIP)
@@ -196,7 +194,6 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 // releaseTunLocked 停止数据面并销毁自有网卡（其上的地址、路由、DNS 及防护规则随之清除）；幂等。
 // 调用方不得持有 e.mu（本函数在 e.mu 下摘下 stackEngine 与 tunHost，再在锁外关闭）。
 func (e *Engine) releaseTunLocked() {
-	e.resetAIState()
 	e.mu.Lock()
 	se, host := e.stackEngine, e.tunHost
 	e.stackEngine, e.tunHost = nil, nil
