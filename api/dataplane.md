@@ -16,9 +16,17 @@
 | 用途 | 方法与路径 | 说明 |
 |---|---|---|
 | TCP | 标准 `CONNECT host:port`（无 `:protocol`） | RFC 9114 §4.4；半关闭：客户端关闭写端后 edge 只关闭目标写端，继续回传 |
+| TCP（CONNECT-TCP） | 扩展 CONNECT，`:protocol = connect-tcp`，`/.well-known/masque/tcp/{target_host}/{target_port}/` | draft-ietf-httpbis-connect-tcp（ADR-0030，draft）；见 §3.1。节点不支持时客户端回退到上一行 |
 | UDP | 扩展 CONNECT `connect-udp`，`/.well-known/masque/udp/{target_host}/{target_port}/` | RFC 9298；单个超过数据报上限的报文丢弃，会话继续 |
 | 全局隧道 | 扩展 CONNECT `connect-ip`，`/.well-known/masque/ip/*/*/` | RFC 9484，见 §4 |
 | DNS | `POST /dns-query`，`Content-Type: application/dns-message` | C2，见 §6 |
+
+### 3.1 CONNECT-TCP（ADR-0030）
+- 请求：`:method = CONNECT`、`:protocol = connect-tcp`；路径为 `/.well-known/masque/tcp/{target_host}/{target_port}/`，IPv6 地址的冒号写成 `%3A`；头 `Capsule-Protocol: ?1`；认证、目的地与端口策略、限速、计量与标准 CONNECT 完全相同（§2、§5、§7）。
+- 响应：2xx 表示 TCP 连接已建立（带 `Capsule-Protocol: ?1`）；403 目的被禁；502/504 连接失败；429/503 临时失败；均带 `Proxy-Status`（§7）。**是否使用由订阅决定**（C5 `tcp_proxy` 含 `connect-tcp`）：节点未声明时客户端一律用标准 CONNECT，不探测；旧节点收到 connect-tcp 请求会回 400。
+- 数据：流上只有 Capsule（RFC 9297）：`DATA`（类型 0x08）载荷即 TCP 字节，`FINAL_DATA`（类型 0x09）表示对端 TCP FIN，其后该方向不得再有数据；其他类型的 Capsule 静默忽略；单个 Capsule 载荷不超过 64 KiB（超过按错误处理，用 `H3_CONNECT_ERROR` 重置流）。
+- 关闭：收到 FINAL_DATA 就关闭目标 TCP 写端；目标 TCP 读到 EOF 就发 FINAL_DATA 并关闭流的发送方向；异常（超时、写失败、Capsule 错误）用 `H3_CONNECT_ERROR` **重置**流，此时**不再发送** FINAL_DATA（写失败时流上可能只写出半个 Capsule，再接 FINAL_DATA 会让对端把它的头当成载荷）。
+- 抢先发送：客户端可在发出请求头后不等响应就发送 Capsule（受流控限制）；节点缓冲到 TCP 可写，连接失败则丢弃，并按上面的状态码回应。
 
 ## 4. CONNECT-IP（全局隧道）
 - 地址分配：IPv4 `/32`，取自 `10.88.0.0/16`（`10.88.0.1` 为 edge 网关），按类别取自子网（§4.1）；签名 token 按 uid 与类别保持同一地址（token 轮换后隧道地址不变，C3）。

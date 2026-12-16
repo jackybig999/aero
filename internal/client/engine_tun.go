@@ -160,7 +160,7 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	ipConn = e.wrapMeter(ipConn)
 	// TUN 内用内核栈终结 TCP（ADR-0029）：必须在最外层，TCP 包先交给它；监听口在 TUN 地址配好之后才开。
 	if tcpTermEnabled() {
-		e.term.Store(newTCPTerm(e.daemonCtx, e.DialTCP, e.residentDialTimeout))
+		e.term.Store(newTCPTerm(e.daemonCtx, e.dialTCPEarly, e.residentDialTimeout))
 	} else {
 		e.term.Store(nil)
 	}
@@ -278,4 +278,11 @@ func (e *Engine) rebindTerm(ctx context.Context, tunIP netip.Addr) {
 			e.verifyTermAsync(t)
 		}
 	}
+}
+
+// dialTCPEarly 给 TUN 内终结的连接拨远端流：沿用 Engine.DialTCP 的全部逻辑（分流、直连、链式、登记），
+// 只是在 ctx 里标记“可抢先发送”——节点支持 CONNECT-TCP 时，会话层不等响应就返回（省一个往返，ADR-0030）。
+// 内核已经接受了应用的连接，所以失败时对应用的表现与等响应时一样（连接结束）。
+func (e *Engine) dialTCPEarly(ctx context.Context, target string) (net.Conn, error) {
+	return e.DialTCP(context.WithValue(ctx, tcpEarlyKey{}, true), target)
 }

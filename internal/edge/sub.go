@@ -128,6 +128,8 @@ type SubServer struct {
 	// RSessions 是本节点允许的 ai 类 capsule 会话数（ADR-0023，1..maxRSessions）。同 Transports：由运行中的程序决定，
 	// 不写入 sub_meta.json，只在输出订阅时填入。客户端取 min(自己的上限, RSessions)。
 	RSessions int `json:"r_sessions,omitempty"`
+	// TCPProxy 是本节点支持的 TCP 代理方式（C5，ADR-0030）：connect、connect-tcp。同 Transports：由运行中的程序决定，只在输出订阅时填入。
+	TCPProxy []string `json:"tcp_proxy,omitempty"`
 }
 
 func (s *SubServer) UnmarshalJSON(data []byte) error {
@@ -518,6 +520,7 @@ func (d SubDocument) withCapabilities(rSessions int) SubDocument {
 	copy(servers, d.Servers)
 	for i := range servers {
 		servers[i].Transports = supportedTransports()
+		servers[i].TCPProxy = supportedTCPProxy()
 		servers[i].RSessions = rSessions
 	}
 	d.Servers = servers

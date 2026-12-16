@@ -41,6 +41,7 @@ type Session struct {
 	closed        atomic.Bool
 	closeOnce     sync.Once
 	tcpDialer     func(ctx context.Context, target string) (net.Conn, error)
+	connectTCP    atomic.Bool // 节点声明支持 CONNECT-TCP（订阅 tcp_proxy，ADR-0030）：TCP 用它，否则用标准 CONNECT
 	onClose       func()
 	// authRejected：edge 已以 401 拒绝本会话的 token。之后的请求在本地直接返回该拒绝，不再发往 edge
 	// （否则每个应用连接都会再失败一次，触发 edge 的防爆破封禁）；token 更换后会新建会话。
@@ -129,7 +130,7 @@ func (s *Session) setAuthHeaders(hdr http.Header) {
 	}
 }
 
-// DialTCP dials an outbound TCP stream over HTTP/3 standard CONNECT (no :protocol).
+// DialTCP dials an outbound TCP stream over HTTP/3：节点声明支持时用 CONNECT-TCP（ADR-0030），否则用标准 CONNECT（RFC 9114 §4.4，无 :protocol）。
 func (s *Session) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	if s.closed.Load() {
 		return nil, net.ErrClosed
@@ -142,6 +143,9 @@ func (s *Session) DialTCP(ctx context.Context, target string) (net.Conn, error) 
 		return s.tcpDialer(ctx, target)
 	}
 
+	if s.connectTCP.Load() { // ADR-0030：节点声明了 CONNECT-TCP（标准的 TCP 代理方式）
+		return s.dialConnectTCP(ctx, target, false)
+	}
 	if err := s.checkRejected(); err != nil {
 		return nil, err
 	}
@@ -432,6 +436,7 @@ type sessionDial struct {
 
 // SessionManager manages active Session lifecycle, supporting dial, get, and reset.
 type SessionManager struct {
+	connectTCPFor    atomic.Pointer[func(addr string) bool] // 由引擎设置：节点是否声明支持 CONNECT-TCP
 	mu               sync.Mutex
 	dial             *sessionDial // 在途拨号（单飞）；nil 表示没有拨号
 	currentSession   *Session
@@ -544,6 +549,9 @@ func (m *SessionManager) startDialLocked(callerCtx context.Context) *sessionDial
 			sess, err = hook(dctx)
 		} else {
 			sess, adopted, err = dialActiveEdgeSession(dctx)
+			if f := m.connectTCPFor.Load(); err == nil && sess != nil && f != nil {
+				sess.SetConnectTCP((*f)(sess.addr)) // 订阅里声明支持 CONNECT-TCP 的节点（ADR-0030）
+			}
 		}
 		m.completeDial(d, sess, adopted, err)
 	}()
@@ -653,11 +661,23 @@ func dialActiveEdgeSession(ctx context.Context) (*Session, func(), error) {
 	return sess, adopted, nil
 }
 
+// SetConnectTCPResolver 设置“某节点是否声明支持 CONNECT-TCP”的判定函数（引擎用订阅里的 tcp_proxy 实现）。
+func (m *SessionManager) SetConnectTCPResolver(f func(addr string) bool) {
+	if f == nil {
+		m.connectTCPFor.Store(nil)
+		return
+	}
+	m.connectTCPFor.Store(&f)
+}
+
 // DialTCP dials an outbound TCP stream using the active session.
 func (m *SessionManager) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	sess, err := m.GetSession(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if ctx.Value(tcpEarlyKey{}) != nil { // 调用方允许抢先发送（TUN 内终结的连接，ADR-0030）
+		return sess.DialTCPEarly(ctx, target)
 	}
 	return sess.DialTCP(ctx, target)
 }

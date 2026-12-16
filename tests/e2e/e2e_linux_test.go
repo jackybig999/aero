@@ -276,6 +276,10 @@ func runRoot(t *testing.T) {
 	} else if strings.Contains(string(el), "class=ai") {
 		t.Errorf("取消 R 之后客户端不应请求 ai 会话，edge 日志里却有 class=ai：\n%s", readFile(dir, "edge.log"))
 	}
+	// ADR-0030：节点在订阅里声明 tcp_proxy 含 connect-tcp，客户端的 TCP（含 TUN 内终结的连接）必须真的用了 CONNECT-TCP。
+	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "CONNECT-TCP（draft-ietf-httpbis-connect-tcp）已被客户端使用") {
+		t.Errorf("edge 日志里没有 CONNECT-TCP 被使用的记录（TCP 仍走标准 CONNECT？）")
+	}
 	if os.Getenv(echEnv) != "" { // ECH 变体：订阅带 ech、数据面确实经 ECH 建立（含 edge 重启后的重连）
 		fullFile := func(d, name string) string { b, _ := os.ReadFile(filepath.Join(d, name)); return string(b) } // 不截断：要数日志行
 		if sub := fullFile(edgeDataDir, "client-sub.json"); !strings.Contains(sub, `"ech"`) {

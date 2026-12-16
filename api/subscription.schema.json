@@ -102,6 +102,16 @@
           "minimum": 1,
           "maximum": 16
         },
+        "tcp_proxy": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "connect",
+              "connect-tcp"
+            ]
+          },
+          "uniqueItems": true
+        },
         "alt_ports": {
           "type": "array",
           "items": {

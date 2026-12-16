@@ -60,6 +60,9 @@ type ServerConfig struct {
 	// RSessions 是节点允许的 ai 类 capsule 会话数（ADR-0023，1..16）。解码后可能为 0（旧节点没有声明）；ValidateAndNormalize 之后一定在 1..16。
 	// deprecated（ADR-0028）：只为解析旧订阅保留，客户端不再使用它。
 	RSessions int `json:"r_sessions,omitempty" yaml:"r_sessions"`
+	// TCPProxy 是节点支持的 TCP 代理方式（C5，ADR-0030）：connect、connect-tcp。缺省只支持 connect；
+	// 只有声明了 connect-tcp 才使用 CONNECT-TCP（不探测）。
+	TCPProxy []string `json:"tcp_proxy,omitempty" yaml:"tcp_proxy"`
 }
 
 // maxNodeRSessions 是订阅里 r_sessions 的上限，与 api/subscription.schema.json 一致（ADR-0023）。

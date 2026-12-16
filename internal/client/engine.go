@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -241,6 +242,7 @@ func NewEngine() *Engine {
 		vpsDial:           sessMgr.DialTCP,
 	}
 	eng.daemonCtx, eng.daemonCancel = context.WithCancel(context.Background())
+	sessMgr.SetConnectTCPResolver(eng.nodeSupportsConnectTCP)
 	eng.tokenRefreshKick = make(chan struct{}, 1)
 	sessMgr.SetAuthFailureHook(eng.refreshAfterAuthFailure)
 	eng.sentinel = newNodeSentinel(eng)
@@ -588,6 +590,17 @@ func (e *Engine) Apply(applied *Applied) error {
 		return err
 	}
 	return nil
+}
+
+// nodeSupportsConnectTCP 报告节点是否在订阅里声明支持 CONNECT-TCP（ADR-0030）。
+func (e *Engine) nodeSupportsConnectTCP(addr string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.appliedSub == nil {
+		return false
+	}
+	srv, ok := findActiveServer(e.appliedSub, addr)
+	return ok && slices.Contains(srv.TCPProxy, tcpProxyConnectTCP)
 }
 
 // findActiveServer 在订阅中查找当前活动节点：先按 host:port 精确匹配，再按主机名匹配
@@ -1293,6 +1306,7 @@ func (e *Engine) startLocked(ticket uint64) error {
 	// 启动会话单例复用：将已握手的 cl 直接包装为 Session 并注入 sessionMgr，消除二次建连延迟
 	if e.sessionMgr != nil {
 		if newSess, sessErr := NewSession(cl, activeToken, activeAddr, activeSNI); sessErr == nil {
+			newSess.SetConnectTCP(e.nodeSupportsConnectTCP(activeAddr))
 			e.sessionMgr.SetSession(newSess)
 		} else {
 			_ = cl.Close()

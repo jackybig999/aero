@@ -1398,6 +1398,10 @@ func (s *QUICServer) ServeDefault(w http.ResponseWriter, r *http.Request) {
 			s.serveConnectIP(w, r)
 			return
 		}
+		if r.Proto == "connect-tcp" || strings.HasPrefix(r.URL.Path, connectTCPPathPrefix) { // ADR-0030
+			s.serveConnectTCP(w, r)
+			return
+		}
 		s.serveStandardConnect(w, r)
 		return
 	}
@@ -1665,8 +1669,6 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	usage := s.usageCell(token) // relay 计 payload 字节（不含 IP/传输层头）
-	bwKey := s.bwKey(token, claims)
 
 	target := strings.TrimPrefix(r.RequestURI, "//")
 	if target == "" || !strings.Contains(target, ":") {
@@ -1678,6 +1680,15 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 		rejectBadRequest(w)
 		return
 	}
+	s.relayTCP(w, r, token, claims, target, false)
+}
+
+// relayTCP 是标准 CONNECT 与 CONNECT-TCP 共用的 TCP 中继：端口与目的地策略、连接数限制、拨号（含入口多跳、拨号保护）、
+// 计量与限速、空闲超时都完全相同，只有流上的数据格式不同：capsule 为真时用 CONNECT-TCP 的 Capsule（ADR-0030），否则是原始字节。
+func (s *QUICServer) relayTCP(w http.ResponseWriter, r *http.Request, token string, claims *TokenClaims, target string, capsule bool) {
+	usage := s.usageCell(token) // relay 计 payload 字节（不含 IP/传输层头）
+	bwKey := s.bwKey(token, claims)
+
 	// 端口策略（C1 §5）：与 CONNECT-IP、connect-udp 同一套。端口必须是数字，
 	// 否则 net.Dial 会把 "smtp" 之类服务名解析成 25 而绕过策略。
 	port, ok := parseTargetPort(target)
@@ -1725,12 +1736,18 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 	}
 	defer targetConn.Close()
 
+	if capsule {
+		w.Header().Set("Capsule-Protocol", "?1")
+	}
 	w.WriteHeader(http.StatusOK)
 	streamer, ok := w.(http3.HTTPStreamer)
 	if !ok {
 		return
 	}
-	str := streamer.HTTPStream()
+	var str tcpTunnelStream = streamer.HTTPStream()
+	if capsule {
+		str = newCapsuleTCPStream(str)
+	}
 	defer str.Close()
 
 	idle := s.tcpIdleTimeout
@@ -1753,13 +1770,22 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 		aborted.Store(true)
 		cancel()
 	}
+	// failed：CONNECT-TCP 流的异常退出（写失败、目标读错误、Capsule 错误）。要用 H3_CONNECT_ERROR 重置发送方向，
+	// 而不是照常发 FINAL_DATA（契约 §3.1）。标准 CONNECT 保持原行为：普通出错不取消发送方向。
+	var failed atomic.Bool
+	fail := func() {
+		if capsule {
+			failed.Store(true)
+		}
+		cancel()
+	}
 
 	// 任一方向出错或整体空闲时，关闭两端以唤醒阻塞的读写。
 	go func() {
 		<-relayCtx.Done()
 		_ = targetConn.Close()
 		str.CancelRead(quic.StreamErrorCode(0))
-		if aborted.Load() {
+		if aborted.Load() || failed.Load() {
 			str.CancelWrite(quic.StreamErrorCode(0))
 		}
 	}()
@@ -1784,7 +1810,7 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 				usage.Add(int64(n), 0)
 				_ = targetConn.SetWriteDeadline(time.Now().Add(idle))
 				if _, werr := targetConn.Write(buf[:n]); werr != nil {
-					cancel()
+					fail()
 					return
 				}
 			}
@@ -1800,7 +1826,7 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 					closeWriteSide(targetConn)
 					return
 				}
-				cancel()
+				fail()
 				return
 			}
 		}
@@ -1824,7 +1850,7 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 				// 写超时：客户端长时间不读流（流控窗口满）时 Write 会一直阻塞，用空闲上限兜底。
 				_ = str.SetWriteDeadline(time.Now().Add(idle))
 				if _, werr := str.Write(buf[:n]); werr != nil {
-					cancel()
+					fail()
 					return
 				}
 			}
@@ -1840,7 +1866,7 @@ func (s *QUICServer) serveStandardConnect(w http.ResponseWriter, r *http.Request
 					_ = str.Close()
 					return
 				}
-				cancel()
+				fail()
 				return
 			}
 		}
