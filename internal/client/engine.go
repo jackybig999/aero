@@ -152,18 +152,25 @@ type Engine struct {
 	degraded       atomic.Bool
 	degradedReason atomic.Pointer[string]
 
-	term         atomic.Pointer[tcpTerm]     // TUN 内终结 TCP（ADR-0029），nil 表示未启用；随 TUN 建立与销毁
-	gameRules    atomic.Pointer[gameRuleSet] // 游戏名单（下发+本地补充合并），nil 表示没有；ADR-0028
-	gameSyncMu   sync.Mutex                  // 游戏名单同步互斥（TryLock，不排队）
-	gameReloadMu sync.Mutex                  // 名单重载互斥（读盘+发布）
-	gameLoopDone chan struct{}               // 游戏名单自动同步协程退出时关闭
-	geoSyncOnce  sync.Once
-	geoSyncSem   chan struct{} // 容量 1 的同步信号量（界面按钮与后台自动同步不并发）
-	geoStatMu    sync.Mutex
-	geoUpdated   time.Time
-	geoLastErr   string
-	geoAutoOnce  sync.Once
-	geoLoopDone  chan struct{} // 后台同步协程退出时关闭（测试等待用）
+	routing         atomic.Pointer[routingRules]      // 出站与路由规则（routing_rules.txt），nil 表示没有规则
+	routingChecked  atomic.Int64                      // 上次检查规则文件是否变化的时间（UnixNano）
+	routingRead     func(path string) ([]byte, error) // 读规则文件；测试可替换（注入瞬时读失败）
+	routingMod      atomic.Int64                      // 规则文件已生效版本的修改时间与大小
+	routingSize     atomic.Int64
+	routingFailMod  atomic.Int64 // 重读失败的版本（同一个失败只告警一次）
+	routingFailSize atomic.Int64
+	term            atomic.Pointer[tcpTerm]     // TUN 内终结 TCP（ADR-0029），nil 表示未启用；随 TUN 建立与销毁
+	gameRules       atomic.Pointer[gameRuleSet] // 游戏名单（下发+本地补充合并），nil 表示没有；ADR-0028
+	gameSyncMu      sync.Mutex                  // 游戏名单同步互斥（TryLock，不排队）
+	gameReloadMu    sync.Mutex                  // 名单重载互斥（读盘+发布）
+	gameLoopDone    chan struct{}               // 游戏名单自动同步协程退出时关闭
+	geoSyncOnce     sync.Once
+	geoSyncSem      chan struct{} // 容量 1 的同步信号量（界面按钮与后台自动同步不并发）
+	geoStatMu       sync.Mutex
+	geoUpdated      time.Time
+	geoLastErr      string
+	geoAutoOnce     sync.Once
+	geoLoopDone     chan struct{} // 后台同步协程退出时关闭（测试等待用）
 
 	running           atomic.Bool
 	state             atomic.Int32
@@ -1897,7 +1904,15 @@ func (e *Engine) DialTCP(ctx context.Context, target string) (net.Conn, error) {
 	}
 
 	var conn net.Conn
-	if e.chain != nil && e.chain.Enabled() {
+	dstPort := uint16(0)
+	if p, perr := parseTCPPort(target); perr == nil {
+		dstPort = p
+	}
+	useChain, rerr := e.outboundFor(host, dstPort)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if useChain {
 		conn, err = e.chain.Dial(ctx, target)
 	} else if e.vpsDial != nil {
 		conn, err = e.vpsDial(ctx, target)
@@ -2778,4 +2793,14 @@ func classifyStartError(err error) (code, conflictVPN string) {
 		return "UDP_UNAVAILABLE", ""
 	}
 	return "CONNECT_ERROR", ""
+}
+
+// parseTCPPort 取 host:port 里的端口。
+func parseTCPPort(target string) (uint16, error) {
+	_, ps, err := net.SplitHostPort(target)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseUint(ps, 10, 16)
+	return uint16(n), err
 }
