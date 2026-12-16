@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # API 契约兼容性门禁要与最近一次发布标签比较，需要标签与历史
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -34,6 +36,12 @@ jobs:
 
       - name: Version Consistency Gate
         run: bash tools/check-version.sh
+
+      - name: API Compatibility Gate (L0 §4.6，oasdiff breaking，对比最近一次发布标签)
+        # oasdiff 是检查工具（Apache-2.0），不编入产物、不属于 go.mod 依赖；版本钉死，go 经校验和库验证模块内容。
+        run: |
+          go install github.com/oasdiff/oasdiff@v1.45.0
+          OASDIFF="$(go env GOPATH)/bin/oasdiff" AERO_REQUIRE_OASDIFF=1 bash tools/check-api-compat.sh
 
       - name: Dependency License Gate (L0 §7.6, ADR-0018)
         run: bash tools/check-licenses.sh
