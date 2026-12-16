@@ -14,6 +14,9 @@ fmt=$(gofmt -l cmd internal tools 2>/dev/null || true)
 if [ -n "$fmt" ]; then echo "gofmt: $fmt"; exit 1; fi
 bash tools/check-imports.sh >/dev/null || { echo "check-imports.sh FAILED"; bash tools/check-imports.sh | tail -5; exit 1; }
 bash tools/check-version.sh >/dev/null || { echo "check-version.sh FAILED"; bash tools/check-version.sh | tail -5; exit 1; }
+# 禁止降级（ADR-0028 决定 5）：数据面只能是 HTTP/3；先自测脚本本身，再检查仓库
+bash tools/test-check-no-downgrade.sh > tmp/gate-no-downgrade-test.log 2>&1 || { tail -20 tmp/gate-no-downgrade-test.log; echo "test-check-no-downgrade.sh FAILED"; exit 1; }
+bash tools/check-no-downgrade.sh >/dev/null || { echo "check-no-downgrade.sh FAILED"; bash tools/check-no-downgrade.sh | tail -8; exit 1; }
 bash tools/check-licenses.sh >/dev/null || { echo "check-licenses.sh FAILED"; bash tools/check-licenses.sh | tail -5; exit 1; }
 # API 契约兼容性（L0 §4.6，oasdiff）：没装 oasdiff 时跳过并提示（CI 强制执行）
 bash tools/check-api-compat.sh > tmp/gate-api-compat.log 2>&1 || { echo "check-api-compat.sh FAILED"; tail -20 tmp/gate-api-compat.log; exit 1; }
