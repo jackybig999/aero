@@ -25,6 +25,11 @@ type IPPacketConn interface {
 	Close() error
 }
 
+// earlyInterceptor 由需要在上行过滤之前接手某些包的连接实现（tcpTermConn，ADR-0029）：来自本机内核栈的回包、自检连接的上行。
+type earlyInterceptor interface {
+	InterceptEarly(pkt []byte) (inject []byte, handled bool)
+}
+
 // 编译期静态断言：保证与 connectip.Conn 接口对齐，同时满足规范 §4.4 并消除 unused import 报错
 var _ IPPacketConn = (*connectip.Conn)(nil)
 
@@ -243,6 +248,17 @@ func (p *IPDataPump) pumpTunToRemote() {
 			ihl := int(raw[0]&0x0F) * 4
 			if len(raw) < ihl {
 				continue
+			}
+
+			// 0. TUN 内终结 TCP（ADR-0029）：内核栈对虚拟对端的回包与自检连接的上行，目的地址都在私网里，
+			// 要在下面的上行过滤（私网目的地丢弃等）之前接手。
+			if di, ok := p.conn.(earlyInterceptor); ok && raw[9] == 6 {
+				if inj, handled := di.InterceptEarly(raw); handled {
+					if len(inj) > 0 {
+						_, _ = p.writeDev(inj)
+					}
+					continue
+				}
 			}
 
 			// 2. 本地虚拟网关 DNS 旁路拦截：若目的端口为 53 (如 10.88.0.1:53 或任何发往 DNS 端口的 UDP 报文)

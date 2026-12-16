@@ -199,6 +199,9 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Setenv("AERO_DATA_DIR", dir)
+	// 单元测试用的是假 TUN（地址不在本机网卡上），TUN 内终结 TCP 的监听口开不出来；默认关闭，
+	// 终结器本身由 tcpterm_test.go 直接构造，真实内核栈由 tests/e2e 覆盖。
+	os.Setenv("AERO_TCP_TERM", "0")
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

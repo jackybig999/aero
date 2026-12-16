@@ -104,7 +104,7 @@ func (e *Engine) reconnectOnce(ctx context.Context, stack *StackEngine, host tun
 		return cur, fmt.Errorf("assigned prefix %q: %w", prefixStr, err)
 	}
 
-	conn = e.wrapMeter(conn)
+	conn = e.wrapTerm(e.wrapMeter(conn))
 
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
@@ -120,6 +120,7 @@ func (e *Engine) reconnectOnce(ctx context.Context, stack *StackEngine, host tun
 			_ = conn.Close()
 			return cur, fmt.Errorf("update TUN address to %s: %w", p, err)
 		}
+		e.rebindTerm(ctx, p.Addr()) // 监听口跟着换地址
 	}
 	if err := stack.RestartWithConn(conn); err != nil {
 		// RestartWithConn 失败时没有人接管 conn：关闭它，不留泄漏

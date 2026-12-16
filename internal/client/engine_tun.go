@@ -83,6 +83,11 @@ func (e *Engine) tunPlanInputLocked(extra ...net.IP) RoutePlanInput {
 		log.Printf("[ENGINE] read system DNS servers: %v", err)
 	}
 	in.Capture = dns
+	if e.term.Load() != nil {
+		// TUN 内终结 TCP（ADR-0029）：虚拟对端地址必须有一条挂在 TUN 上的 /32 路由，否则内核的回包无路可走，
+		// 入站包也会被反向路径过滤丢弃。两个候选都放进去，Start 时选与 TUN 地址不同的那个。
+		in.Capture = append(in.Capture, termPeerCandidates()...)
+	}
 	return e.withinRouteBudget(in)
 }
 
@@ -153,6 +158,13 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 
 	// 逐连接监控（AERO_FLOWLOG，只写日志）；默认关闭时原样使用。
 	ipConn = e.wrapMeter(ipConn)
+	// TUN 内用内核栈终结 TCP（ADR-0029）：必须在最外层，TCP 包先交给它；监听口在 TUN 地址配好之后才开。
+	if tcpTermEnabled() {
+		e.term.Store(newTCPTerm(e.daemonCtx, e.DialTCP, e.residentDialTimeout))
+	} else {
+		e.term.Store(nil)
+	}
+	ipConn = e.wrapTerm(ipConn)
 	tr.enter("tun-open")
 	closeConn := ipConn.Close
 
@@ -171,6 +183,7 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	e.tunHost = host
 	e.mu.Unlock()
 
+	termStarted := e.startTerm(startCtx, prefix.Addr())
 	tr.enter("data-plane")
 	se := NewStackEngineWithConn(host.Device(), ipConn, e.dnsHandler)
 	se.SetKillSwitch(e.killSwitch.Load())
@@ -184,6 +197,9 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	e.stackEngine = se
 	e.mu.Unlock()
 	// 断线恢复：数据泵断开后自动重建 CONNECT-IP（M2-9）
+	if termStarted {
+		e.verifyTermAsync(e.term.Load()) // 数据泵已在运行：用一次真实握手验证整条链路
+	}
 	e.startReconnector(e.rootCtx, se, host, prefix)
 	se.SetWebRTCActive(true)
 	tr.finish()
@@ -194,6 +210,9 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 // releaseTunLocked 停止数据面并销毁自有网卡（其上的地址、路由、DNS 及防护规则随之清除）；幂等。
 // 调用方不得持有 e.mu（本函数在 e.mu 下摘下 stackEngine 与 tunHost，再在锁外关闭）。
 func (e *Engine) releaseTunLocked() {
+	if t := e.term.Swap(nil); t != nil {
+		t.Shutdown()
+	}
 	e.mu.Lock()
 	se, host := e.stackEngine, e.tunHost
 	e.stackEngine, e.tunHost = nil, nil
@@ -205,6 +224,58 @@ func (e *Engine) releaseTunLocked() {
 	if host != nil {
 		if err := host.Close(); err != nil {
 			log.Printf("[ENGINE] close TUN: %v", err)
+		}
+	}
+}
+
+// wrapTerm 给连接套上“TUN 内终结 TCP”（未启用时原样返回）。重连时新连接也经它，终结器本身随 TUN 存活。
+func (e *Engine) wrapTerm(c IPPacketConn) IPPacketConn {
+	if t := e.term.Load(); t != nil {
+		return &tcpTermConn{IPPacketConn: c, t: t}
+	}
+	return c
+}
+
+// startTerm 在 TUN 地址上开监听口。Windows 上刚配好的地址可能还没就绪，短暂重试（可被 ctx 取消）；
+// 仍失败就不终结（TCP 回到走 D 数据报），记日志，不让连接失败。成功返回 true。
+func (e *Engine) startTerm(ctx context.Context, tunIP netip.Addr) bool {
+	t := e.term.Load()
+	if t == nil {
+		return false
+	}
+	var err error
+	for i := 0; i < 10; i++ {
+		if err = t.Start(tunIP); err == nil {
+			log.Printf("[TERM] TUN 内终结 TCP 已启用（监听 %s，内核栈 → H3 CONNECT 流）", tunIP)
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	log.Printf("[TERM] 无法在 %s 上开监听口，TCP 回到走 D 数据报: %v", tunIP, err)
+	return false
+}
+
+// verifyTermAsync 在数据泵运行之后做一次真实握手自检；失败自动回退到 D（见 tcpTerm.Verify）。
+func (e *Engine) verifyTermAsync(t *tcpTerm) {
+	if t == nil {
+		return
+	}
+	go func() {
+		if t.Verify(3 * time.Second) {
+			log.Printf("[TERM] 自检通过：应用 → TUN → 内核栈 → 应用 的握手已验证")
+		}
+	}()
+}
+
+// rebindTerm 在 TUN 地址变化后把监听口换到新地址（旧地址上的连接本来就已失效）。
+func (e *Engine) rebindTerm(ctx context.Context, tunIP netip.Addr) {
+	if t := e.term.Load(); t != nil && t.Ready() {
+		if e.startTerm(ctx, tunIP) {
+			e.verifyTermAsync(t)
 		}
 	}
 }

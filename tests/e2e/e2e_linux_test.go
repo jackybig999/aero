@@ -530,7 +530,8 @@ func roleClient(t *testing.T) {
 	failTun := func(format string, a ...any) {
 		t.Helper()
 		routes, _ := exec.Command("ip", "route").CombinedOutput()
-		t.Fatalf(format+"\n--- routes ---\n%s\n--- client-tun.log ---\n%s", append(a, routes, readFile(dir, "client-tun.log"))...)
+		// 失败原因放在最后：角色日志只保留尾部，路由表很长，原因放前面会被截掉
+		t.Fatalf("--- routes ---\n%s\n--- client-tun.log ---\n%s\n=== FAIL: "+format, append([]any{routes, readFile(dir, "client-tun.log")}, a...)...)
 	}
 	waitTrue(t, 20*time.Second, func() bool {
 		r, err := api.Get("http://" + clientAPI + "/api/v1/status")
@@ -563,6 +564,16 @@ func roleClient(t *testing.T) {
 		failTun("TCP through CONNECT-IP: %q", body)
 	}
 	t.Log("TCP through CONNECT-IP (TUN mode): ok")
+	// ADR-0029：TUN 里的 TCP 由内核栈终结、走 H3 CONNECT 流；监听口必须已启用（否则这条 TCP 只是回退到了数据报）。
+	if os.Getenv("AERO_TCP_TERM") != "0" {
+		// 启用，且启动后的自检（一次真实握手，走完 应用→TUN→数据泵→内核栈→应用 整条链路）通过。
+		if !waitTrue(t, 10*time.Second, func() bool {
+			cl, _ := os.ReadFile(filepath.Join(dir, "client-tun.log"))
+			return strings.Contains(string(cl), "[TERM] TUN 内终结 TCP 已启用") && strings.Contains(string(cl), "[TERM] 自检通过")
+		}) {
+			failTun("TUN TCP termination was not enabled or its self-check did not pass (TCP silently fell back to datagrams)")
+		}
+	}
 	u, err := net.Dial("udp", internetIP+":7")
 	if err != nil {
 		failTun("udp dial: %v", err)
@@ -598,7 +609,7 @@ func roleClient(t *testing.T) {
 
 	if os.Getenv("AERO_E2E_LOGS") != "" { // 诊断：TUN 客户端日志里的启动摘要与逐连接监控行
 		for _, l := range strings.Split(readFile(dir, "client-tun.log"), "\n") {
-			if strings.Contains(l, "[START]") || strings.Contains(l, "[FLOW]") || strings.Contains(l, "[QUEUE]") {
+			if strings.Contains(l, "[START]") || strings.Contains(l, "[FLOW]") || strings.Contains(l, "[QUEUE]") || strings.Contains(l, "[TERM]") {
 				t.Logf("client-tun.log: %s", l)
 			}
 		}

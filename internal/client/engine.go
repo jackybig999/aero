@@ -151,6 +151,7 @@ type Engine struct {
 	degraded       atomic.Bool
 	degradedReason atomic.Pointer[string]
 
+	term         atomic.Pointer[tcpTerm]     // TUN 内终结 TCP（ADR-0029），nil 表示未启用；随 TUN 建立与销毁
 	gameRules    atomic.Pointer[gameRuleSet] // 游戏名单（下发+本地补充合并），nil 表示没有；ADR-0028
 	gameSyncMu   sync.Mutex                  // 游戏名单同步互斥（TryLock，不排队）
 	gameReloadMu sync.Mutex                  // 名单重载互斥（读盘+发布）
