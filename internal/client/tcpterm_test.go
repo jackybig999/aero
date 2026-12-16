@@ -319,14 +319,18 @@ func TestTermDialFailureResetsApp(t *testing.T) {
 	tt.flows[key], tt.byPort[m] = f, f
 	tt.mu.Unlock()
 
+	// 服务端接受后立刻复位（SetLinger(0)）：复位可能在客户端 connect 返回之前到达，所以“拨号就被复位”与“读到复位”都算通过。
 	c, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(m)}, Timeout: 3 * time.Second}).Dial("tcp4", net.JoinHostPort("127.0.0.1", itoa(lport)))
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := c.Read(make([]byte, 8)); err == nil {
+			t.Fatal("拨号失败时应让应用的连接失败（复位或关闭）")
+		}
 	}
-	defer c.Close()
-	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := c.Read(make([]byte, 8)); err == nil {
-		t.Fatal("拨号失败时应让应用的连接失败（复位或关闭）")
+	deadline := time.Now().Add(3 * time.Second)
+	for tt.dialFailed.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if tt.dialFailed.Load() != 1 {
 		t.Fatalf("dialFailed = %d", tt.dialFailed.Load())

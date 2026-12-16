@@ -192,7 +192,7 @@ func TestSessionConnectTCPHeadersAndEcho(t *testing.T) {
 
 // 抢先发送不等响应就返回，普通拨号要等响应：服务端延迟 400ms 回 200，两者耗时必须明显不同。
 func TestSessionConnectTCPEarlyDoesNotWaitForResponse(t *testing.T) {
-	ps := &tcpProxyServer{respDelay: 400 * time.Millisecond}
+	ps := &tcpProxyServer{respDelay: 800 * time.Millisecond}
 	s := startTCPProxyServer(t, ps)
 	s.SetConnectTCP(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -204,8 +204,8 @@ func TestSessionConnectTCPEarlyDoesNotWaitForResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if early > 250*time.Millisecond {
-		t.Fatalf("抢先发送应在响应之前返回，却用了 %v（服务端延迟 400ms 才回 200）", early)
+	if early > 500*time.Millisecond { // 留足慢速 CI 的余量，仍明显小于服务端延迟
+		t.Fatalf("抢先发送应在响应之前返回，却用了 %v（服务端延迟 800ms 才回 200）", early)
 	}
 	_, _ = c.Write([]byte("go"))
 	_ = c.(interface{ CloseWrite() error }).CloseWrite()
@@ -222,8 +222,8 @@ func TestSessionConnectTCPEarlyDoesNotWaitForResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c2.Close()
-	if waited < 350*time.Millisecond {
-		t.Fatalf("不抢先的 DialTCP 应等到响应（约 400ms），却只用了 %v", waited)
+	if waited < 700*time.Millisecond {
+		t.Fatalf("不抢先的 DialTCP 应等到响应（约 800ms），却只用了 %v", waited)
 	}
 }
 
