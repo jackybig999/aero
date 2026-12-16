@@ -88,6 +88,16 @@ func (e *StackEngine) RestartWithConn(newConn IPPacketConn) error {
 	return nil
 }
 
+// injectToDevice 把一个包异步写给 TUN 网卡（交给本机内核），用当前数据泵的写路径（带写锁）；泵不存在时丢弃。
+func (e *StackEngine) injectToDevice(b []byte) {
+	e.mu.Lock()
+	p := e.pump
+	e.mu.Unlock()
+	if p != nil {
+		_, _ = p.writeDev(b)
+	}
+}
+
 // pumpDevice 返回交给数据泵的网卡：共用同一个 tunReader，旧泵取消即退出、不吞新泵的包。调用方持有 e.mu。
 func (e *StackEngine) pumpDevice() TunDevice {
 	if e.reader == nil || e.reader.dev != e.device {

@@ -6,6 +6,8 @@ package client
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -32,9 +34,9 @@ import (
 
 const (
 	// 以下数值是估算，待实测校正。
-	termFlowMax        = 60000            // 流表上限（也受映射端口数限制）
-	termPendingTTL     = 60 * time.Second // SYN 之后一直没被 accept 的流
-	termClosedLinger   = 30 * time.Second // 连接结束后保留一会，吸收收尾的 ACK/FIN
+	termFlowMax        = 60000             // 流表上限（也受映射端口数限制）
+	termPendingTTL     = 60 * time.Second  // SYN 之后一直没被 accept 的流
+	termClosedLinger   = 240 * time.Second // 连接结束后保留：吸收收尾的 ACK/FIN，并让映射端口在内核 TIME_WAIT（Windows 默认至少 120 秒）期间不被复用——复用会让新 SYN 被内核忽略，卡 1~3 秒
 	termSweepEvery     = 10 * time.Second
 	termMinPort        = 1024
 	termVerifyAttempts = 3 // 自检最多尝试次数
@@ -48,11 +50,15 @@ type termKey struct {
 }
 
 type termFlow struct {
-	key      termKey
-	mapped   uint16
-	last     time.Time
-	accepted bool
-	closedAt time.Time // 非零：连接已结束，到期后删除
+	key        termKey
+	mapped     uint16
+	last       time.Time
+	accepted   bool
+	closedAt   time.Time // 非零：连接已结束，到期后删除
+	injectedAt time.Time // 第一个 SYN 回注给内核的时间
+	synAckSeen bool      // 已看到内核的 SYN-ACK
+	reinjects  int       // 已补发 SYN 的次数
+	synPkt     []byte    // 回注给内核的 SYN（补发用）
 }
 
 type tcpTerm struct {
@@ -62,25 +68,28 @@ type tcpTerm struct {
 	ctx     context.Context
 	now     func() time.Time
 
-	mu        sync.Mutex
-	ready     bool
-	tunIP     [4]byte
-	peerIP    [4]byte
-	lport     uint16
-	ln        *net.TCPListener
-	flows     map[termKey]*termFlow
-	conns     map[*net.TCPConn]struct{} // 正在转发的内核侧连接：Close 时一并关闭，转发协程随之退出
-	byPort    map[uint16]*termFlow
-	gen       uint64        // 每次 Start 递增：旧监听口的接受协程据此退出
-	probeIP   [4]byte       // 自检用的目的地址（另一个候选对端地址，不会是真实主机）
-	shutdown  chan struct{} // Shutdown 时关闭：清扫协程随之退出
-	shutOnce  sync.Once
-	sweepDone chan struct{}
-	probe     func(timeout time.Duration) error // 自检拨号；测试可替换
-	runCtx    context.Context                   // 本次 Start 的上下文：Close 取消它，正在转发的连接（含远端流）随之关闭
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	sweeper   sync.Once
+	mu          sync.Mutex
+	ready       bool
+	tunIP       [4]byte
+	peerIP      [4]byte
+	lport       uint16
+	ln          *net.TCPListener
+	flows       map[termKey]*termFlow
+	conns       map[*net.TCPConn]struct{} // 正在转发的内核侧连接：Close 时一并关闭，转发协程随之退出
+	byPort      map[uint16]*termFlow
+	gen         uint64        // 每次 Start 递增：旧监听口的接受协程据此退出
+	probeIP     [4]byte       // 自检用的目的地址（另一个候选对端地址，不会是真实主机）
+	shutdown    chan struct{} // Shutdown 时关闭：清扫协程随之退出
+	shutOnce    sync.Once
+	sweepDone   chan struct{}
+	probe       func(timeout time.Duration) error // 自检拨号；测试可替换
+	injector    func([]byte)                      // 把包异步回注给 TUN（SYN 补发用）；由引擎在数据泵就绪后设置
+	stats       termStats
+	lastReclaim time.Time       // 上次因表满而遍历回收的时间（限频）
+	runCtx      context.Context // 本次 Start 的上下文：Close 取消它，正在转发的连接（含远端流）随之关闭
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	sweeper     sync.Once
 
 	accepted   atomic.Uint64
 	dialFailed atomic.Uint64
@@ -159,9 +168,15 @@ func (t *tcpTerm) Verify(timeout time.Duration) bool {
 	// 最多 3 次：高负载或刚起来的机器上一次超时不应让终结永久关闭；防火墙真的丢包时三次都会失败（总计约 10 秒）。
 	var err error
 	for i := 0; i < termVerifyAttempts; i++ {
+		begin := time.Now()
 		if err = probe(timeout); err == nil {
+			if i > 0 || time.Since(begin) > 500*time.Millisecond {
+				// 本机握手本该是毫秒级：慢或要重试，说明回注的包在本机丢过，是“新连接慢”的直接证据
+				log.Printf("[TERM] 自检第 %d 次通过，用时 %dms（本机握手应是毫秒级；偏慢说明回注的 SYN 丢过）", i+1, time.Since(begin).Milliseconds())
+			}
 			return true
 		}
+		log.Printf("[TERM] 自检第 %d 次失败，用时 %dms: %v", i+1, time.Since(begin).Milliseconds(), err)
 		if i+1 < termVerifyAttempts {
 			time.Sleep(500 * time.Millisecond)
 		}
@@ -275,6 +290,7 @@ func (t *tcpTerm) serve(c *net.TCPConn, gen uint64) {
 	}
 	t.accepted.Add(1)
 
+	acceptedAt := time.Now()
 	ctx, cancel := context.WithTimeout(runCtx, t.timeout())
 	start := time.Now()
 	remote, err := t.dial(ctx, target)
@@ -282,13 +298,60 @@ func (t *tcpTerm) serve(c *net.TCPConn, gen uint64) {
 	cancel()
 	if err != nil {
 		t.dialFailed.Add(1)
+		label, rejected := reasonOf(err)
+		t.stats.with(func(s *termStats) {
+			s.finished++
+			if rejected {
+				bump(&s.rejects, label)
+			} else {
+				bump(&s.dialErr, label)
+			}
+		})
 		logProxyDialFailed("tun", target, dial, err)
+		if rejected {
+			logTermReject(label, target, dial)
+		}
 		_ = c.SetLinger(0) // 对应用回 RST，让它立刻失败而不是干等
 		t.markClosed(f)
 		return
 	}
-	defer remote.Close()
-	relayMetered("tun", target, dial, c, remote, runCtx)
+	sc := &statConn{Conn: remote}
+	defer sc.Close()
+	relayMetered("tun", target, dial, c, sc, runCtx)
+	t.finishFlow(f, sc, target, dial, acceptedAt)
+}
+
+// finishFlow 在转发结束后汇总：首字节时延、字节数，以及“节点在抢先发送之后才拒绝”这类只能在读时发现的失败。
+func (t *tcpTerm) finishFlow(f *termFlow, sc *statConn, target string, dial time.Duration, acceptedAt time.Time) {
+	down := sc.down.Load()
+	var errLabel string
+	var rejected bool
+	if p := sc.rdErr.Load(); p != nil && down == 0 {
+		// 正常结束与我们自己取消、读超时不是远端故障；只有节点拒绝或真正的读错误才记
+		if e := *p; !errors.Is(e, io.EOF) && !errors.Is(e, context.Canceled) && !errors.Is(e, context.DeadlineExceeded) && !isTimeoutErr(e) {
+			errLabel, rejected = reasonOf(e)
+		}
+	}
+	t.stats.with(func(s *termStats) {
+		s.finished++
+		s.bytesUp += sc.up.Load()
+		s.bytesDown += down
+		if fr := sc.firstRd.Load(); fr != 0 {
+			s.ttfb.add(time.Unix(0, fr).Sub(acceptedAt))
+		} else if down == 0 {
+			s.noResponse++
+		}
+		if errLabel != "" {
+			if rejected {
+				bump(&s.rejects, errLabel)
+			} else {
+				bump(&s.dialErr, errLabel)
+			}
+		}
+	})
+	if rejected {
+		logTermReject(errLabel, target, dial)
+	}
 	t.markClosed(f)
 }
 
@@ -304,6 +367,8 @@ func (t *tcpTerm) sweepLoop() {
 	defer close(t.sweepDone)
 	tk := time.NewTicker(termSweepEvery)
 	defer tk.Stop()
+	stat := time.NewTicker(termStatEvery)
+	defer stat.Stop()
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -312,6 +377,13 @@ func (t *tcpTerm) sweepLoop() {
 			return
 		case <-tk.C:
 			t.sweep()
+		case <-stat.C:
+			t.mu.Lock()
+			active := len(t.conns)
+			t.mu.Unlock()
+			if l := t.stats.line(active); l != "" {
+				log.Print(l)
+			}
 		}
 	}
 }
@@ -323,6 +395,18 @@ func (t *tcpTerm) sweep() {
 	defer t.mu.Unlock()
 	for k, f := range t.flows {
 		if (!f.closedAt.IsZero() && now.Sub(f.closedAt) > termClosedLinger) || (!f.accepted && f.closedAt.IsZero() && now.Sub(f.last) > termPendingTTL) {
+			delete(t.flows, k)
+			if t.byPort[f.mapped] == f {
+				delete(t.byPort, f.mapped)
+			}
+		}
+	}
+}
+
+// reclaimClosedLocked 删除已结束超过 minAge 的流（调用方持锁）。
+func (t *tcpTerm) reclaimClosedLocked(now time.Time, minAge time.Duration) {
+	for k, f := range t.flows {
+		if !f.closedAt.IsZero() && now.Sub(f.closedAt) > minAge {
 			delete(t.flows, k)
 			if t.byPort[f.mapped] == f {
 				delete(t.byPort, f.mapped)
@@ -401,6 +485,10 @@ func (t *tcpTerm) Handle(pkt []byte) ([]byte, bool) {
 			t.rstSent.Add(1)
 			return buildTCPRST(pkt[:total], ihl), true
 		}
+		if len(t.flows) >= termFlowMax && now.Sub(t.lastReclaim) >= time.Second { // 至多每秒遍历一次（持锁遍历 6 万项，洪泛时不能每个 SYN 都做）
+			t.lastReclaim = now
+			t.reclaimClosedLocked(now, 30*time.Second) // 满了：先回收已结束超过 30 秒的流（隔离期缩短，换取不拒绝新连接）
+		}
 		m := uint16(0)
 		if len(t.flows) < termFlowMax {
 			m = t.allocPortLocked()
@@ -412,9 +500,18 @@ func (t *tcpTerm) Handle(pkt []byte) ([]byte, bool) {
 			t.rstSent.Add(1)
 			return buildTCPRST(pkt[:total], ihl), true
 		}
-		f = &termFlow{key: key, mapped: m}
+		f = &termFlow{key: key, mapped: m, injectedAt: now}
 		t.flows[key] = f
 		t.byPort[m] = f
+		t.stats.with(func(s *termStats) { s.synNew++ })
+		f.last = now
+		out := rewriteIPv4TCP(pkt[:total], ihl, t.peerIP, f.mapped, t.tunIP, t.lport)
+		f.synPkt = append([]byte(nil), out...)
+		t.scheduleReinjectLocked(f, termReinjectFirst)
+		return out, true
+	}
+	if syn && !f.accepted && !f.synAckSeen {
+		t.stats.with(func(s *termStats) { s.synRetrans++ }) // 应用在重传 SYN：说明第一个 SYN 没有得到回应
 	}
 	f.last = now
 	return rewriteIPv4TCP(pkt[:total], ihl, t.peerIP, f.mapped, t.tunIP, t.lport), true
@@ -430,7 +527,47 @@ func (t *tcpTerm) downLocked(pkt []byte, ihl int, src [4]byte, sport, dport uint
 		return nil, true // 流已删除：内核的迟到回包，丢弃
 	}
 	f.last = now
+	if !f.synAckSeen && pkt[ihl+13]&0x12 == 0x12 { // 内核的 SYN-ACK
+		f.synAckSeen = true
+		if !f.injectedAt.IsZero() {
+			d := now.Sub(f.injectedAt)
+			t.stats.with(func(s *termStats) { s.synAck.add(d) })
+		}
+	}
 	return rewriteIPv4TCP(pkt, ihl, f.key.dst, f.key.dport, f.key.src, f.key.sport), true
+}
+
+// scheduleReinjectLocked 在 d 之后检查：内核还没回 SYN-ACK 就把回注过的 SYN 再注一次（调用方持锁）。
+func (t *tcpTerm) scheduleReinjectLocked(f *termFlow, d time.Duration) {
+	if f.reinjects >= termReinjectMax {
+		return
+	}
+	gen := t.gen
+	time.AfterFunc(d, func() { t.reinject(f, gen) })
+}
+
+func (t *tcpTerm) reinject(f *termFlow, gen uint64) {
+	t.mu.Lock()
+	inj := t.injector
+	if !t.ready || t.gen != gen || inj == nil || f.synAckSeen || f.accepted || !f.closedAt.IsZero() || t.byPort[f.mapped] != f || len(f.synPkt) == 0 {
+		t.mu.Unlock()
+		return
+	}
+	f.reinjects++
+	pkt := append([]byte(nil), f.synPkt...)
+	if f.reinjects < termReinjectMax {
+		t.scheduleReinjectLocked(f, termReinjectSecond)
+	}
+	t.mu.Unlock()
+	t.stats.with(func(s *termStats) { s.reinjected++ })
+	inj(pkt)
+}
+
+// SetInjector 设置异步回注函数（引擎在数据泵就绪后调用）。
+func (t *tcpTerm) SetInjector(f func([]byte)) {
+	t.mu.Lock()
+	t.injector = f
+	t.mu.Unlock()
 }
 
 // HandleEarly 处理两类要在数据泵的上行过滤（私网目的地一律丢弃等）之前就接手的包：

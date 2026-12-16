@@ -198,7 +198,8 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	e.mu.Unlock()
 	// 断线恢复：数据泵断开后自动重建 CONNECT-IP（M2-9）
 	if termStarted {
-		e.verifyTermAsync(e.term.Load()) // 数据泵已在运行：用一次真实握手验证整条链路
+		e.term.Load().SetInjector(se.injectToDevice) // SYN 补发走当前数据泵的写路径
+		e.verifyTermAsync(e.term.Load())             // 数据泵已在运行：用一次真实握手验证整条链路
 	}
 	e.startReconnector(e.rootCtx, se, host, prefix)
 	se.SetWebRTCActive(true)

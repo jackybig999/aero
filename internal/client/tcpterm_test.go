@@ -7,9 +7,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -205,21 +210,26 @@ func TestTermSweepExpiry(t *testing.T) {
 	tt.flows[k3].accepted = true
 	tt.markClosed(tt.flows[k3])
 
-	cur = cur.Add(termClosedLinger + time.Second)
+	cur = cur.Add(termPendingTTL - 5*time.Second)
 	tt.sweep()
-	if _, ok := tt.flows[k3]; ok {
-		t.Error("已结束的流超过保留期应删除")
+	if _, ok := tt.flows[k3]; !ok {
+		t.Error("已结束的流在隔离期内（映射端口不能复用）应保留")
 	}
 	if _, ok := tt.flows[k1]; !ok {
 		t.Error("等待 accept 的流在 TTL 内应保留")
 	}
-	cur = cur.Add(termPendingTTL)
+	cur = cur.Add(10 * time.Second) // 超过 TTL
 	tt.sweep()
 	if _, ok := tt.flows[k1]; ok {
 		t.Error("一直没被 accept 的流超过 TTL 应删除")
 	}
 	if _, ok := tt.flows[k2]; !ok {
 		t.Error("正在转发的流不应被清掉")
+	}
+	cur = cur.Add(termClosedLinger)
+	tt.sweep()
+	if _, ok := tt.flows[k3]; ok {
+		t.Error("已结束的流超过隔离期应删除")
 	}
 	if len(tt.byPort) != 1 {
 		t.Errorf("映射端口表应与流表同步清理，剩 %d", len(tt.byPort))
@@ -574,5 +584,288 @@ func TestPumpInterceptsProbeUplinkBeforePrivateFilter(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("发往自检地址的包被上行过滤丢弃了（应在过滤之前被接手）")
+	}
+}
+
+// ---- 诊断统计、SYN 补发、端口隔离（真机“新连接慢”的排查与缓解）----
+
+func TestTermStatsCountSynRetransAndSynAckLatency(t *testing.T) {
+	tt := newTestTerm()
+	cur := time.Unix(1_000_000, 0)
+	tt.now = func() time.Time { return cur }
+	out, _ := tt.Handle(mkTermTCP(appIP, 50000, webIP, 443, termSY, 100, 0, nil))
+	m := binary.BigEndian.Uint16(out[20:22])
+	cur = cur.Add(1 * time.Second) // 应用 1 秒后重传 SYN：说明第一个没有得到回应
+	tt.Handle(mkTermTCP(appIP, 50000, webIP, 443, termSY, 100, 0, nil))
+	cur = cur.Add(40 * time.Millisecond)
+	tt.Handle(mkTermTCP(tt.tunIP, tt.lport, tt.peerIP, m, 0x12, 5000, 101, nil)) // 内核的 SYN-ACK
+	tt.Handle(mkTermTCP(tt.tunIP, tt.lport, tt.peerIP, m, 0x12, 5000, 101, nil)) // 重复的 SYN-ACK 不重复计时
+
+	line := tt.stats.line(3)
+	for _, want := range []string{"新连接 1", "SYN 重传 1", "1040/1040ms", "活跃 3"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("统计行缺少 %q:\n%s", want, line)
+		}
+	}
+	if again := tt.stats.line(0); again != "" {
+		t.Errorf("输出后窗口应清零，没有活动时不输出，得到 %q", again)
+	}
+}
+
+func TestReasonOf(t *testing.T) {
+	cases := []struct {
+		err      error
+		want     string
+		rejected bool
+	}{
+		{&EdgeRejectError{Status: 502, Code: "connection_refused"}, "502 connection_refused", true},
+		{&EdgeRejectError{Status: 503}, "503", true},
+		{fmt.Errorf("wrapped: %w", &EdgeRejectError{Status: 403, Code: "destination_ip_prohibited"}), "403 destination_ip_prohibited", true},
+		{context.DeadlineExceeded, "timeout", false},
+		{errors.New("open h3 request stream: session is draining"), "open h3 request stream", false},
+	}
+	for _, c := range cases {
+		got, rej := reasonOf(c.err)
+		if got != c.want || rej != c.rejected {
+			t.Errorf("%v: got (%q,%v) want (%q,%v)", c.err, got, rej, c.want, c.rejected)
+		}
+	}
+}
+
+// 抢先发送的连接被节点拒绝：对应用只是“连接被关闭”，必须在统计里留下原因（以前完全静默）。
+func TestTermServeCountsRemoteRejectionOnRead(t *testing.T) {
+	rej := &EdgeRejectError{Status: 503, Code: "connection_limit_exceeded"}
+	tt := newTCPTerm(context.Background(), func(context.Context, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() { _ = a.Close() }()
+		return &failReadConn{Conn: b, err: rej}, nil
+	}, func() time.Duration { return time.Second })
+	if err := tt.Start(netip.MustParseAddr("127.0.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	defer tt.Shutdown()
+	tt.mu.Lock()
+	tt.peerIP = [4]byte{127, 0, 0, 1}
+	lport := tt.lport
+	tt.mu.Unlock()
+	l0, _ := net.Listen("tcp4", "127.0.0.1:0")
+	m := uint16(l0.Addr().(*net.TCPAddr).Port)
+	l0.Close()
+	key := termKey{appIP, 50000, webIP, 443}
+	f := &termFlow{key: key, mapped: m, last: time.Now()}
+	tt.mu.Lock()
+	tt.flows[key], tt.byPort[m] = f, f
+	tt.mu.Unlock()
+	c, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(m)}, Timeout: 3 * time.Second}).Dial("tcp4", net.JoinHostPort("127.0.0.1", itoa(lport)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _ = c.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.stats.mu.Lock()
+		n := tt.stats.rejects["503 connection_limit_exceeded"]
+		nr := tt.stats.noResponse
+		tt.stats.mu.Unlock()
+		if n == 1 && nr == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("应记录一次节点拒绝与一次无响应结束: %+v", tt.stats.rejects)
+}
+
+// failReadConn 的 Read 一直返回给定错误（模拟抢先发送后才发现节点拒绝）。
+type failReadConn struct {
+	net.Conn
+	err error
+}
+
+func (c *failReadConn) Read([]byte) (int, error) { return 0, c.err }
+
+func TestTermSynReinjectedWhenNoSynAck(t *testing.T) {
+	prev1, prev2 := termReinjectFirst, termReinjectSecond
+	termReinjectFirst, termReinjectSecond = 30*time.Millisecond, 30*time.Millisecond
+	defer func() { termReinjectFirst, termReinjectSecond = prev1, prev2 }()
+
+	tt := newTestTerm()
+	var mu sync.Mutex
+	var got [][]byte
+	tt.SetInjector(func(b []byte) { mu.Lock(); got = append(got, b); mu.Unlock() })
+	first, _ := tt.Handle(mkTermTCP(appIP, 50000, webIP, 443, termSY, 100, 0, nil))
+	time.Sleep(300 * time.Millisecond) // 一直没有 SYN-ACK：补发最多 termReinjectMax 次
+	mu.Lock()
+	n := len(got)
+	mu.Unlock()
+	if n != termReinjectMax {
+		t.Fatalf("没有 SYN-ACK 时应补发 %d 次，得到 %d", termReinjectMax, n)
+	}
+	for _, b := range got {
+		if !checksumsOK(b) || string(b) != string(first) {
+			t.Fatal("补发的应是同一个改写后的 SYN（校验和有效）")
+		}
+	}
+	if tt.stats.line(0) == "" {
+		t.Fatal("补发应计入统计")
+	}
+
+	// 有 SYN-ACK 之后不再补发
+	got = nil
+	out, _ := tt.Handle(mkTermTCP(appIP, 50001, webIP, 443, termSY, 1, 0, nil))
+	m := binary.BigEndian.Uint16(out[20:22])
+	tt.Handle(mkTermTCP(tt.tunIP, tt.lport, tt.peerIP, m, 0x12, 5000, 2, nil))
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	n = len(got)
+	mu.Unlock()
+	if n != 0 {
+		t.Fatalf("已有 SYN-ACK 不应补发，得到 %d", n)
+	}
+}
+
+// 已结束的连接的映射端口在隔离期内不能被新连接复用（Windows 的 TIME_WAIT 里新 SYN 会被忽略，卡 1~3 秒）。
+func TestTermClosedPortNotReusedDuringQuarantine(t *testing.T) {
+	tt := newTestTerm()
+	out, _ := tt.Handle(mkTermTCP(appIP, 40000, webIP, 443, termSY, 1, 0, nil))
+	m := binary.BigEndian.Uint16(out[20:22])
+	tt.markClosed(tt.flows[termKey{appIP, 40000, webIP, 443}])
+	for i := 0; i < 5000; i++ {
+		o, _ := tt.Handle(mkTermTCP(appIP, uint16(10000+i), webIP, 443, termSY, 1, 0, nil))
+		if binary.BigEndian.Uint16(o[20:22]) == m {
+			t.Fatalf("第 %d 个新连接复用了隔离期内的映射端口 %d", i, m)
+		}
+	}
+	// 隔离期过后才回收
+	tt.now = func() time.Time { return time.Now().Add(termClosedLinger + time.Second) }
+	tt.sweep()
+	if _, used := tt.byPort[m]; used {
+		t.Fatal("隔离期过后映射端口应被回收")
+	}
+}
+
+// 流表满时，先回收已结束的流，而不是拒绝新连接。
+func TestTermFullTableReclaimsClosedFlows(t *testing.T) {
+	tt := newTestTerm()
+	old := time.Now().Add(-2 * time.Minute)
+	for i := 0; i < termFlowMax; i++ {
+		var k termKey
+		binary.BigEndian.PutUint32(k.src[:], uint32(i))
+		tt.flows[k] = &termFlow{key: k, closedAt: old}
+	}
+	out, ok := tt.Handle(mkTermTCP(appIP, 50000, webIP, 443, termSY, 1, 0, nil))
+	if !ok || out == nil || out[33]&0x04 != 0 {
+		t.Fatalf("表里都是已结束的流时，新连接应被接受（先回收）: ok=%v flags=%#x", ok, out[33])
+	}
+	if len(tt.flows) >= termFlowMax {
+		t.Fatalf("应已回收已结束的流，现有 %d", len(tt.flows))
+	}
+}
+
+// ---- 复审后的加固（2.0.1）----
+
+// deadlineConn 记录 SetDeadline，且不实现 CloseWrite。
+type deadlineConn struct {
+	net.Conn
+	mu sync.Mutex
+	dl time.Time
+}
+
+func (d *deadlineConn) SetDeadline(t time.Time) error {
+	d.mu.Lock()
+	d.dl = t
+	d.mu.Unlock()
+	return nil
+}
+
+// 内层连接不支持半关闭时，保持 relayTraffic 原有的 30 秒兜底（statConn 与 trackedConn 都不能把它吞掉）。
+func TestCloseWriteFallsBackToDeadlineWhenInnerHasNone(t *testing.T) {
+	for name, mk := range map[string]func(net.Conn) interface{ CloseWrite() error }{
+		"statConn":    func(c net.Conn) interface{ CloseWrite() error } { return &statConn{Conn: c} },
+		"trackedConn": func(c net.Conn) interface{ CloseWrite() error } { return &trackedConn{Conn: c, onClose: func() {}} },
+	} {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		dc := &deadlineConn{Conn: a}
+		before := time.Now()
+		if err := mk(dc).CloseWrite(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		dc.mu.Lock()
+		got := dc.dl
+		dc.mu.Unlock()
+		if got.Before(before.Add(25*time.Second)) || got.After(before.Add(35*time.Second)) {
+			t.Fatalf("%s：内层没有 CloseWrite 时应设约 30 秒的 deadline，得到 %v", name, got.Sub(before))
+		}
+	}
+}
+
+// 内层支持半关闭（CONNECT-TCP 的 FINAL_DATA）时应真正透传。
+type cwConn struct {
+	net.Conn
+	called atomic.Bool
+}
+
+func (c *cwConn) CloseWrite() error { c.called.Store(true); return nil }
+
+func TestCloseWritePassesThroughToInner(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	cw := &cwConn{Conn: a}
+	if err := (&trackedConn{Conn: &statConn{Conn: cw}, onClose: func() {}}).CloseWrite(); err != nil || !cw.called.Load() {
+		t.Fatalf("半关闭应一路透传到内层: err=%v called=%v", err, cw.called.Load())
+	}
+}
+
+// 表满且无法回收时，每个新 SYN 不应都去遍历 6 万项：至多每秒一次。
+func TestTermFullTableReclaimIsRateLimited(t *testing.T) {
+	tt := newTestTerm()
+	cur := time.Unix(2_000_000, 0)
+	tt.now = func() time.Time { return cur }
+	for i := 0; i < termFlowMax; i++ {
+		var k termKey
+		binary.BigEndian.PutUint32(k.src[:], uint32(i))
+		tt.flows[k] = &termFlow{key: k, last: cur} // 都是活跃流：回收不掉
+	}
+	tt.Handle(mkTermTCP(appIP, 50000, webIP, 443, termSY, 1, 0, nil))
+	first := tt.lastReclaim
+	if first.IsZero() {
+		t.Fatal("表满时应尝试回收一次")
+	}
+	cur = cur.Add(300 * time.Millisecond)
+	tt.Handle(mkTermTCP(appIP, 50001, webIP, 443, termSY, 1, 0, nil))
+	if !tt.lastReclaim.Equal(first) {
+		t.Fatal("1 秒内不应再次遍历回收")
+	}
+	cur = cur.Add(time.Second)
+	tt.Handle(mkTermTCP(appIP, 50002, webIP, 443, termSY, 1, 0, nil))
+	if tt.lastReclaim.Equal(first) {
+		t.Fatal("超过 1 秒后应允许再次回收")
+	}
+}
+
+// 我们自己取消（runCtx）造成的读错误、读超时，不是远端故障，不能记进“其他拨号错误”。
+func TestFinishFlowIgnoresCancelAndTimeoutReadErrors(t *testing.T) {
+	for name, e := range map[string]error{"canceled": context.Canceled, "deadline": context.DeadlineExceeded, "eof": io.EOF} {
+		tt := newTestTerm()
+		sc := &statConn{}
+		sc.rdErr.Store(&e)
+		tt.finishFlow(&termFlow{}, sc, "x:1", 0, time.Now())
+		tt.stats.mu.Lock()
+		bad := len(tt.stats.dialErr) + len(tt.stats.rejects)
+		tt.stats.mu.Unlock()
+		if bad != 0 {
+			t.Errorf("%s 不应记为拨号错误或拒绝", name)
+		}
+	}
+	tt := newTestTerm()
+	sc := &statConn{}
+	var e error = &EdgeRejectError{Status: 502, Code: "connection_refused"}
+	sc.rdErr.Store(&e)
+	tt.finishFlow(&termFlow{}, sc, "x:1", 0, time.Now())
+	if tt.stats.rejects["502 connection_refused"] != 1 {
+		t.Fatal("节点拒绝应被记录")
 	}
 }

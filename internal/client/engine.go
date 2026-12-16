@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	ClientVersion = "2.0.0"
+	ClientVersion = "2.0.1"
 	Protocol      = "aero/3.0"
 )
 
@@ -1963,6 +1963,17 @@ type trackedConn struct {
 func (c *trackedConn) Close() error {
 	c.once.Do(c.onClose)
 	return c.Conn.Close()
+}
+
+// CloseWrite 透传内层的半关闭（CONNECT-TCP 发 FINAL_DATA）；内层不支持时与 relayTraffic 的兜底一致：30 秒后收尾。
+func (c *trackedConn) CloseWrite() error { return closeWriteOrDeadline(c.Conn) }
+
+// closeWriteOrDeadline 对支持 CloseWrite 的连接做半关闭；否则设 30 秒 deadline（relayTraffic 对不支持半关闭的连接的兜底）。
+func closeWriteOrDeadline(c net.Conn) error {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.SetDeadline(time.Now().Add(30 * time.Second))
 }
 
 // 常驻混合代理的默认地址与备用端口。Windows 会把一批端口划为“排除段”（Hyper-V、WSL、Docker 等占用，
