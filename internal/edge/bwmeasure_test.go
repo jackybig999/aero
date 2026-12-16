@@ -159,6 +159,7 @@ func TestMeasureUplinkRejectsHTTPErrors(t *testing.T) {
 	for _, code := range []int{302, 403, 404, 500} {
 		srv := fastServer(t, code)
 		opt := quick(srv.URL, nil)
+		opt.PerBytes = 256 << 10 // 请求体小，响应码在测量窗口内一定到达（慢速 CI 机器上传不完 200MB 时会没有响应，被当成超时可用）
 		opt.Stats = func() (uint64, uint64, error) { return 0, 0, errors.New("n/a") }
 		opt.Client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		if _, err := MeasureUplinkMbps(context.Background(), opt); !errors.Is(err, ErrMeasureFailed) {
