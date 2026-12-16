@@ -274,12 +274,6 @@ cmd_setup() {
   echo -e "${C}== 4/7 端口${N}"
   [[ -n "$(cfg_get listen)" ]] || cfg_set listen 443
   echo " 主端口 $(cfg_get listen)（被其他程序占用时自动轮试 2083/2087/8443/...）"
-  # 多条 R 会话数（ADR-0023/0025）：全新安装缺省 6（只在全新节点且配置里没有这个键时写；已有节点重跑 setup 不动，
-  # 否则一直用隐含缺省 1 的旧节点会被静默改成 6）。1.5.5 起新客户端按连接数自动增减，空闲设备回收到最少 3 条；
-  # 1.5.1~1.5.4 的老客户端仍会按 6 条开满，每台设备占 1+6 条会话。
-  if (( fresh )) && ! grep -q '"connect_ip_r_sessions"' "$CONFIG" 2>/dev/null; then
-    cfg_set connect_ip_r_sessions 6 && ok "多条 R 会话数: 6（全新节点缺省；1.5.5 起的客户端自动增减；修改: aero rs）" || warn "写入 connect_ip_r_sessions 失败：稍后执行 aero rs 6"
-  fi
   echo -e "${C}== 5/7 管理密钥${N}"
   local k; k=$(cfg_get admin_key)
   if [[ ${#k} -lt 32 ]]; then cmd_key norestart; else ok "已有管理密钥（${#k} 位，仅供中台与脚本调用，不用于登录控制台）"; fi
@@ -436,24 +430,11 @@ menu_warp() {
     esac
   done
 }
-# 多条 R 会话数（ADR-0023，节点配置 connect_ip_r_sessions，1..16，缺省 1）：
-# 同一条 QUIC 连接上开 N 条 ai 类会话，网页 TCP 按连接分摊到各条上，缓解丢包造成的队头阻塞（页面转圈、定格）。
-# 订阅会把这个值下发给客户端，客户端自动跟随（旧客户端仍用 1 条），用户无需配置。
-# 代价：每台设备占 1+N 条会话，全局会话上限 max_conn（缺省 4096）按 1+N 折算（N=6 约容纳 585 台设备）。
-# 建议：丢包较多的跨境链路设 4~6；设用户很多的节点时先看 aero check 里的 r_sessions_capacity 容量估算。
+# 多条 R 会话数（ADR-0023）已在 2.0.0 取消（ADR-0028）：客户端不再建立 R 会话，每台设备只占 1 条会话。
+# 节点仍接受 ≤1.5.5 旧客户端的请求，配置项 connect_ip_r_sessions 只对它们有意义，不再提供命令行入口。
 cmd_rs() {
-  need_root
-  case "${1:-}" in
-    status|"")
-      echo " 多条 R 会话数: $(cfg_get connect_ip_r_sessions)（aero rs <1..16>；1 即单条会话，与旧版相同；建议 4~6，修改后会重启服务）"
-      "$EDGE" check -config "$CONFIG" 2>/dev/null | grep r_sessions_capacity || true
-      return 0 ;;
-    *[!0-9]*) err "用法: aero rs [status|1..16]"; return 1 ;;
-    *) local n=$((10#${1:0:4}))   # 按十进制算（避免 08、010 被当成八进制），最多取 4 位防溢出
-       if (( ${#1} > 4 || n < 1 || n > 16 )); then err "会话数必须在 1..16 之间"; return 1; fi
-       cfg_set connect_ip_r_sessions "$n" ;;
-  esac
-  check_and_restart && echo " 多条 R 会话数已设为: $(cfg_get connect_ip_r_sessions)；订阅会下发给客户端，客户端自动跟随（需要客户端为 1.5.2 及以上）。"
+  warn "aero rs 已在 2.0.0 取消（ADR-0028）：客户端不再使用多条 R 会话，无需设置。"
+  return 0
 }
 
 # 节点出口带宽（ADR-0024，节点配置 bw_total_mbps，Mbit/s，上下行合计，0 = 关闭）：
@@ -505,26 +486,26 @@ cmd_menu() {
     menu_item 3 "启动 / 重启（先检查）"
     menu_item 4 "停止服务"
     menu_item 5 "实时日志（Ctrl+C 返回菜单）"
-    menu_title "【配置】"
+    menu_title "【基础配置】"
     menu_item 6 "设置域名"
     menu_item 7 "证书（检查 / 签发）"
     menu_item 8 "修改主端口"
-    menu_item 9 "全局隧道开关（CONNECT-IP）"
-    menu_item 10 "拥塞控制开关（lossy / cubic，长距离有丢包的链路选 lossy）"
-    menu_item 18 "多条 R 会话数（缓解丢包造成的页面转圈；订阅下发，客户端自动跟随）"
-    menu_item 19 "节点出口带宽（用户很少时不限速，带宽吃紧时才公平分配；可自动测速）"
-    menu_item 11 "WARP 管理"
-    menu_item 12 "重置管理密钥（中台与脚本调用用）"
-    menu_item 17 "控制台管理员账号（查看用户名 / 重置密码）"
+    menu_item 9 "重置管理密钥（中台与脚本调用用）"
+    menu_item 10 "控制台管理员账号（查看用户名 / 重置密码）"
+    menu_title "【网络与性能】"
+    menu_item 11 "全局隧道开关（CONNECT-IP）"
+    menu_item 12 "拥塞控制开关（lossy / cubic，长距离有丢包的链路选 lossy）"
+    menu_item 13 "节点出口带宽（用户很少时不限速，带宽吃紧时才公平分配；可自动测速）"
+    menu_item 14 "WARP 管理"
     menu_title "【信息】"
-    menu_item 13 "节点地址与 Web 控制台链接"
-    menu_item 14 "TUN 与转发规则状态"
+    menu_item 15 "节点地址与 Web 控制台链接"
+    menu_item 16 "TUN 与转发规则状态"
     menu_title "【维护】"
-    menu_item 15 "升级服务端"
-    printf " ${R}%3s.${N} ${R}%s${N}\n" 16 "卸载 AERO Edge"
+    menu_item 17 "升级服务端"
+    printf " ${R}%3s.${N} ${R}%s${N}\n" 18 "卸载 AERO Edge"
     menu_item 0 "退出"
     echo
-    read -r -p "请选择 [0-19]: " c </dev/tty || { echo; return 0; }
+    read -r -p "请选择 [0-18]: " c </dev/tty || { echo; return 0; }
     case "$c" in
       1) menu_run setup ;;
       2) menu_run status ;;
@@ -534,29 +515,26 @@ cmd_menu() {
       6) menu_run domain ;;
       7) menu_run cert ;;
       8) menu_run port ;;
-      9) if [[ "$(cfg_get connect_ip)" == false ]]; then
-           confirm "开启全局隧道（会创建 TUN 并设置宿主转发规则）?" && menu_run tunnel on || true
-         else
-           confirm "关闭全局隧道（只保留 TCP/UDP 代理与 DoH）?" && menu_run tunnel off || true
-         fi ;;
-      10) if [[ "$(cfg_get congestion_control)" == lossy ]]; then
+      9) confirm "重置管理密钥（旧密钥立即失效，已登记该节点的中台需同步）?" && menu_run key || true ;;
+      10) if confirm "重置控制台管理员密码（旧登录会话全部失效；选否则只查看用户名）?"; then menu_run admin passwd; else menu_run admin show; fi ;;
+      11) if [[ "$(cfg_get connect_ip)" == false ]]; then
+            confirm "开启全局隧道（会创建 TUN 并设置宿主转发规则）?" && menu_run tunnel on || true
+          else
+            confirm "关闭全局隧道（只保留 TCP/UDP 代理与 DoH）?" && menu_run tunnel off || true
+          fi ;;
+      12) if [[ "$(cfg_get congestion_control)" == lossy ]]; then
             confirm "切换为 cubic（上游行为，用于回退；会重启服务，客户端短暂断开）?" && menu_run cc cubic || true
           else
             confirm "切换为 lossy（对随机丢包不敏感；会重启服务，客户端短暂断开）?" && menu_run cc lossy || true
           fi ;;
-      11) menu_warp ;;
-      18) echo " 当前: $(cfg_get connect_ip_r_sessions)（1 即单条；建议 4~6；每台设备占 1+N 条会话，N=6 时约容纳 585 台）"
-          read -r -p "新的会话数 [1-16，直接回车取消]: " n </dev/tty || n=""
-          [[ -n "$n" ]] && menu_run rs "$n" || true ;;
-      19) echo " 当前: $(cfg_get bw_total_mbps) Mbit/s（0 为关闭）"
+      13) echo " 当前: $(cfg_get bw_total_mbps) Mbit/s（0 为关闭）"
           read -r -p "输入 Mbit/s、measure（自动测速）、off（关闭），回车取消: " n </dev/tty || n=""
           [[ -n "$n" ]] && menu_run bw "$n" || true ;;
-      12) confirm "重置管理密钥（旧密钥立即失效，已登记该节点的中台需同步）?" && menu_run key || true ;;
-      13) menu_run info ;;
-      14) menu_run net ;;
-      15) menu_run update ;;
-      16) menu_run uninstall ;;
-      17) if confirm "重置控制台管理员密码（旧登录会话全部失效；选否则只查看用户名）?"; then menu_run admin passwd; else menu_run admin show; fi ;;
+      14) menu_warp ;;
+      15) menu_run info ;;
+      16) menu_run net ;;
+      17) menu_run update ;;
+      18) menu_run uninstall ;;
       0|q|Q) return 0 ;;
       "") ;;
       *) warn "无效选择: $c"; sleep 1 ;;
@@ -625,7 +603,6 @@ usage() {
   port [端口]        主端口（默认 443，被占用时自动轮试）
   tunnel [on|off]    全局隧道 CONNECT-IP（关闭后不建 TUN、不改宿主，只提供 TCP/UDP 代理）
   cc [lossy|cubic]   拥塞控制：lossy（默认）对随机丢包不敏感，适合长距离、有丢包的链路；cubic 为上游行为，用于回退
-  rs [1..16]         多条 R 会话数：同一连接上开 N 条会话分摊网页 TCP，缓解丢包造成的页面转圈（缺省 1；建议 4~6；订阅下发给客户端）
   bw [status|measure|off|<Mbit/s>]
                      节点出口带宽：measure 测一次上行并写入配置；用户很少时不限速，聚合速率连续达到该带宽的 85% 才按活跃用户公平分配，管理员不限
   key                生成新的管理密钥（仅供中台与脚本调用）
