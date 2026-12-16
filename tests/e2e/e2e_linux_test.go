@@ -598,7 +598,7 @@ func roleClient(t *testing.T) {
 
 	if os.Getenv("AERO_E2E_LOGS") != "" { // 诊断：TUN 客户端日志里的启动摘要与逐连接监控行
 		for _, l := range strings.Split(readFile(dir, "client-tun.log"), "\n") {
-			if strings.Contains(l, "[START]") || strings.Contains(l, "[FLOW]") {
+			if strings.Contains(l, "[START]") || strings.Contains(l, "[FLOW]") || strings.Contains(l, "[QUEUE]") {
 				t.Logf("client-tun.log: %s", l)
 			}
 		}
