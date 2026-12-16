@@ -122,7 +122,8 @@ func TestEdgeClientEndToEnd(t *testing.T) {
 			envSkip(t, "namespaces not permitted: %s", out)
 		}
 		if err != nil || !bytes.Contains(out, []byte("--- PASS: TestEdgeClientEndToEnd")) {
-			t.Fatalf("end-to-end run failed (ech=%q): %v\n%s", ech, err, out)
+			// CI 的注解只保留每条消息的第一行：把关键信息（失败原因、最后几行）压成同一行，其余输出照旧跟在后面。
+			t.Fatalf("end-to-end run failed (ech=%q): %v ## %s\n%s", ech, err, failureDigest(out), out)
 		}
 		t.Logf("ech=%q:\n%s", ech, out)
 	}
@@ -571,7 +572,7 @@ func roleClient(t *testing.T) {
 	// ADR-0029：TUN 里的 TCP 由内核栈终结、走 H3 CONNECT 流；监听口必须已启用（否则这条 TCP 只是回退到了数据报）。
 	if os.Getenv("AERO_TCP_TERM") != "0" {
 		// 启用，且启动后的自检（一次真实握手，走完 应用→TUN→数据泵→内核栈→应用 整条链路）通过。
-		if !waitTrue(t, 10*time.Second, func() bool {
+		if !waitTrue(t, 25*time.Second, func() bool {
 			cl, _ := os.ReadFile(filepath.Join(dir, "client-tun.log"))
 			return strings.Contains(string(cl), "[TERM] TUN 内终结 TCP 已启用") && strings.Contains(string(cl), "[TERM] 自检通过")
 		}) {
@@ -931,4 +932,28 @@ func envSkip(t *testing.T, format string, a ...any) {
 func clientEnv(dir string) []string {
 	env := append(os.Environ(), "SSL_CERT_FILE="+os.Getenv("AERO_E2E_CA"), "AERO_DATA_DIR="+filepath.Join(dir, "client-data"), "HOME="+dir)
 	return env
+}
+
+// failureDigest 从子进程输出里挑出失败原因（含“=== FAIL”“did not”等关键行）与最后几行，压成一行。
+func failureDigest(out []byte) string {
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	var key []string
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if strings.Contains(l, "=== FAIL") || strings.Contains(l, "FAIL:") || strings.Contains(l, "did not") ||
+			strings.Contains(l, "panic") || strings.Contains(l, "timed out") || strings.Contains(l, "failed") {
+			key = append(key, l)
+		}
+	}
+	if len(key) > 6 {
+		key = key[len(key)-6:]
+	}
+	tail := lines
+	if len(tail) > 3 {
+		tail = tail[len(tail)-3:]
+	}
+	for i := range tail {
+		tail[i] = strings.TrimSpace(tail[i])
+	}
+	return strings.Join(key, " ⏎ ") + " ⏎⏎ tail: " + strings.Join(tail, " ⏎ ")
 }

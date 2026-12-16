@@ -32,11 +32,12 @@ import (
 
 const (
 	// 以下数值是估算，待实测校正。
-	termFlowMax      = 60000            // 流表上限（也受映射端口数限制）
-	termPendingTTL   = 60 * time.Second // SYN 之后一直没被 accept 的流
-	termClosedLinger = 30 * time.Second // 连接结束后保留一会，吸收收尾的 ACK/FIN
-	termSweepEvery   = 10 * time.Second
-	termMinPort      = 1024
+	termFlowMax        = 60000            // 流表上限（也受映射端口数限制）
+	termPendingTTL     = 60 * time.Second // SYN 之后一直没被 accept 的流
+	termClosedLinger   = 30 * time.Second // 连接结束后保留一会，吸收收尾的 ACK/FIN
+	termSweepEvery     = 10 * time.Second
+	termMinPort        = 1024
+	termVerifyAttempts = 3 // 自检最多尝试次数
 )
 
 type termKey struct {
@@ -155,12 +156,19 @@ func (t *tcpTerm) Verify(timeout time.Duration) bool {
 	if probe == nil {
 		probe = t.dialProbe
 	}
-	if err := probe(timeout); err != nil {
-		log.Printf("[TERM] 自检失败（%v）：TUN 内终结 TCP 不可用，TCP 回到走 D 数据报", err)
-		t.Close()
-		return false
+	// 最多 3 次：高负载或刚起来的机器上一次超时不应让终结永久关闭；防火墙真的丢包时三次都会失败（总计约 10 秒）。
+	var err error
+	for i := 0; i < termVerifyAttempts; i++ {
+		if err = probe(timeout); err == nil {
+			return true
+		}
+		if i+1 < termVerifyAttempts {
+			time.Sleep(500 * time.Millisecond)
+		}
 	}
-	return true
+	log.Printf("[TERM] 自检失败（%d 次均未通过：%v）：TUN 内终结 TCP 不可用，TCP 回到走 D 数据报", termVerifyAttempts, err)
+	t.Close()
+	return false
 }
 
 // dialProbe 是自检的真实拨号：源地址取 TUN 地址，目的是自检地址的 9 端口（由 Handle 当作普通终结流处理，serve 直接接受并关闭）。

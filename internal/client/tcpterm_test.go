@@ -462,9 +462,23 @@ func TestTermVerify(t *testing.T) {
 	if !tt.Verify(time.Second) || !tt.Ready() {
 		t.Fatal("自检通过应保持终结")
 	}
-	tt.probe = func(time.Duration) error { return errors.New("syn dropped by firewall") }
-	if tt.Verify(time.Second) || tt.Ready() {
-		t.Fatal("自检失败应返回 false 并停止终结")
+	// 偶发超时（前两次失败、第三次成功）：不应关闭终结
+	calls := 0
+	tt.probe = func(time.Duration) error {
+		calls++
+		if calls < 3 {
+			return errors.New("transient timeout")
+		}
+		return nil
+	}
+	if !tt.Verify(time.Second) || !tt.Ready() || calls != 3 {
+		t.Fatalf("前两次偶发失败、第三次通过应保持终结: calls=%d ready=%v", calls, tt.Ready())
+	}
+	// 每次都失败（防火墙悄悄丢包）：返回 false 并停止终结
+	calls = 0
+	tt.probe = func(time.Duration) error { calls++; return errors.New("syn dropped by firewall") }
+	if tt.Verify(time.Second) || tt.Ready() || calls != termVerifyAttempts {
+		t.Fatalf("自检一直失败应返回 false 并停止终结: calls=%d", calls)
 	}
 	if tt.Verify(time.Second) {
 		t.Fatal("已停止后不应再通过")
