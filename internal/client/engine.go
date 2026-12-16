@@ -71,7 +71,8 @@ var (
 				}
 				return nil, "", errors.New("CONNECT-IP response has no valid IPv4 prefix")
 			}
-			return conn, ipv4Prefix.String(), nil
+			// D 会话加两级发送队列（ADR-0028 步骤 1）：小包（DNS、游戏）不被大流量挤在后面。
+			return newPrioConn(conn), ipv4Prefix.String(), nil
 		}
 		return nil, "", errors.New("session manager is nil")
 	}
