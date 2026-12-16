@@ -1,0 +1,8 @@
+# AERO 游戏名单（内置起始名单，契约 C15）。运维可在数据目录放 geodata_game.txt 替换；客户端另有本地补充文件。
+# 只影响客户端发送顺序（命中的包优先发），不影响出口与安全；名单错了最多是优先级不对。
+# 来源（须以官方页面为准，核对后再增删）：
+#   Valve《Required Ports for Steam》：游戏客户端流量 UDP 27000-27100
+#   Microsoft Xbox 支持页《Network ports used by Xbox network》：端口 3074（UDP 与 TCP）
+udp 27000-27100
+udp 3074
+tcp 3074

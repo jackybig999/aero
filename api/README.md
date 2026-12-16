@@ -20,6 +20,7 @@
 | C12 | 候选端口列表 | 共享常量 | 生成代码 | `api/ports.yaml`（未创建） | 端口顺序 | — |
 | C13 | edge 远程管理接口 | edge → sub（sub 调用） | OpenAPI 3.1（HTTPS，管理密钥 Bearer，未鉴权返回伪装站） | `api/edge-remote.yaml` | 状态（含主机负载、证书、端口）、纯净度、计量开关与密钥、WARP 开关、证书重新加载、优雅重启；中台不再经 SSH 读写 edge 文件（ADR-0016） | — |
 | C14 | 节点控制台（draft，实现先于契约，待用户确认定稿） | 浏览器 → edge | OpenAPI 3.1（HTTPS，隐藏路径；用户名 + 密码换会话 token，Bearer；未鉴权返回伪装站） | `api/edge-console.yaml` | 登录与会话、账号库、改密码使旧会话失效、控制台 API 鉴权；`admin_key` 只留给机器调用（ADR-0021） | — |
+| C15 | 游戏名单（draft，ADR-0028） | edge → client | 文本文件格式（`GET /api/v1/geodata/game`，与 C8 同鉴权，ETag） | `api/gamedata.md`、`api/gamedata.sample.txt` | 端口段、IPv4 地址段、进程名；节点内置默认+可替换；客户端另有本地补充 | — |
 
 ## 删除的旧接口
 - 2026-12-01（ADR-0021）：订阅 URL 只有两种——用户 `/sub/{用户名}{6位随机码}`、管理员 `/sub/{管理员用户名}{3位随机码}`（管理员用户名来自节点管理员账号，只给维护人员）。`/sub/admin` 匿名访问、32 位十六进制 `/sub/{secret}`、带端口的“直连”订阅 URL 均已删除（返回 404，与未知路径不可区分）；`/admin/subs` 的 `legacy_sub` 字段已删除，`admin_sub` 为 `/sub/{管理员 slug}`（没有管理员账号时为空）。

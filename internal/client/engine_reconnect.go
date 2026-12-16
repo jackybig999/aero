@@ -94,6 +94,7 @@ func (e *Engine) reconnectOnce(ctx context.Context, stack *StackEngine, host tun
 	if err != nil {
 		return cur, err
 	}
+	e.attachGameHook(conn)
 	p, err := netip.ParsePrefix(prefixStr)
 	if err == nil {
 		p, err = tunAddress(p)

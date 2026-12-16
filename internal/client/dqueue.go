@@ -43,8 +43,9 @@ const prioCloseWait = muxCloseWait
 // prioConn 在 IPPacketConn 外加两级发送队列。读方向不变。
 type prioConn struct {
 	inner IPPacketConn
-	// isHigh 判断一个包是否为高优先级；缺省是 latencySensitive。步骤 2 的游戏名单在数据泵启动前替换它，之后只读。
-	isHigh func([]byte) bool
+	// game 判断一个包是否命中游戏名单（ADR-0028 步骤 2）；命中的包一律高优先级，不受“大流量流”降级影响。
+	// 原子指针：重连后由引擎在新连接上设置，设置与写入可并发。
+	game atomic.Pointer[func([]byte) bool]
 
 	hi, lo  chan []byte
 	icmp    chan []byte // 底层 WritePacket 返回的回写包，下一次 WritePacket 时带回给泵
@@ -69,7 +70,6 @@ var _ IPPacketConn = (*prioConn)(nil)
 func newPrioConn(inner IPPacketConn) *prioConn {
 	q := &prioConn{
 		inner:   inner,
-		isHigh:  latencySensitive,
 		hi:      make(chan []byte, prioHiCap),
 		lo:      make(chan []byte, prioLoCap),
 		icmp:    make(chan []byte, prioICMPCap),
@@ -110,6 +110,15 @@ func latencySensitive(b []byte) bool {
 	return false
 }
 
+// setGameMatcher 设置游戏名单判定函数（nil 表示不用）。
+func (q *prioConn) setGameMatcher(f func([]byte) bool) {
+	if f == nil {
+		q.game.Store(nil)
+		return
+	}
+	q.game.Store(&f)
+}
+
 func (q *prioConn) ReadPacket(b []byte) (int, error) { return q.inner.ReadPacket(b) }
 
 // WritePacket 把包放进对应优先级的队列后立即返回（不等底层写完）。队列满时丢掉这个包。
@@ -127,7 +136,11 @@ func (q *prioConn) WritePacket(b []byte) ([]byte, error) {
 	copy(p, b)
 	ch, dropped := q.lo, &q.loDropped
 	bulk := q.bulkFlow(b) // 先登记（大包会登记它所在的流），再决定优先级
-	if q.isHigh != nil && q.isHigh(b) && !bulk {
+	game := false
+	if m := q.game.Load(); m != nil {
+		game = (*m)(b)
+	}
+	if game || (latencySensitive(b) && !bulk) {
 		ch, dropped = q.hi, &q.hiDropped
 	}
 	select {

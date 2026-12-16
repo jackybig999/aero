@@ -491,14 +491,22 @@ func (e *Engine) StartGeoDataAutoSync() {
 			log.Printf("[GEODATA] no local copy in %s; using built-in rules until the first sync", geoDataDir())
 		}
 
+		if n, err := e.reloadGameRules(); err != nil {
+			log.Printf("[GAMEDATA] load local copy failed: %v", err)
+		} else if n > 0 {
+			log.Printf("[GAMEDATA] loaded local copy: %d rules", n)
+		}
+
 		ctx := e.daemonCtx
 		if ctx == nil {
 			return
 		}
+		gameDone := e.startGameRulesAutoSync(ctx) // 游戏名单（C15）有自己的循环、退避与超时，与直连名单互不影响
 		done := make(chan struct{})
 		e.geoLoopDone = done
 		go func() {
 			defer close(done)
+			defer func() { <-gameDone }() // geoLoopDone 关闭时两个循环都已退出（等待它的测试与关闭逻辑据此恢复共享变量）
 			next := e.geoNextDelay()
 			backoff := geoRetryMin
 			for {

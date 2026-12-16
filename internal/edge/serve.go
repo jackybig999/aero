@@ -132,6 +132,7 @@ type Server struct {
 	adminHandler     *AdminHandler
 	subHandler       *SubHandler
 	geoHandler       *GeoDataHandler
+	gameHandler      *GameDataHandler // 游戏名单（C15，ADR-0028）
 	consoleHandler   *ConsoleHandler
 	metricsCollector *MetricsCollector
 	purityEngine     *PurityEngine
@@ -569,6 +570,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	// 7. GeoData Handler
 	geoHandler := NewGeoDataHandler(cfg.DataDir)
+	gameHandler := NewGameDataHandler(cfg.DataDir)
 
 	// 8. Console, Sysinfo, Purity & WARP Installer (Milestone 3)
 	metricsCollector := NewMetricsCollector(2 * time.Second)
@@ -587,6 +589,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		adminHandler:     adminHandler,
 		subHandler:       subHandler,
 		geoHandler:       geoHandler,
+		gameHandler:      gameHandler,
 		metricsCollector: metricsCollector,
 		purityEngine:     purityEngine,
 		ctx:              ctx,
@@ -897,6 +900,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.geoHandler.TryServe(w, r) {
+			return
+		}
+	}
+	// 游戏名单（C15）：鉴权与直连名单完全相同。
+	if s.gameHandler != nil && isGameDataPath(r.URL.Path) {
+		if !s.geoDataAuthorized(r) {
+			s.serveCover(w, r)
+			return
+		}
+		if s.gameHandler.TryServe(w, r) {
 			return
 		}
 	}

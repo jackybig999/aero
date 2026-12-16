@@ -156,13 +156,17 @@ type Engine struct {
 	degraded       atomic.Bool
 	degradedReason atomic.Pointer[string]
 
-	geoSyncOnce sync.Once
-	geoSyncSem  chan struct{} // 容量 1 的同步信号量（界面按钮与后台自动同步不并发）
-	geoStatMu   sync.Mutex
-	geoUpdated  time.Time
-	geoLastErr  string
-	geoAutoOnce sync.Once
-	geoLoopDone chan struct{} // 后台同步协程退出时关闭（测试等待用）
+	gameRules    atomic.Pointer[gameRuleSet] // 游戏名单（下发+本地补充合并），nil 表示没有；ADR-0028
+	gameSyncMu   sync.Mutex                  // 游戏名单同步互斥（TryLock，不排队）
+	gameReloadMu sync.Mutex                  // 名单重载互斥（读盘+发布）
+	gameLoopDone chan struct{}               // 游戏名单自动同步协程退出时关闭
+	geoSyncOnce  sync.Once
+	geoSyncSem   chan struct{} // 容量 1 的同步信号量（界面按钮与后台自动同步不并发）
+	geoStatMu    sync.Mutex
+	geoUpdated   time.Time
+	geoLastErr   string
+	geoAutoOnce  sync.Once
+	geoLoopDone  chan struct{} // 后台同步协程退出时关闭（测试等待用）
 
 	running           atomic.Bool
 	state             atomic.Int32

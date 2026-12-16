@@ -142,6 +142,7 @@ func (e *Engine) bringUpTunLocked(startCtx context.Context, nodeIP net.IP) error
 	if err != nil {
 		return fmt.Errorf("dial CONNECT-IP: %w", err)
 	}
+	e.attachGameHook(ipConn)
 	prefix, err := netip.ParsePrefix(prefixStr)
 	if err == nil {
 		prefix, err = tunAddress(prefix)
