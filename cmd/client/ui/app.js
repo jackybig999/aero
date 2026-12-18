@@ -284,14 +284,25 @@ async function refreshStatus() {
 function paintListen(st) {
   const badge = $('listenBadge')
   if (!badge) return
+  const note = $('listenFallbackNote')
   if (st.resident_listening === false) {
     badge.textContent = t('residentDown')
     badge.classList.add('warn')
+    if (note) note.hidden = true
     return
   }
   badge.classList.remove('warn')
   if (st.listen) currentListen = st.listen
   badge.textContent = currentListen
+  // “本地代理怎么用”里的两个可复制地址跟着真实监听地址走
+  if ($('addrSocks')) $('addrSocks').textContent = 'socks5://' + currentListen
+  if ($('addrHttp')) $('addrHttp').textContent = 'http://' + currentListen
+  // 默认端口被占用、引擎改用了备用端口：明说，别让用户继续填 55555
+  if (note) {
+    const fallback = st.resident_fallback === true // 引擎明确报告“默认端口被占用而改用备用端口”（用户用 -listen 指定别的地址不算）
+    note.hidden = !fallback
+    if (fallback) note.textContent = t('listenFallback', { listen: st.listen })
+  }
 }
 
 // 降级提示：请求的是 TUN 但虚拟网卡不可用，隧道已连上，只有走本地代理端口的流量经过隧道。
@@ -659,16 +670,17 @@ async function pasteSub() {
   }
 }
 
-function copyDesktop() {
-  const text = currentListen
+// 复制文本：优先用剪贴板 API，不可用时退回 execCommand；成功后用 okText 提示（缺省提示复制了地址）
+function copyText(text, okText) {
+  const done = okText || t('copied', { addr: text })
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => msg(t('copied', { addr: text }), 'ok')).catch(() => copyDesktopFallback(text))
+    navigator.clipboard.writeText(text).then(() => msg(done, 'ok')).catch(() => copyTextFallback(text, done))
   } else {
-    copyDesktopFallback(text)
+    copyTextFallback(text, done)
   }
 }
 
-function copyDesktopFallback(text) {
+function copyTextFallback(text, done) {
   const ta = document.createElement('textarea')
   ta.value = text
   ta.style.position = 'fixed'
@@ -677,11 +689,65 @@ function copyDesktopFallback(text) {
   ta.select()
   try {
     document.execCommand('copy')
-    msg(t('copied', { addr: text }), 'ok')
+    msg(done, 'ok')
   } catch {
     msg(text)
   }
   document.body.removeChild(ta)
+}
+
+function copyDesktop() {
+  copyText(currentListen)
+}
+
+// ── 诊断：查看与复制日志（GET /api/v1/log，内容已脱敏） ─────────────────────
+const LOG_LINES = 200
+let logLines = []
+
+function setLogOpen(open) {
+  $('logBox').hidden = !open
+  $('logNote').hidden = !open
+  $('btnLogRefresh').hidden = !open
+  $('btnLogCopy').hidden = !open
+  $('btnLogToggle').textContent = t(open ? 'diagHide' : 'diagView')
+  $('btnLogToggle').setAttribute('data-i18n', open ? 'diagHide' : 'diagView')
+}
+
+let logSeq = 0
+async function loadLog() {
+  const seq = ++logSeq // 连点刷新/切语言会并发请求：只采用最新一次的响应
+  try {
+    const res = await fetch('/api/v1/log?lines=' + LOG_LINES, { cache: 'no-store' })
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    const data = await res.json()
+    if (seq !== logSeq) return
+    logLines = data.lines || []
+    $('logPath').textContent = data.path ? t('diagPath', { path: data.path }) : ''
+    const box = $('logBox')
+    box.textContent = !data.enabled ? t('diagUnavailable') : logLines.length ? logLines.join('\n') : t('diagEmpty')
+    box.scrollTop = box.scrollHeight // 最新的在底部
+    $('logNote').textContent = (data.truncated ? t('diagTruncated', { n: logLines.length }) + ' ' : '') + t('diagNote')
+  } catch (e) {
+    if (seq !== logSeq) return
+    logLines = []
+    $('logPath').textContent = ''
+    $('logNote').textContent = ''
+    $('logBox').textContent = t('diagFailed', { err: (e && e.message) || String(e) })
+  }
+}
+
+function toggleLog() {
+  const open = $('logBox').hidden
+  setLogOpen(open)
+  if (open) loadLog()
+}
+
+function copyLog() {
+  if (!logLines.length) {
+    msg(t('diagEmpty')) // 没内容也给个反馈，不要点了没反应
+    return
+  }
+  copyText(logLines.join('\n'), t('diagCopied', { n: logLines.length }))
 }
 
 function closeSheet() {
@@ -1320,6 +1386,7 @@ function init() {
         langMenu.hidden = true
         applyI18n()
         refreshStatus()
+        if (!$('logBox').hidden) loadLog() // 日志区的提示文字是动态生成的，换语言后重新渲染
       }
     })
     document.addEventListener('click', () => {
@@ -1347,6 +1414,15 @@ function init() {
   $('btnPower').onclick = onPower
   $('btnPaste').onclick = pasteSub
   $('btnDesktop').onclick = copyDesktop
+  document.querySelectorAll('[data-copy]').forEach((b) => {
+    b.onclick = () => {
+      const el = $(b.getAttribute('data-copy'))
+      if (el) copyText(el.textContent)
+    }
+  })
+  $('btnLogToggle').onclick = toggleLog
+  $('btnLogRefresh').onclick = () => loadLog()
+  $('btnLogCopy').onclick = copyLog
   $('btnScan').onclick = () => {
     $('scanSheet').hidden = false
   }

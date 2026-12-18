@@ -162,6 +162,7 @@ func main() {
 			"geo_error":      st.GeoError,
 
 			"resident_listening": st.ResidentListening,
+			"resident_fallback":  st.ResidentFallback,
 			"degraded":           st.Degraded,
 			"degraded_reason":    st.DegradedReason,
 		}
@@ -604,6 +605,9 @@ func main() {
 			}
 		}
 	})
+
+	// 12b. 诊断：client.log 末尾（只读、已脱敏；界面“诊断”里查看与复制）
+	mux.HandleFunc("/api/v1/log", logHandler(client.GetDataDir))
 
 	// 12c. 核心网络安全策略管理接口 (Kill Switch / 本地防泄漏状态)
 	mux.HandleFunc("/api/v1/security/policy", func(w http.ResponseWriter, r *http.Request) {

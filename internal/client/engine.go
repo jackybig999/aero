@@ -111,6 +111,9 @@ type AppState struct {
 	// ResidentListening 表示常驻混合代理（本地 SOCKS5/HTTP 端口）当前是否真的在监听；
 	// Listen 是它实际使用的地址（默认端口不可用时可能是备用端口）。
 	ResidentListening bool `json:"resident_listening"`
+	// ResidentFallback 为真表示默认端口 55555 被占用，常驻代理已改用备用端口（Listen 是实际地址）；界面据此提示用户改其他软件里填的地址。
+	// 用户用 -listen 指定了别的地址时为假（那不是“被占用而回退”）。
+	ResidentFallback bool `json:"resident_fallback"`
 	// Degraded 为真表示请求的是 TUN 但虚拟网卡不可用，当前仅本地代理可用（此时 Mode 为 sysproxy）；
 	// DegradedReason 是原因（引擎原始错误文本，界面再翻译）。
 	Degraded       bool   `json:"degraded"`
@@ -187,6 +190,7 @@ type Engine struct {
 	activeConns       sync.Map
 	residentConns     sync.Map
 	mixedStarting     bool
+	residentFallback  bool // 默认端口被占用，常驻代理改用了备用端口（State.ResidentFallback）
 	killSwitch        atomic.Bool
 	sentinel          *nodeSentinel
 	nodeGen           uint64                            // 活动节点代数（e.mu 保护）：每次提交节点切换自增；锁外解析后据此判断状态是否被改过
@@ -1757,6 +1761,7 @@ func (e *Engine) GetState() AppState {
 		GeoError:     geoErr,
 
 		ResidentListening: e.mixedListener != nil,
+		ResidentFallback:  e.mixedListener != nil && e.residentFallback,
 		Degraded:          degraded,
 		DegradedReason:    degradedReason,
 	}
@@ -2099,6 +2104,7 @@ func (e *Engine) StartResidentMixedProxy(addr ...string) error {
 	}
 	e.mixedListener = ln
 	e.mixedStarting = false
+	e.residentFallback = moved
 	if moved || strings.HasSuffix(targetAddr, ":0") {
 		e.listenAddr = ln.Addr().String()
 	}

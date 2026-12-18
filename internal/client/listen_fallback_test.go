@@ -59,6 +59,9 @@ func TestResidentProxyFallsBackWhenDefaultPortUnavailable(t *testing.T) {
 	if !st.ResidentListening || st.Listen != got {
 		t.Errorf("状态应报告真实地址与监听中，got listening=%v listen=%s", st.ResidentListening, st.Listen)
 	}
+	if !st.ResidentFallback {
+		t.Error("默认端口被占用而改用备用端口时，状态必须报告 resident_fallback=true（界面据此提示）")
+	}
 	dialable(t, got)
 	// 成功回退后记住端口
 	if b, err := os.ReadFile(filepath.Join(dir, residentPortFile)); err != nil || !strings.HasSuffix(got, ":"+strings.TrimSpace(string(b))) {
@@ -195,5 +198,37 @@ func TestMixedFallbackPortsInAgreedRange(t *testing.T) {
 		if name, bad := common[p]; bad {
 			t.Errorf("备用端口 %d 是常见软件的默认端口（%s）", p, name)
 		}
+	}
+}
+
+// 用户自己指定了别的监听地址（-listen）不是“被占用而回退”：resident_fallback 必须为假，界面不能误报“55555 被占用”。
+func TestResidentFallbackFalseForExplicitListenAddress(t *testing.T) {
+	residentTestEnv(t)
+	eng := NewEngine()
+	defer eng.Close()
+	if err := eng.StartResidentMixedProxy("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	st := eng.GetState()
+	if !st.ResidentListening || st.ResidentFallback || st.Listen == defaultMixedListen {
+		t.Fatalf("explicit address: %+v", st)
+	}
+}
+
+// 默认端口可用时也是假。
+func TestResidentFallbackFalseOnDefaultPort(t *testing.T) {
+	residentTestEnv(t)
+	if l, err := net.Listen("tcp", defaultMixedListen); err != nil {
+		t.Skipf("默认端口已被占用: %v", err)
+	} else {
+		_ = l.Close()
+	}
+	eng := NewEngine()
+	defer eng.Close()
+	if err := eng.StartResidentMixedProxy(defaultMixedListen); err != nil {
+		t.Fatal(err)
+	}
+	if st := eng.GetState(); st.ResidentFallback || st.Listen != defaultMixedListen {
+		t.Fatalf("default port: %+v", st)
 	}
 }

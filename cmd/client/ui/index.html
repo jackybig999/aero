@@ -75,6 +75,25 @@
         <span class="copy" data-i18n="copy">复制</span>
       </button>
 
+      <p id="listenFallbackNote" class="hint-sm warn-note" hidden></p>
+      <details class="fold local-proxy" id="localProxyHelp">
+        <summary><span data-i18n="localProxyHow">本地代理怎么用</span></summary>
+        <div class="fold-body">
+          <p class="hint-sm" data-i18n="localProxyDesc">这是常驻在本机的混合代理（SOCKS5 / HTTP 通用），连接与断开都不会改变它。把下面任一地址填进浏览器、指纹浏览器或其他应用的代理设置即可。</p>
+          <div class="addr-row">
+            <span class="m-label" data-i18n="localProxySocks">SOCKS5 地址</span>
+            <code id="addrSocks">socks5://127.0.0.1:55555</code>
+            <button type="button" class="badge-btn" data-copy="addrSocks" data-i18n="copy">复制</button>
+          </div>
+          <div class="addr-row">
+            <span class="m-label" data-i18n="localProxyHttp">HTTP 地址</span>
+            <code id="addrHttp">http://127.0.0.1:55555</code>
+            <button type="button" class="badge-btn" data-copy="addrHttp" data-i18n="copy">复制</button>
+          </div>
+          <p class="hint-sm" data-i18n="localProxyNoSys">AERO 不会修改系统代理或 PAC，也不会替你改其他软件的设置；需要时请在对应软件里手动填写（或用浏览器的代理插件）。</p>
+        </div>
+      </details>
+
       <!-- 指标与规则条（高聚合精简） -->
       <section class="metrics-ribbon">
         <div class="metrics-row">
@@ -254,6 +273,26 @@
           </div>
         </div>
         <p id="geoStatusLine" class="hint-sm geo-line"></p>
+      </section>
+
+      <h3 class="sec-title" data-i18n="secDiag">诊断</h3>
+      <section class="card" id="diagCard">
+        <div class="geodata-row">
+          <div class="metric-item metric-wide">
+            <div class="flex-center">
+              <span class="m-icon">📄</span>
+              <span class="m-label" data-i18n="diagLogTitle">运行日志</span>
+            </div>
+            <span class="diag-actions">
+              <button type="button" id="btnLogToggle" class="badge-btn ghost" data-i18n="diagView">查看最近日志</button>
+              <button type="button" id="btnLogRefresh" class="badge-btn ghost" data-i18n="diagRefresh" hidden>刷新</button>
+              <button type="button" id="btnLogCopy" class="badge-btn ghost" data-i18n="diagCopy" hidden>复制</button>
+            </span>
+          </div>
+        </div>
+        <p id="logPath" class="hint-sm geo-line mono"></p>
+        <pre id="logBox" class="log-box" hidden></pre>
+        <p id="logNote" class="hint-sm geo-line" hidden></p>
       </section>
 
         </div>

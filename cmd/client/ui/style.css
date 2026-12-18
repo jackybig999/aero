@@ -36,6 +36,23 @@ h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.03em; }
 .desktop b { flex: 1; font-size: 12px; font-weight: 700; color: var(--mint); font-family: var(--font-mono); }
 .desktop .copy { font-size: 10px; font-weight: 700; color: var(--mint); }
 
+/* 本地代理说明、地址行 */
+.warn-note { color: var(--amber); margin: 0 2px 8px; }
+.local-proxy { margin-bottom: 8px; }
+.local-proxy .fold-body { gap: 8px; padding: 8px 12px 10px; }
+.addr-row { display: flex; align-items: center; gap: 8px; }
+.addr-row .m-label { flex: none; min-width: 64px; }
+.addr-row code { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 11px; color: var(--mint); overflow-wrap: anywhere; }
+
+/* 诊断：日志查看 */
+.diag-actions { display: inline-flex; gap: 6px; }
+.mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.log-box {
+  margin: 6px 0 0; max-height: 240px; overflow: auto; padding: 8px 10px; border-radius: var(--radius-sm);
+  background: var(--console-bg); border: 1px solid var(--line); color: var(--text);
+  font-family: var(--font-mono); font-size: 10.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
+
 /* 紧凑卡片与输入 */
 .card { padding: 8px 10px; margin-bottom: 8px; }
 .card-hd { margin-bottom: 6px; font-size: 11px; }

@@ -22,12 +22,25 @@ const (
 	logRotateBytes = 1 << 20 // 超过 1 MiB 则轮转，只保留一份旧日志
 )
 
-// urlPathRe 匹配 http(s)://主机[:端口] 之后的路径与查询串。
-var urlPathRe = regexp.MustCompile(`(https?://[^/\s"'<>)]+)/[^\s"'<>)]*`)
+// urlRe 匹配 http(s):// URL（scheme 不分大小写）：scheme、可选的 userinfo、主机[:端口]、可选的“路径/查询串/片段”（以 / ? # 开头）。
+var urlRe = regexp.MustCompile(`(?i)(https?://)(?:([^/?#\s"'<>@]*)@)?([^/?#\s"'<>@]+)([/?#][^\s"'<>]*)?`)
 
-// redactLogLine 把日志中的 URL 路径/查询串替换为 /…，保留 scheme 与主机便于定位。
+// redactLogLine 脱敏日志行里的 URL：userinfo（用户名:密码）换成 ***@，路径/查询串/片段一律换成 /…，只保留 scheme 与主机便于定位。
+// 路径部分宁可多遮：括号、逗号之后的内容也一起遮掉（URL 里的 ")" 之后可能还是令牌的一部分）。
 func redactLogLine(p []byte) []byte {
-	return urlPathRe.ReplaceAll(p, []byte("$1/…"))
+	return urlRe.ReplaceAllFunc(p, func(m []byte) []byte {
+		idx := urlRe.FindSubmatchIndex(m)
+		var b []byte
+		b = append(b, m[idx[2]:idx[3]]...) // scheme://
+		if idx[4] >= 0 {                   // 有 userinfo（含空的 "https://@host"）
+			b = append(b, "***@"...)
+		}
+		b = append(b, m[idx[6]:idx[7]]...)  // 主机[:端口]
+		if idx[8] >= 0 && idx[9] > idx[8] { // 有路径/查询串/片段
+			b = append(b, "/…"...)
+		}
+		return b
+	})
 }
 
 // redactingWriter 在写入前脱敏。返回的 n 恒为原始长度，避免 log 包把脱敏造成的长度变化当作短写。

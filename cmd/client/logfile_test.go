@@ -85,3 +85,30 @@ func TestSetupLogFileFailureKeepsLogging(t *testing.T) {
 		t.Error("目录不可用应返回错误")
 	}
 }
+
+// 审核补充：userinfo、只有查询串/片段、大写 scheme、路径里的括号、无路径的 userinfo URL 都不能泄露。
+func TestRedactLogLineHardCases(t *testing.T) {
+	cases := map[string]string{
+		`dial https://user:pass@host.example/x failed`:        `dial https://***@host.example/… failed`,
+		`dial https://user:pass@host.example failed`:          `dial https://***@host.example failed`,
+		`GET https://h.example.com?token=SECRET done`:         `GET https://h.example.com/… done`,
+		`GET https://h.example.com#frag-SECRET done`:          `GET https://h.example.com/… done`,
+		`GET HTTPS://H.Example.com/sub/SECRET done`:           `GET HTTPS://H.Example.com/… done`,
+		`see (https://h.example.com/a(b)SECRET) ok`:           `see (https://h.example.com/… ok`,
+		`https://u@h.example.com:8443/p?x=1`:                  `https://***@h.example.com:8443/…`,
+		`https://[2001:db8::1]:443/sub/SECRET`:                `https://[2001:db8::1]:443/…`,
+		`http://@h.example/p`:                                 `http://***@h.example/…`,
+		`two https://a.example/x and https://b:c@d.example/y`: `two https://a.example/… and https://***@d.example/…`,
+	}
+	for in, want := range cases {
+		got := string(redactLogLine([]byte(in)))
+		if got != want {
+			t.Errorf("\n in:   %s\n got:  %s\n want: %s", in, got, want)
+		}
+		for _, secret := range []string{"SECRET", "user:pass", "b:c"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("%q leaked in %q", secret, got)
+			}
+		}
+	}
+}
