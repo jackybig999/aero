@@ -54,6 +54,19 @@ func readConfigMap(path string) (map[string]any, error) {
 // ConfigSet 校验并写入一项配置（原子替换，新文件 0600）。value 为 "random" 的 admin_key 自动生成。
 // 返回实际写入的值（生成的密钥由调用方显示给运维一次）。
 func ConfigSet(path, key, value string) (string, error) {
+	// 读-改-写在配置文件锁内完成：与运行中的 edge（启动补全写回、WARP/计量开关）和中台安装流程的写入互斥，不再互相覆盖
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", fmt.Errorf("create config dir: %w", err)
+	}
+	unlock, err := lockConfigFile(path)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return configSetLocked(path, key, value)
+}
+
+func configSetLocked(path, key, value string) (string, error) {
 	m, err := readConfigMap(path)
 	if err != nil {
 		return "", err

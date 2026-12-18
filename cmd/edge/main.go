@@ -114,6 +114,10 @@ func main() {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			log.Fatalf("failed to parse config file %s: %v", targetConfig, err)
 		}
+		var raw map[string]any // 读入时的原始内容：启动末尾写回配置时用它判断文件期间有没有被别人改过
+		if json.Unmarshal(data, &raw) == nil {
+			cfg.ConfigAtLoad = raw
+		}
 		if *globalTUNDevice != "" {
 			cfg.GlobalTUNDevice = *globalTUNDevice
 		}

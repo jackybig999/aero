@@ -130,7 +130,7 @@ func TestNewServerUsesGuardedStartupPersist(t *testing.T) {
 	}
 	s := string(src)
 	i := strings.Index(s, "func NewServer(")
-	snap := strings.Index(s[i:], "cfgFileAtStart = m")
+	snap := strings.Index(s[i:], "cfgFileAtStart := cfg.ConfigAtLoad")
 	valid := strings.Index(s[i:], "validRSessions(cfg.ConnectIPRSessions)")
 	if i < 0 || snap < 0 || valid < 0 || snap > valid {
 		t.Fatal("NewServer must snapshot the config file at its entry (before any slow startup work)")
@@ -156,5 +156,16 @@ func TestPersistStartupConfigFirstInstallStillWritesGeneratedKeys(t *testing.T) 
 	got := readCfg(t, p)
 	if got["admin_key"] != strings.Repeat("b", 64) || got["domain"] != "d.example.com" || got["token"] != "tok" {
 		t.Fatalf("generated keys were not persisted on first install: %v", got)
+	}
+}
+
+// cmd/edge 读入配置文件时把原始内容交给 NewServer 作快照（比入口再读一次少一段窗口）。
+func TestEdgeMainPassesConfigAtLoadSnapshot(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "cmd", "edge", "main.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "cfg.ConfigAtLoad = raw") {
+		t.Fatal("cmd/edge/main.go must hand the raw config file content to NewServer (cfg.ConfigAtLoad)")
 	}
 }
