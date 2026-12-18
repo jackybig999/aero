@@ -4,7 +4,9 @@
 package edge
 
 import (
+	"errors"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -310,4 +312,346 @@ func TestRateTrackerNonPositiveElapsed(t *testing.T) {
 	if s := tr.snapshot()["u"]; s.UpBps < 0 || s.DownBps < 0 {
 		t.Fatalf("negative elapsed: %+v", s)
 	}
+}
+
+// ---- last_seen 持久化 ----
+
+type fakeLastSeenStore struct {
+	mu      sync.Mutex
+	rows    map[string]int64
+	failing bool
+	saves   int
+}
+
+func (f *fakeLastSeenStore) get(uid string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rows[uid]
+}
+
+func (f *fakeLastSeenStore) loadLastSeen(minAt int64) (map[string]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]int64{}
+	for u, at := range f.rows {
+		if at >= minAt {
+			out[u] = at
+		} else {
+			delete(f.rows, u) // 与真实库一致：加载时删掉过期记录
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeLastSeenStore) saveLastSeen(up map[string]int64, del []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failing {
+		return errors.New("injected")
+	}
+	f.saves++
+	for _, u := range del {
+		delete(f.rows, u)
+	}
+	for u, at := range up {
+		f.rows[u] = at
+	}
+	return nil
+}
+
+func TestRateTrackerPersistsLastSeen(t *testing.T) {
+	clock := time.Unix(5_000_000, 0)
+	st := &fakeLastSeenStore{rows: map[string]int64{"old_user": clock.Unix() - 100, "ancient": clock.Unix() - int64(rateIdleRetention/time.Second) - 10}}
+	tr := newRateTracker()
+	tr.now = func() time.Time { return clock }
+	if err := tr.attach(st); err != nil {
+		t.Fatal(err)
+	}
+	// 重启读回：保留期内的在，过期的不在；速率为 0
+	snap := tr.snapshot()
+	if snap["old_user"].LastSeen != clock.Unix()-100 || snap["old_user"].UpBps != 0 {
+		t.Fatalf("restored = %+v", snap["old_user"])
+	}
+	if _, ok := snap["ancient"]; ok {
+		t.Fatal("record older than retention must not be restored")
+	}
+	// 没变化就不写
+	if err := tr.flush(); err != nil || st.saves != 0 {
+		t.Fatalf("clean flush wrote: saves=%d err=%v", st.saves, err)
+	}
+	// 新用户上线 → 脏；失败时保持脏，恢复后补写
+	tr.cell("fresh")
+	st.failing = true
+	if err := tr.flush(); err == nil {
+		t.Fatal("flush must report the failure")
+	}
+	if _, ok := st.rows["fresh"]; ok {
+		t.Fatal("failed flush wrote")
+	}
+	st.failing = false
+	if err := tr.flush(); err != nil || st.rows["fresh"] != clock.Unix() {
+		t.Fatalf("retry after failure: %v rows=%v", err, st.rows)
+	}
+	// 只写变化的：再 flush 不再写
+	saves := st.saves
+	_ = tr.flush()
+	if st.saves != saves {
+		t.Fatal("unchanged rows rewritten")
+	}
+	// 清理：内存里被清掉的 uid，库里的记录也删
+	clock = clock.Add(rateIdleRetention + time.Hour)
+	tr.sample(clock, nil)
+	if _, ok := tr.snapshot()["old_user"]; ok {
+		t.Fatal("expected prune")
+	}
+	if err := tr.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.rows) != 0 {
+		t.Fatalf("pruned uids must be deleted from the store: %v", st.rows)
+	}
+}
+
+// 被清理的 uid 在落盘前又上线：库里的记录不能被删成空，新值要写回。
+func TestRateTrackerPrunedUIDReturningBeforeFlushKeepsRow(t *testing.T) {
+	clock := time.Unix(6_000_000, 0)
+	st := &fakeLastSeenStore{rows: map[string]int64{"u": clock.Unix() - 10}}
+	tr := newRateTracker()
+	tr.now = func() time.Time { return clock }
+	if err := tr.attach(st); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(rateIdleRetention + time.Hour)
+	tr.sample(clock, nil) // 清掉 u
+	tr.cell("u")          // 落盘前它又上线了
+	if err := tr.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if st.rows["u"] != clock.Unix() {
+		t.Fatalf("returning uid lost its row: %v", st.rows)
+	}
+}
+
+func TestRateFlushIfDueHonoursInterval(t *testing.T) {
+	clock := time.Unix(7_000_000, 0)
+	st := &fakeLastSeenStore{rows: map[string]int64{}}
+	tr := newRateTracker()
+	tr.now = func() time.Time { return clock }
+	if err := tr.attach(st); err != nil {
+		t.Fatal(err)
+	}
+	tr.cell("u")
+	tr.flushIfDue(clock.Add(rateFlushInterval - time.Second))
+	if len(st.rows) != 0 {
+		t.Fatal("flushed before the interval")
+	}
+	tr.flushIfDue(clock.Add(rateFlushInterval))
+	if len(st.rows) != 1 {
+		t.Fatal("not flushed at the interval")
+	}
+}
+
+// 真实节点库：写入后重新打开仍在；加载时删掉过期记录；v5 库升级到 v6 自动建表。
+func TestNodeDBLastSeenRoundTripAndMigration(t *testing.T) {
+	dir := t.TempDir()
+	n, err := openNodeDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.saveLastSeen(map[string]int64{"a": 1000, "b": 2000}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.saveLastSeen(map[string]int64{"a": 1500}, []string{"b"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.db.Exec(`DROP TABLE last_seen; PRAGMA user_version = 5`); err != nil { // 模拟 v5 库
+		t.Fatal(err)
+	}
+	_ = n.Close()
+	n2, err := openNodeDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n2.Close()
+	if err := n2.saveLastSeen(map[string]int64{"a": 1500, "old": 10}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := n2.loadLastSeen(100)
+	if err != nil || len(got) != 1 || got["a"] != 1500 {
+		t.Fatalf("load = %v err %v", got, err)
+	}
+	var cnt int
+	if err := n2.db.QueryRow(`SELECT COUNT(*) FROM last_seen`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expired rows must be deleted on load: %d %v", cnt, err)
+	}
+}
+
+// 端到端：用户在线 → 采样 → 正常关闭 → 同一数据目录重启 → 列表里 last_seen 还在，速率为 0。
+func TestLastSeenSurvivesServerRestart(t *testing.T) {
+	dir := t.TempDir()
+	f1 := newRemoteFixtureCfg(t, dir, nil)
+	if err := f1.srv.subStore.UpsertUserSub(UserSub{Username: "seen1", Slug: "seen1aaaaaa", Token: "tok-seen1"}); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := f1.srv.subStore.GetUserSub("seen1aaaaaa")
+	qs := f1.srv.quicServer
+	qs.rates.cell(u.uid()).add(100, 100)
+	at := time.Now().Add(-3 * time.Minute)
+	qs.rates.sample(at, map[string]int{u.uid(): 1})
+	f1.srv.Close() // 关闭时落盘
+
+	f2 := newRemoteFixtureCfg(t, dir, nil)
+	v, _, err := f2.srv.getUser(u.uid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.LastSeen != at.Unix() || v.RateUpBps != 0 || v.RateDownBps != 0 {
+		t.Fatalf("after restart: last_seen %d (want %d) rates %d/%d", v.LastSeen, at.Unix(), v.RateUpBps, v.RateDownBps)
+	}
+}
+
+// 真实库的写入顺序：同一次里既要删又要写的 uid，新值留下。
+func TestNodeDBSaveLastSeenDeleteThenUpsert(t *testing.T) {
+	n, err := openNodeDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if err := n.saveLastSeen(map[string]int64{"u": 100}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.saveLastSeen(map[string]int64{"u": 200}, []string{"u"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := n.loadLastSeen(0); got["u"] != 200 {
+		t.Fatalf("row after delete+upsert = %v", got)
+	}
+}
+
+// 采样协程按间隔把 last_seen 落盘（接线点漏了 flushIfDue 时其它测试发现不了）。
+func TestRateSamplerFlushesLastSeenPeriodically(t *testing.T) {
+	oldS, oldF := rateSampleInterval, rateFlushInterval
+	rateSampleInterval, rateFlushInterval = 10*time.Millisecond, 30*time.Millisecond
+	t.Cleanup(func() { rateSampleInterval, rateFlushInterval = oldS, oldF })
+	st := &fakeLastSeenStore{rows: map[string]int64{}}
+	qs := &QUICServer{rates: newRateTracker(), connTracker: NewConnTracker(), stopCh: make(chan struct{})}
+	if err := qs.rates.attach(st); err != nil {
+		t.Fatal(err)
+	}
+	qs.rates.cell("u_flush")
+	qs.startRateSampler()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st.get("u_flush") > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(qs.stopCh)
+	qs.rateSamplerWG.Wait()
+	if st.get("u_flush") == 0 {
+		t.Fatal("sampler never persisted last_seen")
+	}
+}
+
+type failLoadStore struct{ fakeLastSeenStore }
+
+func (f *failLoadStore) loadLastSeen(int64) (map[string]int64, error) {
+	return nil, errors.New("injected load failure")
+}
+
+// 启动读失败：返回错误，但仍接上后端，本次运行的 last_seen 照常落盘。
+func TestRateTrackerLoadFailureStillPersists(t *testing.T) {
+	st := &failLoadStore{fakeLastSeenStore{rows: map[string]int64{}}}
+	tr := newRateTracker()
+	if err := tr.attach(st); err == nil {
+		t.Fatal("attach must report the load failure")
+	}
+	tr.cell("u_after_failure")
+	if err := tr.flush(); err != nil || st.get("u_after_failure") == 0 {
+		t.Fatalf("flush after failed load: %v rows=%v", err, st.rows)
+	}
+}
+
+// 会阻塞的存储：落盘进行中（锁外）sample 清理 uid、该 uid 又上线，落盘完成后状态仍一致，库里是新值。
+type blockingStore struct {
+	fakeLastSeenStore
+	entered, release chan struct{}
+}
+
+func (b *blockingStore) saveLastSeen(up map[string]int64, del []string) error {
+	close(b.entered)
+	<-b.release
+	return b.fakeLastSeenStore.saveLastSeen(up, del)
+}
+
+func TestRateTrackerFlushInterleavedWithPruneAndReturn(t *testing.T) {
+	t0 := time.Unix(8_000_000, 0)
+	clock := t0
+	st := &blockingStore{fakeLastSeenStore: fakeLastSeenStore{rows: map[string]int64{"u": t0.Unix() - 10, "keep": t0.Unix() - 5}}, entered: make(chan struct{}), release: make(chan struct{})}
+	tr := newRateTracker()
+	var cmu sync.Mutex
+	set := func(d time.Time) { cmu.Lock(); clock = d; cmu.Unlock() }
+	tr.now = func() time.Time { cmu.Lock(); defer cmu.Unlock(); return clock }
+	if err := tr.attach(st); err != nil {
+		t.Fatal(err)
+	}
+	set(t0.Add(time.Hour + time.Minute))
+	tr.cell("v") // v 的 last_seen 恰好比 u 晚 1 小时：第一次采样清 u 不清 v，第二次采样（落盘进行中）才清 v
+	t1 := t0.Add(rateIdleRetention + time.Hour)
+	set(t1)
+	tr.sample(t1, map[string]int{"keep": 1}) // 清掉 u（待删）
+	if _, ok := tr.snapshot()["v"]; !ok {
+		t.Fatal("test setup: v must still be alive after the first sample")
+	}
+	done := make(chan error, 1)
+	go func() { done <- tr.flush() }()
+	select {
+	case <-st.entered: // 第一次落盘（删 u、写 keep 与 v）正卡在写库
+	case <-time.After(3 * time.Second):
+		t.Fatal("flush never reached the store")
+	}
+	tr.cell("u") // u 又上线（重建单元）
+	set(t1.Add(2 * time.Minute))
+	tr.sample(tr.now(), map[string]int{"keep": 1, "u": 1}) // 落盘进行中再采样：清掉 v（新增待删，必须留给下一次，不能被第一次的收尾丢掉）
+	close(st.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("flush did not finish")
+	}
+	st.entered, st.release = make(chan struct{}), make(chan struct{})
+	close(st.release)
+	if err := tr.flush(); err != nil { // 第二次落盘：u 的新值写进库，v 的记录删掉
+		t.Fatal(err)
+	}
+	if got := st.get("u"); got != t1.Add(2*time.Minute).Unix() {
+		t.Fatalf("returning uid row = %d, want %d (rows %v)", got, t1.Add(2*time.Minute).Unix(), st.rows)
+	}
+	if st.get("v") != 0 {
+		t.Fatalf("uid pruned during an in-flight flush kept its stale row: %v", st.rows)
+	}
+	if st.get("keep") == 0 {
+		t.Fatal("online uid lost")
+	}
+	tr.mu.Lock()
+	_, stale := tr.persisted["v"]
+	tr.mu.Unlock()
+	if stale {
+		t.Fatal("persisted bookkeeping of a deleted uid must be dropped")
+	}
+}
+
+// Server.Close 连续调用两次安全（关闭时落盘的那段只做一次有效写入，库已关也不 panic）。
+func TestServerCloseTwiceWithLastSeen(t *testing.T) {
+	f := newRemoteFixture(t, nil)
+	f.srv.quicServer.rates.cell("u_twice")
+	f.srv.Close()
+	f.srv.Close()
 }

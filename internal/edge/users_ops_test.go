@@ -925,7 +925,7 @@ func TestNodeDBMigratesV3ToV4(t *testing.T) {
 	}
 	defer n2.Close()
 	var v int
-	if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 5 {
+	if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 6 {
 		t.Fatalf("user_version = %d %v", v, err)
 	}
 	if n2.isRetiredToken("x") {
@@ -957,7 +957,7 @@ func TestNodeDBMigratesV4ToV5(t *testing.T) {
 			t.Fatalf("round %d: users %+v err %v", round, us, err)
 		}
 		var v int
-		if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 5 {
+		if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 6 {
 			t.Fatalf("round %d: user_version %d %v", round, v, err)
 		}
 		if _, err := n2.db.Exec(`PRAGMA user_version = 4`); err != nil {

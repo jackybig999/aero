@@ -33,7 +33,7 @@ import (
 // tokens 表只存非用户 token（引导用的 default token 等，标签不以 "user:" 开头）。
 const (
 	nodeDBFile          = "users.db"
-	nodeDBSchemaVersion = 5
+	nodeDBSchemaVersion = 6
 
 	metaUsersMigrated  = "users_migrated"  // 值：<时间戳>:<导入条数>:<来源文件摘要>；有它就不再从 sub_meta.json 导入
 	metaTokensMigrated = "tokens_migrated" // 同上，来源是 tokens.json
@@ -209,7 +209,61 @@ PRAGMA user_version = 4;`); err != nil {
 			return fmt.Errorf("migrate node db v5: %w", err)
 		}
 	}
+	if version < 6 { // v6：last_seen——每 uid 最近一次在线或有流量的时刻（控制台“最近在线”，跨重启保留；不是计费数据，丢了只影响显示）
+		if _, err := n.db.Exec(`
+CREATE TABLE IF NOT EXISTS last_seen (
+	uid TEXT PRIMARY KEY,
+	at  INTEGER NOT NULL
+);
+PRAGMA user_version = 6;`); err != nil {
+			return fmt.Errorf("migrate node db v6: %w", err)
+		}
+	}
 	return nil
+}
+
+// ---- last_seen（user_rate.go 的持久化后端） ----
+
+// loadLastSeen 读出 at >= minAt 的记录，同时删除更早的（超过保留期的 uid 不再占库）。
+func (n *nodeDB) loadLastSeen(minAt int64) (map[string]int64, error) {
+	if _, err := n.db.Exec(`DELETE FROM last_seen WHERE at < ?`, minAt); err != nil {
+		return nil, err
+	}
+	rows, err := n.db.Query(`SELECT uid, at FROM last_seen`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int64)
+	for rows.Next() {
+		var uid string
+		var at int64
+		if err := rows.Scan(&uid, &at); err != nil {
+			return nil, err
+		}
+		out[uid] = at
+	}
+	return out, rows.Err()
+}
+
+// saveLastSeen 在一个事务里写入 upserts 并删除 deletes（全成功或全不写）。
+func (n *nodeDB) saveLastSeen(upserts map[string]int64, deletes []string) error {
+	tx, err := n.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, uid := range deletes { // 先删后写：被清理的 uid 在落盘前又上线时，同一次里的新值要留下
+		if _, err := tx.Exec(`DELETE FROM last_seen WHERE uid = ?`, uid); err != nil {
+			return err
+		}
+	}
+	for uid, at := range upserts {
+		if _, err := tx.Exec(`INSERT INTO last_seen (uid, at) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET at = excluded.at`, uid, at); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // tokenHash 是 token 的 SHA-256 十六进制（已退役表只存哈希，库里不留明文）。

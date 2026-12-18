@@ -420,9 +420,9 @@ components:
         tier: { type: string }
         classes: { type: array, items: { type: string, enum: [default, ai, browser, game] }, description: "场景白名单，与签名 token 的 classes 同一语义（C3 §3 第 6 步）；空 = 不限制；非空须含 default 或 ai 之一且不重复" }
         online_sessions: { type: integer, minimum: 0 }
-        rate_up_bps: { type: integer, minimum: 0, description: "近 5 秒窗口平均，字节/秒（payload 口径，与 C6 计量相同；与计量开关无关；只在内存里统计，不落盘）" }
+        rate_up_bps: { type: integer, minimum: 0, description: "近 5 秒窗口平均，字节/秒（payload 口径，与 C6 计量相同；与计量开关无关；只在内存里统计，不落盘，重启后从 0 开始）" }
         rate_down_bps: { type: integer, minimum: 0 }
-        last_seen: { type: integer, description: "本节点进程启动以来最近一次在线或有流量的 Unix 秒（5 秒粒度）；进程重启后清零，本进程没见过、或离线且无流量超过 30 天后为 0（界面应写“本次运行未见”，不能写“从未上线”）" }
+        last_seen: { type: integer, description: "最近一次在线或有流量的 Unix 秒（5 秒粒度，每分钟落盘一次、正常关闭时再落一次，跨重启保留；崩溃最多丢最后一分钟）；离线且无流量超过 30 天的记录被清理，之后与从未见过一样为 0" }
         created_at: { type: integer }
         rev: { type: integer, minimum: 1, description: "资源版本；每次修改 +1；也是 ETag" }
         center_managed: { type: boolean, description: "仅 owner=local，为 true 时出现：该用户被中台经旧 /admin/subs 推送维护（1.1.0 追加）。username/expire_at/traffic_limit_bytes 以中台为准，在节点改会 409 EDGE_USER_CENTER_MANAGED（否则被下次推送静默还原）；换订阅码同样 409（旧 token 退役后中台的推送会被拒）；enabled/max_devices/tier/classes 仍可改" }

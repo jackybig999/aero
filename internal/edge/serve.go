@@ -645,6 +645,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		feed.onApplied = quicServer.EnforceNow // 中台侧变化应用后立即断开，不等 5 秒 tick
 	}
 	quicServer.SetAccountTable(accounts)
+	if err := quicServer.rates.attach(ndb); err != nil { // 只影响“最近在线”的显示，不阻止启动
+		log.Printf("[EDGE] [WARN] load last_seen: %v", err)
+	}
 	subHandler.Quota = srv.localQuota
 	subStore.SetOnUsersChange(srv.onLocalUsersChange)
 	srv.restartCh = make(chan struct{})
@@ -1132,7 +1135,12 @@ func (s *Server) Close() {
 	// 必须在 HTTP 排空之后：排空期间的请求（setUsageAPI/onLocalUsersChange）仍可能新建计量器，放在前面会让它在落盘之后才出现、
 	// 往随后关闭的共享库写，最后一次落盘丢失。同一临界区里把 nodeDB 置空，之后迟到的调用只会得到“节点库已关闭”。
 	s.cfgMu.Lock()
-	s.stopUsageLocked() // 会话已全部关闭：等落盘协程退出后做最后一次落盘
+	s.stopUsageLocked()      // 会话已全部关闭：等落盘协程退出后做最后一次落盘
+	if s.quicServer != nil { // 采样协程已在 quicServer.Close 里退出；最近在线再落一次，库在下面才关
+		if err := s.quicServer.rates.flush(); err != nil {
+			log.Printf("[EDGE] [WARN] persist last_seen on close: %v", err)
+		}
+	}
 	ndb := s.nodeDB
 	s.nodeDB = nil
 	s.cfgMu.Unlock()

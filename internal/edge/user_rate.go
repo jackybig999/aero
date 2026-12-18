@@ -4,6 +4,7 @@
 package edge
 
 import (
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,10 +14,21 @@ import (
 //
 // 与 C6 计量独立：计量只在“有配额账户或 usage_api 开启”时运行，而控制台随时要看速度，所以这里始终统计。
 // 热路径只做两次原子加法（和计量同一个调用点、同一口径：payload 字节，每条数据面每个方向只计一次）；
-// 后台每 rateSampleInterval 取一次差值得到字节/秒。全部在内存里，不落盘，进程重启后清零。
+// 后台每 rateSampleInterval 取一次差值得到字节/秒；速率只在内存里，不落盘（重启后清零是对的：没有连接就没有速度）。
+// last_seen（最近在线）是要跨重启的事实：每 rateFlushInterval 把有变化的 uid 批量写进节点库 last_seen 表，关闭时再落一次，
+// 启动时读回；崩溃最多丢最后一个落盘间隔（不是计费数据，只影响显示）。
 
-// rateSampleInterval 是采样间隔（测试可缩短）。
-var rateSampleInterval = 5 * time.Second
+// rateSampleInterval 是采样间隔、rateFlushInterval 是 last_seen 落盘间隔（测试可缩短）。
+var (
+	rateSampleInterval = 5 * time.Second
+	rateFlushInterval  = time.Minute
+)
+
+// lastSeenStore 是 last_seen 的持久化后端（节点库）。
+type lastSeenStore interface {
+	loadLastSeen(minAt int64) (map[string]int64, error)
+	saveLastSeen(upserts map[string]int64, deletes []string) error
+}
 
 const (
 	// 离线且无流量超过这么久的 uid 从内存里清掉（sub 用户会随时间增减，不清会无界增长）；之后 last_seen 回到 0。
@@ -47,6 +59,14 @@ type rateTracker struct {
 	cells    map[string]*rateCell
 	lastTick time.Time
 	now      func() time.Time
+
+	// last_seen 持久化（store 为 nil 则不持久化）。persisted 是库里已有的值，与单元的 lastSeen 不同即“脏”；
+	// pendingDel 是被清理出内存、库里还有记录的 uid。flushMu 串行化落盘（采样协程与关闭时各调用一次）。
+	store      lastSeenStore
+	persisted  map[string]int64
+	pendingDel []string
+	flushMu    sync.Mutex
+	lastFlush  time.Time
 }
 
 func newRateTracker() *rateTracker {
@@ -68,6 +88,95 @@ func (t *rateTracker) cell(uid string) *rateCell {
 	}
 	c.lastSeen.Store(nowSec) // 在锁内：否则 sample 可能在取出与记录之间把它当作闲置单元清掉
 	return c
+}
+
+// attach 接上持久化后端并读回 last_seen（超过保留期的记录同时从库里删掉）。读失败返回错误（调用方记日志后照常运行），此时仍接上后端，只是最近在线从空开始。
+func (t *rateTracker) attach(store lastSeenStore) error {
+	if t == nil || store == nil {
+		return nil
+	}
+	now := t.now()
+	loaded, err := store.loadLastSeen(now.Add(-rateIdleRetention).Unix())
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.store = store // 读失败也接上：本次运行见到的 uid 照常落盘（只是读不回旧记录），不能因为一次读失败整次运行都不持久化
+	if err != nil {
+		t.persisted = make(map[string]int64)
+		t.lastFlush = now
+		return err
+	}
+	t.persisted = make(map[string]int64, len(loaded))
+	t.lastFlush = now
+	for uid, at := range loaded {
+		c, ok := t.cells[uid]
+		if !ok {
+			c = &rateCell{}
+			t.cells[uid] = c
+		}
+		if c.lastSeen.Load() < at {
+			c.lastSeen.Store(at)
+		}
+		t.persisted[uid] = at
+	}
+	return nil
+}
+
+// flush 把有变化的 last_seen 与被清理的 uid 一次事务写进库；失败时保持“脏”，下次重试。没接后端时是空操作。
+func (t *rateTracker) flush() error {
+	if t == nil {
+		return nil
+	}
+	t.flushMu.Lock()
+	defer t.flushMu.Unlock()
+	t.mu.Lock()
+	store := t.store
+	if store == nil {
+		t.mu.Unlock()
+		return nil
+	}
+	upserts := make(map[string]int64)
+	for uid, c := range t.cells {
+		if at := c.lastSeen.Load(); at > 0 && at != t.persisted[uid] {
+			upserts[uid] = at
+		}
+	}
+	deletes := append([]string(nil), t.pendingDel...)
+	t.mu.Unlock()
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return nil
+	}
+	if err := store.saveLastSeen(upserts, deletes); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for uid, at := range upserts {
+		if _, alive := t.cells[uid]; alive { // 写库期间被清理的 uid 已在待删里，下次落盘删掉，不再记为“已持久化”
+			t.persisted[uid] = at
+		}
+	}
+	for _, uid := range deletes {
+		if _, back := t.cells[uid]; !back { // 期间又出现的 uid 不删（它的新值会在下次落盘时写入）
+			delete(t.persisted, uid)
+		}
+	}
+	t.pendingDel = t.pendingDel[len(deletes):] // 本次写入期间新增的待删项（只会追加）留给下一次
+	return nil
+}
+
+// flushIfDue 距上次落盘满 rateFlushInterval 才落盘；失败只记日志（每个间隔最多一条），不影响采样。
+func (t *rateTracker) flushIfDue(now time.Time) {
+	t.mu.Lock()
+	due := t.store != nil && now.Sub(t.lastFlush) >= rateFlushInterval
+	if due {
+		t.lastFlush = now
+	}
+	t.mu.Unlock()
+	if due {
+		if err := t.flush(); err != nil {
+			log.Printf("[EDGE] [WARN] persist last_seen: %v", err)
+		}
+	}
 }
 
 // rateSnap 是某 uid 当前的速率与最近在线时间。
@@ -118,6 +227,8 @@ func (t *rateTracker) sample(now time.Time, online map[string]int) {
 			c.lastSeen.Store(nowSec)
 		case nowSec-c.lastSeen.Load() > int64(rateIdleRetention/time.Second):
 			delete(t.cells, uid)
+			// 无条件记待删：落盘正在进行时它可能刚被写进库、persisted 里还没有；多删一条不存在的记录无害
+			t.pendingDel = append(t.pendingDel, uid)
 		}
 	}
 }
@@ -143,6 +254,7 @@ func (s *QUICServer) startRateSampler() {
 						resolve = acct.UIDForToken
 					}
 					s.rates.sample(now, s.connTracker.CountByAccount(resolve))
+					s.rates.flushIfDue(now)
 				}
 			}
 		}()

@@ -101,7 +101,7 @@ type UserView struct {
 	OnlineSessions     int      `json:"online_sessions"`
 	RateUpBps          int64    `json:"rate_up_bps"`   // 近 5 秒窗口平均（字节/秒，payload 口径同 C6）；在内存里统计，不落盘
 	RateDownBps        int64    `json:"rate_down_bps"` // 同上
-	LastSeen           int64    `json:"last_seen"`     // 本进程启动以来最近一次在线或有流量的 Unix 秒（5 秒粒度）；重启后清零，本进程没见过（或离线无流量超过 30 天）为 0
+	LastSeen           int64    `json:"last_seen"`     // 最近一次在线或有流量的 Unix 秒（5 秒粒度），落库跨重启保留；离线无流量超过 30 天清理，之后为 0
 	CreatedAt          int64    `json:"created_at"`
 	Rev                int64    `json:"rev"`
 	CenterManaged      bool     `json:"center_managed,omitempty"` // 仅 local：被中台经旧 /admin/subs 推送维护；username/到期/限额以中台为准，不能在节点改，也不能换订阅码
