@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO edge local admin API (C7)
-  version: 1.1.2
+  version: 1.2.0
   description: |
     状态：final（2026-11-10，用户确认）。flag `local_admin_api` 默认 OFF，实现通过 §4.3 校验后方可 ON。
     用途：运维 CLI（deploy/aero）与本机工具管理 edge。CLI **不得**再直接读写 edge 的配置或数据文件
@@ -228,6 +228,9 @@ components:
         expire_at: { type: integer, description: "Unix 秒；0 表示不限期" }
         traffic_limit_bytes: { type: integer }
         traffic_used_bytes: { type: integer, description: "本周期（自 created_at 起）本节点真实计量（1.1.2 起）；未计量时省略。不接受写入" }
+        enabled: { type: boolean, description: "1.2.0 追加：本地用户是否启用；缺省 true。status 的取值不扩（响应枚举扩值是破坏性变更），停用请看本字段；status 仍只按到期/配额计算，含 disabled 的完整状态见 C13" }
+        period_start: { type: integer, description: "1.2.0 追加：计量周期起点（创建或最近一次重置流量），Unix 秒" }
+        rev: { type: integer, minimum: 1, description: "1.2.0 追加：资源版本，与 C13 的 ETag 同源" }
         created_at: { type: integer }
         status: { type: string, enum: [active, expired, quota_exceeded], description: "quota_exceeded：自 created_at 起本节点计量 ≥ traffic_limit_bytes（1.1.2 起为真实计量，执行器 5 秒内断开）" }
     UserCreate:
@@ -247,3 +250,4 @@ x-aero-decisions:
   - 1.1.1（2026-12-01，ADR-0021）：仅修订说明文字——管理员订阅 URL 形式改为 /sub/{管理员用户名}{3位随机码}、控制台改用会话 token；无字段或路径变化，非破坏性。
   - 控制台 /console/api/* 与本接口共用同一实现（两个入口，一套逻辑）；控制台入口改用用户名密码登录的会话 token（api/edge-console.yaml，ADR-0021），本接口仍以本机 unix socket 权限鉴权。
   - C3 上线后，本地用户的 token 由 edge 本地签发（iss=edge）。
+  - 1.2.0（2026-12-16，ADR-0031）：User 追加 enabled、period_start、rev（均为追加；status 枚举不扩，完整状态在 C13）。用户的编辑、启停、重置流量、踢下线、批量等新能力只在 C13 /admin/v1/users 提供；本接口的 /v1/users 在实现上改为调用同一业务函数，行为不变；C7 是 final 契约，/v1/users 不弃用、不删除。

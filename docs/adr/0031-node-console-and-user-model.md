@@ -1,0 +1,125 @@
+# ADR-0031 节点控制台重做：一套接口、用户归属、独立用户库、与中台共存
+
+状态：accepted（2026-12-16，用户已裁决第 6 节四项；**实施尚未开始**，开始前须用户说"动手"）
+关系：不改 ADR-0001/0011/0016/0021/0022 的结论；**订正 ADR-0010 的实现落差**（见 §2-3），并落实 ADR-0008（SQLite）中"用户"与"计量"这两部分。中台与节点的边界、节点身份与发布门禁、中台库整理见 **ADR-0032**。
+
+## 1. 背景（用户 12-16 要求）
+- 节点控制台要重做：功能完整、基本自动化、有自己的风格（参考 3x-ui"客户端"页，不复制其繁多设置）。
+- 用户模块要周全：**私有部署能完整使用，接入中台后与中台控制不冲突**；订阅归中台管。
+- UI 做好后，中台只调接口、不再为节点功能写业务代码。
+- 用户裁决（12-16）：①中台只读可见节点本地用户；②新用户缺省值与"即将耗尽"阈值按草案；③本地用户**直接迁 SQLite**，且**必须与中台数据库分开**（客户端、服务端会私人使用，数据库不能搅在一起）；④版本 2.1.0；⑤（12-16 再次裁决）**节点的 `usage.db` 并入 `users.db`**，一个文件管用户、流量限额与计量。
+
+## 2. 已核对的现状
+1. 三套接口重叠：C7 `api/edge-admin.yaml`（unix socket）、C13 `api/edge-remote.yaml`（`/admin/v1/*`，admin_key，中台用）、C14 `api/edge-console.yaml`（`/console/api/*`，会话 token，draft）。控制台用户逻辑在 `console.go`，与 C7 的 `/v1/users` 各写一份。
+2. 本地用户只有 创建/列表/删除；**没有** 编辑、启停、重置流量、在线与实时速度、踢下线、批量。
+3. 本地用户现在存在两个 JSON 文件：`sub_meta.json`（`UserSub`，`internal/edge/sub.go:157`，含 `Token`、`Servers`）和 `tokens.json`（`auth.go:163` 的 TokenStore，校验用）。ADR-0010 写的是"SQLite 表"，**实际没做**，是文档与实现不一致。`UserSub` 没有 uid/enabled/max_devices 字段，周期起点固定为 `CreatedAt`。
+4. 本地 uid = `"edge_" + sha256(slug)` 前 8 字节十六进制（`account_state.go:483`）。**uid 随 slug 变**：以后做"换订阅链接"若改 slug，会让该用户的用量历史（`usage.db` 按 uid 记）断开。中台 uid = `<user_uuid>-<用户ID>`（`internal/sub/token_issuer.go:156`），其中 `user_uuid` 是 `u_`+6 位十六进制（`GenerateShortUUID`）。两者现状下不会相撞，但**没有按构造保证**，所以要加保留前缀规则。
+5. 两个签发方互不依赖：中台 `iss=sub`（节点离线验签，不留副本）；节点 `iss=edge`（仅本节点有效）。账户状态经 C4 由节点拉取，用量经 C6 由中台拉取（ADR-0022）。
+6. **中台自己构建并发放订阅文档**：`internal/sub/sub.go:205 BuildSubscriptionDoc`，用户经中台 `GET /api/v1/user/subscription` 取得。所以"订阅归中台"在代码里已经成立，节点不需要为 `sub` 用户出订阅。
+7. 隔离已有门禁：`tools/check-imports.sh` 禁止 `internal/<A>` 引用 `internal/<B>`，edge 与 sub 不可能互相引用代码。数据库现状：中台 `aero.db`/`aeropay.db`（中台自己的数据目录），节点 `usage.db`（节点数据目录，`modernc.org/sqlite`，单写连接 + `user_version` 迁移，`usage.go:388`）。**节点与中台是不同进程、不同目录、不同文件。**
+8. 旧 `/admin/subs`（`admin.go:56`）是过渡期遗留；中台 `edge_client.go` 里仍有对它的认证分类逻辑，是否还在调用，实施第 7 步先查。
+
+## 3. 决定
+
+### D1 一个业务层，多个入口
+- 所有节点功能只实现一次（业务函数），资源接口统一放在 **C13 `/admin/v1/*`**。
+- 入口只是鉴权不同：`admin_key`（中台、机器）；控制台登录得到的**会话 token**（浏览器）；unix socket（CLI，同一业务函数）。`/admin/v1/*` 同时接受 admin_key 与会话 token，未鉴权仍返回伪装站。
+- 控制台前端**只调 `/admin/v1/*`**：UI 能做的，中台调同一个接口一定也能做，行为不会分叉。
+- C14 收缩为登录/会话/账号库/改密码；`/console/api/users|status|purity|warp|geodata` 旧路径保留一个版本作别名并标 deprecated（L0 §4.6），之后删除。C7 的 `/v1/users` 改为调同一业务函数。
+- 新增字段一律"只追加"（`tools/check-api-compat.sh` 守住）。
+
+### D2 用户归属：每个用户只有一个主人（用户裁决①）
+- 用户视图每行有 `owner`：`local`（节点用户，iss=edge）或 `sub`（中台账户，iss=sub，节点不留副本）。
+- `local`：节点完全可管（增删改、启停、重置、踢下线、换链接）。中台**只读可见**，不写。
+- `sub`：节点只读（uid、状态 active/expired/quota_exceeded/disabled、本节点用量、在线会话数、`used_elsewhere`），不能改到期/流量/启停（以 C4 为准）。唯一动作：踢下线（只关当前连接，账户状态不变；用户 12-18 确认可以）。**设备数限制与现有数据面完全一致**：节点只执行 token 里的 `max_devices`（本地用户缺省 3 台），超限时接受新连接并断开最早的（C3 §3 第 7 步）；踢下线、控制台改 `max_devices` 都不改变这条规则，也不为 `sub` 用户另设限制。
+- 私有部署（没配 `feed_url`）：只有 `local` 用户，全功能；接入中台（配了 `feed_url`）：`local` 继续可用，`sub` 用户自动出现在列表。**不需要模式开关。**
+- 以后若要中台远程管理 `local` 用户：把 `owner` 扩为 `remote:<中台ID>`，节点界面对其只读。本次不做。
+
+### D3 用户资源与动作（C13 追加；字段对齐中台 subscription，ADR-0010）
+- `GET /admin/v1/users`：分页、搜索（名称/slug/uid）、筛选（owner、状态、在线）、排序。每项：`uid, owner, username, slug, enabled, status, expire_at, traffic_limit_bytes, traffic_used_bytes, period_start, max_devices, bw_bps, tier, classes, online_sessions, rate_up_bps, rate_down_bps, last_seen, created_at`。同一次响应带 `summary{total,online,exhausted,expiring_soon,disabled,enabled}`（3x-ui 同样的六个数）。
+- `POST /admin/v1/users`：只需 `username`；其余用节点配置"新用户缺省"（用户裁决②：**不限期、不限量、3 台设备**，可在节点设置里改）；响应带订阅 URL。
+- `PATCH /admin/v1/users/{uid}`：改 `username/enabled/expire_at/traffic_limit_bytes/max_devices/bw_bps/tier/classes`（仅 `local`）；改 username 不改 slug。
+- `POST /admin/v1/users/{uid}/reset-traffic`（周期起点=现在）、`/kick`（`local` 与 `sub`）、`/rotate-link`（换订阅码，旧链接立即失效，**uid 不变**）、`DELETE`；批量 `POST /admin/v1/users/batch`（`enable|disable|extend|reset-traffic|delete`，仅 `local`，逐项返回结果）。
+- 对 `sub` 用户做写操作：`403 EDGE_USER_NOT_OWNED`（错误码进 `api/errors.yaml`）。**列表不返回 slug 与订阅链接**（二者含订阅码，中台也能调列表）。
+- 会话 token 权限范围：除 `usage-api`（会返回中台用的计量密钥）与 `restart` 外都可用（对这两项返回 403 `EDGE_SESSION_SCOPE`）——**用户 12-18 已确认按此默认**。
+- 并发编辑：用户资源返回 `ETag`（= `rev`），`PATCH` 必须带 `If-Match`（缺失 428、不符 412），不静默覆盖。
+- **契约已写**：`api/edge-remote.yaml` 1.1.0（上面全部路径与 schema）、`api/edge-admin.yaml` 1.2.0、`api/edge-console.yaml` 0.2.0、`api/errors.yaml`（5 个新错误码）、`api/token.md` 与 `api/sub-revocation.yaml`（`edge_` 前缀保留规则）。注意 C7 的 `status` 枚举不扩（扩响应枚举是破坏性变更，门禁会拦），停用在 C7 里看 `enabled`，完整状态在 C13。
+
+### D4 节点库：一个文件 `users.db`（用户裁决③⑤）
+**隔离原则（用户硬要求）**
+- 文件：节点数据目录 `<data_dir>/users.db`（权限 0600），**节点的全部持久业务数据只在这一个库里**：用户、流量限额、计量。原 `usage.db` 并入，不再有第二个节点库。
+- 与中台的库没有任何关系：中台的库在中台自己的目录、自己的进程里；`internal/edge` 与 `internal/sub` 已被 `tools/check-imports.sh` 隔开，不共享包、schema、连接。中台读取节点数据只走 C13/C6 HTTP，**从不碰这个文件**（ADR-0032 另加门禁）。
+- 私有部署（只装 edge 或 client）完全不需要中台的任何库。
+
+**表（草案；`PRAGMA user_version` 迁移，同 `usage.go` 的写法）**
+- `users(uid PK, username UNIQUE, slug UNIQUE, token, tier, classes, enabled, max_devices, bw_bps, expire_at, traffic_limit_bytes, period_start, created_at, updated_at)`；`servers` 列存订阅里本节点条目（JSON，沿用 `SubServer`）。
+- 计量三张表原样并入：`usage(uid, iss, period_start, bytes_up, bytes_down, seq UNIQUE, PK(uid,period_start))`、`usage_meta(k,v)`、`period_usage(uid PK, window_start, bytes)`。**C6 契约不变**（`seq` 游标、按 `node_id+uid+period_start` 幂等覆盖、清理水位都保留）。
+- `meta(key, value)`：库版本、迁移记录、节点 `instance_id`（ADR-0032）。
+- **流量限额与用量放在一起的好处**：用户列表的"已用/上限/百分比"是 `users LEFT JOIN period_usage` 一条查询；`usage`/`period_usage` 以 uid 为键、**不加外键**（中台账户 `iss=sub` 在节点没有 `users` 行，但同样要计量）。
+- **读写分离**：一个写连接（沿用 PROJECT_RULES §6.10）+ 只读连接池（WAL 下读不阻塞写）。计量每分钟落盘一次、用户编辑是人工操作，写入量都很小；控制台列表查询走只读连接，不会被计量写入卡住。
+- 计量开关语义不变：有配额账户或 `usage_api` 开启时才计量；变化的只是库一直是打开的，`usage_api` 只控制 `/v1/usage` 是否暴露（`remote_admin.go:296` 现在"开启时才打开 usage.db"的热打开逻辑随之简化）。
+- 不新增依赖（`modernc.org/sqlite` 已在 go.mod，§7.6 无新增）。`token` 需要明文保存（订阅文档要把 token 交给用户客户端）；文件 0600，日志与接口列表不输出 token（沿用现状）。
+
+**uid 规则（补上 §2-4 的缺口）**
+- uid 一经创建**不可变**，与 slug 解耦。迁移时沿用旧值 `edge_<sha256(slug) 前 8 字节>`，保证 `usage.db` 的历史与 C4/C6 的账户不断。新用户：`edge_` + 16 位随机十六进制。
+- **`edge_` 前缀保留给节点本地用户**：节点拒绝 C4 条目里带 `edge_` 前缀的 uid（记日志，不影响其他条目）；中台签发侧同样禁止。这是 C3/C4 契约里追加的一条规则，按构造杜绝撞号。
+
+**迁移（首次以 2.1.0 启动）**
+1. `users.db` 不存在时执行，**单个事务**导入：`sub_meta.json` 的 `UserSubs`、`tokens.json`、以及 `usage.db`（`ATTACH` 后逐表复制，**保留 `seq` 与清理水位**，C6 游标不回退、中台已拉取的不会重复）；`meta` 记 `migrated_from=…@<hash>`。幂等：再次启动不重复导入。
+2. 导入前把 `sub_meta.json`、`tokens.json`、`usage.db`（含 `-wal/-shm`）复制到 `<data_dir>/archive/pre-2.1.0-<时间戳>/`（PROJECT_RULES"破坏性变更先归档"），导入失败回滚、旧文件原样保留、节点继续用旧文件启动并报错。
+3. 迁移后 `sub_meta.json` 只保留**节点自身的订阅文档**（节点列表、ECH 等，管理员订阅用），不再放用户；`tokens.json` 里与本地用户重复的条目由 `users.db` 取代，**其他来源的 token 条目（例如 CLI 添加的）是否存在、如何归并，实施第 2 步先查清再定**（现在未核对）。
+4. **降级代价（要写进发布说明）**：回到 2.0.x 时，2.1.0 期间新建/修改的本地用户**与新增的计量**不会带回（旧版会从归档的 `usage.db` 继续，中台那一段计量会有缺口）；回滚用升级前备份（`aero update` 前的 `restore.sh` 备份已包含数据目录，须确认）。不做"写回 JSON"的双写，避免两个真相源。
+
+### D5 自动化
+- 到期/流量用尽：已由执行器 5 秒内断开（ADR-0022 #11）；界面显示状态。
+- "即将耗尽"（用户裁决②）：用量 ≥ 80% 或到期 ≤ 7 天；只做显示与顶部计数，不发通知。阈值进节点设置，可改。
+- 创建只填名字；订阅链接和二维码创建后立即展示，列表行可随时再看。
+- 实时速度：节点内每 uid 滚动计数（5 秒窗口），不落盘。
+- 不做：自动续期、定时重置、通知渠道（改产品行为，须另行裁决）。
+
+### D6 订阅归中台：对接点（不新增通道）
+| 数据 | 方向 | 通道（已有） |
+|---|---|---|
+| 账户与 token（谁能用、档位参数） | 中台 → 节点 | C3 签名 token（节点离线验签）+ C4 账户状态（节点拉取） |
+| 用量 | 节点 → 中台 | C6 `/v1/usage`（中台拉取） |
+| 在线数、状态、证书、负载 | 节点 → 中台 | `/v1/status`、`/admin/v1/status` |
+| 节点开关与配置（WARP、计量、重启、证书、路由规则、游戏名单、**用户只读列表**） | 中台 → 节点 | C13 `/admin/v1/*`（本 ADR 把控制台功能补进来） |
+| 订阅文档（节点列表+token） | 中台 → 最终用户 | **中台自己构建并发放**（`BuildSubscriptionDoc`）；节点只为 `local` 用户和管理员出订阅（ADR-0021） |
+- 以后节点多一个功能，只往 C13 追加资源，控制台与中台同时拿到，不需要新通道。
+
+### D7 前端（特色）
+- 左侧栏分页：**总览** | **用户**（六个统计 + 表格 + 右侧抽屉：详情/编辑/二维码）| **出站与路由**（WARP、链式出站、路由规则文件）| **游戏与分流**（游戏名单、GeoData）| **节点设置**（端口、证书、限速、新用户缺省、提醒阈值）| **账号与安全**。
+- 视觉沿用 AERO 基座（墨色+薄荷青，`ui/README.md`），不抄 3x-ui 配色；用户行直接写原因（"流量 92%，约 3 天用完"），不让人自己读数字；创建用户是单行快捷输入。
+- 零构建：保持嵌入式静态文件（`console.html/js/css`），不引入前端框架和新依赖。`ui/` 基座缺部件由主会话补（`tools/sync-ui.sh`，门禁 `check-ui-colors/vars`）。
+
+## 4. 共存检查清单
+| 场景 | 规则 |
+|---|---|
+| 私有部署，没有中台 | 只有 `local` 用户，全功能；只依赖 `users.db` |
+| 接入中台，节点上还有 `local` 用户 | 并存；`local` 只由节点管；中台只读可见 |
+| uid 撞号 | `edge_` 前缀保留，节点拒收 C4 里带该前缀的 uid |
+| 用户名 | 只在 `local` 内唯一；中台用户不显示邮箱等个人信息（§6.11） |
+| 中台故障 | `local` 不受影响；`sub` 沿用最后账户状态（ADR-0022 #2） |
+| 同一人既有 `local` 又有 `sub` | 视为两个账户，设备数、流量各算各的 |
+| 控制台改 `sub` 用户 | 灰显 + 接口 403 `EDGE_USER_NOT_OWNED` |
+| 中台和控制台同时改同一资源 | `If-Match` 版本号，后写者 412 |
+| 中台库与节点库 | 不同进程、不同目录、不同文件，代码隔离有门禁；中台只经 C13/C6 读；节点计量并入 `users.db` 不影响 C6 契约 |
+
+## 5. 实施分部（用户 12-16："一次完成一部分，不能贪多"；先做客户端与服务端本地，中台只留口）
+每一部分都是独立可验证、可提交的一块；一部分做完、门禁通过、Opus 复审、向用户汇报后，才开始下一部分。**中台侧（ADR-0032）整体延后，本轮只做它在节点上的"口"。**
+
+| 部分 | 内容 | 状态 |
+|---|---|---|
+| 1 | **契约**：C13 1.1.0（追加部分为 draft，待用户确认定稿）/ C7 1.2.0 / C14 0.2.0 / errors / token.md / C4 / ADR-0010 订正 / readiness | **已写，Opus 复审问题已处理（待用户确认后提交）** |
+| 2 | **节点库**：先查 `tokens.json` 里非本地用户条目；`users.db`（用户 + 并入计量）+ 迁移（归档、回滚、`seq` 不回退）+ `instance_id` + 状态里的身份字段（中台留口） | 待做 |
+| 3 | **用户接口**：列表/汇总/PATCH/重置/踢下线/换链接/批量/user-defaults；`/admin/v1/*` 接受会话 token；C7 与旧控制台路径改调同一函数；403/412/428 契约测试 | 待做 |
+| 4 | **在线与实时速度**：每 uid 滚动计数（先核对 `sessions_by_uid` 的位置，避免重复计数） | 待做 |
+| 5 | **控制台·用户页**：六个统计、表格、抽屉、二维码、批量、一行创建 | 待做 |
+| 6 | **控制台·其余页**：总览、出站与路由、游戏与分流、节点设置、账号与安全；浏览器手测 | 待做 |
+| 7 | **客户端界面**：`cmd/client/ui` 同风格整理（55555 地址与说明、状态、日志入口），保持不写系统代理 | 待做 |
+| 8 | **2.1.0**：`VERSION` + `tools/check-version.sh` 列出的各处、发布说明（写明降级代价）、全库门禁；推送/发布/VPS 升级各自须用户同意；VPS 迁移在数据副本上演练 | 待做 |
+| 中台 | ADR-0032 整体延后；本轮不动 `internal/sub` | 延后 |
+
+## 6. 裁决记录与仍待定
+已裁决（12-16；12-18 追加：会话 token 权限范围按默认、对 `sub` 用户允许踢下线且设备数限制与服务端一致）：①中台只读；②缺省值（不限期/不限量/3 台）与阈值（80% 或 7 天）；③迁 SQLite、与中台库分离；④版本 2.1.0；⑤节点 `usage.db` 并入 `users.db`（一个文件管用户、限额、计量）。
+仍待定（实施中遇到再问，不阻塞开始）：`tokens.json` 非本地用户条目的归并（步骤 2 查清后给方案）；`users.db` 是否纳入 `aero backup`（我倾向纳入）。

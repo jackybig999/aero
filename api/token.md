@@ -24,6 +24,7 @@ aero1.<payload>.<signature>
 - 一个 `kid` 只对应一把公钥；轮换时先在 edge 配置中加入新 `kid`，sub 改用新私钥签发，旧 token 全部过期后再删除旧 `kid`。
 - `iss=edge` 的 token 只在签发它的节点有效。
 - 私钥 **MUST NOT** 出现在订阅、日志、管理接口响应中。
+- **uid 命名空间（2026-12-16，ADR-0031/0032；追加规则）**：前缀 `edge_` 保留给节点本地用户（`iss=edge`）。`iss=sub` 的 token 与 C4 条目的 `uid` **不得**以 `edge_` 开头；edge 收到这样的 token 按 `EDGE_AUTH_INVALID_TOKEN` 拒绝、收到这样的 C4 条目则忽略该条目并记日志（不影响其他条目）。现有中台 uid 形如 `<user_uuid>-<用户ID>`，其中 `user_uuid` 是 `u_` 加 6 位十六进制随机数（`internal/sub/user.go` `GenerateShortUUID`），所以以 `u_` 开头、不会以 `edge_` 开头；但这是现状而非构造保证，本条规则就是把它变成保证。对现有部署无影响（兼容变更，L0 §4.6）。本地用户 uid 创建后不可变，与订阅码（slug）解耦。
 
 ## 3. 校验规则（edge）
 

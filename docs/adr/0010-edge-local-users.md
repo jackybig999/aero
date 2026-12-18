@@ -19,3 +19,6 @@
 - 计量（C6）对两类用户一视同仁，按 uid 与 iss 区分。
 - 迁移：首次启动时把 sub_meta.json 的 UserSubs 与 tokens.json 导入 SQLite，原文件归档（PROJECT_RULES：破坏性变更先归档）。
 - 管理员订阅改为一个本地 admin 用户（tier=admin，不限量），取代 /sub/{secret} 过渡方案。
+
+## 订正（2026-12-16，ADR-0031）
+实现与上文不一致：本地用户实际存于 `sub_meta.json`（`UserSub`）与 `tokens.json`，**没有**落到 SQLite；字段也缺 uid、enabled、max_devices 等。ADR-0031 D4 决定：本地用户与节点计量合并为节点自己的 `users.db`（与中台任何库完全分开），uid 不可变，`edge_` 前缀保留给本地用户；本 ADR 其余结论（两条签发路径互不依赖、字段语义与中台一致）不变。

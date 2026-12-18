@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO edge remote management API (C13)
-  version: 1.0.3
+  version: 1.1.0
   description: |
     状态：final（2026-11-12，用户确认）。flag `remote_admin_v1` 默认 ON（1.0.2，用户 2026-11-12 决定；显式 false 关闭）。
     用途：中台（sub）管理节点的唯一通道（ADR-0016）。edge 是独立可部署的基石：没有中台也能完整运行；
@@ -17,6 +17,18 @@ info:
     与旧接口的关系：本契约生效后删除 /admin/status、/admin/version、/admin/reload、/admin/tokens、
     /admin/ech 写入；/admin/subs 在签名 token（C3）开启并过渡 30 天后删除（订阅由 sub 签发 token，
     edge 离线验签，不再需要注入用户）。
+    **1.1.0 追加部分的状态为 draft（L0 §4.1：待用户确认定稿，定稿前不得作为 flag 开启依据）**；1.0.x 原有部分仍为 final。
+    1.1.0（2026-12-16，ADR-0031/0032，只追加）：①鉴权增加“控制台会话 token”（api/edge-console.yaml 的 session），与 admin_key
+    并列——节点控制台前端与中台调用**同一套接口、同一处业务实现**，只是凭据不同；②用户资源 /admin/v1/users…与
+    /admin/v1/user-defaults；③状态里追加节点身份字段（instance_id、bind_id、issuer_kids、ech_digest），是给中台“登记即绑定”的留口。
+    会话 token 的行为（与 C14 一致）：①持有本节点签发、但已过期或因改密码失效的 token 访问 /admin/v1/*，返回 401 `{ok:false,error:"session expired"}`
+    （“未鉴权返回伪装站”规则的**唯一例外**，伪造者拿不到，也不计封禁），前端据此回到登录页；②剩余有效期不足一半时，已鉴权响应带
+    `X-Aero-Session: <新 token>`，客户端须替换；③**权限范围（待用户确认）**：会话 token 可用除下面两项以外的全部 C13 接口——
+    `GET/PUT /admin/v1/usage-api`（会返回给中台用的计量只读密钥）与 `POST /admin/v1/restart`；对这两项用会话 token 返回 403 `EDGE_SESSION_SCOPE`。
+    admin_key 不受此限。
+    用户归属：每个用户有且只有一个主人（owner）。`local` = 本节点用户（iss=edge），节点可管、中台只读；`sub` = 中台账户（iss=sub，
+    节点不留副本，由 C3/C4 驱动），节点只读，唯一允许的写动作是踢下线。对 `sub` 用户做其他写操作一律 403 EDGE_USER_NOT_OWNED。
+    并发编辑：用户资源返回 ETag（= rev），PATCH 必须带 If-Match（缺失 428、不符 412），防止两个入口同时修改时静默覆盖。
 servers:
   - url: https://{node}
     variables:
@@ -24,6 +36,7 @@ servers:
         default: node.example.com
 security:
   - adminKey: []
+  - session: []
 paths:
   /admin/v1/status:
     get:
@@ -53,7 +66,7 @@ paths:
   /admin/v1/usage-api:
     put:
       operationId: setUsageAPI
-      summary: 开关 C6 计量接口；开启时返回计量只读密钥（替代中台经 SSH 读取 edge.json）
+      summary: 开关 C6 计量接口；开启时返回计量只读密钥（替代中台经 SSH 读取 edge.json）。控制台会话 token 无权调用（403 EDGE_SESSION_SCOPE）
       requestBody:
         required: true
         content:
@@ -71,7 +84,7 @@ paths:
               schema: { $ref: "#/components/schemas/UsageAPIState" }
     get:
       operationId: getUsageAPI
-      summary: 计量接口状态与密钥（中台丢失密钥时重新获取）
+      summary: 计量接口状态与密钥（中台丢失密钥时重新获取）。控制台会话 token 无权调用（403 EDGE_SESSION_SCOPE）
       responses:
         "200":
           content:
@@ -111,16 +124,199 @@ paths:
   /admin/v1/restart:
     post:
       operationId: restart
-      summary: 优雅重启（排空后退出，由服务管理器按 Restart=always 拉起）；替代中台经 SSH 执行 systemctl restart
+      summary: 优雅重启（排空后退出，由服务管理器按 Restart=always 拉起）；替代中台经 SSH 执行 systemctl restart。控制台会话 token 无权调用（403 EDGE_SESSION_SCOPE）
       responses:
         "202":
           description: 已开始排空；连接将在 drain_timeout 内关闭
+  /admin/v1/users:
+    get:
+      operationId: listUsers
+      summary: 用户列表（本地用户 + 中台账户的只读视图）与顶部汇总；同一次响应，保证数字一致
+      description: |
+        `sub` 用户来自 C4 账户表与计量，不含用户名、邮箱等个人信息（§6.11）；`local` 用户含 username，**不含 slug 与订阅链接**（二者含订阅码，只在单个详情、创建、rotate-link 响应中返回，因为中台也能调本接口）。
+        排序默认 created_at 升序（最旧优先）。`online`、`exhausted`、`expiring_soon` 的口径见 UserSummary。
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 64 }, description: "按 username / uid 子串搜索（大小写不敏感）；不匹配 slug（slug 含订阅码）" }
+        - { name: owner, in: query, schema: { type: string, enum: [local, sub] } }
+        - { name: status, in: query, schema: { type: string, enum: [active, expired, quota_exceeded, disabled] } }
+        - { name: online, in: query, schema: { type: boolean } }
+        - { name: expiring_soon, in: query, schema: { type: boolean } }
+        - { name: sort, in: query, schema: { type: string, enum: [created_at, expire_at, traffic_used_bytes, online_sessions, rate_down_bps, username], default: created_at } }
+        - { name: order, in: query, schema: { type: string, enum: [asc, desc], default: asc } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserList" }
+    post:
+      operationId: createUser
+      summary: 创建本地用户（owner=local）；只需 username，其余取 user-defaults
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserCreate" }
+      responses:
+        "201":
+          description: 订阅链接只在本响应、单个用户详情与 rotate-link 响应中返回；列表不返回
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserWithLink" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "409": { description: "用户名或订阅码已存在（EDGE_USER_EXISTS）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+  /admin/v1/users/{uid}:
+    parameters:
+      - { name: uid, in: path, required: true, schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,64}$" } }
+    get:
+      operationId: getUser
+      summary: 单个用户详情（local 含订阅链接）
+      responses:
+        "200":
+          headers: { ETag: { schema: { type: string }, description: "= rev，带双引号" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserWithLink" }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      operationId: updateUser
+      summary: 修改本地用户（只允许 owner=local）
+      description: |
+        请求体是 JSON merge patch 的受限子集：只列出要改的字段；未知字段 400。必须带 If-Match。
+        If-Match 只接受强校验值（`"<rev>"`）或 `*`（资源存在即可）；弱校验值（`W/…`）按不符处理。
+        改 username 只改显示名，**不改 slug 与订阅链接**（slug 由 rotate-link 按当前 username 重新生成）。
+        只有 PATCH 受 If-Match 保护；reset-traffic、kick、rotate-link、DELETE、batch 不带 If-Match，各自是原子操作，不防“后者覆盖前者”。
+      parameters:
+        - { name: If-Match, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserPatch" }
+      responses:
+        "200":
+          headers: { ETag: { schema: { type: string } } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { description: "owner=sub（EDGE_USER_NOT_OWNED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "用户名已存在（EDGE_USER_EXISTS）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "412": { description: "If-Match 不符（EDGE_PRECONDITION_FAILED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "428": { description: "缺少 If-Match（EDGE_PRECONDITION_REQUIRED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+    delete:
+      operationId: deleteUser
+      summary: 删除本地用户；其在线会话在 10 秒内断开（只允许 owner=local）
+      responses:
+        "204": { description: 已删除 }
+        "403": { description: "owner=sub（EDGE_USER_NOT_OWNED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/v1/users/{uid}/reset-traffic:
+    post:
+      operationId: resetUserTraffic
+      summary: 重置本地用户流量（周期起点 = 现在；只允许 owner=local）
+      parameters:
+        - { name: uid, in: path, required: true, schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,64}$" } }
+      responses:
+        "200": { content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
+        "403": { description: "owner=sub（EDGE_USER_NOT_OWNED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/v1/users/{uid}/kick:
+    post:
+      operationId: kickUser
+      summary: 断开该用户当前全部连接（账户状态不变，用户可立即重连）；local 与 sub 都允许
+      parameters:
+        - { name: uid, in: path, required: true, schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,64}$" } }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kicked]
+                properties:
+                  kicked: { type: integer, minimum: 0, description: 被断开的 QUIC 连接数 }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/v1/users/{uid}/rotate-link:
+    post:
+      operationId: rotateUserLink
+      summary: 更换本地用户的订阅码（旧链接立即失效；uid 与历史计量不变；只允许 owner=local）
+      parameters:
+        - { name: uid, in: path, required: true, schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,64}$" } }
+      responses:
+        "200": { content: { application/json: { schema: { $ref: "#/components/schemas/UserWithLink" } } } }
+        "403": { description: "owner=sub（EDGE_USER_NOT_OWNED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/v1/users/batch:
+    post:
+      operationId: batchUsers
+      summary: 批量操作本地用户；逐项返回结果，单项失败不影响其他项
+      description: 遇到 owner=sub 的 uid，该项 ok=false、code=EDGE_USER_NOT_OWNED；uid 不存在 EDGE_USER_NOT_FOUND；其余项照常执行。固定路径 /users/batch 优先于 /users/{uid}（5 个字符也不满足 uid 的 8~64 位规则，不会混淆）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [op, uids]
+              additionalProperties: false
+              properties:
+                op: { type: string, enum: [enable, disable, extend, reset-traffic, delete] }
+                uids: { type: array, minItems: 1, maxItems: 200, items: { type: string, pattern: "^[A-Za-z0-9_-]{8,64}$" } }
+                days: { type: integer, minimum: 1, maximum: 3650, description: "op=extend 时必填：在当前到期时间（不限期则不处理，返回 ok=false）上顺延的天数" }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [uid, ok]
+                      properties:
+                        uid: { type: string }
+                        ok: { type: boolean }
+                        code: { type: string, description: "失败时的错误码（api/errors.yaml）" }
+        "400": { $ref: "#/components/responses/Problem" }
+  /admin/v1/user-defaults:
+    get:
+      operationId: getUserDefaults
+      summary: 新用户缺省值与提醒阈值
+      responses:
+        "200": { content: { application/json: { schema: { $ref: "#/components/schemas/UserDefaults" } } } }
+    put:
+      operationId: setUserDefaults
+      summary: 修改新用户缺省值与提醒阈值（原子写入配置）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UserDefaults" }
+      responses:
+        "200": { content: { application/json: { schema: { $ref: "#/components/schemas/UserDefaults" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
 components:
   securitySchemes:
     adminKey:
       type: http
       scheme: bearer
       description: 管理密钥（安装时由中台生成，≥128 位随机）；与计量只读密钥、用户 token 互不复用。
+    session:
+      type: http
+      scheme: bearer
+      description: 节点控制台会话 token（1.1.0 追加；签发、有效期与失效规则见 api/edge-console.yaml）。与 adminKey 同样受限流与“未鉴权返回伪装站”约束。
+  responses:
+    Problem:
+      description: 错误（application/problem+json，code 取自 api/errors.yaml）
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
   schemas:
     RemoteStatus:
       type: object
@@ -142,6 +338,10 @@ components:
             active: { type: integer, minimum: 0, description: 在线 QUIC 连接 }
             tunnels: { type: integer, minimum: 0, description: 活动隧道（CONNECT-IP/UDP/TCP） }
         usage_api: { type: boolean }
+        instance_id: { type: string, description: "1.1.0 追加（ADR-0032）：节点首次启动生成的随机标识，节点数据保留期间不变（删除数据目录重装会变，这正是中台要发现的）、始终有值（与 node_id 不同，不依赖 usage_api）；中台据此发现“域名被指到另一台机器/节点被重装”" }
+        bind_id: { type: string, description: "1.1.0 追加：'fk-' + SHA-256(feed_key) 前 16 位小写 hex，即 C4 的 node_id；未配置 feed_key 时为空。中台用它确认“这台机器拿着中台给它的那把钥匙”" }
+        issuer_kids: { type: array, items: { type: string }, description: "1.1.0 追加：本节点信任的中台签名密钥 kid 列表（token_issuers 的键；不含公钥）" }
+        ech_digest: { type: string, description: "1.1.0 追加：当前 ECH 配置的 SHA-256 前 16 位小写 hex；ECH 未启用时为空" }
         feed_enabled: { type: boolean, description: "C4 拉取已配置（1.0.3 追加，可选字段）" }
         feed_last_ok: { type: integer, format: int64, description: "最后一次 C4 拉取校验通过的 Unix 秒；从未成功为 0（1.0.3）" }
         feed_rev: { type: integer, format: int64, description: "本地已应用的 C4 游标（1.0.3）" }
@@ -189,6 +389,93 @@ components:
         enabled: { type: boolean }
         all: { type: boolean }
         available: { type: boolean, description: 本机是否检测到可用的 WARP 代理 }
+    UserSummary:
+      type: object
+      required: [total, online, exhausted, expiring_soon, disabled, enabled]
+      description: 与列表同一次响应、同一快照。口径：online = 当前有至少 1 个连接；exhausted = status 为 expired 或 quota_exceeded；expiring_soon = 未过期且（到期 ≤ expiring_days 天 或 流量用量 ≥ exhausting_percent%）；disabled = 本地用户 enabled=false 或中台账户 disabled；enabled = total − disabled。
+      properties:
+        total: { type: integer, minimum: 0 }
+        online: { type: integer, minimum: 0 }
+        exhausted: { type: integer, minimum: 0 }
+        expiring_soon: { type: integer, minimum: 0 }
+        disabled: { type: integer, minimum: 0 }
+        enabled: { type: integer, minimum: 0 }
+    User:
+      type: object
+      required: [uid, owner, status, enabled, rev, created_at]
+      properties:
+        uid: { type: string, description: "不可变；本地用户以 edge_ 开头（该前缀保留给本节点用户，C3 §2）" }
+        owner: { type: string, enum: [local, sub] }
+        username: { type: string, description: "仅 owner=local" }
+        enabled: { type: boolean, description: "本地用户是否启用；sub 用户等于 status != disabled（只读）" }
+        status: { type: string, enum: [active, expired, quota_exceeded, disabled], description: "同时满足多个时的优先级：disabled > expired > quota_exceeded > active" }
+        expiring_soon: { type: boolean }
+        expire_at: { type: integer, description: "Unix 秒；0 表示不限期" }
+        traffic_limit_bytes: { type: integer, minimum: 0, description: "0 表示不限" }
+        traffic_used_bytes: { type: integer, minimum: 0, description: "本周期本节点真实计量；未计量时省略" }
+        used_elsewhere_bytes: { type: integer, minimum: 0, description: "仅 owner=sub：C4 下发的其他节点用量" }
+        period_start: { type: integer, description: "Unix 秒；本地用户的计量周期起点（创建或最近一次重置）" }
+        max_devices: { type: integer, minimum: 1, maximum: 64 }
+        bw_bps: { type: integer, minimum: 0 }
+        tier: { type: string }
+        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] } }
+        online_sessions: { type: integer, minimum: 0 }
+        rate_up_bps: { type: integer, minimum: 0, description: "近 5 秒窗口平均，字节/秒" }
+        rate_down_bps: { type: integer, minimum: 0 }
+        last_seen: { type: integer, description: "最近一次有连接的 Unix 秒；从未为 0" }
+        created_at: { type: integer }
+        rev: { type: integer, minimum: 1, description: "资源版本；每次修改 +1；也是 ETag" }
+    UserWithLink:
+      allOf:
+        - $ref: "#/components/schemas/User"
+        - type: object
+          properties:
+            slug: { type: string, description: "仅 owner=local；= username + 6 位订阅码，订阅链接的组成部分，等同凭据：列表与 PATCH/reset 响应不返回，不写日志" }
+            sub_url: { type: string, description: "仅 owner=local；订阅链接含订阅码，按凭据对待，不要写日志" }
+    UserList:
+      type: object
+      required: [summary, items, total]
+      properties:
+        summary: { $ref: "#/components/schemas/UserSummary" }
+        items: { type: array, items: { $ref: "#/components/schemas/User" } }
+        total: { type: integer, minimum: 0, description: "符合筛选条件的总数（分页前）" }
+    UserCreate:
+      type: object
+      additionalProperties: false
+      required: [username]
+      properties:
+        username: { type: string, pattern: "^[A-Za-z0-9_@.-]{2,64}$" }
+        code: { type: string, pattern: "^[a-z0-9]{6}$", description: "订阅码；缺省随机" }
+        expire_at: { type: integer, minimum: 0, description: "Unix 秒；缺省按 user-defaults.expire_days 计算（0 天 = 不限期）" }
+        traffic_limit_bytes: { type: integer, minimum: 0, description: "缺省取 user-defaults；0 不限" }
+        max_devices: { type: integer, minimum: 1, maximum: 64 }
+        bw_bps: { type: integer, minimum: 0 }
+        tier: { type: string, pattern: "^[a-z0-9_-]{1,32}$" }
+        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] } }
+        enabled: { type: boolean, default: true }
+    UserPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        username: { type: string, pattern: "^[A-Za-z0-9_@.-]{2,64}$" }
+        enabled: { type: boolean }
+        expire_at: { type: integer, minimum: 0 }
+        traffic_limit_bytes: { type: integer, minimum: 0 }
+        max_devices: { type: integer, minimum: 1, maximum: 64 }
+        bw_bps: { type: integer, minimum: 0 }
+        tier: { type: string, pattern: "^[a-z0-9_-]{1,32}$" }
+        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] } }
+    UserDefaults:
+      type: object
+      additionalProperties: false
+      required: [expire_days, traffic_limit_bytes, max_devices, expiring_days, exhausting_percent]
+      properties:
+        expire_days: { type: integer, minimum: 0, maximum: 3650, default: 0, description: "新用户有效期天数；0 不限期" }
+        traffic_limit_bytes: { type: integer, minimum: 0, default: 0, description: "0 不限" }
+        max_devices: { type: integer, minimum: 1, maximum: 64, default: 3 }
+        expiring_days: { type: integer, minimum: 1, maximum: 365, default: 7, description: "“即将耗尽”：距到期不足这些天" }
+        exhausting_percent: { type: integer, minimum: 50, maximum: 99, default: 80, description: "“即将耗尽”：流量用量达到限额的这个百分比" }
     Problem:
       type: object
       required: [type, title, code]
@@ -202,3 +489,10 @@ x-aero-decisions:
     安装前由 `aero-edge check-cert` 只读预检：证书已存在则跳过；没有 ACME 客户端或没有证书时提示运维安装/签发后重试，中台不在节点上安装任何东西。
     本接口只提供重新加载（续期后文件变化也会自动热加载）。
   - 重启（用户 2026-11-12）：edge 排空后退出，由服务单元的 Restart=always 拉起；edge 不以其他方式自行拉起。
+  - 用户模块（2026-12-16，ADR-0031/0032，1.1.0 追加）：①两个入口一套实现：控制台前端与中台调用同一批 /admin/v1/users 处理函数，只有鉴权不同（admin_key 或控制台会话 token）；
+    旧 /console/api/users 在实现上改为调用同一函数（C14 为 draft，其弃用别名不受 §4.6 并行期约束，下一个次版本删除）；C7 /v1/users 是 final 契约，**不弃用、不删除**，只是实现上与 C13 共用同一函数。②owner 规则见 description；sub 用户只读，唯一写动作 kick。
+    ③列表不返回 token，不返回 sub 用户的任何个人信息。④订阅链接含订阅码：只在创建、单个详情、rotate-link 响应中返回，日志不得输出。
+    ⑤uid 一经创建不可变（rotate-link 只换订阅码）；新建本地用户的 uid 为 edge_ + 16 位随机十六进制，迁移来的旧用户沿用 edge_ + sha256(slug) 前 8 字节。
+  - 中台留口（2026-12-16，ADR-0032）：status 追加的 instance_id、bind_id、issuer_kids、ech_digest 是中台“登记即绑定、验证后发布”的依据，节点只负责如实报告，不对中台做任何判断。
+    本节点不实现中台的登记、验证或发布逻辑。
+  - 管理员订阅（设计决定，实现时核对）：管理员订阅（ADR-0021，/sub/{管理员用户名}{3位随机码}）不是 users 资源，不出现在用户列表、不能经本接口删除，仍由 C7 `/v1/subscription/admin` 提供。

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO edge web console API (C14)
-  version: 0.1.0
+  version: 0.2.0
   description: |
     状态：draft（2026-12-01）。依据 docs/adr/0021；实现：internal/edge/console.go、console_session.go、admin_account.go。
     偏差声明（L0 §4.1）：本契约在实现之后补写（ADR-0021 的 Q-29/Q-30 由执行者先行实现），已按实现逐条核对；
@@ -11,6 +11,9 @@ info:
     隐藏路径（BASELINE #9）：外壳在 /console/{h}/，h = hex(SHA-256("aero-console:" + trim(admin_key))) 的前 16 位；
     路径本身不含任何凭据。路径不匹配、来源 IP 在封禁表中、方法不对、admin_key 短于 32 位（控制台关闭）：
     一律返回伪装站（200 text/html），与未知路径不可区分。
+    0.2.0（2026-12-16，ADR-0031）：控制台的资源功能（用户、状态、纯净度、WARP、GeoData 等）改为调用 C13 `/admin/v1/*`，
+    登录后拿到的会话 token 可直接作为 C13 的凭据（api/edge-remote.yaml 的 session 方案）。本契约收缩为：外壳、登录、会话、账号与改密码。
+    `/console/api/{resource}` 保留为**弃用别名**（deprecated，实现上调用同一业务函数）；C14 仍是 draft，不受 L0 §4.6 并行期约束，下一个次版本删除。
     错误响应：控制台自身的 JSON 为 {"ok":false,"error":"..."}（历史格式，仅限本契约内的路径）。
 servers:
   - url: https://{node}
@@ -74,6 +77,7 @@ paths:
   /console/api/{resource}:
     get:
       operationId: consoleApiGeneric
+      deprecated: true
       summary: 其余控制台功能（status、purity、users、warp/toggle、geodata/update 等）
       description: |
         路径与语义沿用既有实现（internal/edge/console.go），本契约只规定它们的鉴权：必须带有效会话 token。

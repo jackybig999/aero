@@ -54,6 +54,7 @@ info:
     - `state=disabled`，或签名 token 的 `jti` 在 `jti_revoked`：拒绝 401 `EDGE_AUTH_TOKEN_REVOKED`；
     - 以上三类是“本中台签发的已知 token”，**不计入失败封禁**；未知 token 仍按 C1 计入失败封禁。
     - 已建立的连接在状态生效后立即重查断开（每次应用新条目后执行一次）；本地触发的到期与单节点硬限由执行器在 5 秒内断开。
+    - uid 命名空间（2026-12-16，追加）：`uid` 以 `edge_` 开头的条目是保留给节点本地用户的前缀（api/token.md §2），edge 忽略该条目并记日志，不影响其他条目；中台签发侧同样不得生成这样的 uid。
     - 不透明 token：`sha256(token)` 命中某账户的 `token_sha256` 且状态不是 disabled 时视为有效，
       计量 uid 取该账户 `uid`（iss=sub）。
 
