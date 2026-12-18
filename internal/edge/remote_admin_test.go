@@ -30,13 +30,22 @@ type remoteFixture struct {
 // newRemoteFixture 启动一个使用文件证书的 edge（可测试证书重新加载）。
 func newRemoteFixture(t *testing.T, enabled *bool) *remoteFixture {
 	t.Helper()
-	dir := t.TempDir()
+	return newRemoteFixtureCfg(t, t.TempDir(), func(c *ServerConfig) { c.RemoteAdminV1 = enabled })
+}
+
+// newRemoteFixtureCfg 在 dir 下启动 edge；mut 可改配置。同一 dir 先后启动两次即模拟“重启、数据目录保留”。
+func newRemoteFixtureCfg(t *testing.T, dir string, mut func(*ServerConfig)) *remoteFixture {
+	t.Helper()
 	certDir := filepath.Join(dir, "cert")
 	cf, kf := writeTestCert(t, certDir, "fullchain.pem", "privkey.pem", time.Now().Add(30*24*time.Hour), "node.example.com")
 	listen, host := findTestAddr()
 	cfgPath := filepath.Join(dir, "edge.json")
-	srv, err := NewServer(ServerConfig{Listen: listen, Domain: host, DataDir: filepath.Join(dir, "data"), ConfigPath: cfgPath,
-		AdminKey: testAdminKey, CertFile: cf, KeyFile: kf, RemoteAdminV1: enabled, AllowSelfSignedCertForTest: true})
+	cfg := ServerConfig{Listen: listen, Domain: host, DataDir: filepath.Join(dir, "data"), ConfigPath: cfgPath,
+		AdminKey: testAdminKey, CertFile: cf, KeyFile: kf, AllowSelfSignedCertForTest: true}
+	if mut != nil {
+		mut(&cfg)
+	}
+	srv, err := NewServer(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

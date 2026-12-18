@@ -340,8 +340,8 @@ components:
         usage_api: { type: boolean }
         instance_id: { type: string, description: "1.1.0 追加（ADR-0032）：节点首次启动生成的随机标识，节点数据保留期间不变（删除数据目录重装会变，这正是中台要发现的）、始终有值（与 node_id 不同，不依赖 usage_api）；中台据此发现“域名被指到另一台机器/节点被重装”" }
         bind_id: { type: string, description: "1.1.0 追加：'fk-' + SHA-256(feed_key) 前 16 位小写 hex，即 C4 的 node_id；未配置 feed_key 时为空。中台用它确认“这台机器拿着中台给它的那把钥匙”" }
-        issuer_kids: { type: array, items: { type: string }, description: "1.1.0 追加：本节点信任的中台签名密钥 kid 列表（token_issuers 的键；不含公钥）" }
-        ech_digest: { type: string, description: "1.1.0 追加：当前 ECH 配置的 SHA-256 前 16 位小写 hex；ECH 未启用时为空" }
+        issuer_kids: { type: array, items: { type: string }, description: "1.1.0 追加：本节点信任的中台签名密钥 kid 列表（token_issuers 的键，按字典序；不含公钥）；没有时为 []，不是 null" }
+        ech_digest: { type: string, description: "1.1.0 追加：当前 ECHConfigList（Base64 解码后的原始字节）的 SHA-256 前 16 位小写 hex；ECH 未启用或配置无法解码时为空" }
         feed_enabled: { type: boolean, description: "C4 拉取已配置（1.0.3 追加，可选字段）" }
         feed_last_ok: { type: integer, format: int64, description: "最后一次 C4 拉取校验通过的 Unix 秒；从未成功为 0（1.0.3）" }
         feed_rev: { type: integer, format: int64, description: "本地已应用的 C4 游标（1.0.3）" }

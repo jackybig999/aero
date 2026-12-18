@@ -127,6 +127,7 @@ type Server struct {
 	tokenStore       *TokenStore
 	subStore         *SubStore
 	nodeDB           *nodeDB // users.db 的共享连接（tokenStore 与 subStore 都用它）；Close 最后关闭
+	instanceID       string  // 节点实例标识（users.db 的 meta），构造时确定、之后只读；C13 状态用
 	connLimit        *ConnLimiter
 	dialGuard        *DialGuard
 	quicServer       *QUICServer
@@ -590,6 +591,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		tokenStore:       tokenStore,
 		subStore:         subStore,
 		nodeDB:           ndb,
+		instanceID:       ndb.instanceID,
 		connLimit:        connLimit,
 		dialGuard:        dialGuard,
 		quicServer:       quicServer,

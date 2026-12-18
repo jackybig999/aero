@@ -38,11 +38,13 @@ const (
 	metaUsersMigrated  = "users_migrated"  // 值：<时间戳>:<导入条数>:<来源文件摘要>；有它就不再从 sub_meta.json 导入
 	metaTokensMigrated = "tokens_migrated" // 同上，来源是 tokens.json
 	metaUsageMigrated  = "usage_migrated"  // 同上，来源是 usage.db（C6 计量）
+	metaInstanceID     = "instance_id"     // 节点实例标识：首次启动生成，随 users.db 保留，永不变（C13 状态的 instance_id）
 )
 
 type nodeDB struct {
-	db   *sql.DB // 单写连接（PROJECT_RULES §6.10）
-	path string
+	db         *sql.DB // 单写连接（PROJECT_RULES §6.10）
+	path       string
+	instanceID string // 打开时确定，之后只读
 }
 
 // openNodeDB 打开（必要时创建）dir/users.db：权限 0600，WAL，单连接，user_version 迁移。
@@ -74,7 +76,32 @@ func openNodeDB(dir string) (*nodeDB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate usage.db: %w", err)
 	}
+	if n.instanceID, err = n.ensureInstanceID(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("node instance id: %w", err)
+	}
 	return n, nil
+}
+
+// ensureInstanceID 返回节点实例标识，没有就生成（"ni_" + 32 位随机十六进制）。
+// 它是节点身份的一部分：数据目录保留则不变，删除数据目录重装则变——中台据此发现“域名被指到另一台机器/节点被重装”（ADR-0032）。
+// 写入用 upsert 且只在原值为空串时才覆盖（ON CONFLICT … WHERE v = ”），写完再读：重复调用都得到同一个值，非空值绝不被改。
+func (n *nodeDB) ensureInstanceID() (string, error) {
+	if v, ok, err := n.metaGet(metaInstanceID); err != nil {
+		return "", err
+	} else if ok && v != "" {
+		return v, nil
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate instance id: %w", err)
+	}
+	id := "ni_" + hex.EncodeToString(b[:])
+	if _, err := n.db.Exec(`INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE v = ''`, metaInstanceID, id); err != nil {
+		return "", err
+	}
+	v, _, err := n.metaGet(metaInstanceID)
+	return v, err
 }
 
 func (n *nodeDB) Close() error {

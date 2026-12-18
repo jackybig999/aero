@@ -4,14 +4,18 @@
 package edge
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,6 +154,10 @@ type remoteStatus struct {
 	Cert        certInfo      `json:"cert"`
 	Sessions    sessionCounts `json:"sessions"`
 	UsageAPI    bool          `json:"usage_api"`
+	InstanceID  string        `json:"instance_id"`  // C13 1.1.0 追加（ADR-0032）：users.db 的 meta，始终有值
+	BindID      string        `json:"bind_id"`      // 'fk-'+SHA-256(feed_key) 前 16 位，即 C4 的 node_id；未配置 feed_key 为空
+	IssuerKIDs  []string      `json:"issuer_kids"`  // token_issuers 的键（排序；不含公钥）；没有则 []
+	ECHDigest   string        `json:"ech_digest"`   // ECHConfigList 原始字节 SHA-256 前 16 位 hex；ECH 未启用为空
 	FeedEnabled bool          `json:"feed_enabled"` // C4（1.0.3 追加）
 	FeedLastOK  int64         `json:"feed_last_ok"`
 	FeedRev     int64         `json:"feed_rev"`
@@ -213,6 +221,16 @@ func (s *Server) remoteStatus() remoteStatus {
 	}
 	us := s.usageState()
 	st.NodeID, st.UsageAPI = us.NodeID, us.Enabled
+	st.InstanceID = s.instanceID
+	if s.cfg.FeedKey != "" {
+		st.BindID = feedNodeID(s.cfg.FeedKey)
+	}
+	st.IssuerKIDs = make([]string, 0, len(s.cfg.TokenIssuers))
+	for kid := range s.cfg.TokenIssuers {
+		st.IssuerKIDs = append(st.IssuerKIDs, kid)
+	}
+	sort.Strings(st.IssuerKIDs)
+	st.ECHDigest = echDigest(s.cfg.echConfigList)
 	if s.feed != nil {
 		st.FeedEnabled, st.FeedLastOK, st.FeedRev = true, s.accounts.LastOK(), s.accounts.Rev()
 	}
@@ -229,6 +247,19 @@ func (s *Server) remoteStatus() remoteStatus {
 	}
 	st.Host.DiskTotal, st.Host.DiskUsed, _ = diskBytes(s.dataDir)
 	return st
+}
+
+// echDigest 返回 ECHConfigList（标准 Base64）原始字节的 SHA-256 前 16 位小写 hex；空或无法解码返回空串（中台只比对，不解析）。
+func echDigest(b64 string) string {
+	if b64 == "" {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:16]
 }
 
 // certInfo 描述当前生效的证书。

@@ -54,7 +54,7 @@
 **表（草案；`PRAGMA user_version` 迁移，同 `usage.go` 的写法）**
 - `users(uid PK, username（**不加 UNIQUE**：旧版本允许同名用户，slug=用户名+订阅码才唯一，迁移不能因历史重名失败；用户名唯一性在接口层对新建/改名强制，EDGE_USER_EXISTS）, slug UNIQUE, token, tier, classes, enabled, max_devices, bw_bps, expire_at, traffic_limit_bytes, period_start, created_at, updated_at)`；`servers` 列存订阅里本节点条目（JSON，沿用 `SubServer`）。
 - 计量三张表原样并入：`usage(uid, iss, period_start, bytes_up, bytes_down, seq UNIQUE, PK(uid,period_start))`、`usage_meta(k,v)`、`period_usage(uid PK, window_start, bytes)`。**C6 契约不变**（`seq` 游标、按 `node_id+uid+period_start` 幂等覆盖、清理水位都保留）。
-- `meta(key, value)`：库版本、迁移记录、节点 `instance_id`（ADR-0032）。
+- `meta(k, v)`：迁移记录与节点 `instance_id`（ADR-0032）。**`instance_id`（2b-2）**：`ni_` + 32 位随机十六进制，首次打开节点库时生成并写入，之后永不变（非空值绝不覆盖）；删除数据目录重装会变——这正是中台要发现的。经 C13 `/admin/v1/status` 的 `instance_id` 报告，同时追加 `bind_id`（`feedNodeID(feed_key)`，未配置为空）、`issuer_kids`（`token_issuers` 的键，排序，无则 `[]`）、`ech_digest`（ECHConfigList 原始字节 SHA-256 前 16 位，未启用为空）；节点只如实报告，不含密钥或公钥。
 - **流量限额与用量放在一起的好处**：用户列表的"已用/上限/百分比"是 `users LEFT JOIN period_usage` 一条查询；`usage`/`period_usage` 以 uid 为键、**不加外键**（中台账户 `iss=sub` 在节点没有 `users` 行，但同样要计量）。
 - **读写分离**：一个写连接（沿用 PROJECT_RULES §6.10）+ 只读连接池（WAL 下读不阻塞写）。计量每分钟落盘一次、用户编辑是人工操作，写入量都很小；控制台列表查询走只读连接，不会被计量写入卡住。
 - 计量开关语义不变：有配额账户或 `usage_api` 开启时才计量；变化的只是库一直是打开的，`usage_api` 只控制 `/v1/usage` 是否暴露（`remote_admin.go:296` 现在"开启时才打开 usage.db"的热打开逻辑随之简化）。
@@ -135,7 +135,7 @@
 | 部分 | 内容 | 状态 |
 |---|---|---|
 | 1 | **契约**：C13 1.1.0（追加部分为 draft，待用户确认定稿）/ C7 1.2.0 / C14 0.2.0 / errors / token.md / C4 / ADR-0010 订正 / readiness | **已写，Opus 复审问题已处理（待用户确认后提交）** |
-| 2 | **节点库**，分三块：**2a-1** `users.db` 的用户表 + 从 `sub_meta.json` 迁移（归档、单事务、可重试、uid 沿用）；**2a-2** `tokens.json` 并入（用户 token 只由 `users.token` 推导、不落 tokens 表；tokens 表只存 `default` 等非用户 token；冲突规则见 D4）；**2b-1** `usage.db` 并入（`seq`/清理水位不回退，指纹核对）；**2b-2** `instance_id` + 状态里的身份字段（中台留口） | 2a-1 `38f754b`、2a-2 `5abbc76` 已提交；2b-1 已实现并经 Opus 复审修正（待提交）；2b-2 待做 |
+| 2 | **节点库**，分三块：**2a-1** `users.db` 的用户表 + 从 `sub_meta.json` 迁移（归档、单事务、可重试、uid 沿用）；**2a-2** `tokens.json` 并入（用户 token 只由 `users.token` 推导、不落 tokens 表；tokens 表只存 `default` 等非用户 token；冲突规则见 D4）；**2b-1** `usage.db` 并入（`seq`/清理水位不回退，指纹核对）；**2b-2** `instance_id` + 状态里的身份字段（中台留口） | 2a-1 `38f754b`、2a-2 `5abbc76` 已提交；2b-1 `9a63da1` 已提交；2b-2 已提交（`instance_id` + 状态四字段）；**第 2 部分完成** |
 | 3 | **用户接口**：列表/汇总/PATCH/重置/踢下线/换链接/批量/user-defaults；**必须先定“旧 `/admin/subs` 全量推送 vs 节点侧字段”的合并语义**（2a-1 复审：现在 upsert 是整条覆盖，一旦 `Disabled/MaxDevices/BwBps/Tier/Classes/PeriodStart` 开始被执行，中台全量推送会把它们清零；方案：推送只覆盖中台拥有的字段 token/expireAt/限额/servers，节点拥有的字段保持，PATCH 才能改）；`/admin/v1/*` 接受会话 token；C7 与旧控制台路径改调同一函数；403/412/428 契约测试 | 待做 |
 | 4 | **在线与实时速度**：每 uid 滚动计数（先核对 `sessions_by_uid` 的位置，避免重复计数） | 待做 |
 | 5 | **控制台·用户页**：六个统计、表格、抽屉、二维码、批量、一行创建 | 待做 |
