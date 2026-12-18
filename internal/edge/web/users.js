@@ -381,6 +381,7 @@
         } else {
           const gb = Number(limRaw);
           if (!Number.isFinite(gb) || gb <= 0) throw new Error('流量上限须大于 0（想不限量请清空输入框）');
+          if (gb > 1e6) throw new Error('流量上限不能超过 1000000 GB（想不限量请清空输入框）');
           p.traffic_limit_bytes = Math.max(1, Math.round(gb * GB));
         }
       }
@@ -621,6 +622,7 @@
     }
   });
 
+  document.addEventListener('aero:defaults-changed', loadDefaults); // “节点设置”页改了缺省值：创建框旁的提示与阈值立即更新
   window.AeroUsersLogic = { buildPatch };
 
   function startPolling() {

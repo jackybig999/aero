@@ -19,6 +19,7 @@ body {
 .nav-count { margin-left: auto; font-size: 10.5px; font-family: var(--font-mono); color: var(--muted); background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; }
 
 .status-indicator { width: 10px; height: 10px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 8px var(--mint-glow); flex: none; }
+.status-indicator.bad { background: var(--red); box-shadow: 0 0 8px var(--red-soft); animation: none; }
 .status-indicator.live { animation: pulse 2s infinite; }
 @keyframes pulse {
   0% { transform: scale(0.95); box-shadow: 0 0 0 0 var(--mint-glow); }
@@ -88,14 +89,16 @@ body {
 }
 .warp-safety-notice svg { flex-shrink: 0; stroke: var(--mint); }
 .warp-controls { display: flex; flex-direction: column; gap: 14px; }
-.warp-controls .switch-row { justify-content: space-between; align-items: center; padding: 0; border: 0; cursor: default; }
+.warp-controls .switch-row { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 0; border: 0; cursor: default; }
+.warp-controls select { min-width: 8.5rem; }
 .warp-controls .switch-row:hover { background: transparent; border-color: transparent; }
 .switch-label span { display: block; font-size: 0.9rem; font-weight: 500; }
 .desc-text { display: block; font-size: 0.75rem; color: var(--muted); }
 
 /* Cert Info */
 .cert-info-list { display: flex; flex-direction: column; gap: 12px; }
-.info-item { display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem; }
+.info-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 0.85rem; }
+.info-item strong { text-align: right; word-break: break-all; min-width: 0; }
 .info-item span { color: var(--muted); }
 
 /* Buttons (supplement aero-ui.css) */
@@ -227,3 +230,32 @@ body {
   .sidebar { width: 168px; min-width: 168px; }
   .main-content { padding: 16px 14px 24px; }
 }
+
+/* ─── 总览 / 其余页 ───────────────────────────────────────────────────── */
+.alert-list { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.alert-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; border-radius: var(--radius-sm); font-size: 13px; border: 1px solid var(--line); background: var(--bg-2); }
+.alert-item.bad { background: var(--red-soft); border-color: var(--red-line); }
+.alert-item.warn { background: var(--amber-soft); border-color: var(--amber-line); }
+.alert-item.ok { background: var(--mint-soft); border-color: var(--mint-line); }
+.alert-item.info { color: var(--muted); }
+#ovAlertsCard { margin-bottom: 20px; }
+.dashboard-grid { margin-bottom: 20px; }
+.progress-fill.warn { background: var(--amber); }
+.progress-fill.bad { background: var(--red); }
+
+.kv-list { display: flex; flex-direction: column; gap: 10px; }
+.kv-row { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; font-size: 13px; border-bottom: 1px solid var(--row-line); padding-bottom: 8px; }
+.kv-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.kv-row dt { color: var(--muted); flex: none; }
+.kv-row dd { text-align: right; font-weight: 600; word-break: break-all; }
+.kv-hint { display: block; font-size: 11px; font-weight: 400; color: var(--dim); margin-top: 2px; }
+.small { font-size: 11px; }
+
+.code-box { background: var(--console-bg); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 12px; font-family: var(--font-mono); font-size: 12px; line-height: 1.6; overflow-x: auto; color: var(--text); white-space: pre; }
+.code-input { width: 100%; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; resize: vertical; min-height: 200px; }
+.game-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+.game-actions { display: flex; gap: 8px; }
+#gameStats.over { color: var(--red); }
+
+.defaults-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-top: 12px; align-items: end; }
+.defaults-save { flex-direction: row; align-items: center; gap: 12px; }

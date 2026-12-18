@@ -21,13 +21,16 @@
       <nav class="nav-list" aria-label="控制台页面">
         <button class="nav-item active" type="button" data-page="overview"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg></span>总览</button>
         <button class="nav-item" type="button" data-page="users"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>用户<span class="nav-count hidden" id="navUserCount"></span></button>
+        <button class="nav-item" type="button" data-page="egress"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>出站与路由</button>
+        <button class="nav-item" type="button" data-page="rules"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h16"/><circle cx="18" cy="12" r="2"/></svg></span>游戏与分流</button>
+        <button class="nav-item" type="button" data-page="settings"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>节点设置</button>
+        <button class="nav-item" type="button" data-page="account"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>账号与安全</button>
       </nav>
       <div class="sidebar-foot">
-        <div class="node-line"><span class="status-indicator live"></span><span class="status-text" id="nodeStatus">运行正常</span></div>
+        <div class="node-line"><span class="status-indicator live" id="nodeDot"></span><span class="status-text" id="nodeStatus">运行正常</span></div>
         <span class="domain-badge" id="nodeDomain">加载中...</span>
-        <span class="domain-badge hidden" id="adminUsername"></span>
         <div class="foot-actions">
-          <button class="btn btn-secondary btn-sm hidden" id="btnChangePwd" type="button">修改密码</button>
+          <span class="domain-badge hidden" id="adminUsername"></span>
           <button class="btn btn-secondary btn-sm hidden" id="btnLogout" type="button">退出</button>
         </div>
       </div>
@@ -37,184 +40,46 @@
       <!-- 页面一：总览 -->
       <section class="view-panel active" id="page-overview" data-page="overview">
         <div class="panel-header"><h2>总览</h2></div>
+        <div class="stat-row" id="ovTiles">
+          <div class="stat-tile static"><span class="stat-num" id="ovOnline">–</span><span class="stat-label">在线连接</span></div>
+          <div class="stat-tile static"><span class="stat-num" id="ovTunnels">–</span><span class="stat-label">活动隧道</span></div>
+          <button class="stat-tile" type="button" data-goto="users"><span class="stat-num" id="ovUsers">–</span><span class="stat-label">用户（<span id="ovUsersOnline">–</span> 在线）</span></button>
+          <div class="stat-tile static"><span class="stat-num" id="ovUptime">–</span><span class="stat-label">已运行</span></div>
+          <div class="stat-tile static"><span class="stat-num" id="ovCert">–</span><span class="stat-label">证书剩余天数</span></div>
+        </div>
+        <section class="card" id="ovAlertsCard">
+          <div class="card-header"><div class="card-title"><h2>需要注意</h2></div><span class="badge" id="ovAlertsBadge">检查中</span></div>
+          <ul class="alert-list" id="ovAlerts"><li class="alert-item info">检查中…</li></ul>
+        </section>
         <div class="dashboard-grid">
-      <!-- 1. VPS Hardware Vital Signs Card -->
-      <section class="card vps-card">
-        <div class="card-header">
-          <div class="card-title">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-            <h2>VPS 硬件监控</h2>
-          </div>
-          <span class="badge" id="vpsUptime">Uptime: --</span>
-        </div>
-        <div class="card-body">
-          <div class="metric-row">
-            <div class="metric-info">
-              <span>CPU 占用率</span>
-              <strong id="cpuPct">0.0%</strong>
-            </div>
-            <div class="progress-bar"><div class="progress-fill" id="cpuBar" style="width: 0%"></div></div>
-          </div>
-
-          <div class="metric-row">
-            <div class="metric-info">
-              <span>内存使用 (RAM)</span>
-              <strong id="memDetail">0 / 0 MB (0%)</strong>
-            </div>
-            <div class="progress-bar"><div class="progress-fill" id="memBar" style="width: 0%"></div></div>
-          </div>
-
-          <div class="metric-row">
-            <div class="metric-info">
-              <span>磁盘空间 (Disk)</span>
-              <strong id="diskDetail">0 / 0 GB (0%)</strong>
-            </div>
-            <div class="progress-bar"><div class="progress-fill" id="diskBar" style="width: 0%"></div></div>
-          </div>
-
-          <div class="net-stats-grid">
-            <div class="stat-mini-box">
-              <span class="mini-label">实时下行 (Rx)</span>
-              <span class="mini-value" id="netRxRate">0.0 KB/s</span>
-            </div>
-            <div class="stat-mini-box">
-              <span class="mini-label">实时上行 (Tx)</span>
-              <span class="mini-value" id="netTxRate">0.0 KB/s</span>
-            </div>
-            <div class="stat-mini-box">
-              <span class="mini-label">累计流量 (Total)</span>
-              <span class="mini-value" id="netTotal">0 MB</span>
-            </div>
-            <div class="stat-mini-box">
-              <span class="mini-label">平均负载 (1/5/15m)</span>
-              <span class="mini-value" id="loadAvg">0.00 / 0.00 / 0.00</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 2. IP Cleanliness & Unblocking Card -->
-      <section class="card purity-card">
-        <div class="card-header">
-          <div class="card-title">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            <h2>IP 纯净度与解锁体检</h2>
-          </div>
-          <button class="btn btn-secondary btn-sm" id="btnRefreshPurity">重新体检</button>
-        </div>
-        <div class="card-body">
-          <div class="purity-score-container">
-            <div class="score-circle" id="scoreCircle">
-              <span class="score-number" id="purityScore">--</span>
-              <span class="score-label">纯净度评分</span>
-            </div>
-            <div class="purity-badges">
-              <div class="badge-item" id="badgeEgress"><span class="badge-dot"></span><span>物理出口: --</span></div>
-              <div class="badge-item" id="badgeYT"><span class="badge-dot"></span><span>YouTube: 探测中</span></div>
-              <div class="badge-item" id="badgeGoogle"><span class="badge-dot"></span><span>Google: 探测中</span></div>
-              <div class="badge-item" id="badgeGemini"><span class="badge-dot"></span><span>Gemini AI: 探测中</span></div>
-              <div class="badge-item" id="badgeWarpRescue"><span class="badge-dot"></span><span>WARP 救活: 未生效</span></div>
-            </div>
-          </div>
-          <p class="purity-note" id="purityNote">自动防送中检测：若物理 IP 遭判定送中，WARP 将无缝智能接管 AI 流量！</p>
-        </div>
-      </section>
-
-      <!-- 3. Cloudflare WARP Outbound Management Card -->
-      <section class="card warp-card">
-        <div class="card-header">
-          <div class="card-title">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-            <h2>Cloudflare WARP 出站接管</h2>
-          </div>
-          <span class="badge badge-success" id="warpStatusBadge">未检测</span>
-        </div>
-        <div class="card-body">
-          <div class="warp-safety-notice">
-            <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            <span>保护 VPS 真实源 IP，开启后出站流量经由 Cloudflare WARP 转发，防止 IP 遭封禁或判定送中</span>
-          </div>
-
-          <div class="warp-controls">
-            <div class="switch-row">
-              <label class="switch-label">
-                <span>WARP 规则流量接管</span>
-                <small class="desc-text">仅 AI 场景：AI 服务经 WARP (127.0.0.1:40000)，其余直连；全部流量：所有出站经 WARP；关闭：全部直连</small>
-              </label>
-              <select id="warpToggle" class="input-text" style="width:auto">
-                <option value="off">关闭</option>
-                <option value="ai">仅 AI 场景</option>
-                <option value="all">全部流量</option>
-              </select>
-            </div>
-          </div>
-
-          <p class="desc-text">WARP 是插件：在服务器上执行 <code>aero warp install</code>（Cloudflare 官方源，proxy 模式 127.0.0.1:40000）安装官方客户端；edge 只读取其状态并按上方开关决定是否使用，edge 不安装、不配置 WARP。</p>
-        </div>
-      </section>
-
-      <!-- 4. GeoData Direct Rule Base Card -->
-      <section class="card geodata-card">
-        <div class="card-header">
-          <div class="card-title">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
-            <h2>GeoData 直连分流规则库</h2>
-          </div>
-          <span class="badge badge-success" id="geodataStatusBadge">云端已同步</span>
-        </div>
-        <div class="card-body">
-          <div class="geodata-info-list" style="display:flex;flex-direction:column;gap:12px">
-            <div class="info-item"><span>直连规则总数:</span><strong id="geodataRulesCount">-- 条</strong></div>
-            <div class="info-item"><span>最近同步时间:</span><strong id="geodataLastUpdated">--</strong></div>
-            <div class="info-item"><span>数据版本 ETag:</span><strong id="geodataEtag" style="font-family:monospace;font-size:12px">--</strong></div>
-            <div class="info-item"><span>容灾多源镜像:</span><span class="badge badge-info">GitHub / jsDelivr 双活</span></div>
-          </div>
-          <div class="geodata-actions" style="margin-top:16px">
-            <button class="btn btn-secondary" id="btnUpdateGeoData">立即同步上游规则</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- 5. TLS Certificate & ACME Card -->
-      <section class="card cert-card">
-        <div class="card-header">
-          <div class="card-title">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            <h2>TLS 证书与域名状态</h2>
-          </div>
-          <span class="badge" id="certDaysBadge">-- 天到期</span>
-        </div>
-        <div class="card-body">
-          <div class="cert-info-list">
-            <div class="info-item"><span>挂载域名:</span><strong id="certDomain">--</strong></div>
-            <div class="info-item"><span>证书有效期:</span><strong id="certExpires">--</strong></div>
-            <div class="info-item"><span>动态热加载:</span><span class="badge badge-success">ModTime 自动重载生效</span></div>
-            <div class="info-item"><span>物理监听端口:</span><strong id="nodeListen">:443</strong></div>
-          </div>
-        </div>
-      </section>
-
-          <!-- 管理员订阅（用户订阅在“用户”页） -->
-          <section class="card sub-card full-width">
+          <section class="card vps-card">
             <div class="card-header">
-              <div class="card-title">
-                <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-                <h2>管理员订阅</h2>
-              </div>
-              <span class="badge badge-info">零端口订阅</span>
+              <div class="card-title"><h2>主机状态</h2></div>
+              <span class="badge" id="vpsUptime">Uptime: --</span>
             </div>
+            <div class="card-body">
+              <div class="metric-row"><div class="metric-info"><span>CPU 占用率</span><strong id="cpuPct">0.0%</strong></div><div class="progress-bar"><div class="progress-fill" id="cpuBar" style="width: 0%"></div></div></div>
+              <div class="metric-row"><div class="metric-info"><span>内存</span><strong id="memDetail">0 / 0</strong></div><div class="progress-bar"><div class="progress-fill" id="memBar" style="width: 0%"></div></div></div>
+              <div class="metric-row"><div class="metric-info"><span>磁盘（数据目录所在分区）</span><strong id="diskDetail">0 / 0</strong></div><div class="progress-bar"><div class="progress-fill" id="diskBar" style="width: 0%"></div></div></div>
+              <div class="net-stats-grid">
+                <div class="stat-mini-box"><span class="mini-label">实时下行</span><span class="mini-value" id="netRxRate">–</span></div>
+                <div class="stat-mini-box"><span class="mini-label">实时上行</span><span class="mini-value" id="netTxRate">–</span></div>
+                <div class="stat-mini-box"><span class="mini-label">开机以来累计（下行 / 上行）</span><span class="mini-value" id="netTotal">–</span></div>
+                <div class="stat-mini-box"><span class="mini-label">平均负载 1 / 5 / 15 分钟</span><span class="mini-value" id="loadAvg">–</span></div>
+              </div>
+            </div>
+          </section>
+          <section class="card sub-card">
+            <div class="card-header"><div class="card-title"><h2>管理员订阅</h2></div><span class="badge badge-info">零端口订阅</span></div>
             <div class="card-body">
               <div class="admin-sub-box">
                 <div class="sub-box-header">
-                  <div class="sub-tag">
-                    <span class="badge badge-gold">管理员永久免流订阅</span>
-                    <span class="sub-rule">expireAt: 0 • trafficLimit: 0 • 永久有效</span>
-                  </div>
+                  <div class="sub-tag"><span class="badge badge-gold">管理员永久免流订阅</span><span class="sub-rule">永久有效 · 不限流量</span></div>
                   <button class="btn btn-primary btn-sm" id="btnCopyAdminSub" type="button">复制专属链接</button>
                 </div>
-                <div class="url-display" id="adminSubUrl">https://--/sub/admin</div>
+                <div class="url-display" id="adminSubUrl">—</div>
               </div>
-              <p class="desc-text">普通用户的订阅在左侧“用户”页创建与管理。</p>
+              <p class="desc-text">订阅链接含订阅码，等同密码，只自己用。普通用户的订阅在“用户”页创建与管理。</p>
             </div>
           </section>
         </div>
@@ -276,6 +141,185 @@
         </div>
         <div class="pager"><span id="pagerInfo"></span><span class="pager-btns"><button class="btn btn-sm" type="button" id="pgPrev">上一页</button><button class="btn btn-sm" type="button" id="pgNext">下一页</button></span></div>
       </section>
+
+      <!-- 页面三：出站与路由 -->
+      <section class="view-panel" id="page-egress" data-page="egress">
+        <div class="panel-header"><h2>出站与路由</h2></div>
+        <div class="dashboard-grid">
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>Cloudflare WARP 出站接管</h2></div><span class="badge" id="warpStatusBadge">检测中</span></div>
+            <div class="card-body">
+              <div class="warp-safety-notice"><span>开启后，出站流量经本机已安装的官方 WARP 客户端转发，保护 VPS 真实 IP，避免被判送中或封禁。</span></div>
+              <div class="warp-controls">
+                <div class="switch-row">
+                  <label class="switch-label" for="warpToggle"><span>WARP 接管范围</span><small class="desc-text">仅 AI 场景：AI 服务经 WARP，其余直连；全部流量：所有出站经 WARP；关闭：全部直连</small></label>
+                  <select id="warpToggle" class="input-text" style="width:auto"><option value="off">关闭</option><option value="ai">仅 AI 场景</option><option value="all">全部流量</option></select>
+                </div>
+              </div>
+              <p class="desc-text" id="warpHint">WARP 是插件：edge 只使用本机已安装的官方客户端（proxy 模式 127.0.0.1:40000），不安装、不配置它。</p>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>出口 IP 体检</h2></div><button class="btn btn-secondary btn-sm" id="btnRefreshPurity" type="button">重新体检</button></div>
+            <div class="card-body">
+              <div class="purity-score-container">
+                <div class="score-circle" id="scoreCircle"><span class="score-number" id="purityScore">--</span><span class="score-label">纯净度评分</span></div>
+                <div class="purity-badges">
+                  <div class="badge-item" id="badgeEgress"><span class="badge-dot"></span><span>物理出口: --</span></div>
+                  <div class="badge-item" id="badgeYT"><span class="badge-dot"></span><span>YouTube: 探测中</span></div>
+                  <div class="badge-item" id="badgeGoogle"><span class="badge-dot"></span><span>Google: 探测中</span></div>
+                  <div class="badge-item" id="badgeGemini"><span class="badge-dot"></span><span>Gemini AI: 探测中</span></div>
+                  <div class="badge-item" id="badgeWarpRescue"><span class="badge-dot"></span><span>WARP 接管: 未生效</span></div>
+                </div>
+              </div>
+              <p class="purity-note" id="purityNote">体检结果缓存在节点上，“重新体检”每 10 分钟至多触发一次真实探测。</p>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>多跳链式出站</h2></div><span class="badge" id="hopBadge">–</span></div>
+            <div class="card-body">
+              <div class="cert-info-list">
+                <div class="info-item"><span>节点角色</span><strong id="hopRole">–</strong></div>
+                <div class="info-item"><span>下一跳</span><strong id="hopNext">–</strong></div>
+              </div>
+              <p class="desc-text" style="margin-top:12px">多跳（入口 → 出口）是实验功能，生产环境默认不启用；需要时在节点上用 <code>aero-edge config set role ingress</code> 与 <code>next_hop_addr</code> 配置，并按“节点设置”页的步骤重启。</p>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- 页面四：游戏与分流 -->
+      <section class="view-panel" id="page-rules" data-page="rules">
+        <div class="panel-header"><h2>游戏与分流</h2></div>
+        <div class="dashboard-grid">
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>直连名单（国内直连规则）</h2></div><span class="badge" id="geodataStatusBadge">–</span></div>
+            <div class="card-body">
+              <div class="cert-info-list">
+                <div class="info-item"><span>规则条数</span><strong id="geodataRulesCount">–</strong></div>
+                <div class="info-item"><span>最近同步</span><strong id="geodataLastUpdated">–</strong></div>
+                <div class="info-item"><span>版本（ETag）</span><strong id="geodataEtag" class="mono small">–</strong></div>
+              </div>
+              <p class="desc-text" style="margin-top:12px">节点每天自动从上游（GitHub / jsDelivr 双镜像）同步；客户端按它把国内流量直连。手动同步每 30 秒至多一次。</p>
+              <div style="margin-top:12px"><button class="btn btn-secondary" id="btnUpdateGeoData" type="button">立即同步上游规则</button></div>
+            </div>
+          </section>
+          <section class="card full-width">
+            <div class="card-header"><div class="card-title"><h2>游戏名单</h2></div><span class="badge" id="gameBadge">–</span></div>
+            <div class="card-body">
+              <p class="desc-text" id="gameSummary">–</p>
+              <details class="fold" style="margin:10px 0"><summary>格式说明<em>每行一条规则</em></summary><div class="fold-body">
+                <div class="desc-text">以 <code>#</code> 开头是注释；无效行会被忽略（保存后显示忽略了几行）。</div>
+                <pre class="code-box">udp 27000-27100      # UDP 端口或端口范围（范围最多 1000 个端口）
+tcp 7777             # TCP 端口
+cidr 203.0.113.0/24  # IPv4 网段（前缀不短于 /12）
+proc game.exe        # 进程名（只由客户端在 Windows 上使用）</pre>
+                <div class="desc-text">上限：256 KiB、4096 条规则；每个协议端口总数 4096、网段 256 个。客户端同步后，命中的包在本机走高优先级。</div>
+              </div></details>
+              <textarea class="form-input code-input" id="gameText" rows="14" spellcheck="false" aria-label="游戏名单原文" placeholder="加载中…"></textarea>
+              <div class="game-foot"><span class="hint" id="gameStats">–</span><span class="game-actions">
+                <button class="btn btn-sm" id="btnGameReload" type="button">重新载入</button>
+                <button class="btn btn-sm btn-danger" id="btnGameReset" type="button">恢复内置名单</button>
+                <button class="btn btn-sm btn-blue" id="btnGameSave" type="button">保存并生效</button>
+              </span></div>
+              <div class="dr-err" id="gameErr"></div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- 页面五：节点设置 -->
+      <section class="view-panel" id="page-settings" data-page="settings">
+        <div class="panel-header"><h2>节点设置</h2></div>
+        <div class="dashboard-grid">
+          <section class="card full-width">
+            <div class="card-header"><div class="card-title"><h2>新用户缺省值与提醒阈值</h2></div><span class="badge" id="defaultsBadge">–</span></div>
+            <div class="card-body">
+              <p class="desc-text">“用户”页一行创建的用户按这里的值开通；阈值决定“即将耗尽”的判定。保存立即生效，已有用户不受影响。</p>
+              <form id="defaultsForm" class="defaults-grid" autocomplete="off">
+                <div class="form-group"><label class="form-label" for="dfExpire">有效期（天，0 = 不限期）</label><input class="form-input" id="dfExpire" type="number" min="0" max="3650" step="1" required></div>
+                <div class="form-group"><label class="form-label" for="dfLimit">流量上限（GB，留空 = 不限量）</label><input class="form-input" id="dfLimit" type="number" min="0" step="0.1" placeholder="不限量"></div>
+                <div class="form-group"><label class="form-label" for="dfDevices">设备上限（台）</label><input class="form-input" id="dfDevices" type="number" min="1" max="64" step="1" required></div>
+                <div class="form-group"><label class="form-label" for="dfSoonDays">“即将耗尽”：距到期不足（天）</label><input class="form-input" id="dfSoonDays" type="number" min="1" max="365" step="1" required></div>
+                <div class="form-group"><label class="form-label" for="dfPercent">“即将耗尽”：流量用到（%）</label><input class="form-input" id="dfPercent" type="number" min="50" max="99" step="1" required></div>
+                <div class="form-group defaults-save"><button class="btn btn-blue" type="submit" id="dfSave">保存</button><span class="hint" id="dfHint"></span></div>
+              </form>
+              <div class="dr-err" id="dfErr"></div>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>TLS 证书</h2></div><span class="badge" id="certDaysBadge">–</span></div>
+            <div class="card-body">
+              <div class="cert-info-list">
+                <div class="info-item"><span>域名</span><strong id="certDomain">–</strong></div>
+                <div class="info-item"><span>签发者</span><strong id="certIssuer">–</strong></div>
+                <div class="info-item"><span>到期时间</span><strong id="certExpires">–</strong></div>
+              </div>
+              <p class="desc-text" style="margin-top:12px">证书由 acme.sh / certbot 续期，edge 自动发现并热加载；续期后想立即生效可手动重新加载（不中断连接）。</p>
+              <div style="margin-top:12px"><button class="btn btn-secondary" id="btnCertReload" type="button">重新加载证书</button></div>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>基本</h2></div></div>
+            <div class="card-body"><dl class="kv-list" id="setBasic"></dl></div>
+          </section>
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>性能与限速</h2></div></div>
+            <div class="card-body"><dl class="kv-list" id="setPerf"></dl></div>
+          </section>
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>功能与对接</h2></div></div>
+            <div class="card-body"><dl class="kv-list" id="setFeat"></dl></div>
+          </section>
+          <section class="card full-width">
+            <div class="card-header"><div class="card-title"><h2>怎么修改上面的只读项</h2></div></div>
+            <div class="card-body">
+              <p class="desc-text">端口、域名、限速、拥塞控制这类设置要重启才生效，统一在节点上用命令修改（控制台不提供改写，避免一次误操作让节点失联）：</p>
+              <pre class="code-box">aero-edge config set bw_total_mbps 300     # 例：节点出口带宽 300 Mbit/s，启用按用户公平分配
+aero-edge config set congestion_control cubic
+aero-edge check                              # 逐项自检，全部 OK 再重启
+aero restart</pre>
+              <p class="desc-text">可改的项：domain、listen、bw_total_mbps、congestion_control、connect_ip、connect_ip_r_sessions、warp、usage_api、remote_admin_v1、feed_url、feed_key 等（<code>aero-edge config</code> 查看全部）。</p>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- 页面六：账号与安全 -->
+      <section class="view-panel" id="page-account" data-page="account">
+        <div class="panel-header"><h2>账号与安全</h2></div>
+        <div class="dashboard-grid">
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>当前登录</h2></div></div>
+            <div class="card-body">
+              <div class="cert-info-list">
+                <div class="info-item"><span>管理员</span><strong id="acctName">–</strong></div>
+                <div class="info-item"><span>本次登录有效至</span><strong id="acctExpiry">–</strong></div>
+              </div>
+              <p class="desc-text" style="margin-top:12px">会话 30 天有效，使用中会自动续期。修改密码后，所有其他设备上的登录立即失效。</p>
+              <div style="margin-top:12px"><button class="btn btn-secondary" id="btnLogout2" type="button">退出登录</button></div>
+            </div>
+          </section>
+          <section class="card">
+            <div class="card-header"><div class="card-title"><h2>修改管理员密码</h2></div></div>
+            <div class="card-body">
+              <form id="pwdForm" autocomplete="off">
+                <div class="form-group"><label class="form-label" for="oldPwd">当前密码</label><input class="form-input" type="password" id="oldPwd" required autocomplete="current-password"></div>
+                <div class="form-group" style="margin-top:10px"><label class="form-label" for="newPwd">新密码（10–128 字节）</label><input class="form-input" type="password" id="newPwd" required autocomplete="new-password"></div>
+                <div class="form-group" style="margin-top:10px"><label class="form-label" for="newPwd2">再输入一次新密码</label><input class="form-input" type="password" id="newPwd2" required autocomplete="new-password"></div>
+                <div class="dr-err" id="pwdErr"></div>
+                <div style="margin-top:10px"><button class="btn btn-blue" type="submit" id="pwdSave">确认修改</button></div>
+              </form>
+            </div>
+          </section>
+          <section class="card full-width">
+            <div class="card-header"><div class="card-title"><h2>安全状态</h2></div></div>
+            <div class="card-body"><dl class="kv-list" id="secList"></dl>
+              <p class="desc-text" style="margin-top:12px">管理密钥（给中台和脚本用的凭据）不在控制台显示，也不能在这里更换；在节点上执行 <code>aero key</code> 更换。控制台本身用上面的账号密码登录。</p>
+            </div>
+          </section>
+        </div>
+      </section>
     </main>
 
     <!-- 用户抽屉 -->
@@ -300,28 +344,15 @@
       </div>
     </div>
 
-    <!-- Change Password Modal -->
-    <div class="modal-backdrop hidden" id="pwdModal">
-      <div class="modal-card">
-        <h3>修改管理员密码</h3>
-        <form id="pwdForm">
-          <div class="form-group"><label>当前密码</label><input type="password" id="oldPwd" required autocomplete="current-password"></div>
-          <div class="form-group"><label>新密码（至少 10 位）</label><input type="password" id="newPwd" required minlength="10" autocomplete="new-password"></div>
-          <div id="pwdErr" class="desc-text" style="color:var(--red);min-height:18px;margin-top:6px"></div>
-          <div class="modal-footer" style="padding:12px 0 0;gap:8px;border:none">
-            <button type="button" class="btn btn-secondary btn-sm" id="btnCancelPwd">取消</button>
-            <button type="submit" class="btn btn-primary btn-sm">确认修改</button>
-          </div>
-        </form>
-      </div>
-    </div>
-
     <!-- Toast Notification -->
     <div class="toast" id="toast">复制成功</div>
   </div>
 
   <script src="console.js"></script>
+  <script src="logic.js"></script>
   <script src="qr.js"></script>
   <script src="users.js"></script>
+  <script src="overview.js"></script>
+  <script src="pages.js"></script>
 </body>
 </html>

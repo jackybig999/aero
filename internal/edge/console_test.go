@@ -912,8 +912,9 @@ func TestConsoleAPI_MissingCertAndJSGuard(t *testing.T) {
 	if certObj["status"] != "none" || certObj["days_left"] != nil || certObj["days_remaining"] != nil {
 		t.Fatalf("unexpected missing-cert payload: %+v", certObj)
 	}
-	if !strings.Contains(string(consoleJS), "days_remaining != null") || !strings.Contains(string(consoleJS), "无证书") {
-		t.Fatal("console.js missing null-safe cert guard")
+	// 控制台前端已改用 C13 /admin/v1/status（cert.not_after 为 0 表示没有证书）：总览与“需要注意”都要对无证书安全
+	if !strings.Contains(string(consoleOverviewJS), "st.cert.not_after > 0 ? st.cert.days_left : null") || !strings.Contains(string(consoleLogicJS), "没有可用的 TLS 证书") {
+		t.Fatal("console scripts missing null-safe cert guard")
 	}
 
 	// 证书字节存在但解析失败时状态应为 unknown（不能显示 none）

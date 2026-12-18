@@ -44,6 +44,21 @@ var consoleQRJS []byte
 //go:embed web/users.js
 var consoleUsersJS []byte
 
+//go:embed web/logic.js
+var consoleLogicJS []byte
+
+//go:embed web/overview.js
+var consoleOverviewJS []byte
+
+//go:embed web/pages.js
+var consolePagesJS []byte
+
+// consoleScripts 是外壳下可取的脚本（文件名 → 内容）；加载顺序由 console.html 决定。
+var consoleScripts = map[string][]byte{
+	"console.js": consoleJS, "qr.js": consoleQRJS, "users.js": consoleUsersJS,
+	"logic.js": consoleLogicJS, "overview.js": consoleOverviewJS, "pages.js": consolePagesJS,
+}
+
 var validUsernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_@.-]{2,64}$`)
 var validCodeRegex = regexp.MustCompile(`^[a-z0-9]{6}$`)
 
@@ -194,20 +209,14 @@ func (h *ConsoleHandler) serveShell(w http.ResponseWriter, r *http.Request) bool
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(consoleCSS)
-	case "console.js":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(consoleJS)
-	case "qr.js":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(consoleQRJS)
-	case "users.js":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(consoleUsersJS)
 	default:
-		return false
+		js, ok := consoleScripts[file]
+		if !ok {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(js)
 	}
 	return true
 }
