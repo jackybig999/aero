@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -206,6 +207,13 @@ const maxBWTotalMbps = 1_000_000
 func bwTotalBytesPerSec(mbps int) int { return mbps * 125_000 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
+	// 配置文件在启动入口处的快照：启动末尾要把生效配置写回文件，期间运维（或中台安装流程）可能已改了文件，不能被覆盖回去（见 persistStartupConfig）。
+	var cfgFileAtStart map[string]any
+	if strings.TrimSpace(cfg.ConfigPath) != "" {
+		if m, err := readConfigMap(cfg.ConfigPath); err == nil {
+			cfgFileAtStart = m
+		}
+	}
 	if !validRSessions(cfg.ConnectIPRSessions) {
 		return nil, fmt.Errorf("invalid connect_ip_r_sessions %d: must be 1..%d (or unset)", cfg.ConnectIPRSessions, maxRSessions)
 	}
@@ -424,7 +432,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap subscription: %w", err)
 	}
-	if err := persistServerConfig(cfg.ConfigPath, fullConfigUpdates(cfg)); err != nil {
+	if err := persistStartupConfig(cfg.ConfigPath, fullConfigUpdates(cfg), cfgFileAtStart); err != nil {
 		log.Printf("[EDGE] [WARN] persist config: %v", err)
 	}
 
@@ -1495,6 +1503,36 @@ func persistServerConfig(path string, updates map[string]any) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 	return writeFileAtomic(path, data, 0o600)
+}
+
+// persistStartupConfig 是启动时的“补全写回”：把生效配置合并写进配置文件，但**不覆盖启动期间被别人改过的键**。
+// base 是 NewServer 入口处读到的文件内容；某个键在文件里现在的值与 base 里不同（或有无不同），说明启动过程中有人（运维的
+// `aero-edge config set`、中台安装/升级流程）改了它——以磁盘上的新值为准，不写回本进程内存里的旧值。
+// 否则会出现：升级重启与中台写配置交错时，启动较慢的进程把刚写好的 admin_key、domain 等“还原”成旧值，之后再重启就加载了旧值，
+// 中台保存的管理密钥与节点对不上（真机升级 2.1.0 时遇到：中台管理接口被判“密钥失效”）。base 为 nil 时退化为无条件合并。
+func persistStartupConfig(path string, updates map[string]any, base map[string]any) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	if base == nil {
+		return persistServerConfig(path, updates)
+	}
+	existing, err := readConfigMap(path)
+	if err != nil {
+		return err
+	}
+	kept := make(map[string]any, len(updates))
+	for k, v := range updates {
+		cur, has := existing[k]
+		was, had := base[k]
+		if has != had || (has && !reflect.DeepEqual(cur, was)) {
+			log.Printf("[EDGE] config key %q was changed on disk while starting; keeping the new value", k)
+			continue
+		}
+		kept[k] = v
+	}
+	return persistServerConfig(path, kept)
 }
 
 // fullConfigUpdates 返回启动时要持久化的完整生效配置（键名与 ServerConfig 的 json tag 一致）。

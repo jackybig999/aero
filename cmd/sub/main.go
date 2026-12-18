@@ -27,7 +27,7 @@ import (
 //go:embed all:web
 var embeddedWebFS embed.FS
 
-const Version = "2.1.0"
+const Version = "2.1.1"
 
 func main() {
 
