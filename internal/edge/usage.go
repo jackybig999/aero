@@ -42,12 +42,16 @@ var errUsageCursorInvalid = errors.New("invalid usage cursor")
 type usageCell struct {
 	uid, iss string
 	up, down atomic.Int64
+	rate     atomic.Pointer[rateCell] // 同一 uid 的实时速率计数（与计量独立，user_rate.go）；nil 表示不统计
 }
 
 // Add 记录一次传输（热路径，原子操作）；cell 为 nil（不计量的 token）时无操作。
 func (c *usageCell) Add(up, down int64) {
 	if c == nil {
 		return
+	}
+	if r := c.rate.Load(); r != nil {
+		r.add(up, down)
 	}
 	if up > 0 {
 		c.up.Add(up)
@@ -266,7 +270,8 @@ func (m *UsageMeter) Flush() error {
 			continue
 		}
 		if err := m.store.add(c.uid, c.iss, period, up, down); err != nil {
-			c.Add(up, down)
+			c.up.Add(up) // 只退回计量；不经 Add，否则同一批字节会在实时速率里再算一遍
+			c.down.Add(down)
 			errs = append(errs, err)
 		}
 	}

@@ -535,10 +535,13 @@ type QUICServer struct {
 	enforceMu         sync.Mutex // 串行化 EnforceNow（5 秒 tick、C4 应用、用户写操作都会调用）：RefreshQuota 的“取窗口→同步→写回”不能交错
 	cfg               *ServerConfig
 	validator         *Validator
-	tokenVerifier     *TokenVerifier               // 非 nil 即启用 C3 签名 token（auth_signed_token）
-	connectIPDisabled bool                         // connect_ip=false：CONNECT-IP 返回 503，不使用 TUN
-	rSessions         int                          // ai 类每个连接允许的 capsule 会话数（ADR-0023）；0 取 defaultRSessions
-	usageMeter        atomic.Pointer[UsageMeter]   // C6 计量；nil 表示不计量
+	tokenVerifier     *TokenVerifier             // 非 nil 即启用 C3 签名 token（auth_signed_token）
+	connectIPDisabled bool                       // connect_ip=false：CONNECT-IP 返回 503，不使用 TUN
+	rSessions         int                        // ai 类每个连接允许的 capsule 会话数（ADR-0023）；0 取 defaultRSessions
+	usageMeter        atomic.Pointer[UsageMeter] // C6 计量；nil 表示不计量
+	rates             *rateTracker               // 每 uid 实时速率与最近在线（与计量开关无关）
+	rateSamplerOnce   sync.Once
+	rateSamplerWG     sync.WaitGroup               // Close 等采样协程退出（之后不再读连接表）
 	accounts          atomic.Pointer[AccountTable] // C4 账户状态（ADR-0022）；nil 表示未开启
 	connLimiter       *ConnLimiter
 	bandwidthLimiter  *BandwidthLimiter
@@ -1087,6 +1090,7 @@ func newQUICServer(v *Validator, cl *ConnLimiter, bl *BandwidthLimiter, dg *Dial
 		ipTempl:          uritemplate.MustNew("https://placeholder/.well-known/masque/ip/*/*/"),
 		udpSessions:      make(map[*udpSessionTracker]struct{}),
 		stopCh:           make(chan struct{}),
+		rates:            newRateTracker(),
 
 		tokenEnforceInterval: defaultTokenEnforceInterval,
 	}
@@ -1115,6 +1119,7 @@ func (s *QUICServer) Close() {
 			close(s.stopCh)
 		}
 	})
+	s.rateSamplerWG.Wait()
 	if s.authJail != nil {
 		s.authJail.Close()
 	}
@@ -1618,24 +1623,42 @@ func (s *QUICServer) tokenStillValid(token string) bool {
 // SetUsageMeter 启用 C6 计量（nil 关闭）；只影响之后建立的会话。
 func (s *QUICServer) SetUsageMeter(m *UsageMeter) { s.usageMeter.Store(m) }
 
-// usageCell 返回 token 的计量单元：签名 token 取载荷 uid；不透明 token 经 C4 的 token 哈希取账户 uid
-// （iss=sub）；未启用计量或无法识别时返回 nil（Add 为无操作）。
+// usageCell 返回 token 的计数单元：签名 token 取载荷 uid；不透明 token 经 C4 的 token 哈希取账户 uid
+// （iss=sub）或本地用户 uid（iss=edge）。启用计量时同一 uid 共享一个计量单元；没开计量时给游离单元（只统计速率）；
+// 无法识别 uid（管理员/引导 token 等）时返回 nil（Add 为无操作）。
 func (s *QUICServer) usageCell(token string) *usageCell {
-	m := s.usageMeter.Load()
-	if m == nil {
+	uid, iss, ok := s.usageIdentity(token)
+	if !ok {
 		return nil
 	}
-	if !strings.HasPrefix(token, tokenPrefix) {
-		acct := s.accounts.Load()
-		if uid, ok := acct.UIDForToken(token); ok {
-			return m.CellFor(uid, "sub")
+	var c *usageCell
+	if m := s.usageMeter.Load(); m != nil {
+		if c = m.CellFor(uid, iss); c == nil {
+			return nil
 		}
-		if uid, ok := acct.LocalUIDForToken(token); ok {
-			return m.CellFor(uid, "edge")
+	} else {
+		if !uidPattern.MatchString(uid) {
+			return nil
 		}
-		return nil
+		c = &usageCell{uid: uid, iss: iss} // 没开计量：游离单元（不会落盘），只为实时速率与最近在线（第 4 部分）
 	}
-	return m.Cell(token)
+	c.rate.Store(s.rates.cell(uid)) // 无条件：计量单元比速率单元活得久（离线 30 天后速率单元会被清掉），重连要重新指向新建的那个
+	return c
+}
+
+// usageIdentity 解析 token 的计量身份：签名 token 取载荷 uid 与 iss；不透明 token 经 C4 哈希取账户 uid（iss=sub），再查本地用户（iss=edge）。
+func (s *QUICServer) usageIdentity(token string) (uid, iss string, ok bool) {
+	if strings.HasPrefix(token, tokenPrefix) {
+		return tokenUIDUnverified(token)
+	}
+	acct := s.accounts.Load()
+	if uid, ok := acct.UIDForToken(token); ok {
+		return uid, "sub", true
+	}
+	if uid, ok := acct.LocalUIDForToken(token); ok {
+		return uid, "edge", true
+	}
+	return "", "", false
 }
 
 // SetTokenVerifier 启用 C3 签名 token 校验（nil 关闭）。

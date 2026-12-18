@@ -827,6 +827,7 @@ func (s *Server) Start() error {
 		_ = httpSrv.Serve(ln)
 	}()
 	s.quicServer.startTokenEnforcer()
+	s.quicServer.startRateSampler()
 
 	// 2b. Multi-port Hopping Alternative Listeners（严格去重并跳过主端口；独占绑定，被占用的端口直接跳过）
 	host := ""

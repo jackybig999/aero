@@ -99,9 +99,9 @@ type UserView struct {
 	Tier               string   `json:"tier,omitempty"`
 	Classes            []string `json:"classes,omitempty"`
 	OnlineSessions     int      `json:"online_sessions"`
-	RateUpBps          int64    `json:"rate_up_bps"`   // 第 4 部分接入实时速度前恒为 0
+	RateUpBps          int64    `json:"rate_up_bps"`   // 近 5 秒窗口平均（字节/秒，payload 口径同 C6）；在内存里统计，不落盘
 	RateDownBps        int64    `json:"rate_down_bps"` // 同上
-	LastSeen           int64    `json:"last_seen"`     // 同上
+	LastSeen           int64    `json:"last_seen"`     // 本进程启动以来最近一次在线或有流量的 Unix 秒（5 秒粒度）；重启后清零，本进程没见过（或离线无流量超过 30 天）为 0
 	CreatedAt          int64    `json:"created_at"`
 	Rev                int64    `json:"rev"`
 	TokenConflict      bool     `json:"token_conflict,omitempty"` // 仅 local：用户 token 与节点主人 token 同一字符串（主人优先，用户连不上），需要运维处理
@@ -193,6 +193,11 @@ func (s *Server) statusOf(uid string) string {
 
 func ptrInt64(v int64) *int64 { return &v }
 
+// applyRate 填入实时速率与最近在线时间；没有记录（本进程没见过该 uid）时保持 0。
+func (v *UserView) applyRate(r rateSnap) {
+	v.RateUpBps, v.RateDownBps, v.LastSeen = r.UpBps, r.DownBps, r.LastSeen
+}
+
 // userSnapshot 在同一时刻取本地用户、C4 账户、计量与在线数，生成全部用户行（未过滤）。
 func (s *Server) userSnapshot(now time.Time) []userRow {
 	def := s.userDefaults()
@@ -203,6 +208,7 @@ func (s *Server) userSnapshot(now time.Time) []userRow {
 		}
 	}
 	online := s.quicServer.connTracker.CountByAccount(s.accounts.UIDForToken) // sub 签发的不透明 token 不按 uid 绑定，要经账户表解析
+	rates := s.quicServer.rates.snapshot()
 	soon := func(expireAt, limit int64, used *int64) bool {
 		if expireAt > 0 && time.Unix(expireAt, 0).Sub(now) <= time.Duration(def.ExpiringDays)*24*time.Hour {
 			return true
@@ -226,6 +232,7 @@ func (s *Server) userSnapshot(now time.Time) []userRow {
 		if v.MaxDevices == 0 {
 			v.MaxDevices = defaultLocalMaxDevices
 		}
+		v.applyRate(rates[uid])
 		if n, ok := usage[uid]; ok {
 			v.TrafficUsedBytes = ptrInt64(n)
 		}
@@ -246,6 +253,7 @@ func (s *Server) userSnapshot(now time.Time) []userRow {
 			UID: e.UID, Owner: ownerSub, ExpireAt: e.ExpireAt, PeriodStart: e.WindowStart, OnlineSessions: online[e.UID], Rev: e.Rev,
 			UsedElsewhereBytes: ptrInt64(e.UsedElsewhereBytes),
 		}
+		v.applyRate(rates[e.UID])
 		if e.LimitBytes > 0 {
 			v.TrafficLimitBytes = e.LimitBytes
 		}
