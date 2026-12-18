@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -163,6 +164,60 @@ type UserSub struct {
 	Servers           []SubServer `json:"servers"`                     // nodes allocated to user
 	Signature         string      `json:"signature,omitempty"`         // 已废弃（C5 §5）：只为读取旧版 sub_meta.json，不再写入或输出
 	CreatedAt         int64       `json:"createdAt"`                   // creation timestamp
+
+	// 以下字段随 users.db 引入（ADR-0031 D4）；零值保持旧行为：uid 为空时按 slug 派生，Disabled=false 即启用，
+	// MaxDevices/BwBps 为 0 取节点默认。本部分只负责存取，启用/设备数等的执行在后续部分接线。
+	UID         string   `json:"uid,omitempty"`          // 不可变；edge_ 前缀保留给本节点用户（C3 §2）
+	Disabled    bool     `json:"disabled,omitempty"`     // 停用
+	MaxDevices  int      `json:"max_devices,omitempty"`  // 0 = 节点默认
+	BwBps       int64    `json:"bw_bps,omitempty"`       // 0 = 不限
+	Tier        string   `json:"tier,omitempty"`         // 仅展示
+	Classes     []string `json:"classes,omitempty"`      // 空 = 默认场景
+	PeriodStart int64    `json:"period_start,omitempty"` // 计量周期起点；0 = 创建时刻
+	Rev         int64    `json:"rev,omitempty"`          // 资源版本，每次修改 +1（C13 的 ETag）；由库维护，调用方传入的值被忽略
+	UpdatedAt   int64    `json:"updated_at,omitempty"`   // 由库维护
+}
+
+// errInvalidUserField 表示用户字段越界（信任边界上拒绝，调用方应返回 400）。
+var errInvalidUserField = errors.New("invalid user field")
+
+// validateUserSub 检查来自管理接口的用户字段范围（L0 §11.6 信任边界一次拒绝）。UID/Rev/UpdatedAt 不校验：
+// 它们由库维护，调用方传入的值一律被忽略。
+func validateUserSub(u UserSub, now time.Time) error {
+	switch {
+	case u.MaxDevices < 0 || u.MaxDevices > 64:
+		return fmt.Errorf("%w: max_devices %d out of range 0..64", errInvalidUserField, u.MaxDevices)
+	case u.BwBps < 0:
+		return fmt.Errorf("%w: bw_bps must be >= 0", errInvalidUserField)
+	case u.PeriodStart < 0 || u.PeriodStart > now.Add(24*time.Hour).Unix():
+		return fmt.Errorf("%w: period_start out of range", errInvalidUserField)
+	case u.Tier != "" && !tierPattern.MatchString(u.Tier):
+		return fmt.Errorf("%w: tier format", errInvalidUserField)
+	case len(u.Classes) > 4:
+		return fmt.Errorf("%w: too many classes", errInvalidUserField)
+	}
+	for _, c := range u.Classes {
+		if !knownClass[c] {
+			return fmt.Errorf("%w: unknown class %q", errInvalidUserField, c)
+		}
+	}
+	return nil
+}
+
+// uid 返回本地用户的计量 uid：优先用库里不可变的 UID；没有（旧数据、测试里直接构造的值）时按 slug 派生。
+func (u UserSub) uid() string {
+	if u.UID != "" {
+		return u.UID
+	}
+	return localUID(u.Slug)
+}
+
+// periodStart 返回计量周期起点：显式设置过（重置流量）用它，否则是创建时刻。
+func (u UserSub) periodStart() int64 {
+	if u.PeriodStart > 0 {
+		return u.PeriodStart
+	}
+	return u.CreatedAt
 }
 
 func (u *UserSub) UnmarshalJSON(data []byte) error {
@@ -234,7 +289,8 @@ type EnsureSubParams struct {
 type SubStore struct {
 	mu            sync.RWMutex
 	dir           string
-	meta          SubMeta
+	meta          SubMeta // meta.UserSubs 只是 users.db 的内存副本（写入时先写库、成功后才改内存）
+	ndb           *nodeDB
 	adminAccounts AdminAccountStore
 	onUsersChange func() // 用户订阅增删改落盘后调用（不持锁）；本地用户配额据此刷新
 
@@ -293,23 +349,54 @@ func NewSubStore(dir string) (*SubStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &SubStore{dir: dir}
-	path := s.metaPath()
-	data, err := os.ReadFile(path)
-	if err == nil {
-		if err := json.Unmarshal(data, &s.meta); err != nil {
-			return nil, fmt.Errorf("parse sub meta: %w", err)
-		}
-		if s.meta.UserSubs == nil {
-			s.meta.UserSubs = make(map[string]UserSub)
-		}
-		return s, nil
-	}
-	if !os.IsNotExist(err) {
+	ndb, err := openNodeDB(dir)
+	if err != nil {
 		return nil, err
 	}
-	s.meta.UserSubs = make(map[string]UserSub)
+	s := &SubStore{dir: dir, ndb: ndb}
+	fail := func(err error) (*SubStore, error) {
+		_ = ndb.Close()
+		return nil, err
+	}
+	path := s.metaPath()
+	var legacy map[string]UserSub
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(data, &s.meta); err != nil {
+			return fail(fmt.Errorf("parse sub meta: %w", err))
+		}
+		legacy = s.meta.UserSubs
+	case !os.IsNotExist(err):
+		return fail(err)
+	}
+	// 旧版本把用户放在 sub_meta.json：首次打开新库时一次性导入（先归档、单事务、可重试）；之后用户只在 users.db。
+	imported, err := ndb.importLegacyUsers(dir, path, legacy)
+	if err != nil {
+		return fail(fmt.Errorf("migrate users: %w", err))
+	}
+	users, err := ndb.loadUsers()
+	if err != nil {
+		return fail(fmt.Errorf("load users: %w", err))
+	}
+	s.meta.UserSubs = users
+	if imported { // 用户已进库：把它们从 sub_meta.json 里去掉（归档副本留在 archive/）
+		s.mu.Lock()
+		err = s.saveLocked()
+		s.mu.Unlock()
+		if err != nil {
+			log.Printf("[EDGE] [WARN] rewrite sub_meta.json after user migration: %v", err)
+		}
+	}
 	return s, nil
+}
+
+// Close 关闭节点库。
+func (s *SubStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	return s.ndb.Close()
 }
 
 func (s *SubStore) metaPath() string { return filepath.Join(s.dir, "sub_meta.json") }
@@ -346,16 +433,25 @@ func (s *SubStore) SetOwnECH(hosts []string, ech string) error {
 			changed = true
 		}
 	}
-	for slug, u := range s.meta.UserSubs {
+	var fixedUsers []UserSub
+	for _, u := range s.meta.UserSubs {
 		fixed, c := s.applyOwnECHLocked(u.Servers)
 		if c {
 			u.Servers = fixed
-			s.meta.UserSubs[slug] = u
-			changed = true
+			fixedUsers = append(fixedUsers, u)
 		}
 	}
 	var err error
-	if changed {
+	if len(fixedUsers) > 0 { // 先写库（一个事务），成功后才改内存副本
+		var stored []UserSub
+		if stored, err = s.ndb.putUsers(fixedUsers); err == nil {
+			for _, u := range stored {
+				s.meta.UserSubs[u.Slug] = u
+			}
+			changed = true
+		}
+	}
+	if err == nil && changed {
 		if err = s.saveLocked(); err == nil {
 			err = s.writeClientSubLocked()
 		}
@@ -507,7 +603,9 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 }
 
 func (s *SubStore) saveLocked() error {
-	data, err := json.MarshalIndent(s.meta, "", "  ")
+	m := s.meta
+	m.UserSubs = nil // 用户在 users.db，不再写进 sub_meta.json
+	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -623,6 +721,9 @@ func (s *SubStore) upsertUserSub(sub UserSub) error {
 	if (adminSlug != "" && sub.Slug == adminSlug) || (s.meta.AdminSlug != "" && sub.Slug == s.meta.AdminSlug) {
 		return fmt.Errorf("slug %q conflicts with admin subscription", sub.Slug)
 	}
+	if err := validateUserSub(sub, time.Now()); err != nil {
+		return err
+	}
 	if sub.CreatedAt == 0 {
 		sub.CreatedAt = time.Now().Unix()
 	}
@@ -634,17 +735,12 @@ func (s *SubStore) upsertUserSub(sub UserSub) error {
 	}
 
 	sub.Signature = "" // 已废弃（C5 §5）
-	// 落盘失败必须回滚内存，否则之后一次成功写盘会把这条失败的记录一并写进去（重启后复活）
-	prev, hadPrev := s.meta.UserSubs[sub.Slug]
-	s.meta.UserSubs[sub.Slug] = sub
-	if err := s.saveLocked(); err != nil {
-		if hadPrev {
-			s.meta.UserSubs[sub.Slug] = prev
-		} else {
-			delete(s.meta.UserSubs, sub.Slug)
-		}
+	// 先写库：失败则内存副本不变（不会出现“内存里有、重启后消失”或相反）。库沿用已有用户的 uid，新用户在此生成。
+	stored, err := s.ndb.putUser(sub)
+	if err != nil {
 		return err
 	}
+	s.meta.UserSubs[stored.Slug] = stored
 	return nil
 }
 
@@ -706,15 +802,13 @@ func (s *SubStore) deleteUserSub(slug string) error {
 	if s.meta.UserSubs == nil {
 		return nil
 	}
-	prev, hadPrev := s.meta.UserSubs[slug]
-	delete(s.meta.UserSubs, slug)
-	if err := s.saveLocked(); err != nil {
-		// 落盘失败回滚内存，保持与磁盘一致
-		if hadPrev {
-			s.meta.UserSubs[slug] = prev
-		}
+	if _, ok := s.meta.UserSubs[slug]; !ok {
+		return nil
+	}
+	if err := s.ndb.deleteUser(slug); err != nil { // 先写库，失败则内存副本不变
 		return err
 	}
+	delete(s.meta.UserSubs, slug)
 	return nil
 }
 
@@ -937,6 +1031,7 @@ func BootstrapSubscription(cfg ServerConfig, cert *tls.Certificate) (*SubStore, 
 		log.Printf("[EDGE] [WARN] config key \"ech\" is set but this node has no ECH private key (ech_enabled=false); it is ignored and not published")
 	}
 	if err := store.SetOwnECH([]string{cfg.Domain, cfg.AdvertiseHost, host, cfg.IP}, cfg.echConfigList); err != nil {
+		_ = store.Close()
 		return nil, "", fmt.Errorf("apply ECH to subscription: %w", err)
 	}
 	if err := store.Ensure(EnsureSubParams{
@@ -951,6 +1046,7 @@ func BootstrapSubscription(cfg ServerConfig, cert *tls.Certificate) (*SubStore, 
 		AltPorts:    altPorts,
 		ECH:         cfg.ECH,
 	}); err != nil {
+		_ = store.Close()
 		return nil, "", err
 	}
 

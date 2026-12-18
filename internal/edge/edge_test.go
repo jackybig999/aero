@@ -286,7 +286,7 @@ func TestSubscriptionStoreAndSigning(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	store, err := NewSubStore(tmpDir)
+	store, err := newSubStoreT(t, tmpDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestAdminHandlerAndTokenSync(t *testing.T) {
 
 	v := NewValidator()
 	ts, _ := OpenTokenStore(tmpDir, v)
-	ss, _ := NewSubStore(tmpDir)
+	ss, _ := newSubStoreT(t, tmpDir)
 
 	admin := NewAdminHandler(testConsoleKey, v, ts, ss)
 
@@ -2658,7 +2658,7 @@ func TestPrecompiledTemplatesInitialized(t *testing.T) {
 // Gate 1: GET /sub/superadmin returns 404 with no token; correct node secret returns 200.
 func TestPhase2Gate1SuperadminBlocked(t *testing.T) {
 	tmpDir := t.TempDir()
-	store, err := NewSubStore(tmpDir)
+	store, err := newSubStoreT(t, tmpDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4135,7 +4135,7 @@ func generateTestCertPEMForEdge(t *testing.T, domain, org string) (certPEM, keyP
 
 func TestEdge_M2_AdminSub_PermanentAndUnlimited(t *testing.T) {
 	dataDir := t.TempDir()
-	store, err := NewSubStore(dataDir)
+	store, err := newSubStoreT(t, dataDir)
 	if err != nil {
 		t.Fatalf("NewSubStore: %v", err)
 	}
@@ -4215,7 +4215,7 @@ func TestEdge_M2_AdminSub_PermanentAndUnlimited(t *testing.T) {
 
 func TestEdge_M2_UserSub_NormalAndQuotaEnforcement(t *testing.T) {
 	dataDir := t.TempDir()
-	store, err := NewSubStore(dataDir)
+	store, err := newSubStoreT(t, dataDir)
 	if err != nil {
 		t.Fatalf("NewSubStore: %v", err)
 	}
@@ -4300,7 +4300,7 @@ func TestEdge_M2_UserSub_NormalAndQuotaEnforcement(t *testing.T) {
 
 func TestEdge_M2_UserSub_ExpiryEnforcement(t *testing.T) {
 	dataDir := t.TempDir()
-	store, err := NewSubStore(dataDir)
+	store, err := newSubStoreT(t, dataDir)
 	if err != nil {
 		t.Fatalf("NewSubStore: %v", err)
 	}
@@ -4335,7 +4335,7 @@ func TestEdge_M2_UserSub_ExpiryEnforcement(t *testing.T) {
 
 func TestEdge_M2_UserSub_SecurityPathTraversal(t *testing.T) {
 	dataDir := t.TempDir()
-	store, _ := NewSubStore(dataDir)
+	store, _ := newSubStoreT(t, dataDir)
 	handler := &SubHandler{Store: store}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/sub/", func(w http.ResponseWriter, r *http.Request) {
@@ -4365,7 +4365,7 @@ func TestEdge_M2_UserSub_SecurityPathTraversal(t *testing.T) {
 
 func TestEdge_M2_AdminSubsAPI_QuotaIngestion(t *testing.T) {
 	dataDir := t.TempDir()
-	subStore, err := NewSubStore(dataDir)
+	subStore, err := newSubStoreT(t, dataDir)
 	if err != nil {
 		t.Fatalf("NewSubStore: %v", err)
 	}

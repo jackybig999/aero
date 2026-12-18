@@ -43,7 +43,7 @@ func serverTransports(t *testing.T, body []byte) [][]string {
 // 它由程序决定，不写入 sub_meta.json，所以旧版本留下的元数据升级后也会带上。
 func TestSubscriptionOutputsDeclareTransports(t *testing.T) {
 	dir := t.TempDir()
-	store, err := NewSubStore(dir)
+	store, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestSubscriptionOutputsDeclareTransports(t *testing.T) {
 	}
 
 	// 旧元数据（没有 transports）重新载入后，输出仍然带上。
-	store2, err := NewSubStore(dir)
+	store2, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}

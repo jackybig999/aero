@@ -17,7 +17,7 @@ import (
 
 func TestAtomicStoreWritesConcurrentAndFailurePreservesOld(t *testing.T) {
 	dir := t.TempDir()
-	ss, err := NewSubStore(dir)
+	ss, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}

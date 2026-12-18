@@ -20,7 +20,7 @@ func newSubExpiryAdmin(t *testing.T) (*AdminHandler, *Validator) {
 	if err != nil {
 		t.Fatalf("OpenTokenStore: %v", err)
 	}
-	ss, err := NewSubStore(dir)
+	ss, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatalf("NewSubStore: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestSubExpiryStartupSyncRefreshesAndRemovesTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTokenStore: %v", err)
 	}
-	ss, err := NewSubStore(dir)
+	ss, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatalf("NewSubStore: %v", err)
 	}

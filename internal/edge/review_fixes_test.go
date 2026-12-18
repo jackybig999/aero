@@ -39,14 +39,30 @@ func breakWrites(t *testing.T, dir string) (restore func()) {
 	}
 }
 
+// breakUserWrites 让节点库的写入失败（关闭库连接）；restore 重新打开。用户数据在 users.db，
+// 所以用户相关的“写失败回滚”回归测试改为破坏库，而不是移走目录（目录被移走后已打开的库文件仍可写）。
+func breakUserWrites(t *testing.T, s *SubStore, dir string) (restore func()) {
+	t.Helper()
+	if err := s.ndb.Close(); err != nil {
+		t.Fatalf("close node db: %v", err)
+	}
+	return func() {
+		ndb, err := openNodeDB(dir)
+		if err != nil {
+			t.Fatalf("reopen node db: %v", err)
+		}
+		s.ndb = ndb
+	}
+}
+
 // 回归（E2-2）：落盘失败必须回滚内存，否则之后一次成功写盘会把失败那条一起写进 sub_meta.json。
 func TestSubStoreUpsertRollsBackOnSaveFailure(t *testing.T) {
 	dir := t.TempDir()
-	s, err := NewSubStore(dir)
+	s, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restore := breakWrites(t, dir)
+	restore := breakUserWrites(t, s, dir)
 	if err := s.UpsertUserSub(UserSub{Slug: "failed01", Username: "failed", Token: "t1"}); err == nil {
 		t.Fatal("Upsert must fail when disk write fails")
 	}
@@ -57,7 +73,7 @@ func TestSubStoreUpsertRollsBackOnSaveFailure(t *testing.T) {
 	if err := s.UpsertUserSub(UserSub{Slug: "okay0001", Username: "okay", Token: "t2"}); err != nil {
 		t.Fatalf("second upsert: %v", err)
 	}
-	re, err := NewSubStore(dir)
+	re, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,11 +87,11 @@ func TestSubStoreUpsertRollsBackOnSaveFailure(t *testing.T) {
 
 func TestSubStoreUpsertRollbackRestoresPrevious(t *testing.T) {
 	dir := t.TempDir()
-	s, _ := NewSubStore(dir)
+	s, _ := newSubStoreT(t, dir)
 	if err := s.UpsertUserSub(UserSub{Slug: "u0000001", Username: "u", Token: "old"}); err != nil {
 		t.Fatal(err)
 	}
-	restore := breakWrites(t, dir)
+	restore := breakUserWrites(t, s, dir)
 	defer restore()
 	if err := s.UpsertUserSub(UserSub{Slug: "u0000001", Username: "u", Token: "new"}); err == nil {
 		t.Fatal("expected save failure")
@@ -87,11 +103,11 @@ func TestSubStoreUpsertRollbackRestoresPrevious(t *testing.T) {
 
 func TestSubStoreDeleteRollsBackOnSaveFailure(t *testing.T) {
 	dir := t.TempDir()
-	s, _ := NewSubStore(dir)
+	s, _ := newSubStoreT(t, dir)
 	if err := s.UpsertUserSub(UserSub{Slug: "keep0001", Username: "keep", Token: "t"}); err != nil {
 		t.Fatal(err)
 	}
-	restore := breakWrites(t, dir)
+	restore := breakUserWrites(t, s, dir)
 	if err := s.DeleteUserSub("keep0001"); err == nil {
 		t.Fatal("Delete must fail when disk write fails")
 	}
@@ -99,7 +115,7 @@ func TestSubStoreDeleteRollsBackOnSaveFailure(t *testing.T) {
 		t.Fatal("failed delete removed the entry from memory but not from disk")
 	}
 	restore()
-	re, _ := NewSubStore(dir)
+	re, _ := newSubStoreT(t, dir)
 	if _, ok := re.GetUserSub("keep0001"); !ok {
 		t.Fatal("entry lost after reload")
 	}
@@ -142,7 +158,7 @@ func newAdminTestRig(t *testing.T) (*AdminHandler, *Validator, *TokenStore, *Sub
 	if err != nil {
 		t.Fatal(err)
 	}
-	ss, err := NewSubStore(dir)
+	ss, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +262,7 @@ func newConsoleRig(t *testing.T) (*ConsoleHandler, *Validator, *SubStore, string
 	if err != nil {
 		t.Fatal(err)
 	}
-	ss, err := NewSubStore(dir)
+	ss, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}

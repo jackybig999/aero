@@ -52,7 +52,7 @@
 - 私有部署（只装 edge 或 client）完全不需要中台的任何库。
 
 **表（草案；`PRAGMA user_version` 迁移，同 `usage.go` 的写法）**
-- `users(uid PK, username UNIQUE, slug UNIQUE, token, tier, classes, enabled, max_devices, bw_bps, expire_at, traffic_limit_bytes, period_start, created_at, updated_at)`；`servers` 列存订阅里本节点条目（JSON，沿用 `SubServer`）。
+- `users(uid PK, username（**不加 UNIQUE**：旧版本允许同名用户，slug=用户名+订阅码才唯一，迁移不能因历史重名失败；用户名唯一性在接口层对新建/改名强制，EDGE_USER_EXISTS）, slug UNIQUE, token, tier, classes, enabled, max_devices, bw_bps, expire_at, traffic_limit_bytes, period_start, created_at, updated_at)`；`servers` 列存订阅里本节点条目（JSON，沿用 `SubServer`）。
 - 计量三张表原样并入：`usage(uid, iss, period_start, bytes_up, bytes_down, seq UNIQUE, PK(uid,period_start))`、`usage_meta(k,v)`、`period_usage(uid PK, window_start, bytes)`。**C6 契约不变**（`seq` 游标、按 `node_id+uid+period_start` 幂等覆盖、清理水位都保留）。
 - `meta(key, value)`：库版本、迁移记录、节点 `instance_id`（ADR-0032）。
 - **流量限额与用量放在一起的好处**：用户列表的"已用/上限/百分比"是 `users LEFT JOIN period_usage` 一条查询；`usage`/`period_usage` 以 uid 为键、**不加外键**（中台账户 `iss=sub` 在节点没有 `users` 行，但同样要计量）。
@@ -66,9 +66,14 @@
 
 **迁移（首次以 2.1.0 启动）**
 1. `users.db` 不存在时执行，**单个事务**导入：`sub_meta.json` 的 `UserSubs`、`tokens.json`、以及 `usage.db`（`ATTACH` 后逐表复制，**保留 `seq` 与清理水位**，C6 游标不回退、中台已拉取的不会重复）；`meta` 记 `migrated_from=…@<hash>`。幂等：再次启动不重复导入。
-2. 导入前把 `sub_meta.json`、`tokens.json`、`usage.db`（含 `-wal/-shm`）复制到 `<data_dir>/archive/pre-2.1.0-<时间戳>/`（PROJECT_RULES"破坏性变更先归档"），导入失败回滚、旧文件原样保留、节点继续用旧文件启动并报错。
+2. 导入前把 `sub_meta.json`、`tokens.json`、`usage.db`（含 `-wal/-shm`）复制到 `<data_dir>/archive/pre-2.1.0-<内容摘要>/`（目录名用内容摘要：失败后重试复用同一份，不堆多份；**第 2a-1 块已实现 sub_meta.json 部分**）（PROJECT_RULES"破坏性变更先归档"），导入失败回滚、旧文件原样保留、节点继续用旧文件启动并报错。
 3. 迁移后 `sub_meta.json` 只保留**节点自身的订阅文档**（节点列表、ECH 等，管理员订阅用），不再放用户；`tokens.json` 里与本地用户重复的条目由 `users.db` 取代，**其他来源的 token 条目（例如 CLI 添加的）是否存在、如何归并，实施第 2 步先查清再定**（现在未核对）。
-4. **降级代价（要写进发布说明）**：回到 2.0.x 时，2.1.0 期间新建/修改的本地用户**与新增的计量**不会带回（旧版会从归档的 `usage.db` 继续，中台那一段计量会有缺口）；回滚用升级前备份（`aero update` 前的 `restore.sh` 备份已包含数据目录，须确认）。不做"写回 JSON"的双写，避免两个真相源。
+4. **降级与再升级（要写进发布说明；2a-1 复审补充）**：
+   - 回到 2.0.x **必须连同 `sub_meta.json` 一起从升级前备份（`restore.sh`）或 `archive/pre-2.1.0-*/` 恢复**。只换二进制：2.0.x 看不到本地用户，但 `tokens.json` 里的用户 token 仍然有效——这些用户能连上却**不受流量限额约束**（因为限额来自看不到的 `user_subs`）。这是已知风险，所以发布说明与 `aero update` 的降级提示都要写明。
+   - 降回 2.0.x 期间新增的用户写在 2.0.x 的 `sub_meta.json`；再次升级时**不会**导入（标记已存在，导入会让已在新版删除的用户复活），节点会**先归档**这份文件并在日志里 WARN 条数，运维可据此在控制台重建。
+   - `users.db` 被误删而 `archive/` 还在：启动时 WARN，提示从归档恢复。
+   - `archive/` 里是明文 token（0700 目录、0600 文件）：运维说明要提醒确认迁移无误后自行清理。
+   - 原降级代价说明：回到 2.0.x 时，2.1.0 期间新建/修改的本地用户**与新增的计量**不会带回（旧版会从归档的 `usage.db` 继续，中台那一段计量会有缺口）；回滚用升级前备份（`aero update` 前的 `restore.sh` 备份已包含数据目录，须确认）。不做"写回 JSON"的双写，避免两个真相源。
 
 ### D5 自动化
 - 到期/流量用尽：已由执行器 5 秒内断开（ADR-0022 #11）；界面显示状态。
@@ -111,8 +116,8 @@
 | 部分 | 内容 | 状态 |
 |---|---|---|
 | 1 | **契约**：C13 1.1.0（追加部分为 draft，待用户确认定稿）/ C7 1.2.0 / C14 0.2.0 / errors / token.md / C4 / ADR-0010 订正 / readiness | **已写，Opus 复审问题已处理（待用户确认后提交）** |
-| 2 | **节点库**：先查 `tokens.json` 里非本地用户条目；`users.db`（用户 + 并入计量）+ 迁移（归档、回滚、`seq` 不回退）+ `instance_id` + 状态里的身份字段（中台留口） | 待做 |
-| 3 | **用户接口**：列表/汇总/PATCH/重置/踢下线/换链接/批量/user-defaults；`/admin/v1/*` 接受会话 token；C7 与旧控制台路径改调同一函数；403/412/428 契约测试 | 待做 |
+| 2 | **节点库**，分三块：**2a-1** `users.db` 的用户表 + 从 `sub_meta.json` 迁移（归档、单事务、可重试、uid 沿用）；**2a-2** `tokens.json` 并入（先查清：`default` 引导 token、`user:<slug>` 镜像、旧 `/admin/subs` 推送写入的用户）；**2b** `usage.db` 并入（`seq`/清理水位不回退）+ `instance_id` + 状态里的身份字段（中台留口） | 2a-1 已实现，待复审与提交 |
+| 3 | **用户接口**：列表/汇总/PATCH/重置/踢下线/换链接/批量/user-defaults；**必须先定“旧 `/admin/subs` 全量推送 vs 节点侧字段”的合并语义**（2a-1 复审：现在 upsert 是整条覆盖，一旦 `Disabled/MaxDevices/BwBps/Tier/Classes/PeriodStart` 开始被执行，中台全量推送会把它们清零；方案：推送只覆盖中台拥有的字段 token/expireAt/限额/servers，节点拥有的字段保持，PATCH 才能改）；`/admin/v1/*` 接受会话 token；C7 与旧控制台路径改调同一函数；403/412/428 契约测试 | 待做 |
 | 4 | **在线与实时速度**：每 uid 滚动计数（先核对 `sessions_by_uid` 的位置，避免重复计数） | 待做 |
 | 5 | **控制台·用户页**：六个统计、表格、抽屉、二维码、批量、一行创建 | 待做 |
 | 6 | **控制台·其余页**：总览、出站与路由、游戏与分流、节点设置、账号与安全；浏览器手测 | 待做 |

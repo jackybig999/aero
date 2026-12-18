@@ -6,6 +6,7 @@ package edge
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -164,6 +165,10 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 			oldToken = prev.Token
 		}
 		if err := h.subStore.UpsertUserSub(item); err != nil {
+			if errors.Is(err, errInvalidUserField) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			http.Error(w, "upsert failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}

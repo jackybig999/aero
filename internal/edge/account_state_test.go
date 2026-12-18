@@ -883,7 +883,7 @@ func (h *localQuotaHarness) use(t *testing.T, slug string, n int64) {
 
 // 本地用户（控制台）配额：真实计量达到上限后新连接 403、已有连接被执行器选中断开；删除上限后恢复。
 func TestLocalUserQuotaEnforcedFromMeter(t *testing.T) {
-	store, err := NewSubStore(t.TempDir())
+	store, err := newSubStoreT(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -899,11 +899,11 @@ func TestLocalUserQuotaEnforcedFromMeter(t *testing.T) {
 		t.Fatalf("local user rejected: %d", rec.Code)
 	}
 	h.use(t, "loc123456", 999)
-	if used, metered, over := h.srv.localQuota(UserSub{Slug: "loc123456"}); !metered || used != 999 || over {
+	if used, metered, over := h.srv.localQuota(mustUser(t, store, "loc123456")); !metered || used != 999 || over {
 		t.Fatalf("under limit: used=%d metered=%v over=%v", used, metered, over)
 	}
 	h.use(t, "loc123456", 1)
-	if _, _, over := h.srv.localQuota(UserSub{Slug: "loc123456"}); !over {
+	if _, _, over := h.srv.localQuota(mustUser(t, store, "loc123456")); !over {
 		t.Fatal("local quota not exceeded at limit")
 	}
 	if qs.tokenStillValid("tok_local1") {
@@ -1027,4 +1027,14 @@ func TestPeriodUsageConsistentWithConcurrentFlush(t *testing.T) {
 		}
 		last = n
 	}
+}
+
+// mustUser 取出库里已存的用户（带库里不可变的 uid；直接构造的 UserSub 没有 uid，会按 slug 派生出另一个值）。
+func mustUser(t *testing.T, s *SubStore, slug string) UserSub {
+	t.Helper()
+	u, ok := s.GetUserSub(slug)
+	if !ok {
+		t.Fatalf("user %s not found", slug)
+	}
+	return u
 }

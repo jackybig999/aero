@@ -257,8 +257,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	constructed := false
+	var openedSubStore *SubStore // 构造中途失败时关闭节点库（Server 构造成功后由 Close 关）
 	defer func() {
 		if !constructed {
+			if openedSubStore != nil {
+				_ = openedSubStore.Close()
+			}
 			_ = lock.release()
 		}
 	}()
@@ -412,6 +416,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap subscription: %w", err)
 	}
+	openedSubStore = subStore
 	if err := persistServerConfig(cfg.ConfigPath, fullConfigUpdates(cfg)); err != nil {
 		log.Printf("[EDGE] [WARN] persist config: %v", err)
 	}
@@ -692,7 +697,7 @@ func (s *Server) localQuota(u UserSub) (used int64, metered, over bool) {
 	if s == nil || s.accounts == nil || s.quicServer == nil {
 		return 0, false, false
 	}
-	uid := localUID(u.Slug)
+	uid := u.uid()
 	over = errors.Is(s.accounts.Check(uid, ""), ErrQuotaExceeded)
 	if m := s.quicServer.usageMeter.Load(); m != nil {
 		n, ok, err := m.PeriodUsed(uid)
@@ -1111,6 +1116,11 @@ func (s *Server) Close() {
 	}
 	if s.cfg.ObfsPassword != "" {
 		RegisterFallbackPasswords(s.cfg.ObfsPassword, nil)
+	}
+	if s.subStore != nil { // 最后关节点库：此时 HTTP 与 QUIC 都已停，不会再有读写
+		if err := s.subStore.Close(); err != nil {
+			log.Printf("[EDGE] [WARN] close node db: %v", err)
+		}
 	}
 	if s.instanceLock != nil {
 		if err := s.instanceLock.release(); err != nil {

@@ -454,7 +454,7 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 // unmarshaling with both snake_case and camelCase fields for traffic limits.
 func TestAdversarial_AdminSubsAPI_DualFieldCompatibility(t *testing.T) {
 	dataDir := t.TempDir()
-	subStore, err := NewSubStore(dataDir)
+	subStore, err := newSubStoreT(t, dataDir)
 	if err != nil {
 		t.Fatalf("NewSubStore: %v", err)
 	}

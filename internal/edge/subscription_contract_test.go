@@ -72,7 +72,7 @@ func assertSubConforms(t *testing.T, body []byte) {
 
 // 管理员订阅与用户订阅都符合 C5（含不再输出 signature 与 ech_config）。
 func TestSubscriptionDocumentsConformToC5(t *testing.T) {
-	store, err := NewSubStore(t.TempDir())
+	store, err := newSubStoreT(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

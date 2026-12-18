@@ -57,7 +57,7 @@ func userServers(t *testing.T, s *SubStore, slug string) map[string]SubServer {
 func TestSubECH_NoKeysClearsStaleOwnECHButKeepsOtherNodes(t *testing.T) {
 	dir := t.TempDir()
 	writeStaleSubMeta(t, dir)
-	s, err := NewSubStore(dir)
+	s, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +88,22 @@ func TestSubECH_NoKeysClearsStaleOwnECHButKeepsOtherNodes(t *testing.T) {
 				t.Fatalf("%s 里还留着旧的 ech 值 %s", f, stale)
 			}
 		}
-		if f == "sub_meta.json" && !strings.Contains(string(b), "OTHER_NODE_ECH") {
-			t.Fatalf("%s 里别的节点的 ech 不应被删", f)
-		}
+	}
+	// 用户订阅已迁入 users.db：纠正必须落库——重新打开后本节点条目仍是清空的，别的节点的条目原样保留。
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	re, err := newSubStoreT(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer re.Close()
+	persisted := userServers(t, re, "alice123456")
+	if persisted["own"].ECH != "" || persisted["own2"].ECH != "" {
+		t.Fatalf("纠正没有落库: own=%q own2=%q", persisted["own"].ECH, persisted["own2"].ECH)
+	}
+	if persisted["other"].ECH != "OTHER_NODE_ECH" {
+		t.Fatalf("别的节点的 ech 在库里被改了: %q", persisted["other"].ECH)
 	}
 }
 
@@ -98,7 +111,7 @@ func TestSubECH_NoKeysClearsStaleOwnECHButKeepsOtherNodes(t *testing.T) {
 func TestSubECH_WithKeysPublishesCurrentConfigForOwnEntriesOnly(t *testing.T) {
 	dir := t.TempDir()
 	writeStaleSubMeta(t, dir)
-	s, err := NewSubStore(dir)
+	s, err := newSubStoreT(t, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +178,7 @@ func TestSubECH_ServerWiringIgnoresConfigStringWithoutKeys(t *testing.T) {
 // 中台在 SetOwnECH 之后推送带失效 ech 的本节点条目（含只写 IP 的条目）：落盘原值不动，但所有面向客户端的输出都被纠正；
 // 管理员订阅输出同样被纠正；别的节点的条目不碰。
 func TestSubECH_PushedUserSubAndAdminDocumentAreCorrectedOnOutput(t *testing.T) {
-	s, err := NewSubStore(t.TempDir())
+	s, err := newSubStoreT(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

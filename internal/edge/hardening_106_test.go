@@ -72,7 +72,7 @@ func TestSubLimiterBucketsIPv6By64(t *testing.T) {
 	globalSubIPLimiter = &subIPLimiter{buckets: make(map[string]*rate.Limiter)}
 	t.Cleanup(func() { globalSubIPLimiter = orig })
 
-	store, err := NewSubStore(t.TempDir())
+	store, err := newSubStoreT(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestSubLimiterBucketsIPv6By64(t *testing.T) {
 
 // 未命中的 /sub/ 路径：状态码仍是 404（订阅客户端只看状态码），正文是伪装页而不是 Go 默认的 “404 page not found”。
 func TestSubNotFoundServesCoverBody(t *testing.T) {
-	store, err := NewSubStore(t.TempDir())
+	store, err := newSubStoreT(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestSubScannerRejectionsServeCoverBody(t *testing.T) {
 	globalSubIPLimiter = &subIPLimiter{buckets: make(map[string]*rate.Limiter)}
 	t.Cleanup(func() { globalSubIPLimiter = orig })
 
-	store, err := NewSubStore(t.TempDir())
+	store, err := newSubStoreT(t, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

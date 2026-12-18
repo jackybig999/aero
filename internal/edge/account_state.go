@@ -494,8 +494,8 @@ func localAccountEntries(subs []UserSub) []*accountEntry {
 		if u.Slug == "" || u.Token == "" {
 			continue
 		}
-		e := &accountEntry{UID: localUID(u.Slug), State: acctActive, ExpireAt: u.ExpireAt}
-		e.Quota.LimitBytes, e.Quota.WindowStart = -1, u.CreatedAt
+		e := &accountEntry{UID: u.uid(), State: acctActive, ExpireAt: u.ExpireAt}
+		e.Quota.LimitBytes, e.Quota.WindowStart = -1, u.periodStart()
 		if u.TrafficLimitBytes > 0 {
 			e.Quota.LimitBytes = u.TrafficLimitBytes
 		}
