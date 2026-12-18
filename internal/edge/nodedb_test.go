@@ -421,7 +421,7 @@ func TestAdminSubsRejectsUntrustedFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	validator := NewValidator()
-	tokenStore, err := OpenTokenStore(dir, validator)
+	tokenStore, err := openTokenStoreT(t, dir, validator)
 	if err != nil {
 		t.Fatal(err)
 	}

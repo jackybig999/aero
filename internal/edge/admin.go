@@ -152,6 +152,33 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// 凭据冲突也整批先校验（不能前几条已落库、后一条才 400）：与主人 token 同字符串、与别的用户（含本批里的别人）同 token。
+	batchTokens := make(map[string]string, len(toProcess))
+	for _, item := range toProcess {
+		if item.Slug == "" {
+			continue
+		}
+		if err := validateUserSub(item, time.Now()); err != nil { // 字段范围也整批先校验，不部分写入
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if item.Token == "" {
+			continue
+		}
+		if h.tokenStore != nil && h.tokenStore.HasOwnerToken(item.Token) {
+			http.Error(w, "token collides with an owner token", http.StatusBadRequest)
+			return
+		}
+		if h.subStore.tokenUsedByOther(item.Token, item.Slug) {
+			http.Error(w, "token already belongs to another user", http.StatusBadRequest)
+			return
+		}
+		if other, dup := batchTokens[item.Token]; dup && other != item.Slug {
+			http.Error(w, "duplicate token in request", http.StatusBadRequest)
+			return
+		}
+		batchTokens[item.Token] = item.Slug
+	}
 
 	synced := 0
 	for _, item := range toProcess {
@@ -179,12 +206,9 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 				http.Error(w, "mount token failed: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if oldToken != "" && oldToken != item.Token {
-				if err := h.revokeToken(oldToken); err != nil {
-					http.Error(w, "revoke old token failed: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
+		}
+		if oldToken != "" && oldToken != item.Token { // 换 token（含推送清空 token）：旧 token 立即撤销，不留到重启
+			h.revokeToken(oldToken)
 		}
 		synced++
 	}
@@ -196,12 +220,7 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 func (h *AdminHandler) mountSubToken(item UserSub) error {
 	now := time.Now()
 	if item.ExpireAt > 0 && item.ExpireAt <= now.Unix() {
-		if h.tokenStore != nil {
-			return h.tokenStore.Remove(item.Token)
-		}
-		if h.validator != nil {
-			h.validator.RemoveToken(item.Token)
-		}
+		h.revokeToken(item.Token)
 		return nil
 	}
 	ttl := 365 * 24 * time.Hour
@@ -222,15 +241,15 @@ func (h *AdminHandler) mountSubToken(item UserSub) error {
 	return nil
 }
 
-// revokeToken 撤销 token：优先走持久化存储（写盘失败返回错误且内存已回滚），否则只改内存校验器。
-func (h *AdminHandler) revokeToken(token string) error {
+// revokeToken 撤销用户 token（用户 token 不落库，只改内存；不会失败）。
+func (h *AdminHandler) revokeToken(token string) {
 	if h.tokenStore != nil {
-		return h.tokenStore.Remove(token)
+		h.tokenStore.RemoveUser(token)
+		return
 	}
 	if h.validator != nil {
 		h.validator.RemoveToken(token)
 	}
-	return nil
 }
 
 func (h *AdminHandler) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
@@ -243,16 +262,15 @@ func (h *AdminHandler) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "slug required", http.StatusBadRequest)
 		return
 	}
-	if sub, ok := h.subStore.GetUserSub(slug); ok && sub.Token != "" {
-		// token 撤销失败（落盘错误）时不删订阅，否则重启后被删 token 复活
-		if err := h.revokeToken(sub.Token); err != nil {
-			http.Error(w, "revoke token failed: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-	}
+	sub, had := h.subStore.GetUserSub(slug)
+	// 先删用户行（库）：失败则整体不变（token 仍有效、用户仍在）。用户 token 由用户行推导，行没了就撤销内存里的 token；
+	// 反过来先撤 token 再删行，删行失败会留下“用户在、token 被撤”的半状态，重启后 token 又被推导回来。
 	if err := h.subStore.DeleteUserSub(slug); err != nil {
 		http.Error(w, "delete failed: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if had && sub.Token != "" {
+		h.revokeToken(sub.Token)
 	}
 	writeJSON(w, map[string]any{"ok": true, "deleted_slug": slug})
 }

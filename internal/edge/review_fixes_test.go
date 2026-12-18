@@ -121,32 +121,47 @@ func TestSubStoreDeleteRollsBackOnSaveFailure(t *testing.T) {
 	}
 }
 
-// 回归（E2-3）：TokenStore 写盘失败必须回滚内存。
+// 回归（E2-3）：TokenStore 落库失败必须回滚内存；用户 token 不落库，所以不受影响（用库触发器注入失败）。
 func TestTokenStoreAddRemoveRollbackOnSaveFailure(t *testing.T) {
 	dir := t.TempDir()
 	v := NewValidator()
-	ts, err := OpenTokenStore(dir, v)
+	ts, err := openTokenStoreT(t, dir, v)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restore := breakWrites(t, dir)
+	trig := func(name, when string) {
+		t.Helper()
+		if _, err := ts.ndb.db.Exec(`CREATE TRIGGER ` + name + ` BEFORE ` + when + ` ON tokens BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	untrig := func(name string) {
+		t.Helper()
+		if _, err := ts.ndb.db.Exec(`DROP TRIGGER ` + name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trig("f_ins", "INSERT")
 	if err := ts.Add("tok_fail", "x", time.Hour); err == nil {
-		t.Fatal("Add must fail when disk write fails")
+		t.Fatal("Add must fail when the db write fails")
 	}
 	if v.Validate("tok_fail") {
 		t.Fatal("token that failed to persist is live in memory")
 	}
-	restore()
+	// 用户 token 不落库：库写入坏了也能登记（它由用户行推导，重启后由同步重新挂上）
+	if err := ts.Add("tok_user", "user:u1", time.Hour); err != nil {
+		t.Fatalf("user token must not depend on the tokens table: %v", err)
+	}
+	untrig("f_ins")
 	if err := ts.Add("tok_ok", "x", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	restore = breakWrites(t, dir)
-	defer restore()
+	trig("f_del", "DELETE")
 	if err := ts.Remove("tok_ok"); err == nil {
-		t.Fatal("Remove must fail when disk write fails")
+		t.Fatal("Remove must fail when the db write fails")
 	}
 	if !v.Validate("tok_ok") {
-		t.Fatal("token removed in memory although the disk still holds it (would resurrect on restart)")
+		t.Fatal("token removed in memory although the db still holds it (would resurrect on restart)")
 	}
 }
 
@@ -154,7 +169,7 @@ func newAdminTestRig(t *testing.T) (*AdminHandler, *Validator, *TokenStore, *Sub
 	t.Helper()
 	dir := t.TempDir()
 	v := NewValidator()
-	ts, err := OpenTokenStore(dir, v)
+	ts, err := openTokenStoreT(t, dir, v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,24 +218,29 @@ func TestAdminUpsertSameSlugRevokesOldToken(t *testing.T) {
 	}
 }
 
-// 回归（E2-3）：撤销 token 失败时不得删订阅，返回 500。
-func TestAdminDeleteSubKeepsSubWhenTokenRevokeFails(t *testing.T) {
-	h, v, _, ss, dir := newAdminTestRig(t)
+// 回归（E2-3，2a-2 改写）：删用户行失败时整体不变——订阅还在、token 仍有效，返回 500；恢复后删除成功且 token 立即失效。
+// （用户 token 不落库、撤销不会失败，所以顺序改为先删行再撤销：反过来会留下“用户在、token 被撤”的半状态，重启后 token 又被推导回来。）
+func TestAdminDeleteSubKeepsSubWhenDeleteFails(t *testing.T) {
+	h, v, _, ss, _ := newAdminTestRig(t)
 	if rec := adminDo(h, http.MethodPost, "/admin/subs", map[string]any{"username": "dave", "slug": "dave123456", "token": "tok_dave"}); rec.Code != 200 {
 		t.Fatalf("upsert = %d", rec.Code)
 	}
-	restore := breakWrites(t, dir)
+	if _, err := ss.ndb.db.Exec(`CREATE TRIGGER f_del BEFORE DELETE ON users BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
 	rec := adminDo(h, http.MethodDelete, "/admin/subs?slug=dave123456", nil)
 	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("delete with failing token store = %d, want 500", rec.Code)
+		t.Fatalf("delete with failing user db = %d, want 500", rec.Code)
 	}
 	if _, ok := ss.GetUserSub("dave123456"); !ok {
-		t.Fatal("subscription deleted although token revoke failed")
+		t.Fatal("subscription disappeared although the db delete failed")
 	}
 	if !v.Validate("tok_dave") {
-		t.Fatal("token changed in memory despite failed persist")
+		t.Fatal("token revoked although the user row is still there")
 	}
-	restore()
+	if _, err := ss.ndb.db.Exec(`DROP TRIGGER f_del`); err != nil {
+		t.Fatal(err)
+	}
 	if rec := adminDo(h, http.MethodDelete, "/admin/subs?slug=dave123456", nil); rec.Code != 200 {
 		t.Fatalf("delete after recovery = %d", rec.Code)
 	}
@@ -258,7 +278,7 @@ func newConsoleRig(t *testing.T) (*ConsoleHandler, *Validator, *SubStore, string
 	t.Helper()
 	dir := t.TempDir()
 	v := NewValidator()
-	ts, err := OpenTokenStore(dir, v)
+	ts, err := openTokenStoreT(t, dir, v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,9 +319,10 @@ func TestConsoleCreateUserDuplicateSlugConflict(t *testing.T) {
 
 // 回归（E3-1）：订阅没写成时，刚签的 token 要撤销。
 func TestConsoleCreateUserUpsertFailureRevokesToken(t *testing.T) {
-	h, v, _, dir := newConsoleRig(t)
-	restore := breakWrites(t, dir)
-	defer restore()
+	h, v, ss, _ := newConsoleRig(t)
+	if _, err := ss.ndb.db.Exec(`CREATE TRIGGER f_ins BEFORE INSERT ON users BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
 	rec := consoleCall(h.handleAPICreateUser, http.MethodPost, "/console/api/users", `{"username":"frank","code":"abc123"}`)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("create with failing sub store = %d", rec.Code)
@@ -311,29 +332,33 @@ func TestConsoleCreateUserUpsertFailureRevokesToken(t *testing.T) {
 	}
 }
 
-// 回归（E2-3）：控制台删用户时撤销 token 失败，返回 500 且不删订阅。
-func TestConsoleDeleteUserKeepsSubWhenTokenRevokeFails(t *testing.T) {
-	h, v, ss, dir := newConsoleRig(t)
+// 回归（E2-3，2a-2 改写）：控制台删用户时删行失败，返回 500，订阅与 token 都保持原样；恢复后删除成功。
+func TestConsoleDeleteUserKeepsSubWhenDeleteFails(t *testing.T) {
+	h, v, ss, _ := newConsoleRig(t)
 	if rec := consoleCall(h.handleAPICreateUser, http.MethodPost, "/console/api/users", `{"username":"gina","code":"abc123"}`); rec.Code != 200 {
 		t.Fatalf("create = %d", rec.Code)
 	}
-	restore := breakWrites(t, dir)
+	if _, err := ss.ndb.db.Exec(`CREATE TRIGGER f_del BEFORE DELETE ON users BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatal(err)
+	}
 	rec := consoleCall(h.handleAPIDeleteUser, http.MethodDelete, "/console/api/users?slug=ginaabc123", "")
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("delete = %d, want 500", rec.Code)
 	}
 	if _, ok := ss.GetUserSub("ginaabc123"); !ok {
-		t.Fatal("subscription deleted although token revoke failed")
+		t.Fatal("subscription deleted although the db delete failed")
 	}
 	if v.Count() != 1 {
 		t.Fatalf("token count = %d, want 1", v.Count())
 	}
-	restore()
+	if _, err := ss.ndb.db.Exec(`DROP TRIGGER f_del`); err != nil {
+		t.Fatal(err)
+	}
 	if rec := consoleCall(h.handleAPIDeleteUser, http.MethodDelete, "/console/api/users?slug=ginaabc123", ""); rec.Code != 200 {
 		t.Fatalf("delete after recovery = %d", rec.Code)
 	}
 	if v.Count() != 0 {
-		t.Fatal("token left after delete")
+		t.Fatalf("token count after delete = %d, want 0", v.Count())
 	}
 }
 

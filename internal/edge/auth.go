@@ -5,9 +5,8 @@ package edge
 
 import (
 	"crypto/rand"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -160,10 +159,10 @@ func GenerateToken() (string, error) {
 }
 
 // ==========================================
-// 2. Token Persistence Store (tokens.json)
+// 2. Token Persistence Store（节点库 users.db 的 tokens 表；原 tokens.json）
 // ==========================================
 
-// TokenRecord represents a persisted token entry
+// TokenRecord 是旧 tokens.json 里的一条记录（只用于一次性迁移与 List 的返回值）。
 type TokenRecord struct {
 	Token     string    `json:"token"`
 	Label     string    `json:"label"`
@@ -176,46 +175,80 @@ type tokenFileDoc struct {
 	Tokens  []TokenRecord `json:"tokens"`
 }
 
-// TokenStore manages tokens.json disk persistence and syncs with Validator
+// errTokenClassConflict 表示 token 已以另一类（用户/非用户）登记：同一个 token 字符串不能既是用户 token 又是引导 token。
+var errTokenClassConflict = errors.New("token already registered as a different kind (user vs owner)")
+
+// TokenStore 把非用户 token 持久化到 users.db 的 tokens 表，并与 Validator 同步。
+//
+// 归属规则（2a-2）：标签以 "user:" 开头的是用户 token——它们**只在内存里**，由 users.token 推导（启动时
+// syncUserTokensFromSubs、运行时控制台与管理接口登记），**不写入 tokens 表**，所以不会与用户库里的 token 出现两份。
+// 其余（"default" 引导 token 等）持久化。同一个 token 字符串不允许在两类之间切换（errTokenClassConflict），
+// 冲突时以非用户（节点主人）token 为准、用户那一侧被拒绝并记日志。
 type TokenStore struct {
-	mu   sync.Mutex
-	path string
-	v    *Validator
+	mu     sync.Mutex
+	ndb    *nodeDB
+	ownsDB bool // true 表示 Close 时关闭 ndb（自己打开的）；共享的由创建者关闭
+	v      *Validator
 }
 
-// OpenTokenStore initializes or loads token store from data directory
+// OpenTokenStore 打开 dir/users.db 自己的一个连接（并迁移旧 tokens.json）。生产路径用 openTokenStoreOn 共享同一个库连接。
 func OpenTokenStore(dir string, v *Validator) (*TokenStore, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	ndb, err := openNodeDB(dir)
+	if err != nil {
 		return nil, err
 	}
-	s := &TokenStore{
-		path: filepath.Join(dir, "tokens.json"),
-		v:    v,
+	s, err := openTokenStoreOn(ndb, dir, v)
+	if err != nil {
+		_ = ndb.Close()
+		return nil, err
 	}
+	s.ownsDB = true
+	return s, nil
+}
+
+func openTokenStoreOn(ndb *nodeDB, dir string, v *Validator) (*TokenStore, error) {
+	if _, _, err := ndb.importLegacyTokens(dir, filepath.Join(dir, "tokens.json")); err != nil {
+		return nil, fmt.Errorf("migrate tokens: %w", err)
+	}
+	s := &TokenStore{ndb: ndb, v: v}
 	if err := s.loadInto(); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// Reload 从磁盘重载 token：完整解析成功后原子替换 Validator 中的集合。
-// 解析失败时返回错误并保留原有 token；替换过程中不存在“全部失效”的窗口。
+// Close 关闭自己打开的库连接。
+func (s *TokenStore) Close() error {
+	if s == nil || !s.ownsDB {
+		return nil
+	}
+	return s.ndb.Close()
+}
+
+// Reload 重新读取库里的非用户 token，原子替换 Validator 中的非用户部分；内存里的用户 token 原样保留
+// （它们由用户库推导，不在 tokens 表里）。读取失败时返回错误并保留原有 token；不存在“全部失效”的窗口。
 func (s *TokenStore) Reload() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.readTokenFileLocked()
+	tokens, err := s.ndb.loadTokens(time.Now())
 	if err != nil {
 		return 0, err
+	}
+	for _, t := range s.v.ListTokens() {
+		if _, dup := tokens[t.Token]; !dup && isUserLabel(t.Label) {
+			info := t
+			tokens[t.Token] = &info
+		}
 	}
 	s.v.replaceTokens(tokens)
 	return s.v.Count(), nil
 }
 
-// loadInto 启动时把磁盘上的 token 并入 Validator（不清除已有 token）。
+// loadInto 启动时把库里的非用户 token 并入 Validator（不清除已有 token）。
 func (s *TokenStore) loadInto() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tokens, err := s.readTokenFileLocked()
+	tokens, err := s.ndb.loadTokens(time.Now())
 	if err != nil {
 		return err
 	}
@@ -223,78 +256,48 @@ func (s *TokenStore) loadInto() error {
 	return nil
 }
 
-// readTokenFileLocked 解析 tokens.json 为新的集合；文件不存在时返回空集合。
-// 已过期的 token 跳过；未设置过期时间的 token 视为一年有效（与旧行为一致）。
-func (s *TokenStore) readTokenFileLocked() (map[string]*TokenInfo, error) {
-	tokens := make(map[string]*TokenInfo)
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return tokens, nil
-		}
-		return nil, err
+// persistLocked 把 token 当前在校验器里的登记写库（仅非用户 token；用户 token 不落盘）。
+func (s *TokenStore) persistLocked(token string) error {
+	info := s.v.snapshotToken(token)
+	if info == nil || isUserLabel(info.Label) {
+		return nil
 	}
-	var doc tokenFileDoc
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", s.path, err)
-	}
-	now := time.Now()
-	for _, r := range doc.Tokens {
-		if r.Token == "" {
-			continue
-		}
-		expires := r.ExpiresAt
-		if expires.IsZero() {
-			expires = now.Add(365 * 24 * time.Hour)
-		} else if !now.Before(expires) {
-			continue
-		}
-		created := r.CreatedAt
-		if created.IsZero() {
-			created = now
-		}
-		tokens[r.Token] = &TokenInfo{Token: r.Token, CreatedAt: created, ExpiresAt: expires, Label: r.Label}
-	}
-	return tokens, nil
+	return s.ndb.putToken(*info)
 }
 
-func (s *TokenStore) saveLocked() error {
-	list := s.v.ListTokens()
-	doc := tokenFileDoc{
-		Version: 1,
-		Tokens:  make([]TokenRecord, 0, len(list)),
+// checkClassLocked 拒绝把已登记的 token 改成另一类。
+func (s *TokenStore) checkClassLocked(token, label string) error {
+	if prev := s.v.snapshotToken(token); prev != nil && isUserLabel(prev.Label) != isUserLabel(label) {
+		return errTokenClassConflict
 	}
-	for _, t := range list {
-		doc.Tokens = append(doc.Tokens, TokenRecord{
-			Token:     t.Token,
-			Label:     t.Label,
-			CreatedAt: t.CreatedAt,
-			ExpiresAt: t.ExpiresAt,
-		})
-	}
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(s.path, data, 0o600)
+	return nil
 }
 
-// Ensure makes sure a token exists and persists it to disk
+// HasOwnerToken 报告 token 是否已作为非用户（节点主人）token 登记；管理接口据此在写入用户前拒绝与其相同的 token。
+func (s *TokenStore) HasOwnerToken(token string) bool {
+	info := s.v.snapshotToken(token)
+	return info != nil && !isUserLabel(info.Label)
+}
+
+// Ensure makes sure a token exists and persists it (non-user tokens only)
 func (s *TokenStore) Ensure(token, label string, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.checkClassLocked(token, label); err != nil {
+		return err
+	}
 	prev := s.v.snapshotToken(token)
 	if !s.v.Validate(token) {
 		s.v.AddToken(token, label, ttl)
 	}
-	if err := s.saveLocked(); err != nil {
-		s.v.restoreToken(token, prev) // 落盘失败回滚内存，避免内存与磁盘分叉
+	if err := s.persistLocked(token); err != nil {
+		s.v.restoreToken(token, prev) // 落库失败回滚内存，避免内存与库分叉
 		return err
 	}
 	return nil
 }
 
-// Add adds a new token and persists it to disk
+// Add adds a new token and persists it (non-user tokens only)
 func (s *TokenStore) Add(token, label string, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -311,10 +314,13 @@ func (s *TokenStore) Add(token, label string, ttl time.Duration) error {
 	if label == "" {
 		label = "user"
 	}
+	if err := s.checkClassLocked(token, label); err != nil {
+		return err
+	}
 	prev := s.v.snapshotToken(token)
 	s.v.AddToken(token, label, ttl)
-	if err := s.saveLocked(); err != nil {
-		s.v.restoreToken(token, prev) // 落盘失败回滚内存，避免内存与磁盘分叉
+	if err := s.persistLocked(token); err != nil {
+		s.v.restoreToken(token, prev) // 落库失败回滚内存，避免内存与库分叉
 		return err
 	}
 	return nil
@@ -335,20 +341,33 @@ func (s *TokenStore) AddReturn(token, label string, ttl time.Duration) (string, 
 	return token, nil
 }
 
-// Remove removes a token and persists to disk
+// Remove removes a token (and its row if it is a non-user token)
 func (s *TokenStore) Remove(token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.v.snapshotToken(token)
 	s.v.RemoveToken(token)
-	if err := s.saveLocked(); err != nil {
-		s.v.restoreToken(token, prev) // 落盘失败回滚：token 仍然有效且与磁盘一致，调用方据错误决定是否继续
+	if prev != nil && isUserLabel(prev.Label) {
+		return nil // 用户 token 不在 tokens 表里
+	}
+	if err := s.ndb.deleteToken(token); err != nil {
+		s.v.restoreToken(token, prev) // 落库失败回滚：token 仍然有效且与库一致，调用方据错误决定是否继续
 		return err
 	}
 	return nil
 }
 
-// List returns all persisted tokens
+// RemoveUser 撤销一个**用户** token（只在内存里，用户 token 不落库，所以不会失败）。token 若是以非用户类别登记的
+// （例如与引导 token 重名的字符串），不动它——删除用户不能连带撤销节点主人的 token。
+func (s *TokenStore) RemoveUser(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev := s.v.snapshotToken(token); prev != nil && isUserLabel(prev.Label) {
+		s.v.RemoveToken(token)
+	}
+}
+
+// List returns the tokens currently registered in the validator (user and non-user)
 func (s *TokenStore) List() []TokenRecord {
 	list := s.v.ListTokens()
 	out := make([]TokenRecord, 0, len(list))
@@ -363,5 +382,5 @@ func (s *TokenStore) List() []TokenRecord {
 	return out
 }
 
-// Path returns tokens.json file path
-func (s *TokenStore) Path() string { return s.path }
+// Path returns the node db file path (tokens used to live in tokens.json)
+func (s *TokenStore) Path() string { return s.ndb.path }

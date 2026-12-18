@@ -459,7 +459,7 @@ func TestAdversarial_AdminSubsAPI_DualFieldCompatibility(t *testing.T) {
 		t.Fatalf("NewSubStore: %v", err)
 	}
 	validator := NewValidator()
-	tokenStore, err := OpenTokenStore(dataDir, validator)
+	tokenStore, err := openTokenStoreT(t, dataDir, validator)
 	if err != nil {
 		t.Fatalf("OpenTokenStore: %v", err)
 	}

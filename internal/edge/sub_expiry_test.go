@@ -16,7 +16,7 @@ func newSubExpiryAdmin(t *testing.T) (*AdminHandler, *Validator) {
 	t.Helper()
 	dir := t.TempDir()
 	v := NewValidator()
-	ts, err := OpenTokenStore(dir, v)
+	ts, err := openTokenStoreT(t, dir, v)
 	if err != nil {
 		t.Fatalf("OpenTokenStore: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestSubExpiryConsoleRejectsPastExpiry(t *testing.T) {
 func TestSubExpiryStartupSyncRefreshesAndRemovesTokens(t *testing.T) {
 	dir := t.TempDir()
 	v := NewValidator()
-	ts, err := OpenTokenStore(dir, v)
+	ts, err := openTokenStoreT(t, dir, v)
 	if err != nil {
 		t.Fatalf("OpenTokenStore: %v", err)
 	}

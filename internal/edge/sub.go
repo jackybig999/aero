@@ -291,6 +291,7 @@ type SubStore struct {
 	dir           string
 	meta          SubMeta // meta.UserSubs 只是 users.db 的内存副本（写入时先写库、成功后才改内存）
 	ndb           *nodeDB
+	ownsDB        bool // true 表示 Close 时关闭 ndb；共享的由创建者关闭
 	adminAccounts AdminAccountStore
 	onUsersChange func() // 用户订阅增删改落盘后调用（不持锁）；本地用户配额据此刷新
 
@@ -353,11 +354,19 @@ func NewSubStore(dir string) (*SubStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &SubStore{dir: dir, ndb: ndb}
-	fail := func(err error) (*SubStore, error) {
+	s, err := newSubStoreOn(dir, ndb)
+	if err != nil {
 		_ = ndb.Close()
 		return nil, err
 	}
+	s.ownsDB = true
+	return s, nil
+}
+
+// newSubStoreOn 在已打开的节点库上创建 SubStore（生产路径与 TokenStore 共享同一个库连接，保持单写连接）。
+func newSubStoreOn(dir string, ndb *nodeDB) (*SubStore, error) {
+	s := &SubStore{dir: dir, ndb: ndb}
+	fail := func(err error) (*SubStore, error) { return nil, err }
 	path := s.metaPath()
 	var legacy map[string]UserSub
 	data, err := os.ReadFile(path)
@@ -391,9 +400,9 @@ func NewSubStore(dir string) (*SubStore, error) {
 	return s, nil
 }
 
-// Close 关闭节点库。
+// Close 关闭自己打开的节点库连接（共享的连接由创建者关闭）。
 func (s *SubStore) Close() error {
-	if s == nil {
+	if s == nil || !s.ownsDB {
 		return nil
 	}
 	return s.ndb.Close()
@@ -699,6 +708,21 @@ func (s *SubStore) Document() SubDocument {
 	return s.meta.Document
 }
 
+// tokenUsedByOther 报告 token 是否已属于 slug 以外的另一个用户。
+func (s *SubStore) tokenUsedByOther(token, slug string) bool {
+	if token == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for k, u := range s.meta.UserSubs {
+		if k != slug && u.Token == token {
+			return true
+		}
+	}
+	return false
+}
+
 // UpsertUserSub adds or updates a user-specific subscription
 func (s *SubStore) UpsertUserSub(sub UserSub) error {
 	if err := s.upsertUserSub(sub); err != nil {
@@ -723,6 +747,13 @@ func (s *SubStore) upsertUserSub(sub UserSub) error {
 	}
 	if err := validateUserSub(sub, time.Now()); err != nil {
 		return err
+	}
+	if sub.Token != "" {
+		for slug, other := range s.meta.UserSubs { // 同一个 token 不能属于两个用户：校验器按 token 索引，撤销一个会连带另一个
+			if slug != sub.Slug && other.Token == sub.Token {
+				return fmt.Errorf("%w: token already belongs to another user", errInvalidUserField)
+			}
+		}
 	}
 	if sub.CreatedAt == 0 {
 		sub.CreatedAt = time.Now().Unix()
@@ -970,6 +1001,11 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 
 // BootstrapSubscription ensures data directory, updates sub_meta.json, writes client-sub.json, and returns SubStore
 func BootstrapSubscription(cfg ServerConfig, cert *tls.Certificate) (*SubStore, string, error) {
+	return bootstrapSubscription(cfg, cert, nil)
+}
+
+// bootstrapSubscription 同 BootstrapSubscription；ndb 非 nil 时共享该库连接（调用方负责关闭），否则自己打开。
+func bootstrapSubscription(cfg ServerConfig, cert *tls.Certificate, ndb *nodeDB) (*SubStore, string, error) {
 	dir := cfg.DataDir
 	if dir == "" {
 		dir = "./data"
@@ -978,7 +1014,12 @@ func BootstrapSubscription(cfg ServerConfig, cert *tls.Certificate) (*SubStore, 
 	if err != nil {
 		absDir = dir
 	}
-	store, err := NewSubStore(absDir)
+	var store *SubStore
+	if ndb != nil {
+		store, err = newSubStoreOn(absDir, ndb)
+	} else {
+		store, err = NewSubStore(absDir)
+	}
 	if err != nil {
 		return nil, "", err
 	}

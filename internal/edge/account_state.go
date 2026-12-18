@@ -354,7 +354,7 @@ func (t *AccountTable) UIDForToken(token string) (string, bool) {
 	return uid, ok
 }
 
-// LocalUIDForToken 返回本地用户 token 对应的本地 uid（token 本身仍须经 tokens.json 校验）。
+// LocalUIDForToken 返回本地用户 token 对应的本地 uid（token 本身仍须经校验器校验（用户 token 由 users.token 推导挂载））。
 func (t *AccountTable) LocalUIDForToken(token string) (string, bool) {
 	if t == nil {
 		return "", false

@@ -914,9 +914,7 @@ func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Requ
 		CreatedAt:         now,
 	}
 	if err := h.subStore.UpsertUserSub(userSub); err != nil {
-		if rerr := h.tokenStore.Remove(token); rerr != nil { // 订阅没写成：撤销刚登记的 token，不留孤儿
-			log.Printf("[CONSOLE] revoke orphan user token: %v", rerr)
-		}
+		h.tokenStore.RemoveUser(token) // 订阅没写成：撤销刚登记的 token，不留孤儿
 		log.Printf("[CONSOLE] upsert user sub: %v", err)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -1030,23 +1028,15 @@ func (h *ConsoleHandler) handleAPIDeleteUser(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Purge token
-	// 撤销失败时不删订阅（否则重启后 token 复活且无处可删）
-	if foundSub.Token != "" && h.tokenStore != nil {
-		if err := h.tokenStore.Remove(foundSub.Token); err != nil {
-			log.Printf("[CONSOLE] [WARN] revoke token failed: %v", err)
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"ok":false,"error":"revoke token failed"}`))
-			return
-		}
-	}
-	// Delete sub
+	// Delete sub：先删用户行（库）。失败则整体不变；成功后再撤销内存里的用户 token（token 由用户行推导，不落库，不会失败）
 	if err := h.subStore.DeleteUserSub(targetSlug); err != nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":"delete sub: %s"}`, err.Error())))
 		return
+	}
+	if foundSub.Token != "" && h.tokenStore != nil {
+		h.tokenStore.RemoveUser(foundSub.Token)
 	}
 
 	writeJSON(w, map[string]any{

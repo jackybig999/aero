@@ -24,7 +24,7 @@ func TestAtomicStoreWritesConcurrentAndFailurePreservesOld(t *testing.T) {
 	if err := ss.Ensure(EnsureSubParams{Name: "n", Address: "198.51.100.1:443", Token: "t0", SNI: "n.test"}); err != nil {
 		t.Fatal(err)
 	}
-	ts, err := OpenTokenStore(dir, NewValidator())
+	ts, err := openTokenStoreT(t, dir, NewValidator())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,10 +44,17 @@ func TestAtomicStoreWritesConcurrentAndFailurePreservesOld(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	for _, f := range []string{"sub_meta.json", "tokens.json"} {
-		if b, err := os.ReadFile(filepath.Join(dir, f)); err != nil || !json.Valid(b) {
-			t.Fatalf("%s invalid: err=%v", f, err)
+	if b, err := os.ReadFile(filepath.Join(dir, "sub_meta.json")); err != nil || !json.Valid(b) {
+		t.Fatalf("sub_meta.json invalid: err=%v", err)
+	}
+	for i := 0; i < 8; i++ { // 用户与 token 现在在 users.db：并发写入后都在
+		slug := fmt.Sprintf("u%02d", i)
+		if _, ok := ss.GetUserSub(slug); !ok {
+			t.Fatalf("user %s missing after concurrent writes", slug)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "users.db")); err != nil {
+		t.Fatalf("users.db missing: %v", err)
 	}
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {

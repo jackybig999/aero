@@ -60,6 +60,15 @@
 - 计量开关语义不变：有配额账户或 `usage_api` 开启时才计量；变化的只是库一直是打开的，`usage_api` 只控制 `/v1/usage` 是否暴露（`remote_admin.go:296` 现在"开启时才打开 usage.db"的热打开逻辑随之简化）。
 - 不新增依赖（`modernc.org/sqlite` 已在 go.mod，§7.6 无新增）。`token` 需要明文保存（订阅文档要把 token 交给用户客户端）；文件 0600，日志与接口列表不输出 token（沿用现状）。
 
+**token 归属（2a-2：避免 `users.token` 与 `tokens.json` 各存一份而冲突）**
+- **用户 token 只有一个真相源：`users.token`。** 它们由用户行推导：启动时 `syncUserTokensFromSubs` 把每个未过期用户的 token 挂进校验器（标签 `user:<slug>`），运行时控制台与管理接口登记；**不写入 `tokens` 表**。
+- `tokens` 表只存**非用户 token**（引导用的 `default`、运维手工加的等，标签不以 `user:` 开头）。
+- **迁移 `tokens.json`**：只导入非用户、未过期的记录；`user:` 标签的（镜像）不导入；孤儿用户 token（用户已不存在）因此失效——这是收紧，归档里留有原文件；迁移成功后原文件归档并**删除**（不留第二份活数据）。损坏的 `tokens.json` 拒绝启动（与旧版本一致）。已迁移后又出现 `tokens.json`（降级再升级）：归档、移走、WARN，不导入。
+- **冲突规则**：同一个 token 字符串不能既是用户 token 又是主人 token（`errTokenClassConflict`），冲突时**主人 token 优先**；管理接口推送的用户 token 与主人 token 相同返回 400；同一个 token 不能属于两个用户（校验器按 token 索引，撤销一个会连带另一个）；`RemoveUser` 只撤销用户类 token，删除用户不会连带撤销同字符串的主人 token。
+- **删除顺序**：先删用户行（库），成功后再撤销内存里的 token。反过来会在删行失败时留下"用户在、token 被撤"的半状态，重启后 token 又被推导回来。
+- **SIGHUP 重载**：从库里重新读取非用户 token，原子替换校验器里的非用户部分，内存里的用户 token 原样保留。
+- 降级到 2.0.x 同样要从备份/归档恢复 `tokens.json`（见上面的降级说明）。
+
 **uid 规则（补上 §2-4 的缺口）**
 - uid 一经创建**不可变**，与 slug 解耦。迁移时沿用旧值 `edge_<sha256(slug) 前 8 字节>`，保证 `usage.db` 的历史与 C4/C6 的账户不断。新用户：`edge_` + 16 位随机十六进制。
 - **`edge_` 前缀保留给节点本地用户**：节点拒绝 C4 条目里带 `edge_` 前缀的 uid（记日志，不影响其他条目）；中台签发侧同样禁止。这是 C3/C4 契约里追加的一条规则，按构造杜绝撞号。
@@ -116,7 +125,7 @@
 | 部分 | 内容 | 状态 |
 |---|---|---|
 | 1 | **契约**：C13 1.1.0（追加部分为 draft，待用户确认定稿）/ C7 1.2.0 / C14 0.2.0 / errors / token.md / C4 / ADR-0010 订正 / readiness | **已写，Opus 复审问题已处理（待用户确认后提交）** |
-| 2 | **节点库**，分三块：**2a-1** `users.db` 的用户表 + 从 `sub_meta.json` 迁移（归档、单事务、可重试、uid 沿用）；**2a-2** `tokens.json` 并入（先查清：`default` 引导 token、`user:<slug>` 镜像、旧 `/admin/subs` 推送写入的用户）；**2b** `usage.db` 并入（`seq`/清理水位不回退）+ `instance_id` + 状态里的身份字段（中台留口） | 2a-1 已实现，待复审与提交 |
+| 2 | **节点库**，分三块：**2a-1** `users.db` 的用户表 + 从 `sub_meta.json` 迁移（归档、单事务、可重试、uid 沿用）；**2a-2** `tokens.json` 并入（用户 token 只由 `users.token` 推导、不落 tokens 表；tokens 表只存 `default` 等非用户 token；冲突规则见 D4）；**2b** `usage.db` 并入（`seq`/清理水位不回退）+ `instance_id` + 状态里的身份字段（中台留口） | 2a-1 已提交（`38f754b`）；2a-2 已实现，待复审与提交 |
 | 3 | **用户接口**：列表/汇总/PATCH/重置/踢下线/换链接/批量/user-defaults；**必须先定“旧 `/admin/subs` 全量推送 vs 节点侧字段”的合并语义**（2a-1 复审：现在 upsert 是整条覆盖，一旦 `Disabled/MaxDevices/BwBps/Tier/Classes/PeriodStart` 开始被执行，中台全量推送会把它们清零；方案：推送只覆盖中台拥有的字段 token/expireAt/限额/servers，节点拥有的字段保持，PATCH 才能改）；`/admin/v1/*` 接受会话 token；C7 与旧控制台路径改调同一函数；403/412/428 契约测试 | 待做 |
 | 4 | **在线与实时速度**：每 uid 滚动计数（先核对 `sessions_by_uid` 的位置，避免重复计数） | 待做 |
 | 5 | **控制台·用户页**：六个统计、表格、抽屉、二维码、批量、一行创建 | 待做 |

@@ -51,7 +51,7 @@ type ServerConfig struct {
 	Token                      string `json:"token"`                        // initial auth token (auto if empty)
 	CertFile                   string `json:"cert_file"`                    // TLS cert PEM
 	KeyFile                    string `json:"key_file"`                     // TLS key PEM
-	DataDir                    string `json:"data_dir"`                     // data dir for tokens.json / client-sub.json
+	DataDir                    string `json:"data_dir"`                     // data dir for users.db / client-sub.json
 	AdminKey                   string `json:"admin_key"`                    // admin auth key
 	Profile                    string `json:"profile"`                      // tiny|small|medium
 	MaxConn                    int    `json:"max_conn"`                     // max tunnels global
@@ -126,6 +126,7 @@ type Server struct {
 	validator        *Validator
 	tokenStore       *TokenStore
 	subStore         *SubStore
+	nodeDB           *nodeDB // users.db 的共享连接（tokenStore 与 subStore 都用它）；Close 最后关闭
 	connLimit        *ConnLimiter
 	dialGuard        *DialGuard
 	quicServer       *QUICServer
@@ -257,19 +258,22 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	constructed := false
-	var openedSubStore *SubStore // 构造中途失败时关闭节点库（Server 构造成功后由 Close 关）
+	var ndb *nodeDB // 节点库 users.db：Token 存储与订阅存储共享这一个连接；构造中途失败时在此关闭，成功后由 Server.Close 关
 	defer func() {
 		if !constructed {
-			if openedSubStore != nil {
-				_ = openedSubStore.Close()
+			if ndb != nil {
+				_ = ndb.Close()
 			}
 			_ = lock.release()
 		}
 	}()
 
-	// 1. Validator & TokenStore (tokens.json)
+	// 1. Validator & TokenStore（节点库 users.db 的 tokens 表；原 tokens.json）
 	validator := NewValidator()
-	tokenStore, err := OpenTokenStore(absDataDir, validator)
+	if ndb, err = openNodeDB(absDataDir); err != nil {
+		return nil, fmt.Errorf("open node db: %w", err)
+	}
+	tokenStore, err := openTokenStoreOn(ndb, absDataDir, validator)
 	if err != nil {
 		return nil, fmt.Errorf("open token store: %w", err)
 	}
@@ -277,7 +281,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	tok := cfg.Token
 	if tok == "" {
 		if list := tokenStore.List(); len(list) > 0 {
-			tok = list[0].Token
+			tok = pickBootstrapToken(list)
 		} else {
 			var err error
 			tok, err = GenerateToken()
@@ -412,11 +416,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	cfg.Token = tok
 	cfg.AdvertiseHost = adv
 	cfg.Domain = sni
-	subStore, _, err := BootstrapSubscription(cfg, cert)
+	subStore, _, err := bootstrapSubscription(cfg, cert, ndb)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap subscription: %w", err)
 	}
-	openedSubStore = subStore
 	if err := persistServerConfig(cfg.ConfigPath, fullConfigUpdates(cfg)); err != nil {
 		log.Printf("[EDGE] [WARN] persist config: %v", err)
 	}
@@ -588,6 +591,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		validator:        validator,
 		tokenStore:       tokenStore,
 		subStore:         subStore,
+		nodeDB:           ndb,
 		connLimit:        connLimit,
 		dialGuard:        dialGuard,
 		quicServer:       quicServer,
@@ -708,6 +712,32 @@ func (s *Server) localQuota(u UserSub) (used int64, metered, over bool) {
 	return used, metered, over
 }
 
+// pickBootstrapToken 在没有配置 token 时从库里已有的非用户 token 里选引导 token：优先标签为 "default" 的，
+// 其余按 token 字符串排序取第一个（结果固定，不依赖 map 遍历顺序）。此时用户 token 还没有挂载，list 里只有非用户 token。
+func pickBootstrapToken(list []TokenRecord) string {
+	best := ""
+	for _, r := range list {
+		if isUserLabel(r.Label) {
+			continue
+		}
+		if r.Label == "default" && (best == "" || r.Token < best) {
+			best = r.Token
+		}
+	}
+	if best != "" {
+		return best
+	}
+	for _, r := range list {
+		if !isUserLabel(r.Label) && (best == "" || r.Token < best) {
+			best = r.Token
+		}
+	}
+	if best == "" {
+		best = list[0].Token
+	}
+	return best
+}
+
 // syncUserTokensFromSubs 启动时按订阅同步用户 token：有效期总是覆盖为订阅当前的
 // 到期时间（续费后不会按旧到期时间被断开）；订阅已过期则移除其 token。
 // ExpireAt 为 0 表示不限期（与控制台创建用户一致，100 年）。
@@ -721,9 +751,7 @@ func syncUserTokensFromSubs(subStore *SubStore, tokenStore *TokenStore) {
 			continue
 		}
 		if u.ExpireAt > 0 && !now.Before(time.Unix(u.ExpireAt, 0)) {
-			if err := tokenStore.Remove(u.Token); err != nil {
-				log.Printf("[EDGE] Warning: failed to remove expired user token %s (%s): %v", MaskToken(u.Token), u.Slug, err)
-			}
+			tokenStore.RemoveUser(u.Token)
 			continue
 		}
 		ttl := 100 * 365 * 24 * time.Hour
@@ -731,7 +759,11 @@ func syncUserTokensFromSubs(subStore *SubStore, tokenStore *TokenStore) {
 			ttl = time.Unix(u.ExpireAt, 0).Sub(now)
 		}
 		if err := tokenStore.Add(u.Token, "user:"+u.Slug, ttl); err != nil {
-			log.Printf("[EDGE] Warning: failed to sync user token %s (%s): %v", MaskToken(u.Token), u.Slug, err)
+			if errors.Is(err, errTokenClassConflict) {
+				log.Printf("[EDGE] [WARN] user %s: its token %s is also a node owner token, so the owner token wins and this user cannot connect with it. Give the user a new token (re-create or rotate)", u.Slug, MaskToken(u.Token))
+			} else {
+				log.Printf("[EDGE] Warning: failed to sync user token %s (%s): %v", MaskToken(u.Token), u.Slug, err)
+			}
 		}
 	}
 }
@@ -842,7 +874,7 @@ func (s *Server) Start() error {
 	s.ready.Store(true)
 	log.Printf("[EDGE] Server started on %s (TLS + QUIC)", s.cfg.Listen)
 	log.Printf("[EDGE] Subscriptions ready: Admin(/sub/{admin}{3random}), User(/sub/{username}{6random}) (client-sub: %s/client-sub.json)", s.subStore.Dir())
-	log.Printf("[EDGE] Tokens loaded from %s (count: %d)", s.tokenStore.Path(), s.tokenStore.v.Count())
+	log.Printf("[EDGE] Tokens loaded (node db %s, count: %d)", s.tokenStore.Path(), s.tokenStore.v.Count())
 	if trimmedKey := strings.TrimSpace(s.cfg.AdminKey); trimmedKey != "" {
 		if len(trimmedKey) >= minAdminKeyLen {
 			log.Printf("[EDGE] Web Console shell at %s (用户名密码登录；`aero admin show` 查看用户名)", ConsoleShellPath(trimmedKey))
@@ -1117,10 +1149,11 @@ func (s *Server) Close() {
 	if s.cfg.ObfsPassword != "" {
 		RegisterFallbackPasswords(s.cfg.ObfsPassword, nil)
 	}
-	if s.subStore != nil { // 最后关节点库：此时 HTTP 与 QUIC 都已停，不会再有读写
-		if err := s.subStore.Close(); err != nil {
+	if s.nodeDB != nil { // 最后关节点库：此时 HTTP 与 QUIC 都已停，不会再有读写
+		if err := s.nodeDB.Close(); err != nil {
 			log.Printf("[EDGE] [WARN] close node db: %v", err)
 		}
+		s.nodeDB = nil
 	}
 	if s.instanceLock != nil {
 		if err := s.instanceLock.release(); err != nil {
@@ -1191,16 +1224,16 @@ func Run(cfg ServerConfig) error {
 		return err
 	}
 
-	// SIGHUP reload of tokens.json
+	// SIGHUP：从节点库重新载入非用户 token（用户 token 由用户库推导，原样保留）
 	hupCh := make(chan os.Signal, 1)
 	notifyConfigReload(hupCh)
 	go func() {
 		for range hupCh {
 			n, err := server.tokenStore.Reload()
 			if err != nil {
-				log.Printf("[RELOAD] tokens.json reload failed: %v", err)
+				log.Printf("[RELOAD] token reload failed: %v", err)
 			} else {
-				log.Printf("[RELOAD] tokens.json reloaded successfully, active tokens: %d", n)
+				log.Printf("[RELOAD] tokens reloaded from node db, active tokens: %d", n)
 			}
 		}
 	}()

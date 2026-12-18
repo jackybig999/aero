@@ -247,7 +247,7 @@ func TestValidatorAndTokenStore(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 
 	v := NewValidator()
-	store, err := OpenTokenStore(tmpDir, v)
+	store, err := openTokenStoreT(t, tmpDir, v)
 	if err != nil {
 		t.Fatalf("open token store: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestValidatorAndTokenStore(t *testing.T) {
 
 	// Test reload from disk
 	v2 := NewValidator()
-	store2, err := OpenTokenStore(tmpDir, v2)
+	store2, err := openTokenStoreT(t, tmpDir, v2)
 	if err != nil {
 		t.Fatalf("open store2: %v", err)
 	}
@@ -380,7 +380,7 @@ func TestAdminHandlerAndTokenSync(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 
 	v := NewValidator()
-	ts, _ := OpenTokenStore(tmpDir, v)
+	ts, _ := openTokenStoreT(t, tmpDir, v)
 	ss, _ := newSubStoreT(t, tmpDir)
 
 	admin := NewAdminHandler(testConsoleKey, v, ts, ss)
@@ -4370,7 +4370,7 @@ func TestEdge_M2_AdminSubsAPI_QuotaIngestion(t *testing.T) {
 		t.Fatalf("NewSubStore: %v", err)
 	}
 	validator := NewValidator()
-	tokenStore, err := OpenTokenStore(dataDir, validator)
+	tokenStore, err := openTokenStoreT(t, dataDir, validator)
 	if err != nil {
 		t.Fatalf("OpenTokenStore: %v", err)
 	}
