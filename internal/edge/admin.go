@@ -191,7 +191,7 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 		if prev, ok := h.subStore.GetUserSub(item.Slug); ok {
 			oldToken = prev.Token
 		}
-		if err := h.subStore.UpsertUserSub(item); err != nil {
+		if err := h.subStore.PushUserSub(item); err != nil {
 			if errors.Is(err, errInvalidUserField) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return

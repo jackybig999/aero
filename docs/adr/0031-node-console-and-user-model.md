@@ -42,6 +42,9 @@
 - `POST /admin/v1/users/{uid}/reset-traffic`（周期起点=现在）、`/kick`（`local` 与 `sub`）、`/rotate-link`（换订阅码，旧链接立即失效，**uid 不变**）、`DELETE`；批量 `POST /admin/v1/users/batch`（`enable|disable|extend|reset-traffic|delete`，仅 `local`，逐项返回结果）。
 - 对 `sub` 用户做写操作：`403 EDGE_USER_NOT_OWNED`（错误码进 `api/errors.yaml`）。**列表不返回 slug 与订阅链接**（二者含订阅码，中台也能调列表）。
 - 会话 token 权限范围：除 `usage-api`（会返回中台用的计量密钥）与 `restart` 外都可用（对这两项返回 403 `EDGE_SESSION_SCOPE`）——**用户 12-18 已确认按此默认**。
+- **字段归属与合并语义（第 3a 块，已实现）**：用户字段分两类。**中台拥有**：`username`、`token`、`expireAt`、`trafficLimitBytes`、`servers`（以及推送明确给出的 `createdAt`）；**节点拥有**：`disabled`、`max_devices`、`bw_bps`、`tier`、`classes`、`period_start`。旧 `/admin/subs` 全量推送（`SubStore.PushUserSub`）对**已存在**的用户只覆盖中台拥有的字段，节点拥有的字段保持原值（推送里带了也忽略），推送没带 `createdAt` 时保持原值（否则没有显式周期起点的用户每次推送都会重置本周期流量）；对**新**用户按推送里的值创建（含初值）。节点自己的入口（控制台、CLI、将来的 PATCH）走 `UpsertUserSub`，整条写入，可改节点拥有的字段。
+- **执行范围（第 3a 块）**：`disabled` → 账户条目状态 `disabled`（新连接被拒，执行器 ≤5 秒断开在线会话）；`max_devices` → 本地用户设备数上限（0 取缺省 3，超限踢最早）；`period_start` → 计量周期起点（本来就在用）。**`bw_bps`/`tier`/`classes` 对本地用户只存取与展示、不执行**——与签名 token 同口径（`api/dataplane.md` §9：`bw_bps` 尚未执行；不透明 token 没有 `classes` 检查点）。界面与接口说明里必须如实标注，是否要真正执行留待用户另行裁决。
+- **3a 已知行为（Opus 复审，均不阻断）**：①推送里带了**越界**的节点字段（如 `max_devices=99`）对已存在用户同样返回 400（信任边界一次拒绝，字段合法才会被"忽略"）；②调低 `max_devices` 后，已在线、超出新上限的连接**不会立即淘汰**，在该用户下次有新连接绑定时收敛（与签名 token 的行为一致）；③停用用户仍能下载 `/sub/{slug}`（拿到 token，但连接会被拒、拒绝不计封禁），是否改为 404 在 3b/3c 决定；④旧 `/admin/subs` 读 `oldToken` 与写入不在同一把锁内（改动前就有）：同一 slug 两批推送并发时可能撤销错 token，3b 的业务层要把"读旧 token→写入→撤销"收进同一临界区。
 - 并发编辑：用户资源返回 `ETag`（= `rev`），`PATCH` 必须带 `If-Match`（缺失 428、不符 412），不静默覆盖。
 - **契约已写**：`api/edge-remote.yaml` 1.1.0（上面全部路径与 schema）、`api/edge-admin.yaml` 1.2.0、`api/edge-console.yaml` 0.2.0、`api/errors.yaml`（5 个新错误码）、`api/token.md` 与 `api/sub-revocation.yaml`（`edge_` 前缀保留规则）。注意 C7 的 `status` 枚举不扩（扩响应枚举是破坏性变更，门禁会拦），停用在 C7 里看 `enabled`，完整状态在 C13。
 
@@ -136,7 +139,7 @@
 |---|---|---|
 | 1 | **契约**：C13 1.1.0（追加部分为 draft，待用户确认定稿）/ C7 1.2.0 / C14 0.2.0 / errors / token.md / C4 / ADR-0010 订正 / readiness | **已写，Opus 复审问题已处理（待用户确认后提交）** |
 | 2 | **节点库**，分三块：**2a-1** `users.db` 的用户表 + 从 `sub_meta.json` 迁移（归档、单事务、可重试、uid 沿用）；**2a-2** `tokens.json` 并入（用户 token 只由 `users.token` 推导、不落 tokens 表；tokens 表只存 `default` 等非用户 token；冲突规则见 D4）；**2b-1** `usage.db` 并入（`seq`/清理水位不回退，指纹核对）；**2b-2** `instance_id` + 状态里的身份字段（中台留口） | 2a-1 `38f754b`、2a-2 `5abbc76` 已提交；2b-1 `9a63da1` 已提交；2b-2 已提交（`instance_id` + 状态四字段）；**第 2 部分完成** |
-| 3 | **用户接口**：列表/汇总/PATCH/重置/踢下线/换链接/批量/user-defaults；**必须先定“旧 `/admin/subs` 全量推送 vs 节点侧字段”的合并语义**（2a-1 复审：现在 upsert 是整条覆盖，一旦 `Disabled/MaxDevices/BwBps/Tier/Classes/PeriodStart` 开始被执行，中台全量推送会把它们清零；方案：推送只覆盖中台拥有的字段 token/expireAt/限额/servers，节点拥有的字段保持，PATCH 才能改）；`/admin/v1/*` 接受会话 token；C7 与旧控制台路径改调同一函数；403/412/428 契约测试 | 待做 |
+| 3 | **用户接口**：列表/汇总/PATCH/重置/踢下线/换链接/批量/user-defaults；**必须先定“旧 `/admin/subs` 全量推送 vs 节点侧字段”的合并语义**（2a-1 复审：现在 upsert 是整条覆盖，一旦 `Disabled/MaxDevices/BwBps/Tier/Classes/PeriodStart` 开始被执行，中台全量推送会把它们清零；方案：推送只覆盖中台拥有的字段 token/expireAt/限额/servers，节点拥有的字段保持，PATCH 才能改）；`/admin/v1/*` 接受会话 token；C7 与旧控制台路径改调同一函数；403/412/428 契约测试 | 3a 已实现（合并语义 + Disabled/MaxDevices 执行）；3b 业务层、3c HTTP 待做 |
 | 4 | **在线与实时速度**：每 uid 滚动计数（先核对 `sessions_by_uid` 的位置，避免重复计数） | 待做 |
 | 5 | **控制台·用户页**：六个统计、表格、抽屉、二维码、批量、一行创建 | 待做 |
 | 6 | **控制台·其余页**：总览、出站与路由、游戏与分流、节点设置、账号与安全；浏览器手测 | 待做 |

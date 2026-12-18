@@ -2364,8 +2364,11 @@ func (s *QUICServer) deviceIdentity(token string, claims *TokenClaims) (uid stri
 	if claims != nil {
 		return claims.UID, claims.MaxDevices
 	}
-	if uid, ok := s.accounts.Load().LocalUIDForToken(token); ok {
-		return uid, defaultLocalMaxDevices
+	if uid, n, ok := s.accounts.Load().LocalDevicesForToken(token); ok {
+		if n <= 0 {
+			n = defaultLocalMaxDevices
+		}
+		return uid, n
 	}
 	return "", 0
 }

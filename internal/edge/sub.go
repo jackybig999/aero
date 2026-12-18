@@ -723,19 +723,43 @@ func (s *SubStore) tokenUsedByOther(token, slug string) bool {
 	return false
 }
 
-// UpsertUserSub adds or updates a user-specific subscription
+// UpsertUserSub adds or updates a user-specific subscription（整条写入：调用方负责给出完整的用户，节点自己的入口——控制台、CLI——用它）。
 func (s *SubStore) UpsertUserSub(sub UserSub) error {
-	if err := s.upsertUserSub(sub); err != nil {
+	if err := s.upsertUserSub(sub, false); err != nil {
 		return err
 	}
 	s.usersChanged()
 	return nil
 }
 
-func (s *SubStore) upsertUserSub(sub UserSub) error {
+// PushUserSub 是旧 /admin/subs 全量推送（中台）的写入口，合并语义（ADR-0031 第 3 部分）：
+// 用户已存在时只覆盖**中台拥有**的字段（username、token、expireAt、trafficLimitBytes、servers，以及推送里明确给出的 createdAt），
+// **节点拥有**的字段（Disabled、MaxDevices、BwBps、Tier、Classes、PeriodStart）保持原值，只有节点自己的入口（PATCH、控制台）能改；
+// 用户不存在时按推送里的值创建（含这些初值）。否则每次推送都会把节点上的停用、设备数、重置过的周期起点清零。
+func (s *SubStore) PushUserSub(sub UserSub) error {
+	if err := s.upsertUserSub(sub, true); err != nil {
+		return err
+	}
+	s.usersChanged()
+	return nil
+}
+
+// nodeOwnedFields 把 prev 里节点拥有的字段带到 sub 上（推送合并用）。
+func nodeOwnedFields(sub *UserSub, prev UserSub) {
+	sub.Disabled, sub.MaxDevices, sub.BwBps = prev.Disabled, prev.MaxDevices, prev.BwBps
+	sub.Tier, sub.Classes, sub.PeriodStart = prev.Tier, append([]string(nil), prev.Classes...), prev.PeriodStart
+}
+
+func (s *SubStore) upsertUserSub(sub UserSub, push bool) error {
 	adminSlug := s.AdminSlug()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if prev, ok := s.meta.UserSubs[sub.Slug]; ok && push {
+		nodeOwnedFields(&sub, prev)
+		if sub.CreatedAt == 0 { // 推送没带 createdAt：保持原值（否则没有显式周期起点的用户每次推送都会重置本周期流量）
+			sub.CreatedAt = prev.CreatedAt
+		}
+	}
 	if s.meta.UserSubs == nil {
 		s.meta.UserSubs = make(map[string]UserSub)
 	}
