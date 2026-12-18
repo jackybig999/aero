@@ -101,9 +101,8 @@ func TestNetmonDetectsSwitchToPPPoENoVia(t *testing.T) {
 // ip 命令卡住时必须在时限内返回错误，不能拖住拨号路径。
 func TestPhysicalDefaultGatewayCommandTimeout(t *testing.T) {
 	useFakeIP(t, "exec sleep 30")
-	old := physicalRouteCmdTimeout
-	physicalRouteCmdTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { physicalRouteCmdTimeout = old })
+	old := physicalRouteCmdTimeoutNs.Swap(int64(200 * time.Millisecond))
+	t.Cleanup(func() { physicalRouteCmdTimeoutNs.Store(old) })
 
 	start := time.Now()
 	_, _, err := PhysicalDefaultGateway()

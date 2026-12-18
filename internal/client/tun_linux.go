@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -108,8 +109,11 @@ func isLinuxVirtualDev(dev string) bool {
 	return false
 }
 
-// physicalRouteCmdTimeout 是查询路由表的 ip 命令时限：命令卡住时不能拖住拨号路径（§8.1）。
-var physicalRouteCmdTimeout = 3 * time.Second
+// physicalRouteCmdTimeoutNs 是查询路由表的 ip 命令时限（纳秒）：命令卡住时不能拖住拨号路径（§8.1）。
+// 用原子量：网络监视等后台协程会随时调用 PhysicalDefaultGateway，测试改时限时不能与它们产生数据竞争。
+var physicalRouteCmdTimeoutNs atomic.Int64
+
+func init() { physicalRouteCmdTimeoutNs.Store(int64(3 * time.Second)) }
 
 // PhysicalDefaultGateway 获取物理默认网关与网卡名（严格跳过虚拟/TUN网卡）。
 // 点对点链路（PPPoE 等）的默认路由没有 via，形如 `default dev ppp0 scope link`：
@@ -123,7 +127,7 @@ func PhysicalDefaultGateway() (gw, ifIndex string, err error) {
 	}
 	gwCacheMu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), physicalRouteCmdTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(physicalRouteCmdTimeoutNs.Load()))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ip", "-4", "route", "show", "default")
 	// 子进程若把输出管道传给了孙进程，超时杀掉子进程后也不再等管道关闭
