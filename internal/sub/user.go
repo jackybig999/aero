@@ -1055,6 +1055,57 @@ func (s *UserService) ResetTraffic(id uint64, auditID string) (*TrafficView, err
 type UserHandler struct {
 	svc *UserService
 	sb  *SubBuilder
+	// revoke 在用户被删除或停用后调用（参数是该用户的订阅码）：让节点删掉经旧 /admin/subs 推送留下的副本。nil 表示不通知（测试、未接节点）。
+	revoke func(slugs []string)
+}
+
+// SetRevokeHook 设置用户被删除/停用后的节点撤销回调（cmd/sub 接到 VPSService.RemoveUsersFromEdges）。
+func (h *UserHandler) SetRevokeHook(fn func(slugs []string)) { h.revoke = fn }
+
+// userSlugs 返回用户的全部订阅码（用户级订阅码 + 各订阅的订阅码），供撤销用；读不到的忽略。
+func (h *UserHandler) userSlugs(id uint64) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(slug string) {
+		if slug != "" && !seen[slug] { // 用户注册时的默认订阅与用户级订阅码是同一个，去重
+			seen[slug] = true
+			out = append(out, slug)
+		}
+	}
+	if u, err := h.svc.GetUser(id); err == nil && u != nil {
+		add(u.SubSlug)
+	}
+	if subs, err := h.svc.ListSubscriptions(id); err == nil {
+		for _, sb := range subs {
+			if sb != nil {
+				add(sb.SubSlug)
+			}
+		}
+	}
+	return out
+}
+
+// fireRevoke 通知节点撤销（回调只入队、不阻塞；HTTP 响应不等节点，中台自己的操作已经成功）。
+func (h *UserHandler) fireRevoke(slugs []string) {
+	if h.revoke != nil && len(slugs) > 0 {
+		h.revoke(slugs)
+	}
+}
+
+// revokeStale 撤销“旧订阅码”：before 是操作前该用户的订阅码，after 是操作后的；在 before 里而不在 after 里的，节点上的副本必须删
+// （换订阅码、改用户名会换 slug；中台之后推送的是新 slug，旧的不会被覆盖，会一直有效到订阅到期）。
+func (h *UserHandler) revokeStale(before, after []string) {
+	keep := map[string]bool{}
+	for _, s := range after {
+		keep[s] = true
+	}
+	var stale []string
+	for _, s := range before {
+		if !keep[s] {
+			stale = append(stale, s)
+		}
+	}
+	h.fireRevoke(stale)
 }
 
 func NewUserHandler(svc *UserService) *UserHandler {
@@ -1410,19 +1461,28 @@ func (h *UserHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	before := h.userSlugs(id)
 	if err := h.svc.UpdateUser(id, params); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": err.Error()})
 		return
+	}
+	after := h.userSlugs(id)
+	if req.Status != nil && !*req.Status { // 停用：节点上经旧推送留下的副本也要撤掉（中台之后不会再推送这个用户）；新旧订阅码都撤
+		h.fireRevoke(append(append([]string(nil), before...), after...))
+	} else {
+		h.revokeStale(before, after) // 改用户名会换订阅码：旧订阅码留在节点上
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "success"})
 }
 
 func (h *UserHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	slugs := h.userSlugs(id) // 删除后就查不到了，先取
 	if err := h.svc.DeleteUser(id); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"code": 1002, "message": err.Error()})
 		return
 	}
+	h.fireRevoke(slugs)
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "success"})
 }
 
@@ -1452,11 +1512,13 @@ func (h *UserHandler) RenewUser(w http.ResponseWriter, r *http.Request) {
 
 func (h *UserHandler) ResetSlug(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	before := h.userSlugs(id)
 	newSlug, err := h.svc.ResetSlug(id)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": err.Error()})
 		return
 	}
+	h.revokeStale(before, h.userSlugs(id)) // 换订阅码的目的就是让旧链接失效：节点上的旧副本也要删
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]string{"sub_slug": newSlug}})
 }
 
@@ -1652,9 +1714,17 @@ func (h *UserHandler) SwitchSubscription(w http.ResponseWriter, r *http.Request)
 
 func (h *UserHandler) DeleteSubscription(w http.ResponseWriter, r *http.Request) {
 	subID := r.PathValue("id")
+	var subSlug string
+	var ownerID uint64
+	if sb, err := h.svc.store.GetSubscription(subID); err == nil && sb != nil {
+		subSlug, ownerID = sb.SubSlug, sb.UserID
+	}
 	if err := h.svc.store.DeleteSubscription(subID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
 		return
+	}
+	if subSlug != "" {
+		h.revokeStale([]string{subSlug}, h.userSlugs(ownerID)) // 用户级订阅码仍在用则不撤
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "subscription deleted"})
 }

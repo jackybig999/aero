@@ -27,7 +27,7 @@ import (
 //go:embed all:web
 var embeddedWebFS embed.FS
 
-const Version = "2.1.2"
+const Version = "2.1.3"
 
 func main() {
 
@@ -351,6 +351,7 @@ func main() {
 
 	userHandler := sub.NewUserHandler(userSvc)
 	userHandler.SetSubBuilder(subBuilder)
+	userHandler.SetRevokeHook(vpsSvc.EnqueueRevoke) // 用户被删除/停用后，让节点删掉旧 /admin/subs 推送留下的副本
 	userHandler.RegisterRoutes(api)
 	sub.NewBillingHandler(billingSvc).RegisterRoutes(api)
 	nodeHandler := sub.NewNodeHandler(nodeSvc, vpsDB)

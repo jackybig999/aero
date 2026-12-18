@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -572,6 +573,130 @@ func (s *VPSService) SyncUsersToEdge(vpsID uint64, users []*User) error {
 		return fmt.Errorf("sync subs to vps %d: http %d", vpsID, resp.StatusCode)
 	}
 	return nil
+}
+
+// revokeRetryWait 是撤销的重试退避（第一次立即发送）；revokeRecheckDelay 是“复撤”的延迟；测试可缩短。
+var (
+	revokeRetryWait    = []time.Duration{0, 2 * time.Second, 10 * time.Second}
+	revokeRecheckDelay = 30 * time.Second
+)
+
+// errEdgeKeyRejected：节点拒绝了管理密钥（返回伪装站或 401/403）——撤销没有生效，也不该重试。
+var errEdgeKeyRejected = errors.New("node rejected the admin key")
+
+type revokeJob struct {
+	slugs   []string
+	recheck bool // 复撤：删除后的一次补发
+}
+
+// EnqueueRevoke 把撤销任务放进队列（不阻塞调用方）。由单个 worker 串行处理：批量删除时不会堆出一堆 goroutine，
+// 也不会同时向同一节点发出超过其在途上限（3）的请求。每个任务处理完 revokeRecheckDelay 后再补发一次（复撤）：
+// 若同一时刻有一次基于旧用户快照的推送（支付 webhook、手动同步、探测）比撤销晚到节点，被删的用户会被推回去。
+func (s *VPSService) EnqueueRevoke(slugs []string) {
+	if s == nil || len(slugs) == 0 {
+		return
+	}
+	s.enqueueRevoke(revokeJob{slugs: append([]string(nil), slugs...)})
+}
+
+func (s *VPSService) enqueueRevoke(job revokeJob) {
+	s.revokeMu.Lock()
+	s.revokeQ = append(s.revokeQ, job)
+	start := !s.revokeRun
+	s.revokeRun = true
+	s.revokeMu.Unlock()
+	if start {
+		go s.revokeWorker()
+	}
+}
+
+func (s *VPSService) revokeWorker() {
+	for {
+		s.revokeMu.Lock()
+		if len(s.revokeQ) == 0 {
+			s.revokeRun = false
+			s.revokeMu.Unlock()
+			return
+		}
+		job := s.revokeQ[0]
+		s.revokeQ = s.revokeQ[1:]
+		s.revokeMu.Unlock()
+		s.RemoveUsersFromEdges(job.slugs)
+		if !job.recheck {
+			slugs := job.slugs
+			time.AfterFunc(revokeRecheckDelay, func() { s.enqueueRevoke(revokeJob{slugs: slugs, recheck: true}) })
+		}
+	}
+}
+
+// RemoveUsersFromEdges 通知所有已安装的节点删除这些订阅码对应的用户（经旧 /admin/subs 推送留在节点上的本地副本）。
+// 用户在中台被删除/停用/换订阅码时必须调用：中台经 /admin/subs 只会“新增/更新”用户，从不会因为中台删了人而让节点删，
+// 不撤销的话节点上的副本（及其 token）会一直有效到订阅到期（真机测试发现：中台删除用户后，用户凭节点上的订阅仍能连）。
+// 同步版本（测试与队列 worker 用）：节点暂时不可达或返回 5xx 时按 2 秒、10 秒退避重试；节点拒绝管理密钥（伪装站/401/403）不重试
+// 并按“撤销失败”记日志；节点上本来就没有（404）算成功。日志只写节点编号与错误类别，不含订阅码（订阅码等同凭据）。
+func (s *VPSService) RemoveUsersFromEdges(slugs []string) {
+	if s == nil || s.eps == nil || len(slugs) == 0 {
+		return
+	}
+	for _, ep := range s.eps.List() {
+		if !ep.Installed || ep.Host == "" || ep.AdminKey == "" {
+			continue
+		}
+		for _, slug := range slugs {
+			if slug == "" {
+				continue
+			}
+			var err error
+			for attempt := 0; attempt < len(revokeRetryWait); attempt++ {
+				time.Sleep(revokeRetryWait[attempt])
+				if err = s.removeUserFromEdge(ep, slug); err == nil || errors.Is(err, errEdgeAuthSuspended) || errors.Is(err, errEdgeKeyRejected) {
+					break // 成功；或密钥被拒/被熔断（重试只会加重节点侧封禁风险）
+				}
+			}
+			if err != nil {
+				log.Printf("[SYNC] revoke user on vps %d failed: %s", ep.VPSID, safeEdgeErr(err))
+				if errors.Is(err, errEdgeAuthSuspended) || errors.Is(err, errEdgeKeyRejected) {
+					break // 这个节点的密钥有问题：后面的订阅码也发不出去，不再逐个记同样的日志
+				}
+			}
+		}
+	}
+}
+
+// safeEdgeErr 返回可以写进日志的错误文字：net/http 的错误（*url.Error）带完整请求地址，里面有 ?slug=<订阅码>，只留操作名与内层错误。
+func safeEdgeErr(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Sprintf("node unreachable (%s: %v)", ue.Op, ue.Err)
+	}
+	return err.Error()
+}
+
+func (s *VPSService) removeUserFromEdge(ep EndpointInfo, slug string) error {
+	port := ep.Port
+	if port <= 0 {
+		port = 443
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := edgeAuthAcquire(ep.VPSID, port, ep.AdminKey); err != nil {
+		return err
+	}
+	resp, err := edgeDo(ctx, ep.Host, ep.IP, port, http.MethodDelete, "/admin/subs?slug="+url.QueryEscape(slug), ep.AdminKey, nil, 8*time.Second)
+	if err != nil {
+		edgeAuthRelease(ep.VPSID, port, ep.AdminKey, edgeAuthNeutral)
+		return err
+	}
+	_ = resp.Body.Close()
+	outcome := edgeAuthClassify(resp, "/admin/subs")
+	edgeAuthRelease(ep.VPSID, port, ep.AdminKey, outcome)
+	switch {
+	case outcome == edgeAuthRejected || outcome == edgeAuthRejectedTwice:
+		return errEdgeKeyRejected // 伪装站是 200 + text/html：不能当成撤销成功
+	case outcome == edgeAuthAccepted || resp.StatusCode == http.StatusNotFound:
+		return nil
+	}
+	return fmt.Errorf("http %d", resp.StatusCode)
 }
 
 // forEachUserPage 按页遍历全部用户（每页 pageSize；不再只取前 1000 个）。fn 返回错误时停止。
