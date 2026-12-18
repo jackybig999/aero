@@ -205,3 +205,95 @@ func TestLocalMaxDevicesPerUser(t *testing.T) {
 		t.Fatalf("max_devices=0 means default %d, evicted=%d", defaultLocalMaxDevices, len(evicted))
 	}
 }
+
+// ---- classes / tier：本地用户与签名 token 同一语义（不另立一套规则） ----
+
+// 本地用户的 classes 与签名 token 的 classes 同一语义：未授权的场景 403 EDGE_CLASS_NOT_ALLOWED；授权的通过类别检查；
+// classes 为空 = 不限制（旧版本行为，升级后不变）。
+func TestLocalUserClassesSameAsSignedToken(t *testing.T) {
+	f := newSignedAuthFixture(t)
+	liveConns(t, map[*quic.Conn]bool{})
+	table, err := NewAccountTable("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	table.SetLocal(localAccountEntries([]UserSub{
+		{Slug: "alice", Token: "tok-alice", CreatedAt: now, Classes: []string{"default"}},
+		{Slug: "bobby", Token: "tok-bobby", CreatedAt: now}, // 空 = 不限制
+	}))
+	f.qs.SetAccountTable(table)
+	f.qs.validator.AddToken("tok-alice", "user:alice", time.Hour)
+	f.qs.validator.AddToken("tok-bobby", "user:bobby", time.Hour)
+	f.qs.ipPool, f.qs.aiPool = nil, nil // 通过类别检查的请求在地址池处停下（503 address_pool_exhausted）
+
+	serve := func(tok, class string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		if class == "" { // 不带 Aero-Class 头 = default
+			f.qs.serveConnectIP(rec, signedClassReq(tok, new(quic.Conn)))
+		} else {
+			f.qs.serveConnectIP(rec, signedClassReq(tok, new(quic.Conn), class))
+		}
+		return rec
+	}
+	isClassDenied := func(rec *httptest.ResponseRecorder) bool {
+		return rec.Code == http.StatusForbidden && strings.Contains(rec.Header().Get("Proxy-Status"), "EDGE_CLASS_NOT_ALLOWED")
+	}
+	if rec := serve("tok-alice", "ai"); !isClassDenied(rec) {
+		t.Fatalf("local user without ai class: %d %q, want 403 EDGE_CLASS_NOT_ALLOWED", rec.Code, rec.Header().Get("Proxy-Status"))
+	}
+	if rec := serve("tok-alice", ""); isClassDenied(rec) || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("local user's default class must pass the class gate: %d %q", rec.Code, rec.Header().Get("Proxy-Status"))
+	}
+	if rec := serve("tok-bobby", "ai"); isClassDenied(rec) || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("empty classes = unrestricted (legacy behaviour): %d %q", rec.Code, rec.Header().Get("Proxy-Status"))
+	}
+}
+
+// 本地用户的 tier=="admin" 与签名 token 同一语义：带宽只计量、不限速（adm: 键）；其他档位按普通用户（uid: 键）。
+func TestLocalUserAdminTierExemptFromBandwidth(t *testing.T) {
+	f := newSignedAuthFixture(t)
+	table, err := NewAccountTable("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	table.SetLocal(localAccountEntries([]UserSub{
+		{Slug: "boss1", Token: "tok-boss", CreatedAt: now, Tier: "admin"},
+		{Slug: "vip11", Token: "tok-vip", CreatedAt: now, Tier: "vip"},
+		{Slug: "plain", Token: "tok-plain", CreatedAt: now},
+	}))
+	f.qs.SetAccountTable(table)
+	f.qs.bandwidthLimiter = NewFairBandwidthLimiter(0, 1_000_000)
+	if k := f.qs.bwKey("tok-boss", nil); !strings.HasPrefix(k, adminKeyPrefix+"edge_") {
+		t.Fatalf("local admin tier key %q, want adm:edge_…", k)
+	}
+	for _, tk := range []string{"tok-vip", "tok-plain"} {
+		if k := f.qs.bwKey(tk, nil); !strings.HasPrefix(k, "uid:edge_") {
+			t.Fatalf("%s key %q, want uid:edge_…", tk, k)
+		}
+	}
+}
+
+// classes 的校验与签名 token 同一规则：重复值、只有保留值（该用户所有连接都会被拒）都在信任边界上 400；空与合法组合通过。
+func TestValidateUserSubClassesRules(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		classes []string
+		ok      bool
+	}{
+		{nil, true},
+		{[]string{"default"}, true},
+		{[]string{"default", "ai"}, true},
+		{[]string{"ai", "game"}, true},
+		{[]string{"default", "default"}, false},
+		{[]string{"browser"}, false},
+		{[]string{"browser", "game"}, false},
+		{[]string{"vpn"}, false},
+	} {
+		err := validateUserSub(UserSub{Classes: c.classes}, now)
+		if (err == nil) != c.ok {
+			t.Errorf("classes %v: err=%v, want ok=%v", c.classes, err, c.ok)
+		}
+	}
+}

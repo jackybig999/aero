@@ -52,8 +52,10 @@ type accountEntry struct {
 	} `json:"quota"`
 	TokenSHA256 []string `json:"token_sha256"`
 
-	iss        string // 计量签发方：C4 条目为 sub，本地用户为 edge（不持久化）
-	maxDevices int    // 仅本地用户：设备数上限，0 = 节点缺省 defaultLocalMaxDevices（不持久化）
+	iss        string   // 计量签发方：C4 条目为 sub，本地用户为 edge（不持久化）
+	maxDevices int      // 仅本地用户：设备数上限，0 = 节点缺省 defaultLocalMaxDevices（不持久化）
+	classes    []string // 仅本地用户：授权的场景类别（与签名 token 的 classes 同一语义）；空 = 不限制（与旧版本一致）
+	tier       string   // 仅本地用户：档位（与签名 token 的 tier 同一语义：admin 不受带宽公平分配约束）
 }
 
 func (e *accountEntry) valid() bool {
@@ -355,22 +357,31 @@ func (t *AccountTable) UIDForToken(token string) (string, bool) {
 	return uid, ok
 }
 
-// LocalDevicesForToken 返回本地用户 token 对应的 uid 与设备数上限（0 = 用节点缺省，由调用方换算）。
-func (t *AccountTable) LocalDevicesForToken(token string) (uid string, maxDevices int, ok bool) {
+// localProfile 是本地用户在数据面执行时用到的参数（本地用户的 token 不是签名 token，没有载荷，参数来自用户行；语义与签名 token 载荷一致）。
+type localProfile struct {
+	uid        string
+	maxDevices int      // 0 = 节点缺省，由调用方换算
+	classes    []string // 空 = 不限制
+	tier       string
+}
+
+// LocalProfileForToken 返回本地用户 token 对应的执行参数；不是本地用户的 token 返回 false。
+func (t *AccountTable) LocalProfileForToken(token string) (localProfile, bool) {
 	if t == nil {
-		return "", 0, false
+		return localProfile{}, false
 	}
 	sum := sha256.Sum256([]byte(token))
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	uid, ok = t.localTok[hex.EncodeToString(sum[:])]
+	uid, ok := t.localTok[hex.EncodeToString(sum[:])]
 	if !ok {
-		return "", 0, false
+		return localProfile{}, false
 	}
+	p := localProfile{uid: uid}
 	if e := t.local[uid]; e != nil {
-		maxDevices = e.maxDevices
+		p.maxDevices, p.classes, p.tier = e.maxDevices, e.classes, e.tier
 	}
-	return uid, maxDevices, true
+	return p, true
 }
 
 // LocalUIDForToken 返回本地用户 token 对应的本地 uid（token 本身仍须经校验器校验（用户 token 由 users.token 推导挂载））。
@@ -507,14 +518,15 @@ func localUID(slug string) string {
 
 // localAccountEntries 把本地订阅转换为账户条目：到期 = ExpireAt（0 不限期），限额 = TrafficLimitBytes（≤0 不限），
 // 周期起点 = PeriodStart（重置流量时设置，0 则取创建时刻），停用 = Disabled（状态 disabled，执行器断开在线会话并拒绝新连接），
-// 设备数 = MaxDevices（0 取节点缺省）。BwBps/Tier/Classes 对本地用户只存取、不执行（与签名 token 同口径，api/dataplane.md §9）。
+// 设备数 = MaxDevices（0 取节点缺省），场景 = Classes、档位 = Tier（与签名 token 载荷同一语义，不为本地用户另立一套规则）。
+// BwBps 对谁都不执行（api/dataplane.md §9、ADR-0024：带宽按 bw_total_mbps 自动公平分配，不做每用户硬上限）。
 func localAccountEntries(subs []UserSub) []*accountEntry {
 	out := make([]*accountEntry, 0, len(subs))
 	for _, u := range subs {
 		if u.Slug == "" || u.Token == "" {
 			continue
 		}
-		e := &accountEntry{UID: u.uid(), State: acctActive, ExpireAt: u.ExpireAt, maxDevices: u.MaxDevices}
+		e := &accountEntry{UID: u.uid(), State: acctActive, ExpireAt: u.ExpireAt, maxDevices: u.MaxDevices, classes: append([]string(nil), u.Classes...), tier: u.Tier}
 		if u.Disabled {
 			e.State = acctDisabled
 		}

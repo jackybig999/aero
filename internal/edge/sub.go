@@ -171,8 +171,8 @@ type UserSub struct {
 	Disabled    bool     `json:"disabled,omitempty"`     // 停用
 	MaxDevices  int      `json:"max_devices,omitempty"`  // 0 = 节点默认
 	BwBps       int64    `json:"bw_bps,omitempty"`       // 0 = 不限
-	Tier        string   `json:"tier,omitempty"`         // 仅展示
-	Classes     []string `json:"classes,omitempty"`      // 空 = 默认场景
+	Tier        string   `json:"tier,omitempty"`         // 与签名 token 的 tier 同一语义（admin 不受带宽公平分配约束）
+	Classes     []string `json:"classes,omitempty"`      // 与签名 token 的 classes 同一语义；空 = 不限制（旧版本行为）
 	PeriodStart int64    `json:"period_start,omitempty"` // 计量周期起点；0 = 创建时刻
 	Rev         int64    `json:"rev,omitempty"`          // 资源版本，每次修改 +1（C13 的 ETag）；由库维护，调用方传入的值被忽略
 	UpdatedAt   int64    `json:"updated_at,omitempty"`   // 由库维护
@@ -196,10 +196,24 @@ func validateUserSub(u UserSub, now time.Time) error {
 	case len(u.Classes) > 4:
 		return fmt.Errorf("%w: too many classes", errInvalidUserField)
 	}
+	// 与签名 token 的 claimsWellFormed 同一规则：值已知、不重复；另外至少含一个已实现的类别，
+	// 否则（例如只填了保留值 browser/game）该用户的所有连接都会被 EDGE_CLASS_NOT_ALLOWED 拒绝。空 = 不限制。
+	seen := make(map[string]bool, len(u.Classes))
+	implemented := false
 	for _, c := range u.Classes {
-		if !knownClass[c] {
+		switch {
+		case !knownClass[c]:
 			return fmt.Errorf("%w: unknown class %q", errInvalidUserField, c)
+		case seen[c]:
+			return fmt.Errorf("%w: duplicate class %q", errInvalidUserField, c)
 		}
+		seen[c] = true
+		if _, ok := connectIPClasses[c]; ok {
+			implemented = true
+		}
+	}
+	if len(u.Classes) > 0 && !implemented {
+		return fmt.Errorf("%w: classes must include at least one implemented class (default or ai)", errInvalidUserField)
 	}
 	return nil
 }

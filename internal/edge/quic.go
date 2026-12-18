@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2172,7 +2173,7 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	qc, _ := r.Context().Value(quicConnKey{}).(*quic.Conn)
-	if !classAllowedByClaims(claims, class.name) {
+	if !s.classAllowed(token, claims, class.name) {
 		rejectClassNotAllowed(w)
 		return
 	}
@@ -2340,12 +2341,34 @@ func (s *QUICServer) bwKey(token string, claims *TokenClaims) string {
 	switch {
 	case uid != "" && claims != nil && claims.Tier == adminTier:
 		return adminKeyPrefix + uid
+	case uid != "" && claims == nil && s.localTier(token, uid) == adminTier: // 本地用户的 tier 与签名 token 同一语义
+		return adminKeyPrefix + uid
 	case uid != "":
 		return "uid:" + uid
 	case claims == nil && s.validator != nil && s.validator.IsOwnerToken(token):
 		return adminKeyPrefix + "owner:" + token // 节点主人的管理员订阅/引导 token：不限
 	}
 	return "tok:" + token
+}
+
+// localTier 返回本地用户的档位；不是本地用户、或表被重建后该 token 对应的 uid 已不是 uid（与 deviceIdentity 的两次查表不一致）返回空串。
+func (s *QUICServer) localTier(token, uid string) string {
+	if p, ok := s.accounts.Load().LocalProfileForToken(token); ok && p.uid == uid {
+		return p.tier
+	}
+	return ""
+}
+
+// classAllowed 判定本次请求的 token 是否授权 class：签名 token 看载荷的 classes；本地用户看用户行的 classes
+// （同一语义，空 = 不限制，与旧版本一致）；其他不透明 token 与出口跳间凭证授权全部已实现类别。
+func (s *QUICServer) classAllowed(token string, claims *TokenClaims, class string) bool {
+	if claims != nil {
+		return classAllowedByClaims(claims, class)
+	}
+	if p, ok := s.accounts.Load().LocalProfileForToken(token); ok && len(p.classes) > 0 {
+		return slices.Contains(p.classes, class)
+	}
+	return true
 }
 
 // adminTier 是不受带宽限制的签名 token 档位（中台给员工签发的 tier，internal/sub token_issuer）。
@@ -2364,11 +2387,11 @@ func (s *QUICServer) deviceIdentity(token string, claims *TokenClaims) (uid stri
 	if claims != nil {
 		return claims.UID, claims.MaxDevices
 	}
-	if uid, n, ok := s.accounts.Load().LocalDevicesForToken(token); ok {
-		if n <= 0 {
-			n = defaultLocalMaxDevices
+	if p, ok := s.accounts.Load().LocalProfileForToken(token); ok {
+		if p.maxDevices <= 0 {
+			p.maxDevices = defaultLocalMaxDevices
 		}
-		return uid, n
+		return p.uid, p.maxDevices
 	}
 	return "", 0
 }
