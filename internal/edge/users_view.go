@@ -132,6 +132,7 @@ type UserListQuery struct {
 	Status       string // "" | active | expired | quota_exceeded | disabled
 	Online       *bool
 	ExpiringSoon *bool
+	Exhausted    *bool  // status 为 expired 或 quota_exceeded（与汇总的 exhausted 同口径）
 	Sort, Order  string // 缺省 created_at / asc
 	Limit        int    // 缺省 50，最大 200
 	Offset       int
@@ -301,6 +302,8 @@ func (q UserListQuery) match(v UserView) bool {
 	case q.Online != nil && (v.OnlineSessions > 0) != *q.Online:
 		return false
 	case q.ExpiringSoon != nil && v.ExpiringSoon != *q.ExpiringSoon:
+		return false
+	case q.Exhausted != nil && (v.Status == acctExpired || v.Status == acctQuotaExceeded) != *q.Exhausted:
 		return false
 	}
 	if q.Q != "" { // 只匹配用户名与 uid；不匹配 slug（slug 含订阅码）

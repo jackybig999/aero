@@ -141,6 +141,7 @@ paths:
         - { name: status, in: query, schema: { type: string, enum: [active, expired, quota_exceeded, disabled] } }
         - { name: online, in: query, schema: { type: boolean } }
         - { name: expiring_soon, in: query, schema: { type: boolean } }
+        - { name: exhausted, in: query, schema: { type: boolean }, description: "status 为 expired 或 quota_exceeded（与汇总的 exhausted 同口径；1.1.0 追加）" }
         - { name: sort, in: query, schema: { type: string, enum: [created_at, expire_at, traffic_used_bytes, online_sessions, rate_down_bps, username], default: created_at } }
         - { name: order, in: query, schema: { type: string, enum: [asc, desc], default: asc } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }

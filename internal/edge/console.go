@@ -38,6 +38,12 @@ var consoleAeroUICSS []byte
 //go:embed web/console.js
 var consoleJS []byte
 
+//go:embed web/qr.js
+var consoleQRJS []byte
+
+//go:embed web/users.js
+var consoleUsersJS []byte
+
 var validUsernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_@.-]{2,64}$`)
 var validCodeRegex = regexp.MustCompile(`^[a-z0-9]{6}$`)
 
@@ -192,6 +198,14 @@ func (h *ConsoleHandler) serveShell(w http.ResponseWriter, r *http.Request) bool
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(consoleJS)
+	case "qr.js":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(consoleQRJS)
+	case "users.js":
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(consoleUsersJS)
 	default:
 		return false
 	}

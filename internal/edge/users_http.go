@@ -91,6 +91,9 @@ func parseUserListQuery(r *http.Request) (UserListQuery, error) {
 	if q.ExpiringSoon, err = parseBool("expiring_soon"); err != nil {
 		return q, err
 	}
+	if q.Exhausted, err = parseBool("exhausted"); err != nil {
+		return q, err
+	}
 	if q.Limit, err = parseInt("limit"); err != nil {
 		return q, err
 	}

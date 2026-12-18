@@ -189,12 +189,14 @@ func TestUserViewFields(t *testing.T) {
 
 func TestUserListFilters(t *testing.T) {
 	f := newUsersFixture(t)
-	yes := true
+	yes, no := true, false
 	cases := []struct {
 		name string
 		q    UserListQuery
 		want int
 	}{
+		{"exhausted", UserListQuery{Exhausted: &yes}, 3}, // 与汇总的 exhausted 同口径：到期 2 + 流量用尽 1
+		{"not exhausted", UserListQuery{Exhausted: &no}, 6},
 		{"owner local", UserListQuery{Owner: ownerLocal}, 6},
 		{"owner sub", UserListQuery{Owner: ownerSub}, 3},
 		{"status disabled", UserListQuery{Status: acctDisabled}, 2},

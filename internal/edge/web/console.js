@@ -72,7 +72,9 @@
     }
     // 401/403，或收到伪装站网页（令牌无效时服务端不暴露接口）：回到登录页
     const ct = res.headers.get('Content-Type') || '';
-    if ((res.status === 401 || res.status === 403 || ct.startsWith('text/html')) && !authResetting && sentToken === sessionToken) {
+    // 403 若是业务错误（application/problem+json，如 EDGE_USER_NOT_OWNED、EDGE_SESSION_SCOPE）不是登录失效，不能把人踢回登录页
+    const isProblem = ct.startsWith('application/problem+json');
+    if ((res.status === 401 || (res.status === 403 && !isProblem) || ct.startsWith('text/html')) && !authResetting && sentToken === sessionToken) {
       authResetting = true;
       localStorage.removeItem(SESSION_KEY);
       window.location.reload();
@@ -127,27 +129,22 @@
     // Subs
     adminSubUrl: document.getElementById('adminSubUrl'),
     btnCopyAdminSub: document.getElementById('btnCopyAdminSub'),
-    createUserForm: document.getElementById('createUserForm'),
-    newUsername: document.getElementById('newUsername'),
-    newCode: document.getElementById('newCode'),
-    btnGenCode: document.getElementById('btnGenCode'),
-    newExpireDays: document.getElementById('newExpireDays'),
-    newTrafficGB: document.getElementById('newTrafficGB'),
-    usersTableBody: document.getElementById('usersTableBody'),
 
     // Modal
 
     toast: document.getElementById('toast'),
   };
 
-  // Toast Utility
+  // Toast Utility：新提示取消旧定时器（否则旧定时器会提前收起新提示）；长文本停留更久
+  let toastTimer = 0;
   function showToast(msg) {
     if (!el.toast) return;
     el.toast.textContent = msg;
     el.toast.classList.add('show');
-    setTimeout(() => {
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
       el.toast.classList.remove('show');
-    }, 2400);
+    }, Math.min(9000, Math.max(2400, String(msg).length * 130)));
   }
 
   function copyText(text) {
@@ -174,17 +171,6 @@
       prompt('请手动复制链接:', text);
     }
     document.body.removeChild(input);
-  }
-
-  function genRandomCode() {
-    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-    let res = '';
-    const arr = new Uint8Array(6);
-    window.crypto.getRandomValues(arr);
-    for (let i = 0; i < 6; i++) {
-      res += chars[arr[i] % chars.length];
-    }
-    return res;
   }
 
   // 3. API Fetchers
@@ -374,97 +360,10 @@
     if (label) label.textContent = text;
   }
 
-  async function fetchUsers() {
-    try {
-      const res = await fetch(getApiUrl('/console/api/users'));
-      if (!res.ok) return;
-      const data = await res.json();
-      renderUsersTable(data.users || []);
-    } catch (e) {
-      console.warn('Users fetch error:', e);
-    }
-  }
-
-  function renderUsersTable(users) {
-    if (!el.usersTableBody) return;
-    if (users.length === 0) {
-      el.usersTableBody.innerHTML = `<tr><td colspan="6" class="text-center" style="color: var(--text-muted); padding: 24px;">暂无用户订阅，请在上方表单中开通。</td></tr>`;
-      return;
-    }
-
-    el.usersTableBody.innerHTML = users.map(u => {
-      const isExp = u.is_expired || (u.expire_at > 0 && Math.floor(Date.now() / 1000) > u.expire_at);
-      // 超额与用量只取服务端计量结果；未计量时不显示用量（不推算）
-      const isOver = u.is_traffic_exceeded === true;
-      const metered = typeof u.traffic_used_bytes === 'number';
-
-      let statusBadge = '<span class="badge badge-success">正常有效</span>';
-      if (isExp) statusBadge = '<span class="badge badge-danger">已到期</span>';
-      else if (isOver) statusBadge = '<span class="badge badge-warning">流量超额</span>';
-
-      const expDate = u.expire_at === 0 ? '永久有效' : new Date(u.expire_at * 1000).toLocaleDateString();
-      const usedGB = metered ? (u.traffic_used_bytes / (1024 * 1024 * 1024)).toFixed(2) : '未计量';
-      const limitGB = u.traffic_limit_bytes === 0 ? '无限' : `${(u.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(0)} GB`;
-      const usagePct = metered && u.traffic_limit_bytes > 0 ? Math.min((u.traffic_used_bytes / u.traffic_limit_bytes) * 100, 100).toFixed(1) : 0;
-
-      return `
-        <tr>
-          <td><strong>${escapeHtml(u.slug || u.username)}</strong></td>
-          <td>${statusBadge}</td>
-          <td>${expDate}</td>
-          <td>
-            <div style="font-size: 0.8rem; margin-bottom: 4px;">${usedGB} / ${limitGB} (${usagePct}%)</div>
-            <div class="progress-bar" style="height: 6px;"><div class="progress-fill" style="width: ${usagePct}%;"></div></div>
-          </td>
-          <td>
-            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-              <button class="btn btn-secondary btn-sm" data-act="copy" data-url="${escapeHtml(u.sub_url)}">复制零端口链接</button>
-            </div>
-          </td>
-          <td>
-            <button class="btn btn-danger btn-sm" data-act="delete" data-slug="${escapeHtml(u.slug)}">删除</button>
-          </td>
-        </tr>
-      `;
-    }).join('');
-  }
-
   function escapeHtml(str) {
     if (!str) return '';
     return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
-
-  // 用户表按钮用 data-* + 事件委托，不再把 slug / 链接拼进 onclick 字符串
-  if (el.usersTableBody) {
-    el.usersTableBody.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('button[data-act]');
-      if (!btn) return;
-      if (btn.dataset.act === 'copy') window.AeroCopy(btn.dataset.url || '');
-      else if (btn.dataset.act === 'delete') window.AeroDeleteUser(btn.dataset.slug || '');
-    });
-  }
-
-  // 4. Actions
-  window.AeroCopy = function(url) {
-    copyText(url);
-  };
-
-  window.AeroDeleteUser = async function(slug) {
-    if (!confirm(`确定要注销并删除用户 [${slug}] 的专属订阅吗？`)) return;
-    try {
-      const res = await fetch(getApiUrl(`/console/api/users?slug=${encodeURIComponent(slug)}`), {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        showToast(`用户 ${slug} 已删除`);
-        fetchUsers();
-      } else {
-        alert('删除失败，请检查管理权限');
-      }
-    } catch (e) {
-      alert(`删除请求错误: ${e.message}`);
-    }
-  };
 
   // 5. Event Listeners
   if (el.btnCopyAdminSub) {
@@ -473,53 +372,9 @@
     });
   }
 
-  if (el.btnGenCode) {
-    el.btnGenCode.addEventListener('click', () => {
-      el.newCode.value = genRandomCode();
-    });
-  }
-
   if (el.btnRefreshPurity) {
     el.btnRefreshPurity.addEventListener('click', () => {
       fetchPurity(true);
-    });
-  }
-
-  if (el.createUserForm) {
-    el.createUserForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const username = el.newUsername.value.trim();
-      const code = el.newCode.value.trim();
-      const expireDays = parseInt(el.newExpireDays.value, 10);
-      const trafficGB = parseInt(el.newTrafficGB.value, 10);
-
-      try {
-        const payload = {
-          username: username,
-          expire_days: expireDays,
-          traffic_limit_gb: trafficGB
-        };
-        if (code) {
-          payload.code = code;
-        }
-        const res = await fetch(getApiUrl('/console/api/users'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const result = await res.json();
-        if (res.ok && result.ok) {
-          showToast(`用户 ${result.slug} 创建成功！`);
-          copyText(result.sub_url);
-          el.newUsername.value = '';
-          el.newCode.value = genRandomCode();
-          fetchUsers();
-        } else {
-          alert(`创建失败: ${result.error || '未知错误'}`);
-        }
-      } catch (err) {
-        alert(`请求失败: ${err.message || '网络连接超时或服务未就绪'}`);
-      }
     });
   }
 
@@ -643,15 +498,24 @@
     });
   }
 
-  if (el.newCode) {
-    el.newCode.value = genRandomCode();
-  }
-
   fetchAccount();
   fetchStatus();
   fetchPurity();
-  fetchUsers();
 
   setInterval(fetchStatus, 2000);
-  setInterval(fetchUsers, 10000);
+
+  // 7. 页面切换（侧栏）与给其他脚本（users.js）的桥
+  const pages = Array.from(document.querySelectorAll('.view-panel[data-page]'));
+  const navItems = Array.from(document.querySelectorAll('.nav-item[data-page]'));
+  function showPage(name, push) {
+    if (!pages.some((p) => p.dataset.page === name)) name = 'overview';
+    pages.forEach((p) => p.classList.toggle('active', p.dataset.page === name));
+    navItems.forEach((n) => n.classList.toggle('active', n.dataset.page === name));
+    if (push) history.replaceState(null, '', name === 'overview' ? location.pathname : `#${name}`);
+    document.dispatchEvent(new CustomEvent('aero:page', { detail: name }));
+  }
+  navItems.forEach((n) => n.addEventListener('click', () => showPage(n.dataset.page, true)));
+  window.addEventListener('hashchange', () => showPage(location.hash.slice(1), false));
+  window.AeroConsole = { fetch, showToast, copyText, escapeHtml, showPage, currentPage: () => (pages.find((p) => p.classList.contains('active')) || {}).dataset.page };
+  showPage(location.hash.slice(1), false);
 })();

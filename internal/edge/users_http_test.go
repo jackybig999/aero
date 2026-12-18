@@ -212,6 +212,14 @@ func TestUsersListAndDetailOverHTTP(t *testing.T) {
 	if rec = h.req(http.MethodGet, "/admin/v1/users?owner=sub&status=active&online=true&sort=online_sessions&order=desc", h.session, nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("filtered list: %d", rec.Code)
 	}
+	// exhausted 筛选：与汇总同口径（到期 + 流量用尽 = 3），false 取反（9 - 3 = 6）
+	for q, want := range map[string]int{"exhausted=true": 3, "exhausted=false": 6} {
+		rec = h.req(http.MethodGet, "/admin/v1/users?"+q, h.session, nil, nil)
+		var fl UserList
+		if err := json.Unmarshal(rec.Body.Bytes(), &fl); err != nil || rec.Code != http.StatusOK || fl.Total != want || fl.Summary.Exhausted != 3 {
+			t.Fatalf("%s: %d total=%d summary.exhausted=%d err=%v", q, rec.Code, fl.Total, fl.Summary.Exhausted, err)
+		}
+	}
 	// 详情：local 带 slug 与 sub_url + ETag；sub 没有
 	alice := h.uid("alice")
 	rec = h.req(http.MethodGet, "/admin/v1/users/"+alice, h.session, nil, nil)
@@ -231,7 +239,7 @@ func TestUsersListAndDetailOverHTTP(t *testing.T) {
 
 func TestUsersListQueryErrorsAndUnsupportedMethods(t *testing.T) {
 	h := newHTTPUsers(t)
-	for _, q := range []string{"limit=abc", "limit=0x", "limit=201", "online=yes", "expiring_soon=1", "sort=slug", "order=up", "owner=x", "status=gone", "offset=-1"} {
+	for _, q := range []string{"limit=abc", "limit=0x", "limit=201", "online=yes", "expiring_soon=1", "exhausted=maybe", "sort=slug", "order=up", "owner=x", "status=gone", "offset=-1"} {
 		rec := h.req(http.MethodGet, "/admin/v1/users?"+q, testAdminKey, nil, nil)
 		if rec.Code != http.StatusBadRequest || problemCode(t, rec) != "EDGE_BAD_REQUEST" {
 			t.Errorf("?%s: %d %s", q, rec.Code, rec.Body.String())

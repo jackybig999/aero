@@ -686,7 +686,7 @@ func TestConsoleShellHiddenPath(t *testing.T) {
 		t.Fatalf("unexpected shell path %q", shell)
 	}
 	// 合法路径：无需任何凭据，返回外壳与静态资源，且不下发 Cookie
-	for p, want := range map[string]string{shell: "AERO 节点控制台", shell + "console.js": "fetch", shell + "console.css": "{", shell + "aero-ui.css": "--mint"} {
+	for p, want := range map[string]string{shell: "AERO 节点控制台", shell + "console.js": "fetch", shell + "qr.js": "AeroQR", shell + "users.js": "/admin/v1/users", shell + "console.css": "{", shell + "aero-ui.css": "--mint"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, legacyReq(http.MethodGet, p, "", "198.51.100.20:1"))
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {

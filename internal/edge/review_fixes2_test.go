@@ -65,16 +65,18 @@ func TestPurityProbeCancelledContextDoesNotCache(t *testing.T) {
 	}
 }
 
-// 控制台脚本不再把 slug / 链接拼进 onclick，且 401 只清掉实际发出请求用的 token（E3 建议）。
+// 控制台脚本不拼 onclick（用户数据不进内联事件），用户页按钮用 data-* + 事件委托；401 只清掉实际发出请求用的 token（E3 建议）。
 func TestConsoleJSNoInlineOnclickForUserRows(t *testing.T) {
-	js := string(consoleJS)
-	if strings.Contains(js, `onclick="window.Aero`) {
-		t.Fatal("console.js still builds inline onclick handlers from user data")
+	for name, js := range map[string]string{"console.js": string(consoleJS), "users.js": string(consoleUsersJS)} {
+		if strings.Contains(js, "onclick=") || strings.Contains(js, `onclick="window.Aero`) {
+			t.Fatalf("%s builds inline onclick handlers", name)
+		}
 	}
-	if !strings.Contains(js, `data-act="delete"`) || !strings.Contains(js, "addEventListener('click'") {
-		t.Fatal("console.js user table must use data-* attributes with a delegated listener")
+	users := string(consoleUsersJS)
+	if !strings.Contains(users, `data-act="delete"`) || !strings.Contains(users, "addEventListener('click'") {
+		t.Fatal("users.js drawer actions must use data-* attributes with a delegated listener")
 	}
-	if !strings.Contains(js, "sentToken === sessionToken") {
+	if !strings.Contains(string(consoleJS), "sentToken === sessionToken") {
 		t.Fatal("401 handling must only clear the token that was actually sent")
 	}
 }

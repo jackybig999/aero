@@ -9,9 +9,8 @@
   <link rel="stylesheet" href="console.css">
 </head>
 <body>
-  <div class="app-container">
-    <!-- Navigation / Header -->
-    <header class="top-nav">
+  <div class="aero-app app-container">
+    <aside class="sidebar">
       <div class="brand">
         <div class="logo"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4L5 20M12 4l7 16M8 14h8"/></svg></div>
         <div class="brand-text">
@@ -19,18 +18,26 @@
           <span class="version-tag" id="appVersion">v2.0.1 • aero/3.0</span>
         </div>
       </div>
-      <div class="nav-status">
-        <span class="status-indicator live"></span>
-        <span class="status-text" id="nodeStatus">运行正常</span>
+      <nav class="nav-list" aria-label="控制台页面">
+        <button class="nav-item active" type="button" data-page="overview"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg></span>总览</button>
+        <button class="nav-item" type="button" data-page="users"><span class="nav-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>用户<span class="nav-count hidden" id="navUserCount"></span></button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="node-line"><span class="status-indicator live"></span><span class="status-text" id="nodeStatus">运行正常</span></div>
         <span class="domain-badge" id="nodeDomain">加载中...</span>
         <span class="domain-badge hidden" id="adminUsername"></span>
-        <button class="btn btn-secondary btn-sm hidden" id="btnChangePwd" type="button">修改密码</button>
-        <button class="btn btn-secondary btn-sm hidden" id="btnLogout" type="button">退出</button>
+        <div class="foot-actions">
+          <button class="btn btn-secondary btn-sm hidden" id="btnChangePwd" type="button">修改密码</button>
+          <button class="btn btn-secondary btn-sm hidden" id="btnLogout" type="button">退出</button>
+        </div>
       </div>
-    </header>
+    </aside>
 
-    <!-- Main Grid Layout -->
-    <main class="dashboard-grid">
+    <main class="main-content">
+      <!-- 页面一：总览 -->
+      <section class="view-panel active" id="page-overview" data-page="overview">
+        <div class="panel-header"><h2>总览</h2></div>
+        <div class="dashboard-grid">
       <!-- 1. VPS Hardware Vital Signs Card -->
       <section class="card vps-card">
         <div class="card-header">
@@ -187,92 +194,111 @@
         </div>
       </section>
 
-      <!-- 5. Subscription Hub Card (Zero-Port) -->
-      <section class="card sub-card full-width">
-        <div class="card-header">
-          <div class="card-title">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-            <h2>零端口订阅中心 (Zero-Port Subscription Hub)</h2>
-          </div>
-          <span class="badge badge-info">严格零端口规范</span>
-        </div>
-        <div class="card-body">
-          <!-- Admin Dedicated Sub Box -->
-          <div class="admin-sub-box">
-            <div class="sub-box-header">
-              <div class="sub-tag">
-                <span class="badge badge-gold">管理员永久免流订阅</span>
-                <span class="sub-rule">expireAt: 0 • trafficLimit: 0 • 永久有效</span>
+          <!-- 管理员订阅（用户订阅在“用户”页） -->
+          <section class="card sub-card full-width">
+            <div class="card-header">
+              <div class="card-title">
+                <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+                <h2>管理员订阅</h2>
               </div>
-              <button class="btn btn-primary btn-sm" id="btnCopyAdminSub">复制专属链接</button>
+              <span class="badge badge-info">零端口订阅</span>
             </div>
-            <div class="url-display" id="adminSubUrl">https://--/sub/admin</div>
-          </div>
-
-          <!-- User Provisioning Form -->
-          <div class="user-provision-form">
-            <h3>开通用户专属订阅</h3>
-            <form id="createUserForm" class="form-grid">
-              <div class="form-group">
-                <label>用户名 (字母/数字/邮箱)</label>
-                <input type="text" id="newUsername" placeholder="例如: jacky 或 jacky@domain.com" required pattern="^[a-zA-Z0-9_@.-]{2,64}$">
-              </div>
-              <div class="form-group">
-                <label>6位随机安全码</label>
-                <div class="input-with-action">
-                  <input type="text" id="newCode" placeholder="随机6位" required maxlength="6">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btnGenCode">换一组</button>
+            <div class="card-body">
+              <div class="admin-sub-box">
+                <div class="sub-box-header">
+                  <div class="sub-tag">
+                    <span class="badge badge-gold">管理员永久免流订阅</span>
+                    <span class="sub-rule">expireAt: 0 • trafficLimit: 0 • 永久有效</span>
+                  </div>
+                  <button class="btn btn-primary btn-sm" id="btnCopyAdminSub" type="button">复制专属链接</button>
                 </div>
+                <div class="url-display" id="adminSubUrl">https://--/sub/admin</div>
               </div>
-              <div class="form-group">
-                <label>有效期 (天)</label>
-                <select id="newExpireDays">
-                  <option value="30">30 天 (月度)</option>
-                  <option value="90">90 天 (季度)</option>
-                  <option value="180">180 天 (半年)</option>
-                  <option value="365" selected>365 天 (年度)</option>
-                  <option value="0">永久有效</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label>流量上限 (GB)</label>
-                <select id="newTrafficGB">
-                  <option value="50">50 GB</option>
-                  <option value="100" selected>100 GB</option>
-                  <option value="200">200 GB</option>
-                  <option value="500">500 GB</option>
-                  <option value="0">无限流量</option>
-                </select>
-              </div>
-              <div class="form-group btn-col">
-                <button type="submit" class="btn btn-success">立即创建专属订阅</button>
-              </div>
-            </form>
-          </div>
+              <p class="desc-text">普通用户的订阅在左侧“用户”页创建与管理。</p>
+            </div>
+          </section>
+        </div>
+      </section>
 
-          <!-- Active Users Table -->
-          <div class="users-table-container">
-            <h3>已开通用户订阅列表</h3>
-            <table class="data-table" id="usersTable">
-              <thead>
-                <tr>
-                  <th>用户标识 (Slug)</th>
-                  <th>状态</th>
-                  <th>有效期</th>
-                  <th>流量配额 (已用 / 上限)</th>
-                  <th>专属订阅链接 (零端口 / 直连测试)</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="usersTableBody">
-                <tr><td colspan="6" class="text-center">加载用户中...</td></tr>
-              </tbody>
-            </table>
+      <!-- 页面二：用户 -->
+      <section class="view-panel" id="page-users" data-page="users">
+        <div class="panel-header">
+          <h2>用户</h2>
+          <div class="header-actions"><button class="btn btn-secondary btn-sm" id="btnUsersRefresh" type="button">刷新</button></div>
+        </div>
+
+        <div class="stat-row" id="userStats" role="group" aria-label="用户统计，点击筛选">
+          <button class="stat-tile" type="button" data-stat="total"><span class="stat-num" id="stTotal">–</span><span class="stat-label">全部</span></button>
+          <div class="stat-tile static"><span class="stat-num" id="stEnabled">–</span><span class="stat-label">已启用</span></div>
+          <button class="stat-tile tile-live" type="button" data-stat="online"><span class="stat-num" id="stOnline">–</span><span class="stat-label">在线</span></button>
+          <button class="stat-tile tile-warn" type="button" data-stat="expiring_soon"><span class="stat-num" id="stSoon">–</span><span class="stat-label">即将耗尽</span></button>
+          <button class="stat-tile tile-bad" type="button" data-stat="exhausted"><span class="stat-num" id="stExhausted">–</span><span class="stat-label">已耗尽</span></button>
+          <button class="stat-tile" type="button" data-stat="disabled"><span class="stat-num" id="stDisabled">–</span><span class="stat-label">已停用</span></button>
+        </div>
+
+        <div class="users-toolbar">
+          <form class="quick-create" id="quickCreate" autocomplete="off">
+            <input class="form-input" id="qcName" type="text" placeholder="新用户名，回车创建" maxlength="64" pattern="^[A-Za-z0-9_@.\-]{2,64}$" title="2–64 位：字母、数字、_ @ . -" aria-label="新用户名" required>
+            <button class="btn btn-blue" type="submit" id="qcBtn">创建</button>
+            <span class="hint" id="qcHint">缺省值载入中…</span>
+          </form>
+          <div class="filters">
+            <input class="form-input" id="fQ" type="search" placeholder="搜索用户名 / uid" maxlength="64" aria-label="搜索">
+            <select class="form-select" id="fOwner" aria-label="来源"><option value="">全部来源</option><option value="local">本节点用户</option><option value="sub">中台账户</option></select>
+            <select class="form-select" id="fStatus" aria-label="状态"><option value="">全部状态</option><option value="active">正常</option><option value="expired">已到期</option><option value="quota_exceeded">流量用尽</option><option value="disabled">已停用</option></select>
+            <select class="form-select" id="fSort" aria-label="排序">
+              <option value="created_at:asc">最早创建</option><option value="created_at:desc">最近创建</option>
+              <option value="expire_at:asc">到期时间 ↑</option><option value="traffic_used_bytes:desc">已用流量 ↓</option>
+              <option value="rate_down_bps:desc">下行速度 ↓</option><option value="online_sessions:desc">在线连接 ↓</option><option value="username:asc">用户名 A–Z</option>
+            </select>
           </div>
         </div>
+        <div class="active-filter hidden" id="activeFilter"><span id="activeFilterText"></span><button class="btn btn-sm btn-outline" type="button" id="btnClearFilter">清除筛选</button></div>
+
+        <div class="batch-bar hidden" id="batchBar">
+          <span id="batchCount">已选 0 项</span>
+          <button class="btn btn-sm" type="button" data-batch="enable">启用</button>
+          <button class="btn btn-sm" type="button" data-batch="disable">停用</button>
+          <span class="batch-extend"><input class="form-input" id="batchDays" type="number" min="1" max="3650" value="30" aria-label="延期天数"><button class="btn btn-sm" type="button" data-batch="extend">延期（天）</button></span>
+          <button class="btn btn-sm" type="button" data-batch="reset-traffic">重置流量</button>
+          <button class="btn btn-sm btn-danger" type="button" data-batch="delete">删除</button>
+          <button class="btn btn-sm btn-outline" type="button" id="batchClear">取消选择</button>
+        </div>
+
+        <div class="data-table-wrap users-table-wrap">
+          <table class="data-table users-table" id="usersTable">
+            <thead><tr>
+              <th class="col-check"><input type="checkbox" id="chkAll" aria-label="全选当前页"></th>
+              <th>用户</th><th>状态</th><th>流量</th><th>到期</th><th>在线 / 速度</th><th>最近在线</th>
+            </tr></thead>
+            <tbody id="usersBody"><tr><td colspan="7" class="empty-row">加载中…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pager"><span id="pagerInfo"></span><span class="pager-btns"><button class="btn btn-sm" type="button" id="pgPrev">上一页</button><button class="btn btn-sm" type="button" id="pgNext">下一页</button></span></div>
       </section>
     </main>
 
+    <!-- 用户抽屉 -->
+    <div class="drawer-mask hidden" id="drawerMask"></div>
+    <aside class="drawer hidden" id="userDrawer" role="dialog" aria-modal="true" aria-labelledby="drTitle">
+      <div class="drawer-head">
+        <div><h3 id="drTitle">用户</h3><div class="drawer-sub" id="drSub"></div></div>
+        <button class="icon-btn" type="button" id="drClose" aria-label="关闭">✕</button>
+      </div>
+      <div class="drawer-body" id="drBody"></div>
+    </aside>
+
+    <!-- 确认对话框 -->
+    <div class="modal-backdrop hidden" id="confirmModal">
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="cfTitle">
+        <h3 id="cfTitle">确认</h3>
+        <p class="confirm-body" id="cfBody"></p>
+        <div class="modal-footer" style="padding:12px 0 0;gap:8px;border:none">
+          <button type="button" class="btn btn-secondary btn-sm" id="cfCancel">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" id="cfOk">确定</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Change Password Modal -->
     <div class="modal-backdrop hidden" id="pwdModal">
@@ -295,5 +321,7 @@
   </div>
 
   <script src="console.js"></script>
+  <script src="qr.js"></script>
+  <script src="users.js"></script>
 </body>
 </html>
