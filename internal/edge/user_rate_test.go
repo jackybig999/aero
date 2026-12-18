@@ -444,11 +444,11 @@ func TestRateFlushIfDueHonoursInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr.cell("u")
-	tr.flushIfDue(clock.Add(rateFlushInterval - time.Second))
+	tr.flushIfDue(clock.Add(rateFlushInterval-time.Second), rateFlushInterval)
 	if len(st.rows) != 0 {
 		t.Fatal("flushed before the interval")
 	}
-	tr.flushIfDue(clock.Add(rateFlushInterval))
+	tr.flushIfDue(clock.Add(rateFlushInterval), rateFlushInterval)
 	if len(st.rows) != 1 {
 		t.Fatal("not flushed at the interval")
 	}

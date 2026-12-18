@@ -42,6 +42,9 @@ type remoteAdmin struct {
 
 	purityMu   sync.Mutex
 	lastForced time.Time
+
+	geoMu         sync.Mutex // 直连名单“立即同步”的最小间隔（node_admin.go）
+	lastGeoUpdate time.Time
 }
 
 func newRemoteAdmin(s *Server, adminKey string, keyEnabled bool) *remoteAdmin {
@@ -164,7 +167,7 @@ func (a *remoteAdmin) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		a.s.requestRestart()
 	default:
-		if !a.serveUsers(w, r) {
+		if !a.serveNode(w, r) && !a.serveUsers(w, r) {
 			a.s.serveCover(w, r)
 		}
 	}
@@ -228,6 +231,12 @@ type sessionCounts struct {
 type hostLoad struct {
 	CPUPercent float64 `json:"cpu_percent"`
 	Load1      float64 `json:"load1"`
+	Load5      float64 `json:"load5"`        // 1.1.0 追加
+	Load15     float64 `json:"load15"`       // 1.1.0 追加
+	NetRxBps   float64 `json:"net_rx_bps"`   // 1.1.0 追加：网卡合计下行字节/秒（采集间隔内平均）
+	NetTxBps   float64 `json:"net_tx_bps"`   // 1.1.0 追加
+	NetRxTotal uint64  `json:"net_rx_total"` // 1.1.0 追加：开机以来累计字节
+	NetTxTotal uint64  `json:"net_tx_total"`
 	MemTotal   uint64  `json:"mem_total"`
 	MemUsed    uint64  `json:"mem_used"`
 	DiskTotal  uint64  `json:"disk_total"`
@@ -298,7 +307,9 @@ func (s *Server) remoteStatus() remoteStatus {
 	}
 	if m := s.metricsCollector.GetMetrics(); m != nil {
 		const mib = 1 << 20
-		st.Host = hostLoad{CPUPercent: m.CPUUsagePct, Load1: m.LoadAverage[0], MemTotal: m.MemoryTotalMB * mib, MemUsed: m.MemoryUsedMB * mib}
+		st.Host = hostLoad{CPUPercent: m.CPUUsagePct, Load1: m.LoadAverage[0], Load5: m.LoadAverage[1], Load15: m.LoadAverage[2],
+			NetRxBps: m.NetRxRateKBps * 1024, NetTxBps: m.NetTxRateKBps * 1024, NetRxTotal: m.NetRxBytes, NetTxTotal: m.NetTxBytes,
+			MemTotal: m.MemoryTotalMB * mib, MemUsed: m.MemoryUsedMB * mib}
 	}
 	st.Host.DiskTotal, st.Host.DiskUsed, _ = diskBytes(s.dataDir)
 	return st

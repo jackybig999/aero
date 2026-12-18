@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // 游戏名单（契约 C15，ADR-0028）：一份静态文本文件，节点不做逐用户计算；客户端同步后在本地给命中的包高优先级。
@@ -52,9 +53,11 @@ func isGameDataPath(path string) bool {
 type GameDataHandler struct {
 	path string // 覆盖文件路径
 
+	writeMu   sync.Mutex // 串行化管理接口的替换与恢复（SetOverride/ClearOverride）
 	mu        sync.RWMutex
 	data      []byte
 	etag      string
+	override  bool      // 当前生效的是覆盖文件（无效的覆盖文件会回退内置，此时为 false，但 modTime/modSize 仍记着它以免重复读）
 	modTime   time.Time // 当前生效数据对应的覆盖文件修改时间（零值表示用内置）
 	modSize   int64     // 同上，文件大小（与修改时间一起判断是否变化：1 秒精度的文件系统或 cp -p 只看时间会漏）
 	lastCheck time.Time
@@ -80,6 +83,7 @@ func (h *GameDataHandler) setLocked(data []byte, mod time.Time) {
 	h.data = data
 	h.etag = fmt.Sprintf("\"%x\"", sum)
 	h.modTime = mod
+	h.override = !mod.IsZero()
 }
 
 // reload 检查覆盖文件：force 为假时距上次检查不足 gameReloadEvery 就直接返回（先在读锁下判断，常见路径不串行）。
@@ -261,4 +265,85 @@ func parseGamePortRange(s string) (lo, hi int, ok bool) {
 		return 0, 0, false
 	}
 	return l, h, true
+}
+
+// ---- 控制台/中台管理（C13 /admin/v1/gamedata）：查看、替换、恢复内置 ----
+
+// GameDataStatus 是当前生效名单的概况。
+type GameDataStatus struct {
+	Source       string `json:"source"`        // builtin | override
+	Rules        int    `json:"rules"`         // 有效规则条数（按 C15 校验，含覆盖上限）
+	IgnoredLines int    `json:"ignored_lines"` // 非空、非注释但无效（或超过上限而未计入）的行数
+	Bytes        int    `json:"bytes"`
+	ETag         string `json:"etag"`
+	UpdatedAt    int64  `json:"updated_at"` // 覆盖文件的修改时间（Unix 秒）；内置为 0
+}
+
+// gameRuleStats 返回有效规则数与被忽略的行数（非空、非注释，却不算有效规则）。
+func gameRuleStats(data []byte) (valid, ignored int) {
+	valid = validGameRuleCount(data)
+	candidates := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line != "" && !strings.HasPrefix(line, "#") {
+			candidates++
+		}
+	}
+	return valid, max(0, candidates-valid)
+}
+
+// Status 返回当前名单概况与原文（text 供编辑器显示；调用方决定是否返回）。
+func (h *GameDataHandler) Status() (GameDataStatus, []byte) {
+	h.reload(true) // 管理接口看到的必须是磁盘上的最新状态，不等 30 秒的节流
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	st := GameDataStatus{Source: "builtin", Bytes: len(h.data), ETag: h.etag}
+	if h.override {
+		st.Source, st.UpdatedAt = "override", h.modTime.Unix()
+	}
+	st.Rules, st.IgnoredLines = gameRuleStats(h.data)
+	return st, h.data
+}
+
+// ErrGameDataInvalid 表示提交的名单没有任何有效规则或超过大小上限。
+var ErrGameDataInvalid = fmt.Errorf("game list has no valid rule, is not UTF-8 text, or is too large")
+
+// SetOverride 把 data 原子写成覆盖文件并立即生效：先校验（大小上限、至少一条有效规则），失败不动现有文件。
+// 返回写入后的概况。写入与重载在同一把锁内，并发替换不会交错。
+func (h *GameDataHandler) SetOverride(data []byte) (GameDataStatus, error) {
+	if len(data) > gameDataMaxBytes || !utf8.Valid(data) || validGameRuleCount(data) == 0 {
+		return GameDataStatus{}, ErrGameDataInvalid
+	}
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(h.path), 0o700); err != nil {
+		return GameDataStatus{}, err
+	}
+	if err := writeFileAtomic(h.path, data, 0o600); err != nil {
+		return GameDataStatus{}, err
+	}
+	mod, size := h.now(), int64(len(data))
+	if fi, err := os.Stat(h.path); err == nil { // 文件已替换成功：stat 失败也不能返回错误（调用方会以为没写成），用当前时间与内容长度代替
+		mod, size = fi.ModTime(), fi.Size()
+	} else {
+		log.Printf("[GAMEDATA] stat %s after replace: %v", h.path, err)
+	}
+	h.mu.Lock() // 直接把刚写入的内容设为生效：不依赖 reload 的“修改时间 + 大小”比较（同大小、粗粒度时间戳的文件系统上会漏掉这次替换）
+	h.setLocked(append([]byte(nil), data...), mod)
+	h.modSize = size
+	h.lastCheck = h.now()
+	h.mu.Unlock()
+	st, _ := h.Status()
+	return st, nil
+}
+
+// ClearOverride 删除覆盖文件，恢复内置名单（没有覆盖文件也算成功）。
+func (h *GameDataHandler) ClearOverride() (GameDataStatus, error) {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	if err := os.Remove(h.path); err != nil && !os.IsNotExist(err) {
+		return GameDataStatus{}, err
+	}
+	st, _ := h.Status()
+	return st, nil
 }

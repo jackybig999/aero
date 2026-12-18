@@ -164,10 +164,10 @@ func (t *rateTracker) flush() error {
 	return nil
 }
 
-// flushIfDue 距上次落盘满 rateFlushInterval 才落盘；失败只记日志（每个间隔最多一条），不影响采样。
-func (t *rateTracker) flushIfDue(now time.Time) {
+// flushIfDue 距上次落盘满 every 才落盘；失败只记日志（每个间隔最多一条），不影响采样。
+func (t *rateTracker) flushIfDue(now time.Time, every time.Duration) {
 	t.mu.Lock()
-	due := t.store != nil && now.Sub(t.lastFlush) >= rateFlushInterval
+	due := t.store != nil && now.Sub(t.lastFlush) >= every
 	if due {
 		t.lastFlush = now
 	}
@@ -239,7 +239,8 @@ func (s *QUICServer) startRateSampler() {
 		return
 	}
 	s.rateSamplerOnce.Do(func() {
-		ticker := time.NewTicker(rateSampleInterval)
+		sampleEvery, flushEvery := rateSampleInterval, rateFlushInterval // 启动时各读一次：包级变量只给测试缩短用，协程运行期间不再读（否则与测试恢复它竞争）
+		ticker := time.NewTicker(sampleEvery)
 		s.rateSamplerWG.Add(1)
 		go func() {
 			defer s.rateSamplerWG.Done()
@@ -254,7 +255,7 @@ func (s *QUICServer) startRateSampler() {
 						resolve = acct.UIDForToken
 					}
 					s.rates.sample(now, s.connTracker.CountByAccount(resolve))
-					s.rates.flushIfDue(now)
+					s.rates.flushIfDue(now, flushEvery)
 				}
 			}
 		}()

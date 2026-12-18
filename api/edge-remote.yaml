@@ -303,6 +303,73 @@ paths:
       responses:
         "200": { content: { application/json: { schema: { $ref: "#/components/schemas/UserDefaults" } } } }
         "400": { $ref: "#/components/responses/Problem" }
+  /admin/v1/node:
+    get:
+      operationId: getNodeSettings
+      summary: 节点当前生效的设置与身份（只读；1.1.0 追加）
+      description: |
+        控制台“节点设置”页与中台使用。**只读**：端口、域名、限速、拥塞控制等需要重启才生效的配置仍用节点上的 `aero-edge config` 命令修改（用户 2026-11-17 决定），
+        这里如实报告当前生效值。不含任何密钥、token、私钥路径或数据目录；`admin_subscription_url` 含管理员订阅码，按凭据对待（只有已鉴权的管理入口能取到），不写日志。
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NodeSettings" }
+  /admin/v1/geodata:
+    get:
+      operationId: getGeoData
+      summary: 直连名单（C8）状态（1.1.0 追加）
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GeoDataState" }
+  /admin/v1/geodata/update:
+    post:
+      operationId: updateGeoData
+      summary: 立即从上游同步直连名单（每 30 秒至多一次；1.1.0 追加）
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GeoDataState" }
+        "429": { description: "距上次同步不足 30 秒（EDGE_RATE_LIMITED，带 Retry-After）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "502": { description: "全部上游都失败（EDGE_UPSTREAM_FAILED）；现有名单保持不变", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+  /admin/v1/gamedata:
+    get:
+      operationId: getGameData
+      summary: 游戏名单（C15）的当前生效状态；text=true 时附原文（1.1.0 追加）
+      parameters:
+        - { name: text, in: query, schema: { type: boolean, default: false } }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GameDataView" }
+    put:
+      operationId: putGameData
+      summary: 用请求体（text/plain）替换游戏名单并立即生效（写入数据目录 geodata_game.txt，0600，原子替换；1.1.0 追加）
+      description: 校验同 C15：大小 ≤ 256 KiB、必须是 UTF-8 文本、至少一条有效规则；无效行被忽略（`ignored_lines` 报告条数）。校验失败不动现有文件。
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema: { type: string, maxLength: 262144 }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GameDataView" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "413": { description: "超过 256 KiB（EDGE_PAYLOAD_TOO_LARGE）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+    delete:
+      operationId: deleteGameData
+      summary: 删除覆盖文件，恢复内置名单（没有覆盖文件也返回 200；1.1.0 追加）
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GameDataView" }
 components:
   securitySchemes:
     adminKey:
@@ -359,6 +426,12 @@ components:
             mem_used: { type: integer }
             disk_total: { type: integer, description: edge 数据目录所在文件系统 }
             disk_used: { type: integer }
+            load5: { type: number, description: "1.1.0 追加" }
+            load15: { type: number, description: "1.1.0 追加" }
+            net_rx_bps: { type: number, description: "1.1.0 追加：网卡合计下行字节/秒（采集间隔内平均）" }
+            net_tx_bps: { type: number, description: "1.1.0 追加" }
+            net_rx_total: { type: integer, description: "1.1.0 追加：开机以来累计字节" }
+            net_tx_total: { type: integer, description: "1.1.0 追加" }
     CertInfo:
       type: object
       required: [domain, issuer, not_after, days_left]
@@ -391,6 +464,53 @@ components:
         enabled: { type: boolean }
         all: { type: boolean }
         available: { type: boolean, description: 本机是否检测到可用的 WARP 代理 }
+    NodeSettings:
+      type: object
+      required: [version, protocol, api_level, domain, advertise_host, listen, role, profile, congestion_control, bw_total_mbps, max_conn, max_conn_user, rate_ip, connect_ip, connect_ip_r_sessions, ech_enabled, auth_signed_token, remote_admin_v1, feed_host, next_hop_addr, admin_subscription_url, local_user_count, token_count, user_defaults_configured]
+      description: 1.1.0 追加。只读；0 表示“用档位默认”的项（max_conn_user、rate_ip、bw_total_mbps=0 表示不做自适应公平限速）按原值报告。
+      properties:
+        version: { type: string }
+        protocol: { type: string }
+        api_level: { type: integer }
+        domain: { type: string, description: 订阅与证书使用的主域名 }
+        advertise_host: { type: string, description: 订阅里写的主机；空表示同域名 }
+        listen: { type: string, description: 主监听，如 ":443" }
+        role: { type: string, enum: [single, ingress, egress] }
+        profile: { type: string }
+        congestion_control: { type: string, enum: [lossy, cubic] }
+        bw_total_mbps: { type: integer, minimum: 0 }
+        max_conn: { type: integer, description: 全局并发隧道上限（生效值） }
+        max_conn_user: { type: integer, minimum: 0 }
+        rate_ip: { type: integer, minimum: 0 }
+        connect_ip: { type: boolean }
+        connect_ip_r_sessions: { type: integer, minimum: 1, description: ai 类会话数（生效值） }
+        ech_enabled: { type: boolean }
+        auth_signed_token: { type: boolean }
+        remote_admin_v1: { type: boolean }
+        feed_host: { type: string, description: 中台账户同步地址的主机（不含路径与参数）；未配置为空 }
+        next_hop_addr: { type: string, description: 多跳下一跳地址（不含凭据）；未配置为空 }
+        admin_subscription_url: { type: string, description: 含管理员订阅码，按凭据对待 }
+        local_user_count: { type: integer, minimum: 0 }
+        token_count: { type: integer, minimum: 0 }
+        user_defaults_configured: { type: boolean, description: 是否在配置里显式设置过新用户缺省值（否则用内置缺省） }
+    GeoDataState:
+      type: object
+      required: [rules_count, last_updated, etag]
+      properties:
+        rules_count: { type: integer, minimum: 0 }
+        last_updated: { type: integer, description: Unix 秒；还没成功同步过为 0 }
+        etag: { type: string }
+    GameDataView:
+      type: object
+      required: [source, rules, ignored_lines, bytes, etag, updated_at]
+      properties:
+        source: { type: string, enum: [builtin, override] }
+        rules: { type: integer, minimum: 0, description: 有效规则条数（按 C15 校验，含覆盖上限） }
+        ignored_lines: { type: integer, minimum: 0, description: 非空、非注释但无效（或超过上限）的行数 }
+        bytes: { type: integer, minimum: 0 }
+        etag: { type: string }
+        updated_at: { type: integer, description: 覆盖文件的修改时间（Unix 秒）；内置为 0 }
+        text: { type: string, description: 仅 text=true 时返回 }
     UserSummary:
       type: object
       required: [total, online, exhausted, expiring_soon, disabled, enabled]
