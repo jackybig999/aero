@@ -123,7 +123,7 @@ func (s *testCubicSender) primeLossRatio(t *testing.T, ratio float64) {
 func TestLossTolerantMildCutBetweenThresholds(t *testing.T) {
 	s := newTestLossTolerantSender()
 	s.enterCongestionAvoidance(t, 150)
-	s.primeLossRatio(t, 0.14) // 高于 lossTolerantRatio，低于 lossHardRatio；再来一次丢包仍在这一档
+	s.primeLossRatio(t, 0.40) // 高于 lossTolerantRatio，低于 lossHardRatio；再来一次丢包仍在这一档
 	before := s.sender.GetCongestionWindow()
 
 	n := s.SendAvailableSendWindow()
@@ -151,7 +151,7 @@ func TestLossTolerantEscalatesToFullCutWithinABatch(t *testing.T) {
 	s.enterCongestionAvoidance(t, 150)
 	before := s.sender.GetCongestionWindow()
 	n := s.SendAvailableSendWindow()
-	s.LoseNPackets(n * 2 / 5) // 一批里丢 40%
+	s.LoseNPackets(n * 3 / 5) // 一批里丢 60%
 	require.Less(t, float64(s.sender.GetCongestionWindow()), float64(before)*0.75, "严重丢包应按原行为降到约 0.7 倍以下")
 }
 
@@ -172,8 +172,8 @@ func TestLossTolerantBacksOffOnHighLossRate(t *testing.T) {
 	s := newTestLossTolerantSender()
 	s.growTo(t, 150)
 	before := s.sender.GetCongestionWindow()
-	// 统计窗口里已经有 30% 的丢包（高于 lossHardRatio）：再来一次丢包就按原行为降窗
-	s.primeLossRatio(t, 0.30)
+	// 统计窗口里已经有 60% 的丢包（高于 lossHardRatio）：再来一次丢包就按原行为降窗
+	s.primeLossRatio(t, 0.60)
 	n := s.SendAvailableSendWindow()
 	s.LoseNPackets(1)
 	s.AckNPackets(n - 1)

@@ -24,8 +24,8 @@ const (
 	// lossTolerantRatio：低于这个丢包率（且没有排队）时，把丢包当作随机丢包，不降窗口。
 	// lossHardRatio：高于它时按原行为降窗口；两者之间只轻降（lossMildCutFactor）。
 	// 数值为估算：统计窗口只有 128 个包，3% 的随机丢包也会短暂越过 5%，所以不降窗口的阈值取 10%；由 netem 矩阵标定。
-	lossTolerantRatio = 0.10
-	lossHardRatio     = 0.25
+	lossTolerantRatio = 0.30
+	lossHardRatio     = 0.50
 	lossMildCutFactor = 0.85
 	// rttInflationMin：判定“RTT 膨胀（在排队）”的最小余量；余量取 max(minRTT/8, rttInflationMin)。
 	// 余量越小越早发现排队，但真实抖动大时误判多（误判的后果是退回原行为降窗，偏保守而不是不安全）。
