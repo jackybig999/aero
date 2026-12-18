@@ -337,10 +337,16 @@ func (s *Server) deleteUserLocked(uid string) error {
 	return nil
 }
 
-// rotateLink 更换本地用户的订阅码：slug = 当前 username + 新的 6 位码，旧链接立即失效；uid、token 与历史计量不变。
+// rotateLink 更换本地用户的订阅码**并同时更换 token**：slug = 当前 username + 新的 6 位码，旧链接立即失效；token 也换成新的随机值，
+// 旧 token 立即撤销、在线的旧连接被断开——订阅链接里就带着 token，只换链接不换 token 的话，泄露方手里的 token 仍然有效。
+// 代价：该用户的所有设备要重新取订阅（客户端会提示重新导入），这是预期行为。uid、历史计量、到期、限额都不变。
 func (s *Server) rotateLink(uid string) (UserWithLink, error) {
 	defer s.subStore.lockUserOps()()
 	if err := s.requireLocal(uid); err != nil {
+		return UserWithLink{}, err
+	}
+	newToken, err := GenerateToken()
+	if err != nil {
 		return UserWithLink{}, err
 	}
 	var lastErr error
@@ -349,8 +355,12 @@ func (s *Server) rotateLink(uid string) (UserWithLink, error) {
 		if err != nil {
 			return UserWithLink{}, err
 		}
-		updated, _, err := s.subStore.UpdateUserByUID(uid, 0, func(u *UserSub) error {
+		updated, prev, err := s.subStore.UpdateUserByUID(uid, 0, func(u *UserSub) error {
 			u.Slug = u.Username + code
+			u.Token = newToken
+			for i := range u.Servers { // 订阅文档里每个节点条目都带着用户的 token（输出时也会统一覆盖成用户 token），库里一起换成新的
+				u.Servers[i].Token = newToken
+			}
 			return nil
 		})
 		if errors.Is(err, errUserExists) {
@@ -360,7 +370,11 @@ func (s *Server) rotateLink(uid string) (UserWithLink, error) {
 		if err != nil {
 			return UserWithLink{}, err
 		}
-		if err := s.syncAfterUserChange(updated); err != nil { // 标签带 slug，换码后重新登记
+		// 先撤销旧 token，再挂新 token 并执行（EnforceNow 才会断开仍持有旧 token 的连接）
+		if prev.Token != "" && prev.Token != updated.Token && s.tokenStore != nil {
+			s.tokenStore.RemoveUser(prev.Token)
+		}
+		if err := s.syncAfterUserChange(updated); err != nil {
 			return UserWithLink{}, err
 		}
 		return s.getUserWithLink(uid)

@@ -242,7 +242,7 @@ paths:
   /admin/v1/users/{uid}/rotate-link:
     post:
       operationId: rotateUserLink
-      summary: 更换本地用户的订阅码（旧链接立即失效；uid 与历史计量不变；只允许 owner=local）
+      summary: 更换本地用户的订阅码并同时更换 token（旧链接与旧 token 立即失效、持旧 token 的连接被断开；该用户的所有设备需要重新取订阅；uid、历史计量、到期、限额不变；只允许 owner=local）
       parameters:
         - { name: uid, in: path, required: true, schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,64}$" } }
       responses:

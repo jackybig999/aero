@@ -86,6 +86,10 @@ func (s *SubStore) UpdateUserByUID(uid string, expectRev int64, mutate func(*Use
 		s.mu.Unlock()
 		return UserSub{}, UserSub{}, err
 	}
+	if next.Token != prev.Token && s.ndb.isRetiredToken(next.Token) { // 纵深防御：不能把已退役的 token 改回去（目前没有入口会这样做）
+		s.mu.Unlock()
+		return UserSub{}, UserSub{}, fmt.Errorf("%w: token has been retired by a link rotation", errInvalidUserField)
+	}
 	if next.Username != prev.Username {
 		if err := s.usernameFreeLocked(next.Username, uid); err != nil {
 			s.mu.Unlock()

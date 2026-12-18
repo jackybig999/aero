@@ -170,6 +170,10 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "token collides with an owner token", http.StatusBadRequest)
 			return
 		}
+		if h.subStore.ndb.isRetiredToken(item.Token) {
+			http.Error(w, "token has been retired by a link rotation", http.StatusBadRequest)
+			return
+		}
 		if h.subStore.tokenUsedByOther(item.Token, item.Slug) {
 			http.Error(w, "token already belongs to another user", http.StatusBadRequest)
 			return

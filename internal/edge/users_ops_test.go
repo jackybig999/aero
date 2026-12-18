@@ -397,12 +397,24 @@ func TestDeleteUser(t *testing.T) {
 	}
 }
 
-// ---- 换订阅码 ----
+// ---- 换订阅码（同时换 token） ----
 
 func TestRotateLink(t *testing.T) {
 	f := newUsersFixture(t)
+	var closed []*quic.Conn
+	prev := closeUnauthorizedConn
+	closeUnauthorizedConn = func(c *quic.Conn) { closed = append(closed, c) }
+	t.Cleanup(func() { closeUnauthorizedConn = prev })
+
 	u := f.mustCreate(UserCreate{Username: "rot1", Code: "oldold"})
 	stored, _ := f.srv.subStore.GetUserSub(u.Slug)
+	if len(stored.Servers) == 0 || stored.Servers[0].Token != stored.Token {
+		t.Fatalf("setup: the subscription's server entry must carry the user token: %+v", stored.Servers)
+	}
+	// 持旧 token 的在线连接
+	oldConn := new(quic.Conn)
+	f.srv.quicServer.connTracker.BindOrVerify(oldConn, stored.Token, u.UID, 3)
+
 	out, err := f.srv.rotateLink(u.UID)
 	if err != nil {
 		t.Fatal(err)
@@ -414,17 +426,50 @@ func TestRotateLink(t *testing.T) {
 		t.Fatal("old link still resolves")
 	}
 	now, ok := f.srv.subStore.GetUserSub(out.Slug)
-	if !ok || now.Token != stored.Token || now.uid() != u.UID || now.CreatedAt != stored.CreatedAt {
-		t.Fatalf("token/uid/created_at must stay: %+v", now)
+	if !ok || now.uid() != u.UID || now.CreatedAt != stored.CreatedAt || now.ExpireAt != stored.ExpireAt || out.Rev != u.Rev+1 {
+		t.Fatalf("uid/created_at/expire_at/rev must stay consistent: %+v", now)
 	}
-	if out.Rev != u.Rev+1 || !f.hasToken(stored.Token) {
-		t.Fatalf("rev/token: %+v", out)
+	// token 一起换：旧 token 失效、新 token 有效、订阅文档里的节点条目跟着换、持旧 token 的连接被断开
+	if now.Token == stored.Token || now.Token == "" {
+		t.Fatalf("token must change with the link: old=%q new=%q", stored.Token, now.Token)
+	}
+	if f.hasToken(stored.Token) || !f.hasToken(now.Token) {
+		t.Fatalf("old token still valid=%v / new token valid=%v", f.hasToken(stored.Token), f.hasToken(now.Token))
+	}
+	for _, sv := range now.Servers {
+		if sv.Token != now.Token {
+			t.Fatalf("subscription server entry still carries a stale token: %+v", sv)
+		}
+	}
+	if len(closed) != 1 || closed[0] != oldConn {
+		t.Fatalf("connection holding the old token was not closed: %d", len(closed))
 	}
 	if _, err := f.srv.rotateLink("u_aaaaaa-1"); !errors.Is(err, errUserNotOwned) {
 		t.Fatalf("sub: %v", err)
 	}
 	if _, err := f.srv.rotateLink("edge_ffffffffffffffff"); !errors.Is(err, errUserNotFound) {
 		t.Fatalf("unknown: %v", err)
+	}
+}
+
+// token 与节点主人 token 同一字符串的旧用户换码：主人 token 不能被连带撤销。
+func TestRotateLinkNeverRevokesOwnerToken(t *testing.T) {
+	f := newUsersFixture(t)
+	if err := f.srv.tokenStore.Ensure("owner-secret-token", "default", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.srv.subStore.UpsertUserSub(UserSub{Username: "clash", Slug: "clash111111", Token: "owner-secret-token"}); err != nil {
+		t.Fatal(err)
+	}
+	uid := f.uid("clash")
+	if _, err := f.srv.rotateLink(uid); err != nil {
+		t.Fatal(err)
+	}
+	if !f.hasToken("owner-secret-token") {
+		t.Fatal("rotating a conflicting user's link revoked the owner token")
+	}
+	if v := f.view(uid); v.TokenConflict {
+		t.Fatal("after rotation the conflict must be gone (the user has its own token now)")
 	}
 }
 
@@ -652,5 +697,139 @@ func TestAdminPushAndDeleteShareUserOpLock(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("handlers did not finish after the lock was released")
 		}
+	}
+}
+
+// ---- 已退役 token：换订阅码时被换掉的旧 token 不能被旧推送重新挂回去 ----
+
+func (f *usersFixture) adminHandler() *AdminHandler {
+	return NewAdminHandler(pushKey, f.srv.quicServer.validator, f.srv.tokenStore, f.srv.subStore)
+}
+
+func (f *usersFixture) push(body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/admin/subs", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+pushKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	f.adminHandler().TryServe(rec, req)
+	return rec
+}
+
+// 中台推送来的用户被换码后，中台下一次仍用旧 slug 与旧 token 推送：必须 400，旧 token 不得复活，也不得多出一个重复用户。
+func TestRotatedOutTokenCannotBeRevivedByLegacyPush(t *testing.T) {
+	f := newUsersFixture(t)
+	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1"}]}`); rec.Code != 200 {
+		t.Fatalf("setup push: %d %s", rec.Code, rec.Body.String())
+	}
+	if !f.hasToken("center-pushed-token-1") {
+		t.Fatal("setup: pushed token not mounted")
+	}
+	pushed, _ := f.srv.subStore.GetUserSub("pushed1abcdef")
+	usersBefore := len(f.srv.subStore.ListUserSubs())
+	if _, err := f.srv.rotateLink(pushed.uid()); err != nil {
+		t.Fatal(err)
+	}
+	if f.hasToken("center-pushed-token-1") {
+		t.Fatal("old token still valid after rotation")
+	}
+	// 中台不知道换码：仍用旧 slug 与旧 token
+	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1"}]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("push of a retired token must be 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if f.hasToken("center-pushed-token-1") {
+		t.Fatal("legacy push revived the retired token")
+	}
+	if len(f.srv.subStore.ListUserSubs()) != usersBefore {
+		t.Fatal("rejected push created a duplicate user")
+	}
+	// 整批原子：第一项合法、第二项是退役 token，整批 400，第一项不能已经落库
+	before := len(f.srv.subStore.ListUserSubs())
+	if rec := f.push(`{"subs":[{"username":"fresh1","slug":"fresh1abcdef","token":"fresh-token-1"},{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1"}]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("batch containing a retired token: %d", rec.Code)
+	}
+	if _, ok := f.srv.subStore.GetUserSub("fresh1abcdef"); ok || len(f.srv.subStore.ListUserSubs()) != before {
+		t.Fatal("a rejected batch was partially written")
+	}
+	// 旧 slug 配新 token 也不行（该 token 属于换码后的用户）
+	cur, _ := f.srv.subStore.GetUserByUID(pushed.uid())
+	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"` + cur.Token + `"}]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("old slug with the user's new token: %d", rec.Code)
+	}
+}
+
+// 退役记录落库（重开后仍在），只存哈希；PATCH 等不换 token 的修改不退役任何 token；任何入口写入退役 token 都被拒绝。
+func TestRetiredTokensPersistAndAreHashedOnly(t *testing.T) {
+	dir := t.TempDir()
+	ss, err := newSubStoreT(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.UpsertUserSub(UserSub{Username: "ret1", Slug: "ret1aaaaaa", Token: "tok-old-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := ss.GetUserSub("ret1aaaaaa")
+	if _, _, err := ss.UpdateUserByUID(u.uid(), 0, func(x *UserSub) error { x.MaxDevices = 5; return nil }); err != nil { // 不换 token
+		t.Fatal(err)
+	}
+	if ss.ndb.isRetiredToken("tok-old-secret") {
+		t.Fatal("a PATCH-like update retired the token")
+	}
+	if _, _, err := ss.UpdateUserByUID(u.uid(), 0, func(x *UserSub) error { x.Token = "tok-new-secret"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !ss.ndb.isRetiredToken("tok-old-secret") || ss.ndb.isRetiredToken("tok-new-secret") || ss.ndb.isRetiredToken("") {
+		t.Fatal("retirement state wrong")
+	}
+	var plain int
+	if err := ss.ndb.db.QueryRow(`SELECT COUNT(*) FROM retired_tokens WHERE hash LIKE '%secret%'`).Scan(&plain); err != nil || plain != 0 {
+		t.Fatalf("plaintext in retired_tokens: %d %v", plain, err)
+	}
+	// 任何写入口都拒绝退役 token（整条写入与推送合并两条路径）
+	for name, mode := range map[string]upsertMode{"whole": upsertWhole, "push": upsertPush, "create": upsertCreate} {
+		_, err := ss.upsertUserSub(UserSub{Username: "ret2" + name, Slug: "ret2" + name + "zzz", Token: "tok-old-secret"}, mode)
+		if !errors.Is(err, errInvalidUserField) {
+			t.Errorf("%s: err=%v, want errInvalidUserField", name, err)
+		}
+	}
+	// 纵深防御：UpdateUserByUID 也不能把 token 改回退役值
+	if _, _, err := ss.UpdateUserByUID(u.uid(), 0, func(x *UserSub) error { x.Token = "tok-old-secret"; return nil }); !errors.Is(err, errInvalidUserField) {
+		t.Fatalf("UpdateUserByUID reverting to a retired token: %v", err)
+	}
+	if cur, _ := ss.GetUserByUID(u.uid()); cur.Token != "tok-new-secret" {
+		t.Fatalf("a rejected update changed the token: %q", cur.Token)
+	}
+	_ = ss.Close()
+	ss2, err := newSubStoreT(t, dir) // 重开：退役记录仍在
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ss2.ndb.isRetiredToken("tok-old-secret") {
+		t.Fatal("retired token forgotten after reopen")
+	}
+}
+
+// 库从 v3 升级到 v4：新增 retired_tokens 表，原有数据不动。
+func TestNodeDBMigratesV3ToV4(t *testing.T) {
+	dir := t.TempDir()
+	n, err := openNodeDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.db.Exec(`DROP TABLE retired_tokens; PRAGMA user_version = 3;`); err != nil {
+		t.Fatal(err)
+	}
+	_ = n.Close()
+	n2, err := openNodeDB(dir)
+	if err != nil {
+		t.Fatalf("upgrade from v3: %v", err)
+	}
+	defer n2.Close()
+	var v int
+	if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 4 {
+		t.Fatalf("user_version = %d %v", v, err)
+	}
+	if n2.isRetiredToken("x") {
+		t.Fatal("fresh retired table must be empty")
 	}
 }

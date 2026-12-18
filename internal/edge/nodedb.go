@@ -33,7 +33,7 @@ import (
 // tokens 表只存非用户 token（引导用的 default token 等，标签不以 "user:" 开头）。
 const (
 	nodeDBFile          = "users.db"
-	nodeDBSchemaVersion = 3
+	nodeDBSchemaVersion = 4
 
 	metaUsersMigrated  = "users_migrated"  // 值：<时间戳>:<导入条数>:<来源文件摘要>；有它就不再从 sub_meta.json 导入
 	metaTokensMigrated = "tokens_migrated" // 同上，来源是 tokens.json
@@ -177,7 +177,40 @@ PRAGMA user_version = 3;`); err != nil {
 			return fmt.Errorf("migrate node db v3: %w", err)
 		}
 	}
+	if version < 4 { // v4：已退役 token（换订阅码时被换掉的旧 token 的 SHA-256；旧 /admin/subs 推送不得把它们重新挂回去）
+		if _, err := n.db.Exec(`
+CREATE TABLE IF NOT EXISTS retired_tokens (
+	hash       TEXT PRIMARY KEY,
+	retired_at INTEGER NOT NULL
+);
+PRAGMA user_version = 4;`); err != nil {
+			return fmt.Errorf("migrate node db v4: %w", err)
+		}
+	}
 	return nil
+}
+
+// tokenHash 是 token 的 SHA-256 十六进制（已退役表只存哈希，库里不留明文）。
+func tokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// isRetiredToken 报告 token 是否被换订阅码退役过。读库失败按“已退役”处理（fail closed：宁可让推送失败，也不把已撤销的 token 放回去）。
+func (n *nodeDB) isRetiredToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	var one int
+	err := n.db.QueryRow(`SELECT 1 FROM retired_tokens WHERE hash = ?`, tokenHash(token)).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false
+	}
+	if err != nil {
+		log.Printf("[EDGE] [WARN] read retired tokens: %v", err)
+		return true
+	}
+	return true
 }
 
 func (n *nodeDB) metaGet(k string) (string, bool, error) {
@@ -374,6 +407,16 @@ func (n *nodeDB) updateUserByUID(u UserSub) (UserSub, error) {
 		return UserSub{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var oldToken string
+	if err := tx.QueryRow(`SELECT token FROM users WHERE uid = ?`, u.UID).Scan(&oldToken); err != nil && err != sql.ErrNoRows {
+		return UserSub{}, err // 读不出旧 token 就不能确定要不要退役：整个事务回滚，不静默跳过（fail closed）
+	}
+	if oldToken != "" && oldToken != u.Token {
+		// token 被换掉（换订阅码）：旧 token 与用户行的更新在同一个事务里退役，之后任何入口都不能把它重新登记
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO retired_tokens (hash, retired_at) VALUES (?, ?)`, tokenHash(oldToken), now); err != nil {
+			return UserSub{}, err
+		}
+	}
 	res, err := tx.Exec(`UPDATE users SET slug = ?, username = ?, token = ?, expire_at = ?, traffic_limit_bytes = ?, disabled = ?, max_devices = ?,
 	bw_bps = ?, tier = ?, classes = ?, period_start = ?, servers = ?, created_at = ?, updated_at = ?, rev = rev + 1 WHERE uid = ?`,
 		u.Slug, u.Username, u.Token, u.ExpireAt, u.TrafficLimitBytes, disabled, u.MaxDevices, u.BwBps, u.Tier, classes,

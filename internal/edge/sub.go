@@ -796,6 +796,9 @@ func (s *SubStore) upsertUserSub(sub UserSub, mode upsertMode) (UserSub, error) 
 	if err := validateUserSub(sub, time.Now()); err != nil {
 		return UserSub{}, err
 	}
+	if s.ndb.isRetiredToken(sub.Token) { // 换订阅码时被换掉的旧 token：不能经任何入口重新登记（中台仍用旧 token 推送时尤其）
+		return UserSub{}, fmt.Errorf("%w: token has been retired by a link rotation", errInvalidUserField)
+	}
 	if sub.Token != "" {
 		for slug, other := range s.meta.UserSubs { // 同一个 token 不能属于两个用户：校验器按 token 索引，撤销一个会连带另一个
 			if slug != sub.Slug && other.Token == sub.Token {
