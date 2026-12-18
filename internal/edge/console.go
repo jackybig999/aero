@@ -389,24 +389,10 @@ func (h *ConsoleHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (h *ConsoleHandler) primaryDomain() string {
-	if h.server != nil && h.server.cfg.Domain != "" {
-		return h.server.cfg.Domain
+	if h.server != nil {
+		return h.server.primaryDomain()
 	}
-	if h.server != nil && h.server.cfg.AdvertiseHost != "" {
-		return h.server.cfg.AdvertiseHost
-	}
-	if h.subStore != nil {
-		doc := h.subStore.Document()
-		if len(doc.Servers) > 0 {
-			if doc.Servers[0].Host != "" {
-				return doc.Servers[0].Host
-			}
-			if doc.Servers[0].SNI != "" {
-				return doc.Servers[0].SNI
-			}
-		}
-	}
-	return "localhost"
+	return primaryDomainOf(ServerConfig{}, h.subStore)
 }
 
 func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.Request, acct AdminAccount) {

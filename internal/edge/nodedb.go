@@ -347,6 +347,54 @@ func (n *nodeDB) putUsers(us []UserSub) ([]UserSub, error) {
 	return out, tx.Commit()
 }
 
+// updateUserByUID 按 uid 整行更新一个已存在的用户（可以改 slug；uid 不变），rev + 1，返回落库后的值；uid 不存在返回 errUserNotFound。
+func (n *nodeDB) updateUserByUID(u UserSub) (UserSub, error) {
+	classes := ""
+	if len(u.Classes) > 0 {
+		b, err := json.Marshal(u.Classes)
+		if err != nil {
+			return UserSub{}, err
+		}
+		classes = string(b)
+	}
+	servers, err := json.Marshal(u.Servers)
+	if err != nil {
+		return UserSub{}, err
+	}
+	if string(servers) == "null" {
+		servers = []byte("[]")
+	}
+	disabled := 0
+	if u.Disabled {
+		disabled = 1
+	}
+	now := time.Now().Unix()
+	tx, err := n.db.Begin()
+	if err != nil {
+		return UserSub{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`UPDATE users SET slug = ?, username = ?, token = ?, expire_at = ?, traffic_limit_bytes = ?, disabled = ?, max_devices = ?,
+	bw_bps = ?, tier = ?, classes = ?, period_start = ?, servers = ?, created_at = ?, updated_at = ?, rev = rev + 1 WHERE uid = ?`,
+		u.Slug, u.Username, u.Token, u.ExpireAt, u.TrafficLimitBytes, disabled, u.MaxDevices, u.BwBps, u.Tier, classes,
+		u.PeriodStart, string(servers), u.CreatedAt, now, u.UID)
+	if err != nil {
+		return UserSub{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return UserSub{}, errUserNotFound
+	}
+	var rev int64
+	if err := tx.QueryRow(`SELECT rev FROM users WHERE uid = ?`, u.UID).Scan(&rev); err != nil {
+		return UserSub{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return UserSub{}, err
+	}
+	u.Rev, u.UpdatedAt = rev, now
+	return u, nil
+}
+
 func (n *nodeDB) deleteUser(slug string) error {
 	_, err := n.db.Exec(`DELETE FROM users WHERE slug = ?`, slug)
 	return err

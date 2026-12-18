@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -60,6 +62,10 @@ type accountEntry struct {
 }
 
 func (e *accountEntry) valid() bool {
+	// edge_ 前缀保留给本节点的本地用户（C3 §2、C4）：中台条目带这个前缀会与本地 uid 撞号（计量串号、踢错人），一律忽略
+	if strings.HasPrefix(e.UID, localUIDPrefix) {
+		return false
+	}
 	if !uidPattern.MatchString(e.UID) || e.Rev <= 0 || len(e.TokenSHA256) > acctTokensMax || e.Quota.LimitBytes < -1 || e.Quota.UsedElsewhereBytes < 0 {
 		return false
 	}
@@ -227,6 +233,10 @@ func (t *AccountTable) Apply(p *feedPage) error {
 		}
 	} else {
 		for _, e := range p.Entries {
+			if e != nil && strings.HasPrefix(e.UID, localUIDPrefix) {
+				log.Printf("[FEED] [WARN] ignoring C4 entry with reserved uid prefix %q (reserved for local users)", localUIDPrefix)
+				continue
+			}
 			if e == nil || !e.valid() {
 				continue
 			}
@@ -364,6 +374,16 @@ type localProfile struct {
 	maxDevices int      // 0 = 节点缺省，由调用方换算
 	classes    []string // 空 = 不限制
 	tier       string
+}
+
+// ClearOverQuota 撤销 uid 的单节点硬限标记（重置流量后立即生效，不等执行器下一个 tick；仍超额时下一个 tick 会重新标记）。
+func (t *AccountTable) ClearOverQuota(uid string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.overQuota, uid)
+	t.mu.Unlock()
 }
 
 // subEntry 是 C4 账户条目的只读视图（用户列表用；不含 token 哈希）。
@@ -537,6 +557,9 @@ func (t *AccountTable) RefreshQuota(u LocalUsage) error {
 }
 
 // localUID 是本地用户（控制台创建，iss=edge）的计量 uid：由 slug 派生，满足 uidPattern，不与中台 uid 冲突。
+// localUIDPrefix 是本地用户 uid 的保留前缀。
+const localUIDPrefix = "edge_"
+
 func localUID(slug string) string {
 	sum := sha256.Sum256([]byte(slug))
 	return "edge_" + hex.EncodeToString(sum[:8])

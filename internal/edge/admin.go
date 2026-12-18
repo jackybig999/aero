@@ -121,6 +121,7 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "subscription store unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	defer h.subStore.lockUserOps()() // 与新用户接口同一把锁：读旧 token → 写入 → 撤销旧 token 不能被 PATCH 等交错
 	var req upsertSubsAdminReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
@@ -257,6 +258,7 @@ func (h *AdminHandler) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "subscription store unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	defer h.subStore.lockUserOps()()
 	slug := r.URL.Query().Get("slug")
 	if slug == "" {
 		http.Error(w, "slug required", http.StatusBadRequest)

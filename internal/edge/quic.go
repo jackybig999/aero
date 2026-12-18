@@ -385,6 +385,67 @@ func (ct *ConnTracker) Sessions() (total int, byUID map[string]int) {
 	return total, byUID
 }
 
+// accountOf 返回连接所属账户的 uid：绑定的 uid；没有时（sub 签发的不透明 token 不按 uid 绑定）经 resolve 由 token 解析。
+func accountOf(b connBinding, resolve func(token string) (string, bool)) string {
+	if b.uid != "" {
+		return b.uid
+	}
+	if resolve != nil {
+		if uid, ok := resolve(b.token); ok {
+			return uid
+		}
+	}
+	return ""
+}
+
+// CountByAccount 返回每个账户的在线（未关闭）连接数；resolve 把没有绑定 uid 的 token 解析成账户 uid。
+func (ct *ConnTracker) CountByAccount(resolve func(token string) (string, bool)) map[string]int {
+	out := make(map[string]int)
+	if ct == nil {
+		return out
+	}
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
+	for c, b := range ct.conns {
+		if !connAlive(c) {
+			continue
+		}
+		if uid := accountOf(b, resolve); uid != "" {
+			out[uid]++
+		}
+	}
+	return out
+}
+
+// closeKickedConn 断开被管理员踢下线的连接；用与关机相同的 0x100，客户端据此立即重连（账户状态没变，用户可以马上回来）。测试可替换。
+var closeKickedConn = func(c *quic.Conn) {
+	_ = c.CloseWithError(0x100, "kicked by administrator")
+}
+
+// CloseAccount 断开并移除 uid 的全部连接，返回断开的数量（只关连接，不改账户状态）。
+func (ct *ConnTracker) CloseAccount(uid string, resolve func(token string) (string, bool)) int {
+	if ct == nil || uid == "" {
+		return 0
+	}
+	ct.mu.Lock()
+	var toClose []*quic.Conn
+	for c, b := range ct.conns {
+		if accountOf(b, resolve) == uid {
+			toClose = append(toClose, c)
+			delete(ct.conns, c)
+		}
+	}
+	ct.mu.Unlock()
+	n := 0
+	for _, c := range toClose {
+		if connAlive(c) {
+			n++
+		}
+		closeKickedConn(c)
+	}
+	return n
+}
+
 // CloseAllForShutdown 以 H3_NO_ERROR 关闭全部已跟踪连接并说明原因“server shutting down”，
 // 客户端据此立即重连。返回关闭的连接数。
 func (ct *ConnTracker) CloseAllForShutdown() int {
@@ -471,6 +532,7 @@ func storeHook[T any](p *atomic.Pointer[T], fn *T, isNil bool) {
 }
 
 type QUICServer struct {
+	enforceMu         sync.Mutex // 串行化 EnforceNow（5 秒 tick、C4 应用、用户写操作都会调用）：RefreshQuota 的“取窗口→同步→写回”不能交错
 	cfg               *ServerConfig
 	validator         *Validator
 	tokenVerifier     *TokenVerifier               // 非 nil 即启用 C3 签名 token（auth_signed_token）
@@ -565,11 +627,13 @@ func (s *QUICServer) startTokenEnforcer() {
 }
 
 // EnforceNow 立即执行一轮：先按本地实时计数重算单节点硬限（ADR-0022），再断开不再有效的连接。
-// 执行器每个 tick 调用；C4 拉取应用了新数据后也调用（停用/到期/超额不等 tick）。可并发调用。
+// 执行器每个 tick 调用；C4 拉取应用了新数据后、用户写操作之后也调用（停用/到期/超额不等 tick）。可并发调用（内部串行）。
 func (s *QUICServer) EnforceNow() {
 	if s == nil || s.connTracker == nil {
 		return
 	}
+	s.enforceMu.Lock()
+	defer s.enforceMu.Unlock()
 	if acct, m := s.accounts.Load(), s.usageMeter.Load(); acct != nil && m != nil {
 		if err := acct.RefreshQuota(m); err != nil {
 			log.Printf("[QUOTA] refresh: %v", err)

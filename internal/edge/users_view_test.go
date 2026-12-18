@@ -4,6 +4,8 @@
 package edge
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,6 +38,10 @@ func putSubEntry(t *testing.T, tbl *AccountTable, e *accountEntry) {
 func newUsersFixture(t *testing.T) *usersFixture {
 	t.Helper()
 	liveConns(t, map[*quic.Conn]bool{})
+	// 夹具里的连接是零值 quic.Conn，不能真的关闭：关闭函数换成空操作（EnforceNow、踢下线都会走到它）
+	prevU, prevK := closeUnauthorizedConn, closeKickedConn
+	closeUnauthorizedConn, closeKickedConn = func(*quic.Conn) {}, func(*quic.Conn) {}
+	t.Cleanup(func() { closeUnauthorizedConn, closeKickedConn = prevU, prevK })
 	f := newRemoteFixture(t, nil)
 	srv := f.srv
 	now := time.Now()
@@ -57,18 +63,14 @@ func newUsersFixture(t *testing.T) *usersFixture {
 
 	// sub 账户（C4）
 	tbl := srv.accounts
-	putSubEntry(t, tbl, &accountEntry{UID: "u_aaaaaa-1", State: acctActive, Quota: struct {
+	subSum := sha256.Sum256([]byte("sub-token"))
+	putSubEntry(t, tbl, &accountEntry{UID: "u_aaaaaa-1", State: acctActive, TokenSHA256: []string{hex.EncodeToString(subSum[:])}, Quota: struct {
 		WindowStart        int64 `json:"window_start"`
 		LimitBytes         int64 `json:"limit_bytes"`
 		UsedElsewhereBytes int64 `json:"used_elsewhere_bytes"`
 	}{WindowStart: now.Add(-24 * time.Hour).Unix(), LimitBytes: -1, UsedElsewhereBytes: 7}})
 	putSubEntry(t, tbl, &accountEntry{UID: "u_bbbbbb-2", State: acctDisabled})
 	putSubEntry(t, tbl, &accountEntry{UID: "u_cccccc-3", State: acctActive, ExpireAt: now.Add(-time.Minute).Unix()})
-
-	g, _ := srv.subStore.GetUserSub("gina1111111")
-	srv.accounts.mu.Lock()
-	srv.accounts.overQuota[g.uid()] = true // 执行器每个 tick 会这样标记；这里直接设置
-	srv.accounts.mu.Unlock()
 
 	// 计量：erin 用了 900/1000；alice 用了 5
 	if _, err := srv.setUsageAPI(true); err != nil {
@@ -82,17 +84,25 @@ func newUsersFixture(t *testing.T) *usersFixture {
 		u, _ := srv.subStore.GetUserSub(name + "111111")
 		return u.uid()
 	}
-	if err := m.SyncPeriods(map[string]int64{uidOf("erin1"): 1, uidOf("alice"): 1}); err != nil {
+	windows := map[string]int64{}
+	for _, name := range []string{"erin1", "alice", "gina1"} {
+		u, _ := srv.subStore.GetUserSub(name + "111111")
+		windows[u.uid()] = u.periodStart() // 与执行器同步的窗口一致，否则 EnforceNow 会把计数当成换了周期而清零
+	}
+	if err := m.SyncPeriods(windows); err != nil {
 		t.Fatal(err)
 	}
 	m.CellFor(uidOf("erin1"), "edge").Add(400, 500)
 	m.CellFor(uidOf("alice"), "edge").Add(2, 3)
+	m.CellFor(uidOf("gina1"), "edge").Add(100, 50) // 150 > 限额 100：执行器会标记流量用尽
 
+	srv.quicServer.validator.AddToken("tok-alice", "user:alice", time.Hour) // 在线连接的 token 必须有效，否则 EnforceNow 会把它们当失效连接关闭
 	// alice 在线 2 个连接，u_aaaaaa-1 在线 1 个
 	for i := 0; i < 2; i++ {
 		srv.quicServer.connTracker.BindOrVerify(new(quic.Conn), "tok-alice", uidOf("alice"), 5)
 	}
 	srv.quicServer.connTracker.BindOrVerify(new(quic.Conn), "sub-token", "u_aaaaaa-1", 5)
+	srv.quicServer.EnforceNow() // 执行器的一个 tick：重算单节点硬限标记（gina 用尽）
 	return &usersFixture{t: t, srv: srv, now: now}
 }
 

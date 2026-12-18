@@ -341,6 +341,22 @@ func (s *TokenStore) AddReturn(token, label string, ttl time.Duration) (string, 
 	return token, nil
 }
 
+// MountUserToken 按订阅到期时间挂载或移除用户 token：expireAt<=0 不限期（100 年有效期，与创建时一致）；已到期则移除（在线会话由执行器断开）。
+// 重复调用即更新有效期与标签（用户 token 不落库，只改内存）。
+func (s *TokenStore) MountUserToken(token, label string, expireAt int64) error {
+	now := time.Now()
+	if expireAt > 0 && expireAt <= now.Unix() {
+		s.RemoveUser(token)
+		return nil
+	}
+	ttl := 100 * 365 * 24 * time.Hour
+	if expireAt > 0 {
+		ttl = time.Unix(expireAt, 0).Sub(now)
+	}
+	_, err := s.AddReturn(token, label, ttl)
+	return err
+}
+
 // Remove removes a token (and its row if it is a non-user token)
 func (s *TokenStore) Remove(token string) error {
 	s.mu.Lock()

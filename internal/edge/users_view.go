@@ -202,7 +202,7 @@ func (s *Server) userSnapshot(now time.Time) []userRow {
 			usage = u
 		}
 	}
-	_, online := s.quicServer.connTracker.Sessions()
+	online := s.quicServer.connTracker.CountByAccount(s.accounts.UIDForToken) // sub 签发的不透明 token 不按 uid 绑定，要经账户表解析
 	soon := func(expireAt, limit int64, used *int64) bool {
 		if expireAt > 0 && time.Unix(expireAt, 0).Sub(now) <= time.Duration(def.ExpiringDays)*24*time.Hour {
 			return true

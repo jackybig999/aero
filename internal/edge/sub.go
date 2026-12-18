@@ -301,6 +301,7 @@ type EnsureSubParams struct {
 
 // SubStore manages sub_meta.json and client-sub.json on disk
 type SubStore struct {
+	userOpMu      sync.Mutex // 用户写操作互斥（见 lockUserOps）；锁序：userOpMu 先于 mu
 	mu            sync.RWMutex
 	dir           string
 	meta          SubMeta // meta.UserSubs 只是 users.db 的内存副本（写入时先写库、成功后才改内存）
@@ -739,7 +740,7 @@ func (s *SubStore) tokenUsedByOther(token, slug string) bool {
 
 // UpsertUserSub adds or updates a user-specific subscription（整条写入：调用方负责给出完整的用户，节点自己的入口——控制台、CLI——用它）。
 func (s *SubStore) UpsertUserSub(sub UserSub) error {
-	if err := s.upsertUserSub(sub, false); err != nil {
+	if _, err := s.upsertUserSub(sub, upsertWhole); err != nil {
 		return err
 	}
 	s.usersChanged()
@@ -751,7 +752,7 @@ func (s *SubStore) UpsertUserSub(sub UserSub) error {
 // **节点拥有**的字段（Disabled、MaxDevices、BwBps、Tier、Classes、PeriodStart）保持原值，只有节点自己的入口（PATCH、控制台）能改；
 // 用户不存在时按推送里的值创建（含这些初值）。否则每次推送都会把节点上的停用、设备数、重置过的周期起点清零。
 func (s *SubStore) PushUserSub(sub UserSub) error {
-	if err := s.upsertUserSub(sub, true); err != nil {
+	if _, err := s.upsertUserSub(sub, upsertPush); err != nil {
 		return err
 	}
 	s.usersChanged()
@@ -764,11 +765,20 @@ func nodeOwnedFields(sub *UserSub, prev UserSub) {
 	sub.Tier, sub.Classes, sub.PeriodStart = prev.Tier, append([]string(nil), prev.Classes...), prev.PeriodStart
 }
 
-func (s *SubStore) upsertUserSub(sub UserSub, push bool) error {
+// upsertMode 区分写入口：整条写入、中台推送（合并）、创建（拒绝已存在的订阅码与同名用户）。
+type upsertMode int
+
+const (
+	upsertWhole upsertMode = iota
+	upsertPush
+	upsertCreate
+)
+
+func (s *SubStore) upsertUserSub(sub UserSub, mode upsertMode) (UserSub, error) {
 	adminSlug := s.AdminSlug()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if prev, ok := s.meta.UserSubs[sub.Slug]; ok && push {
+	if prev, ok := s.meta.UserSubs[sub.Slug]; ok && mode == upsertPush {
 		nodeOwnedFields(&sub, prev)
 		if sub.CreatedAt == 0 { // 推送没带 createdAt：保持原值（否则没有显式周期起点的用户每次推送都会重置本周期流量）
 			sub.CreatedAt = prev.CreatedAt
@@ -778,19 +788,24 @@ func (s *SubStore) upsertUserSub(sub UserSub, push bool) error {
 		s.meta.UserSubs = make(map[string]UserSub)
 	}
 	if sub.Slug == "" {
-		return fmt.Errorf("empty slug")
+		return UserSub{}, fmt.Errorf("empty slug")
 	}
 	if (adminSlug != "" && sub.Slug == adminSlug) || (s.meta.AdminSlug != "" && sub.Slug == s.meta.AdminSlug) {
-		return fmt.Errorf("slug %q conflicts with admin subscription", sub.Slug)
+		return UserSub{}, fmt.Errorf("slug %q conflicts with admin subscription", sub.Slug)
 	}
 	if err := validateUserSub(sub, time.Now()); err != nil {
-		return err
+		return UserSub{}, err
 	}
 	if sub.Token != "" {
 		for slug, other := range s.meta.UserSubs { // 同一个 token 不能属于两个用户：校验器按 token 索引，撤销一个会连带另一个
 			if slug != sub.Slug && other.Token == sub.Token {
-				return fmt.Errorf("%w: token already belongs to another user", errInvalidUserField)
+				return UserSub{}, fmt.Errorf("%w: token already belongs to another user", errInvalidUserField)
 			}
+		}
+	}
+	if mode == upsertCreate {
+		if err := s.checkNewUserLocked(sub); err != nil {
+			return UserSub{}, err
 		}
 	}
 	if sub.CreatedAt == 0 {
@@ -807,10 +822,10 @@ func (s *SubStore) upsertUserSub(sub UserSub, push bool) error {
 	// 先写库：失败则内存副本不变（不会出现“内存里有、重启后消失”或相反）。库沿用已有用户的 uid，新用户在此生成。
 	stored, err := s.ndb.putUser(sub)
 	if err != nil {
-		return err
+		return UserSub{}, err
 	}
 	s.meta.UserSubs[stored.Slug] = stored
-	return nil
+	return stored, nil
 }
 
 // AdminDocument returns the dedicated admin subscription document with permanent validity and unlimited quota
