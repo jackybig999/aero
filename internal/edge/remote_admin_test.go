@@ -227,7 +227,8 @@ func TestRemoteAdminMatchesContract(t *testing.T) {
 	if err := yaml.Unmarshal(b, &doc); err != nil {
 		t.Fatal(err)
 	}
-	for schema, v := range map[string]any{"RemoteStatus": remoteStatus{}, "CertInfo": certInfo{}, "UsageAPIState": usageAPIState{}, "WarpState": warpState{}, "Purity": purityState{}} {
+	for schema, v := range map[string]any{"RemoteStatus": remoteStatus{}, "CertInfo": certInfo{}, "UsageAPIState": usageAPIState{}, "WarpState": warpState{}, "Purity": purityState{},
+		"User": UserView{}, "UserSummary": UserSummary{}, "UserList": UserList{}, "UserDefaults": UserDefaults{}} {
 		s, ok := doc.Components.Schemas[schema]
 		if !ok {
 			t.Fatalf("schema %s missing", schema)

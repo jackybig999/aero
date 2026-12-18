@@ -134,7 +134,7 @@ paths:
       summary: 用户列表（本地用户 + 中台账户的只读视图）与顶部汇总；同一次响应，保证数字一致
       description: |
         `sub` 用户来自 C4 账户表与计量，不含用户名、邮箱等个人信息（§6.11）；`local` 用户含 username，**不含 slug 与订阅链接**（二者含订阅码，只在单个详情、创建、rotate-link 响应中返回，因为中台也能调本接口）。
-        排序默认 created_at 升序（最旧优先）。`online`、`exhausted`、`expiring_soon` 的口径见 UserSummary。
+        排序默认 created_at 升序（最旧优先）；sort=username 时 sub 用户没有用户名（空串），升序排最前、降序排最后，彼此按 uid 排；并列一律按 uid 升序兜底，翻页不重不漏。`online`、`exhausted`、`expiring_soon` 的口径见 UserSummary。
       parameters:
         - { name: q, in: query, schema: { type: string, maxLength: 64 }, description: "按 username / uid 子串搜索（大小写不敏感）；不匹配 slug（slug 含订阅码）" }
         - { name: owner, in: query, schema: { type: string, enum: [local, sub] } }
@@ -392,7 +392,7 @@ components:
     UserSummary:
       type: object
       required: [total, online, exhausted, expiring_soon, disabled, enabled]
-      description: 与列表同一次响应、同一快照。口径：online = 当前有至少 1 个连接；exhausted = status 为 expired 或 quota_exceeded；expiring_soon = 未过期且（到期 ≤ expiring_days 天 或 流量用量 ≥ exhausting_percent%）；disabled = 本地用户 enabled=false 或中台账户 disabled；enabled = total − disabled。
+      description: 与列表同一次响应、同一快照。口径：online = 当前有至少 1 个连接；exhausted = status 为 expired 或 quota_exceeded；expiring_soon = status 为 active 且（到期 ≤ expiring_days 天 或 流量用量 ≥ exhausting_percent%；已停用、已到期、已用尽的不计入）；disabled = 本地用户 enabled=false 或中台账户 disabled；enabled = total − disabled。
       properties:
         total: { type: integer, minimum: 0 }
         online: { type: integer, minimum: 0 }
@@ -416,15 +416,15 @@ components:
         used_elsewhere_bytes: { type: integer, minimum: 0, description: "仅 owner=sub：C4 下发的其他节点用量" }
         period_start: { type: integer, description: "Unix 秒；本地用户的计量周期起点（创建或最近一次重置）" }
         max_devices: { type: integer, minimum: 1, maximum: 64 }
-        bw_bps: { type: integer, minimum: 0 }
         tier: { type: string }
-        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] } }
+        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] }, description: "场景白名单，与签名 token 的 classes 同一语义（C3 §3 第 6 步）；空 = 不限制；非空须含 default 或 ai 之一且不重复" }
         online_sessions: { type: integer, minimum: 0 }
         rate_up_bps: { type: integer, minimum: 0, description: "近 5 秒窗口平均，字节/秒" }
         rate_down_bps: { type: integer, minimum: 0 }
         last_seen: { type: integer, description: "最近一次有连接的 Unix 秒；从未为 0" }
         created_at: { type: integer }
         rev: { type: integer, minimum: 1, description: "资源版本；每次修改 +1；也是 ETag" }
+        token_conflict: { type: boolean, description: "仅 owner=local，为 true 时出现：该用户的 token 与节点主人 token 是同一字符串（主人优先，该用户连不上），需要运维处理（1.1.0 追加）" }
     UserWithLink:
       allOf:
         - $ref: "#/components/schemas/User"
@@ -449,9 +449,8 @@ components:
         expire_at: { type: integer, minimum: 0, description: "Unix 秒；缺省按 user-defaults.expire_days 计算（0 天 = 不限期）" }
         traffic_limit_bytes: { type: integer, minimum: 0, description: "缺省取 user-defaults；0 不限" }
         max_devices: { type: integer, minimum: 1, maximum: 64 }
-        bw_bps: { type: integer, minimum: 0 }
         tier: { type: string, pattern: "^[a-z0-9_-]{1,32}$" }
-        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] } }
+        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] }, description: "场景白名单，与签名 token 的 classes 同一语义（C3 §3 第 6 步）；空 = 不限制；非空须含 default 或 ai 之一且不重复" }
         enabled: { type: boolean, default: true }
     UserPatch:
       type: object
@@ -463,9 +462,8 @@ components:
         expire_at: { type: integer, minimum: 0 }
         traffic_limit_bytes: { type: integer, minimum: 0 }
         max_devices: { type: integer, minimum: 1, maximum: 64 }
-        bw_bps: { type: integer, minimum: 0 }
         tier: { type: string, pattern: "^[a-z0-9_-]{1,32}$" }
-        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] } }
+        classes: { type: array, items: { type: string, enum: [default, ai, browser, game] }, description: "场景白名单，与签名 token 的 classes 同一语义（C3 §3 第 6 步）；空 = 不限制；非空须含 default 或 ai 之一且不重复" }
     UserDefaults:
       type: object
       additionalProperties: false

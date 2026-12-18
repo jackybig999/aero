@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"time"
 )
@@ -363,6 +364,31 @@ type localProfile struct {
 	maxDevices int      // 0 = 节点缺省，由调用方换算
 	classes    []string // 空 = 不限制
 	tier       string
+}
+
+// subEntry 是 C4 账户条目的只读视图（用户列表用；不含 token 哈希）。
+type subEntry struct {
+	UID                string
+	Rev                int64
+	ExpireAt           int64
+	WindowStart        int64
+	LimitBytes         int64
+	UsedElsewhereBytes int64
+}
+
+// SubEntries 返回全部 C4（iss=sub）账户条目的快照，按 uid 排序；表为 nil 返回空。
+func (t *AccountTable) SubEntries() []subEntry {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	out := make([]subEntry, 0, len(t.entries))
+	for _, e := range t.entries {
+		out = append(out, subEntry{e.UID, e.Rev, e.ExpireAt, e.Quota.WindowStart, e.Quota.LimitBytes, e.Quota.UsedElsewhereBytes})
+	}
+	t.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+	return out
 }
 
 // LocalProfileForToken 返回本地用户 token 对应的执行参数；不是本地用户的 token 返回 false。

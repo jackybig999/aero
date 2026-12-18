@@ -107,6 +107,9 @@ type ServerConfig struct {
 	// RemoteAdminV1 控制 C13 远程管理接口（api/edge-remote.yaml，ADR-0016）：未配置时开启，显式 false 关闭
 	// （用户决定 2026-11-12）。接口仍需管理密钥，未鉴权返回伪装站。
 	RemoteAdminV1 *bool `json:"remote_admin_v1,omitempty" yaml:"remote_admin_v1"`
+	// UserDefaults 是新建本地用户的缺省值与“即将耗尽”提醒阈值（C13 /admin/v1/user-defaults）；nil 取内置缺省
+	// （不限期、不限量、3 台设备、7 天、80%）。
+	UserDefaults *UserDefaults `json:"user_defaults,omitempty" yaml:"user_defaults"`
 	// DrainTimeoutSec 是收到停止信号后的排空上限（秒，L0 §8.6）；0 表示默认 15 秒。
 	DrainTimeoutSec int `json:"drain_timeout,omitempty"`
 	// certAutoDiscovered 表示 CertFile/KeyFile 来自系统 acme.sh/certbot 默认位置的自动发现：不写入配置，
