@@ -6,6 +6,7 @@ package edge
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -716,45 +717,143 @@ func (f *usersFixture) push(body string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// 中台推送来的用户被换码后，中台下一次仍用旧 slug 与旧 token 推送：必须 400，旧 token 不得复活，也不得多出一个重复用户。
-func TestRotatedOutTokenCannotBeRevivedByLegacyPush(t *testing.T) {
+// 本地创建的用户被换码后，旧 token 退役；若中台仍用旧 slug 与旧 token 推送：只跳过这一条（200 + skipped），
+// 同批其它用户照常同步，旧 token 不得复活，也不得多出重复用户。（中台推送来的用户换码被直接拒绝，见下一个测试。）
+func TestRetiredTokenPushIsSkippedNotBatchFailure(t *testing.T) {
 	f := newUsersFixture(t)
-	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1"}]}`); rec.Code != 200 {
-		t.Fatalf("setup push: %d %s", rec.Code, rec.Body.String())
+	created := f.mustCreate(UserCreate{Username: "local1"})
+	oldTok := created.token
+	if oldTok == "" || !f.hasToken(oldTok) {
+		t.Fatal("setup: created token not mounted")
 	}
-	if !f.hasToken("center-pushed-token-1") {
-		t.Fatal("setup: pushed token not mounted")
-	}
-	pushed, _ := f.srv.subStore.GetUserSub("pushed1abcdef")
-	usersBefore := len(f.srv.subStore.ListUserSubs())
-	if _, err := f.srv.rotateLink(pushed.uid()); err != nil {
+	if _, err := f.srv.rotateLink(created.UID); err != nil {
 		t.Fatal(err)
 	}
-	if f.hasToken("center-pushed-token-1") {
+	if f.hasToken(oldTok) {
 		t.Fatal("old token still valid after rotation")
 	}
-	// 中台不知道换码：仍用旧 slug 与旧 token
-	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1"}]}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("push of a retired token must be 400, got %d %s", rec.Code, rec.Body.String())
+	usersBefore := len(f.srv.subStore.ListUserSubs())
+	// 中台不知道换码：同一批里 [合法新用户, 旧 slug+旧 token, 合法新用户]
+	body := `{"subs":[{"username":"fresh1","slug":"fresh1abcdef","token":"fresh-token-1"},` +
+		`{"username":"local1","slug":"` + created.Slug + `","token":"` + oldTok + `"},` +
+		`{"username":"fresh2","slug":"fresh2abcdef","token":"fresh-token-2"}]}`
+	rec := f.push(body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch with a retired token must not fail as a whole: %d %s", rec.Code, rec.Body.String())
 	}
-	if f.hasToken("center-pushed-token-1") {
+	var resp struct {
+		OK      bool `json:"ok"`
+		Synced  int  `json:"synced_count"`
+		Skipped []struct{ Slug, Reason string }
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.Synced != 2 || len(resp.Skipped) != 1 || resp.Skipped[0].Slug != created.Slug || resp.Skipped[0].Reason != "token_retired" {
+		t.Fatalf("response = %s", rec.Body.String())
+	}
+	for _, slug := range []string{"fresh1abcdef", "fresh2abcdef"} {
+		if _, ok := f.srv.subStore.GetUserSub(slug); !ok {
+			t.Fatalf("user %s after the retired entry was not synced", slug)
+		}
+	}
+	if f.hasToken(oldTok) {
 		t.Fatal("legacy push revived the retired token")
 	}
-	if len(f.srv.subStore.ListUserSubs()) != usersBefore {
-		t.Fatal("rejected push created a duplicate user")
+	if len(f.srv.subStore.ListUserSubs()) != usersBefore+2 {
+		t.Fatalf("users %d -> %d, want exactly +2 (no duplicate for the skipped entry)", usersBefore, len(f.srv.subStore.ListUserSubs()))
 	}
-	// 整批原子：第一项合法、第二项是退役 token，整批 400，第一项不能已经落库
-	before := len(f.srv.subStore.ListUserSubs())
-	if rec := f.push(`{"subs":[{"username":"fresh1","slug":"fresh1abcdef","token":"fresh-token-1"},{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1"}]}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("batch containing a retired token: %d", rec.Code)
+	// 响应与日志不得带 token
+	if strings.Contains(rec.Body.String(), oldTok) {
+		t.Fatal("response leaks the token")
 	}
-	if _, ok := f.srv.subStore.GetUserSub("fresh1abcdef"); ok || len(f.srv.subStore.ListUserSubs()) != before {
-		t.Fatal("a rejected batch was partially written")
-	}
-	// 旧 slug 配新 token 也不行（该 token 属于换码后的用户）
-	cur, _ := f.srv.subStore.GetUserByUID(pushed.uid())
-	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"` + cur.Token + `"}]}`); rec.Code != http.StatusBadRequest {
+	// 旧 slug 配新 token（该 token 属于换码后的用户）仍是信任边界错误：整批 400
+	cur, _ := f.srv.subStore.GetUserByUID(created.UID)
+	if rec := f.push(`{"subs":[{"username":"local1","slug":"` + created.Slug + `","token":"` + cur.Token + `"}]}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("old slug with the user's new token: %d", rec.Code)
+	}
+}
+
+// 中台推送来的用户（center_managed）：换订阅码、PATCH 中台拥有的字段、批量延期一律 409 EDGE_USER_CENTER_MANAGED，
+// 数据与 token 原样不动；节点拥有的字段（停用、设备数）仍可改；中台再推送照常成功。
+func TestCenterManagedUserRefusesRotateAndCenterFields(t *testing.T) {
+	f := newUsersFixture(t)
+	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1","expire_at":` + fmt.Sprint(time.Now().Add(48*time.Hour).Unix()) + `}]}`); rec.Code != 200 {
+		t.Fatalf("setup push: %d %s", rec.Code, rec.Body.String())
+	}
+	pushed, _ := f.srv.subStore.GetUserSub("pushed1abcdef")
+	uid := pushed.uid()
+	if !f.view(uid).CenterManaged {
+		t.Fatal("pushed user must be flagged center_managed")
+	}
+	code := func(err error) string {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		st, c := userErrorStatus(err)
+		if st != http.StatusConflict {
+			t.Fatalf("status %d for %v", st, err)
+		}
+		return c
+	}
+	if _, err := f.srv.rotateLink(uid); code(err) != "EDGE_USER_CENTER_MANAGED" {
+		t.Fatal("rotate code")
+	}
+	cur, _ := f.srv.subStore.GetUserByUID(uid)
+	if cur.Slug != "pushed1abcdef" || cur.Token != "center-pushed-token-1" || !f.hasToken("center-pushed-token-1") {
+		t.Fatalf("rejected rotation changed the user: %+v", cur)
+	}
+	if f.srv.subStore.ndb.isRetiredToken("center-pushed-token-1") {
+		t.Fatal("rejected rotation retired the token")
+	}
+	newName, exp, lim := "renamed1", int64(0), int64(5)
+	for name, p := range map[string]UserPatch{"username": {Username: &newName}, "expire_at": {ExpireAt: &exp}, "traffic_limit": {TrafficLimitBytes: &lim}} {
+		if _, err := f.srv.updateUser(uid, "*", p); code(err) != "EDGE_USER_CENTER_MANAGED" {
+			t.Fatalf("patch %s code", name)
+		}
+	}
+	res, err := f.srv.batchUsers("extend", []string{uid}, 5)
+	if err != nil || len(res) != 1 || res[0].OK || res[0].Code != "EDGE_USER_CENTER_MANAGED" {
+		t.Fatalf("batch extend = %+v %v", res, err)
+	}
+	// 整表单提交：中台拥有的字段值与当前相同则不算修改，节点拥有的字段照常改成功
+	same := cur.Username
+	sameExp, sameLim := cur.ExpireAt, cur.TrafficLimitBytes
+	md0 := 4
+	if _, err := f.srv.updateUser(uid, "*", UserPatch{Username: &same, ExpireAt: &sameExp, TrafficLimitBytes: &sameLim, MaxDevices: &md0}); err != nil {
+		t.Fatalf("unchanged center-owned fields must not be refused: %v", err)
+	}
+	// 节点拥有的字段照常可改，且不清掉“被中台管理”的标记
+	off, md := false, 7
+	if _, err := f.srv.updateUser(uid, "*", UserPatch{Enabled: &off, MaxDevices: &md}); err != nil {
+		t.Fatalf("node-owned fields must stay editable: %v", err)
+	}
+	if !f.view(uid).CenterManaged {
+		t.Fatal("a node-side edit cleared the center_managed flag")
+	}
+	if _, err := f.srv.resetTraffic(uid); err != nil || !f.view(uid).CenterManaged {
+		t.Fatalf("reset-traffic: %v / flag %v", err, f.view(uid).CenterManaged)
+	}
+	// 中台再推送照常成功（没有被退役 token 卡住）
+	if rec := f.push(`{"subs":[{"username":"pushed1","slug":"pushed1abcdef","token":"center-pushed-token-1"}]}`); rec.Code != 200 || strings.Contains(rec.Body.String(), "skipped") {
+		t.Fatalf("re-push: %d %s", rec.Code, rec.Body.String())
+	}
+	// 本地创建的用户不是 center_managed，全部操作照常
+	local := f.mustCreate(UserCreate{Username: "plain1"})
+	if local.CenterManaged {
+		t.Fatal("locally created user flagged center_managed")
+	}
+	if _, err := f.srv.rotateLink(local.UID); err != nil {
+		t.Fatalf("local user rotate: %v", err)
+	}
+	// 整条写入（控制台/CLI 入口）不带标记，也不清掉已有标记
+	pushedNow, _ := f.srv.subStore.GetUserSub("pushed1abcdef")
+	if err := f.srv.subStore.UpsertUserSub(pushedNow); err != nil {
+		t.Fatal(err)
+	}
+	if !f.view(uid).CenterManaged {
+		t.Fatal("whole-row write cleared the center_managed flag")
 	}
 }
 
@@ -826,10 +925,104 @@ func TestNodeDBMigratesV3ToV4(t *testing.T) {
 	}
 	defer n2.Close()
 	var v int
-	if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 4 {
+	if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 5 {
 		t.Fatalf("user_version = %d %v", v, err)
 	}
 	if n2.isRetiredToken("x") {
 		t.Fatal("fresh retired table must be empty")
+	}
+}
+
+// 库 v4 → v5：加 pushed_at 列，已有用户原样保留且标记为 0（未被中台推送过）；列已存在（版本号被改回）时迁移幂等。
+func TestNodeDBMigratesV4ToV5(t *testing.T) {
+	dir := t.TempDir()
+	n, err := openNodeDB(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.putUser(UserSub{Username: "mig1", Slug: "mig1aaaaaa", Token: "tok-mig"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.db.Exec(`ALTER TABLE users DROP COLUMN pushed_at; PRAGMA user_version = 4;`); err != nil {
+		t.Fatal(err)
+	}
+	_ = n.Close()
+	for round := 0; round < 2; round++ { // 第二轮：列已在、版本号被改回 4，仍须幂等
+		n2, err := openNodeDB(dir)
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		us, err := n2.loadUsers()
+		if err != nil || len(us) != 1 || us["mig1aaaaaa"].Token != "tok-mig" || us["mig1aaaaaa"].PushedAt != 0 {
+			t.Fatalf("round %d: users %+v err %v", round, us, err)
+		}
+		var v int
+		if err := n2.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 5 {
+			t.Fatalf("round %d: user_version %d %v", round, v, err)
+		}
+		if _, err := n2.db.Exec(`PRAGMA user_version = 4`); err != nil {
+			t.Fatal(err)
+		}
+		_ = n2.Close()
+	}
+}
+
+// 退役表读不出来时：推送整批 500（不能当“没退役”放行，也不能当“已退役”静默跳过并回 200），且不部分写入。
+func TestPushFailsClosedWhenRetiredTableUnreadable(t *testing.T) {
+	f := newUsersFixture(t)
+	if _, err := f.srv.subStore.ndb.db.Exec(`DROP TABLE retired_tokens`); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.srv.subStore.ListUserSubs())
+	rec := f.push(`{"subs":[{"username":"fresh9","slug":"fresh9abcdef","token":"fresh-token-9"}]}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("unreadable retired table must be 500, got %d %s", rec.Code, rec.Body.String())
+	}
+	if len(f.srv.subStore.ListUserSubs()) != before || f.hasToken("fresh-token-9") {
+		t.Fatal("a failed push must not write anything")
+	}
+}
+
+// 标记落库：重启（重新打开库）后仍在；单条形式（顶层 slug/token）推送遇退役 token 同样只跳过、回 200；旧控制台能删除被中台管理的用户。
+func TestCenterManagedFlagPersistsAndSingleFormSkips(t *testing.T) {
+	dir := t.TempDir()
+	ss, err := newSubStoreT(t, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.PushUserSub(UserSub{Username: "pers1", Slug: "pers1aaaaaa", Token: "tok-pers"}); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := ss.GetUserSub("pers1aaaaaa"); u.PushedAt == 0 {
+		t.Fatal("push must set the flag in memory")
+	}
+	ss2, err := newSubStoreT(t, dir) // 同一目录重新打开
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, ok := ss2.GetUserSub("pers1aaaaaa"); !ok || u.PushedAt == 0 {
+		t.Fatalf("flag lost after reopen: %+v", u)
+	}
+
+	f := newUsersFixture(t)
+	created := f.mustCreate(UserCreate{Username: "single1"})
+	oldTok, oldSlug := created.token, created.Slug
+	if _, err := f.srv.rotateLink(created.UID); err != nil {
+		t.Fatal(err)
+	}
+	rec := f.push(`{"username":"single1","slug":"` + oldSlug + `","token":"` + oldTok + `"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"token_retired"`) || strings.Contains(rec.Body.String(), oldTok) {
+		t.Fatalf("single-form push of a retired token: %d %s", rec.Code, rec.Body.String())
+	}
+	if f.hasToken(oldTok) {
+		t.Fatal("retired token revived by single-form push")
+	}
+	// 被中台管理的用户仍可删除（中台下次推送会重建，文档已写明）
+	if rec := f.push(`{"subs":[{"username":"gone1","slug":"gone1abcdef","token":"tok-gone"}]}`); rec.Code != 200 {
+		t.Fatal(rec.Body.String())
+	}
+	g, _ := f.srv.subStore.GetUserSub("gone1abcdef")
+	if err := f.srv.deleteUser(g.uid()); err != nil {
+		t.Fatalf("delete of a center-managed user: %v", err)
 	}
 }

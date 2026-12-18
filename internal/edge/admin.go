@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -116,6 +117,12 @@ func (r *upsertSubsAdminReq) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// skippedSub 是推送里被跳过的一条（不是整批失败）。
+type skippedSub struct {
+	Slug   string `json:"slug"`
+	Reason string `json:"reason"` // token_retired
+}
+
 func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) {
 	if h.subStore == nil {
 		http.Error(w, "subscription store unavailable", http.StatusServiceUnavailable)
@@ -155,7 +162,9 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 	}
 	// 凭据冲突也整批先校验（不能前几条已落库、后一条才 400）：与主人 token 同字符串、与别的用户（含本批里的别人）同 token。
 	batchTokens := make(map[string]string, len(toProcess))
-	for _, item := range toProcess {
+	skip := make(map[int]bool)
+	var skipped []skippedSub
+	for i, item := range toProcess {
 		if item.Slug == "" {
 			continue
 		}
@@ -170,9 +179,19 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "token collides with an owner token", http.StatusBadRequest)
 			return
 		}
-		if h.subStore.ndb.isRetiredToken(item.Token) {
-			http.Error(w, "token has been retired by a link rotation", http.StatusBadRequest)
+		// 已退役的 token（该用户在节点上被换过订阅码，中台还不知道）：只跳过这一条并在响应里报告，其余用户照常同步。
+		// 整批 400 的话，中台按 500 人一页推送且遇错即停，一个被换码的用户会让它之后的所有用户都同步不上（续费、新建都不生效）。
+		retired, rerr := h.subStore.ndb.checkRetiredToken(item.Token)
+		if rerr != nil { // 读不出来不能当作“没退役”放行，也不能当作“已退役”静默跳过
+			log.Printf("[EDGE] [ERROR] read retired tokens: %v", rerr)
+			http.Error(w, "retired token lookup failed", http.StatusInternalServerError)
 			return
+		}
+		if retired {
+			skip[i] = true
+			skipped = append(skipped, skippedSub{Slug: item.Slug, Reason: "token_retired"})
+			log.Printf("[EDGE] [WARN] /admin/subs: skip user %q: its token was retired by a link rotation on this node (the center still pushes the old token)", item.Username)
+			continue
 		}
 		if h.subStore.tokenUsedByOther(item.Token, item.Slug) {
 			http.Error(w, "token already belongs to another user", http.StatusBadRequest)
@@ -186,8 +205,8 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 	}
 
 	synced := 0
-	for _, item := range toProcess {
-		if item.Slug == "" {
+	for i, item := range toProcess {
+		if item.Slug == "" || skip[i] {
 			continue
 		}
 		// 同 slug 换 token 是合法的（中台续费/重置）；记下旧 token，新订阅落盘并挂载成功后撤销，
@@ -217,7 +236,11 @@ func (h *AdminHandler) handleUpsertSubs(w http.ResponseWriter, r *http.Request) 
 		}
 		synced++
 	}
-	writeJSON(w, map[string]any{"ok": true, "synced_count": synced})
+	resp := map[string]any{"ok": true, "synced_count": synced}
+	if len(skipped) > 0 {
+		resp["skipped"] = skipped
+	}
+	writeJSON(w, resp)
 }
 
 // mountSubToken 按订阅到期时间挂载或移除用户 token。ExpireAt 为 0 表示不限期，

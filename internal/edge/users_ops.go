@@ -19,7 +19,10 @@ import (
 // 因为它们要在改库之后同步 token 与在线会话；真正的“读-核对-写”原子性在 SubStore 的写锁内（UpdateUserByUID）。
 
 var (
-	errUserNotOwned         = errors.New("user is owned by the center (sub)")
+	errUserNotOwned = errors.New("user is owned by the center (sub)")
+	// errUserCenterManaged：该本地用户的凭据由中台经旧 /admin/subs 推送维护（UserSub.PushedAt），节点上改中台拥有的字段会被下次推送还原，
+	// 换订阅码会让中台的推送被拒（旧 token 已退役）。请在中台操作。
+	errUserCenterManaged    = errors.New("user is managed by the center push (use the center to change it)")
 	errPreconditionRequired = errors.New("If-Match required")
 	errNotExtendable        = fmt.Errorf("%w: user has no expiry to extend", errInvalidUserField)
 )
@@ -236,6 +239,11 @@ func (s *Server) updateUser(uid, ifMatch string, p UserPatch) (UserView, error) 
 		return UserView{}, err
 	}
 	updated, _, err := s.subStore.UpdateUserByUID(uid, rev, func(u *UserSub) error {
+		// 中台拥有的字段：真的改了才拒绝（值与当前相同不算，整表单提交的前端改停用/设备数不该因此失败）；改了会被下次推送静默还原
+		if u.PushedAt > 0 && ((p.Username != nil && *p.Username != u.Username) || (p.ExpireAt != nil && *p.ExpireAt != u.ExpireAt) ||
+			(p.TrafficLimitBytes != nil && *p.TrafficLimitBytes != u.TrafficLimitBytes)) {
+			return errUserCenterManaged
+		}
 		if p.Username != nil {
 			if !validUsernameRegex.MatchString(*p.Username) {
 				return fmt.Errorf("%w: username", errInvalidUserField)
@@ -356,6 +364,9 @@ func (s *Server) rotateLink(uid string) (UserWithLink, error) {
 			return UserWithLink{}, err
 		}
 		updated, prev, err := s.subStore.UpdateUserByUID(uid, 0, func(u *UserSub) error {
+			if u.PushedAt > 0 {
+				return errUserCenterManaged // 中台仍会用旧订阅码与旧 token 推送：旧 token 已退役，推送会被拒，且中台发给用户的订阅里是已失效的旧 token
+			}
 			u.Slug = u.Username + code
 			u.Token = newToken
 			for i := range u.Servers { // 订阅文档里每个节点条目都带着用户的 token（输出时也会统一覆盖成用户 token），库里一起换成新的
@@ -430,6 +441,9 @@ func (s *Server) batchUsers(op string, uids []string, days int) ([]BatchResult, 
 			if err == nil {
 				var updated UserSub
 				if updated, _, err = s.subStore.UpdateUserByUID(uid, 0, func(u *UserSub) error {
+					if u.PushedAt > 0 {
+						return errUserCenterManaged
+					}
 					if u.ExpireAt == 0 {
 						return errNotExtendable
 					}
@@ -477,6 +491,8 @@ func userErrorStatus(err error) (int, string) {
 		return http.StatusForbidden, "EDGE_USER_NOT_OWNED"
 	case errors.Is(err, errUserExists):
 		return http.StatusConflict, "EDGE_USER_EXISTS"
+	case errors.Is(err, errUserCenterManaged):
+		return http.StatusConflict, "EDGE_USER_CENTER_MANAGED"
 	case errors.Is(err, errRevMismatch):
 		return http.StatusPreconditionFailed, "EDGE_PRECONDITION_FAILED"
 	case errors.Is(err, errPreconditionRequired):

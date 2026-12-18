@@ -203,7 +203,7 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "403": { description: "owner=sub（EDGE_USER_NOT_OWNED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
         "404": { $ref: "#/components/responses/Problem" }
-        "409": { description: "用户名已存在（EDGE_USER_EXISTS）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+        "409": { description: "用户名已存在（EDGE_USER_EXISTS），或该用户被中台推送维护而请求改了中台拥有的 username/expire_at/traffic_limit_bytes（EDGE_USER_CENTER_MANAGED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
         "412": { description: "If-Match 不符（EDGE_PRECONDITION_FAILED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
         "428": { description: "缺少 If-Match（EDGE_PRECONDITION_REQUIRED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
     delete:
@@ -249,11 +249,12 @@ paths:
         "200": { content: { application/json: { schema: { $ref: "#/components/schemas/UserWithLink" } } } }
         "403": { description: "owner=sub（EDGE_USER_NOT_OWNED）", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
         "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "该用户被中台推送维护（center_managed，EDGE_USER_CENTER_MANAGED）：换码会让中台的推送被拒，请在中台操作", content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
   /admin/v1/users/batch:
     post:
       operationId: batchUsers
       summary: 批量操作本地用户；逐项返回结果，单项失败不影响其他项
-      description: 遇到 owner=sub 的 uid，该项 ok=false、code=EDGE_USER_NOT_OWNED；uid 不存在 EDGE_USER_NOT_FOUND；其余项照常执行。uids 里有重复项整个请求 400（重复的 extend 会顺延两次、重复的 delete 第二次报不存在，不猜意图）。固定路径 /users/batch 优先于 /users/{uid}（5 个字符也不满足 uid 的 8~64 位规则，不会混淆）。
+      description: 遇到 owner=sub 的 uid，该项 ok=false、code=EDGE_USER_NOT_OWNED；对 center_managed 用户 extend 该项 code=EDGE_USER_CENTER_MANAGED；uid 不存在 EDGE_USER_NOT_FOUND；其余项照常执行。uids 里有重复项整个请求 400（重复的 extend 会顺延两次、重复的 delete 第二次报不存在，不猜意图）。固定路径 /users/batch 优先于 /users/{uid}（5 个字符也不满足 uid 的 8~64 位规则，不会混淆）。
       requestBody:
         required: true
         content:
@@ -424,6 +425,7 @@ components:
         last_seen: { type: integer, description: "本节点进程启动以来最近一次在线或有流量的 Unix 秒（5 秒粒度）；进程重启后清零，本进程没见过、或离线且无流量超过 30 天后为 0（界面应写“本次运行未见”，不能写“从未上线”）" }
         created_at: { type: integer }
         rev: { type: integer, minimum: 1, description: "资源版本；每次修改 +1；也是 ETag" }
+        center_managed: { type: boolean, description: "仅 owner=local，为 true 时出现：该用户被中台经旧 /admin/subs 推送维护（1.1.0 追加）。username/expire_at/traffic_limit_bytes 以中台为准，在节点改会 409 EDGE_USER_CENTER_MANAGED（否则被下次推送静默还原）；换订阅码同样 409（旧 token 退役后中台的推送会被拒）；enabled/max_devices/tier/classes 仍可改" }
         token_conflict: { type: boolean, description: "仅 owner=local，为 true 时出现：该用户的 token 与节点主人 token 是同一字符串（主人优先，该用户连不上），需要运维处理（1.1.0 追加）" }
     UserWithLink:
       allOf:

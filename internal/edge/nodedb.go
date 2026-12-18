@@ -33,7 +33,7 @@ import (
 // tokens 表只存非用户 token（引导用的 default token 等，标签不以 "user:" 开头）。
 const (
 	nodeDBFile          = "users.db"
-	nodeDBSchemaVersion = 4
+	nodeDBSchemaVersion = 5
 
 	metaUsersMigrated  = "users_migrated"  // 值：<时间戳>:<导入条数>:<来源文件摘要>；有它就不再从 sub_meta.json 导入
 	metaTokensMigrated = "tokens_migrated" // 同上，来源是 tokens.json
@@ -187,6 +187,28 @@ PRAGMA user_version = 4;`); err != nil {
 			return fmt.Errorf("migrate node db v4: %w", err)
 		}
 	}
+	if version < 5 { // v5：users.pushed_at——最近一次被中台经旧 /admin/subs 推送的时刻（0 = 从未）。ALTER 与版本号放进同一事务，中途崩溃不会留下“列已加、版本未升”而下次重复 ALTER 失败
+		tx, err := n.db.Begin()
+		if err != nil {
+			return fmt.Errorf("migrate node db v5: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		var have int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'pushed_at'`).Scan(&have); err != nil {
+			return fmt.Errorf("migrate node db v5: %w", err)
+		}
+		if have == 0 { // 幂等：版本号被人为改回（或开发库）时列可能已经在
+			if _, err := tx.Exec(`ALTER TABLE users ADD COLUMN pushed_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("migrate node db v5: %w", err)
+			}
+		}
+		if _, err := tx.Exec(`PRAGMA user_version = 5`); err != nil {
+			return fmt.Errorf("migrate node db v5: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("migrate node db v5: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -196,21 +218,30 @@ func tokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// isRetiredToken 报告 token 是否被换订阅码退役过。读库失败按“已退役”处理（fail closed：宁可让推送失败，也不把已撤销的 token 放回去）。
-func (n *nodeDB) isRetiredToken(token string) bool {
+// checkRetiredToken 查 token 是否被换订阅码退役过；读库失败返回错误（调用方决定怎么处理，不能当成“没退役”）。
+func (n *nodeDB) checkRetiredToken(token string) (bool, error) {
 	if token == "" {
-		return false
+		return false, nil
 	}
 	var one int
 	err := n.db.QueryRow(`SELECT 1 FROM retired_tokens WHERE hash = ?`, tokenHash(token)).Scan(&one)
 	if err == sql.ErrNoRows {
-		return false
+		return false, nil
 	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// isRetiredToken 报告 token 是否被换订阅码退役过。读库失败按“已退役”处理（fail closed：宁可让写入失败，也不把已撤销的 token 放回去）。
+func (n *nodeDB) isRetiredToken(token string) bool {
+	retired, err := n.checkRetiredToken(token)
 	if err != nil {
 		log.Printf("[EDGE] [WARN] read retired tokens: %v", err)
 		return true
 	}
-	return true
+	return retired
 }
 
 func (n *nodeDB) metaGet(k string) (string, bool, error) {
@@ -236,7 +267,7 @@ func newLocalUID() (string, error) {
 
 type userScanner interface{ Scan(dest ...any) error }
 
-const userColumns = `uid, slug, username, token, expire_at, traffic_limit_bytes, disabled, max_devices, bw_bps, tier, classes, period_start, servers, rev, created_at, updated_at`
+const userColumns = `uid, slug, username, token, expire_at, traffic_limit_bytes, disabled, max_devices, bw_bps, tier, classes, period_start, servers, rev, created_at, updated_at, pushed_at`
 
 func scanUser(r userScanner) (UserSub, error) {
 	var (
@@ -245,7 +276,7 @@ func scanUser(r userScanner) (UserSub, error) {
 		classes, serversJS string
 	)
 	if err := r.Scan(&u.UID, &u.Slug, &u.Username, &u.Token, &u.ExpireAt, &u.TrafficLimitBytes, &disabled, &u.MaxDevices,
-		&u.BwBps, &u.Tier, &classes, &u.PeriodStart, &serversJS, &u.Rev, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		&u.BwBps, &u.Tier, &classes, &u.PeriodStart, &serversJS, &u.Rev, &u.CreatedAt, &u.UpdatedAt, &u.PushedAt); err != nil {
 		return UserSub{}, err
 	}
 	u.Disabled = disabled != 0
@@ -330,17 +361,18 @@ func putUserTx(tx execer, u UserSub, now int64, trustUID bool) (UserSub, error) 
 	}
 	period := u.PeriodStart // 0 = 没有显式重置过：读取时推导为创建时刻（UserSub.periodStart），不固化成 CreatedAt 的副本
 	if _, err := tx.Exec(`
-INSERT INTO users (`+userColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+INSERT INTO users (`+userColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
 ON CONFLICT (slug) DO UPDATE SET username = excluded.username, token = excluded.token, expire_at = excluded.expire_at,
 	traffic_limit_bytes = excluded.traffic_limit_bytes, disabled = excluded.disabled, max_devices = excluded.max_devices,
 	bw_bps = excluded.bw_bps, tier = excluded.tier, classes = excluded.classes, period_start = excluded.period_start,
-	servers = excluded.servers, created_at = excluded.created_at, updated_at = excluded.updated_at, rev = users.rev + 1`,
+	servers = excluded.servers, created_at = excluded.created_at, updated_at = excluded.updated_at, rev = users.rev + 1,
+	pushed_at = CASE WHEN excluded.pushed_at > 0 THEN excluded.pushed_at ELSE users.pushed_at END`, // 只有推送会写：其它写入不得清掉“被中台管理”的标记
 		u.UID, u.Slug, u.Username, u.Token, u.ExpireAt, u.TrafficLimitBytes, disabled, u.MaxDevices, u.BwBps, u.Tier, classes,
-		period, string(servers), u.CreatedAt, now); err != nil {
+		period, string(servers), u.CreatedAt, now, u.PushedAt); err != nil {
 		return UserSub{}, err
 	}
 	var rev int64
-	if err := tx.QueryRow(`SELECT rev FROM users WHERE slug = ?`, u.Slug).Scan(&rev); err != nil {
+	if err := tx.QueryRow(`SELECT rev, pushed_at FROM users WHERE slug = ?`, u.Slug).Scan(&rev, &u.PushedAt); err != nil {
 		return UserSub{}, err
 	}
 	u.PeriodStart, u.Rev, u.UpdatedAt = period, rev, now

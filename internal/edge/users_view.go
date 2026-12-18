@@ -104,6 +104,7 @@ type UserView struct {
 	LastSeen           int64    `json:"last_seen"`     // 本进程启动以来最近一次在线或有流量的 Unix 秒（5 秒粒度）；重启后清零，本进程没见过（或离线无流量超过 30 天）为 0
 	CreatedAt          int64    `json:"created_at"`
 	Rev                int64    `json:"rev"`
+	CenterManaged      bool     `json:"center_managed,omitempty"` // 仅 local：被中台经旧 /admin/subs 推送维护；username/到期/限额以中台为准，不能在节点改，也不能换订阅码
 	TokenConflict      bool     `json:"token_conflict,omitempty"` // 仅 local：用户 token 与节点主人 token 同一字符串（主人优先，用户连不上），需要运维处理
 }
 
@@ -228,6 +229,7 @@ func (s *Server) userSnapshot(now time.Time) []userRow {
 			UID: uid, Owner: ownerLocal, Username: u.Username, Enabled: !u.Disabled, ExpireAt: u.ExpireAt,
 			TrafficLimitBytes: max(u.TrafficLimitBytes, 0), PeriodStart: u.periodStart(), MaxDevices: u.MaxDevices,
 			Tier: u.Tier, Classes: append([]string(nil), u.Classes...), OnlineSessions: online[uid], CreatedAt: u.CreatedAt, Rev: u.Rev,
+			CenterManaged: u.PushedAt > 0,
 		}
 		if v.MaxDevices == 0 {
 			v.MaxDevices = defaultLocalMaxDevices

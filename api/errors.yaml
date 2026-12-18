@@ -18,6 +18,7 @@ EDGE_WARP_UNAVAILABLE:      {http: 409, desc: "本机没有可用的 WARP 代理
 EDGE_USER_NOT_OWNED:        {http: 403, desc: "该用户属于中台账户（owner=sub），节点只读，不能修改/删除/重置（C13）"}
 EDGE_USER_NOT_FOUND:        {http: 404, desc: "用户不存在（C13）"}
 EDGE_USER_EXISTS:           {http: 409, desc: "用户名或订阅码已存在（C13）"}
+EDGE_USER_CENTER_MANAGED:    {http: 409, desc: "该本地用户被中台经旧 /admin/subs 推送维护（C13 center_managed）：改中台拥有的字段（username/expire_at/traffic_limit_bytes）、换订阅码、批量延期都被拒绝，请在中台操作"}
 EDGE_PRECONDITION_FAILED:   {http: 412, desc: "If-Match 与资源当前版本不符，请重新读取后再改（C13）"}
 EDGE_PRECONDITION_REQUIRED: {http: 428, desc: "PATCH 用户必须带 If-Match（C13；其他动作不要求）"}
 EDGE_SESSION_SCOPE:         {http: 403, desc: "控制台会话 token 无权调用该接口（usage-api、restart 只留给 admin_key，C13）"}

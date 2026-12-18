@@ -176,6 +176,9 @@ type UserSub struct {
 	PeriodStart int64    `json:"period_start,omitempty"` // 计量周期起点；0 = 创建时刻
 	Rev         int64    `json:"rev,omitempty"`          // 资源版本，每次修改 +1（C13 的 ETag）；由库维护，调用方传入的值被忽略
 	UpdatedAt   int64    `json:"updated_at,omitempty"`   // 由库维护
+	// PushedAt 是最近一次被中台经旧 /admin/subs 推送的 Unix 秒（0 = 从未）。非 0 即“中台管理”：username/到期/限额/token 以中台为准，
+	// 节点改了会被下次推送还原，换订阅码会让推送被拒。只由推送写入，库里其它写入不改；不进 JSON（请求体不得自称被中台管理）。
+	PushedAt int64 `json:"-"`
 }
 
 // errInvalidUserField 表示用户字段越界（信任边界上拒绝，调用方应返回 400）。
@@ -778,6 +781,11 @@ func (s *SubStore) upsertUserSub(sub UserSub, mode upsertMode) (UserSub, error) 
 	adminSlug := s.AdminSlug()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if mode == upsertPush {
+		sub.PushedAt = time.Now().Unix()
+	} else {
+		sub.PushedAt = 0 // 非推送写入不带标记（SQL 里 0 = 保持原值）
+	}
 	if prev, ok := s.meta.UserSubs[sub.Slug]; ok && mode == upsertPush {
 		nodeOwnedFields(&sub, prev)
 		if sub.CreatedAt == 0 { // 推送没带 createdAt：保持原值（否则没有显式周期起点的用户每次推送都会重置本周期流量）
