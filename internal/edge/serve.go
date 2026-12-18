@@ -484,9 +484,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	// 4c. 计量：usage_api、C4 或本地用户有流量上限时计量（硬限需要本地实时计数，ADR-0022）；usage_api 只控制 C6 接口暴露
 	var usageMeter *UsageMeter
 	if cfg.UsageAPI || feed != nil || localQuotaConfigured(subStore) {
-		if usageMeter, err = OpenUsageMeter(filepath.Join(absDataDir, "usage.db")); err != nil {
-			return nil, fmt.Errorf("usage_api: %w", err)
-		}
+		usageMeter = OpenUsageMeterOn(ndb)
 		defer func() {
 			if !constructed {
 				_ = usageMeter.Close()
@@ -682,11 +680,11 @@ func (s *Server) onLocalUsersChange() {
 	if s.usageMeter != nil || !localQuotaConfigured(s.subStore) {
 		return
 	}
-	m, err := OpenUsageMeter(filepath.Join(s.dataDir, "usage.db"))
-	if err != nil {
-		log.Printf("[QUOTA] [ERROR] local user traffic limit set but metering unavailable: %v", err)
+	if s.nodeDB == nil {
+		log.Printf("[QUOTA] [ERROR] local user traffic limit set but metering unavailable: node db closed")
 		return
 	}
+	m := OpenUsageMeterOn(s.nodeDB)
 	if s.ready.Load() {
 		s.startUsageLocked(m)
 	} else {
@@ -1114,9 +1112,6 @@ func (s *Server) Close() {
 	if s.quicServer != nil {
 		s.quicServer.Close()
 	}
-	s.cfgMu.Lock()
-	s.stopUsageLocked() // 会话已全部关闭：等落盘协程退出后做最后一次落盘
-	s.cfgMu.Unlock()
 	if s.hostStateDir != "" {
 		if err := RestoreHost(s.hostStateDir); err != nil {
 			log.Printf("[EDGE] [ERROR] restore host state (run `aero-edge cleanup-host`): %v", err)
@@ -1128,6 +1123,13 @@ func (s *Server) Close() {
 		_ = s.httpServer.Shutdown(ctx)
 		cancel()
 	}
+	// 必须在 HTTP 排空之后：排空期间的请求（setUsageAPI/onLocalUsersChange）仍可能新建计量器，放在前面会让它在落盘之后才出现、
+	// 往随后关闭的共享库写，最后一次落盘丢失。同一临界区里把 nodeDB 置空，之后迟到的调用只会得到“节点库已关闭”。
+	s.cfgMu.Lock()
+	s.stopUsageLocked() // 会话已全部关闭：等落盘协程退出后做最后一次落盘
+	ndb := s.nodeDB
+	s.nodeDB = nil
+	s.cfgMu.Unlock()
 	if s.tcpListener != nil {
 		_ = s.tcpListener.Close()
 	}
@@ -1149,11 +1151,10 @@ func (s *Server) Close() {
 	if s.cfg.ObfsPassword != "" {
 		RegisterFallbackPasswords(s.cfg.ObfsPassword, nil)
 	}
-	if s.nodeDB != nil { // 最后关节点库：此时 HTTP 与 QUIC 都已停，不会再有读写
-		if err := s.nodeDB.Close(); err != nil {
+	if ndb != nil { // 最后关节点库：此时 HTTP 与 QUIC 都已停，不会再有读写
+		if err := ndb.Close(); err != nil {
 			log.Printf("[EDGE] [WARN] close node db: %v", err)
 		}
-		s.nodeDB = nil
 	}
 	if s.instanceLock != nil {
 		if err := s.instanceLock.release(); err != nil {

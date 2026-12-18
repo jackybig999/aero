@@ -8,9 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
-	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +29,6 @@ import (
 const (
 	usageRetention     = 90 * 24 * time.Hour // PROJECT_RULES §6.11
 	usageFlushInterval = time.Minute
-	usageSchemaVersion = 2
 	usagePageMax       = 1000
 )
 
@@ -70,13 +68,20 @@ type UsageMeter struct {
 	now     func() time.Time
 }
 
-// OpenUsageMeter 打开 dataDir/usage.db。
+// OpenUsageMeterOn 在已打开的节点库 users.db 上创建计量器（生产路径：与用户、token 共享同一个库连接）。
+// 计量三张表随库建立；旧 usage.db 在打开节点库时已并入。Close 只落盘，不关共享的库连接（由创建者关闭）。
+func OpenUsageMeterOn(ndb *nodeDB) *UsageMeter {
+	return &UsageMeter{store: &usageStore{db: ndb.db}, cells: make(map[string]*usageCell), now: time.Now}
+}
+
+// OpenUsageMeter 打开 path 所在目录的节点库 users.db 并在其上计量（path 的文件名被忽略：计量已并入 users.db，
+// 这里保留旧签名是为了测试与外部调用方；若该目录里有旧 usage.db，会在打开时并入）。Close 时一并关闭自己打开的库。
 func OpenUsageMeter(path string) (*UsageMeter, error) {
-	st, err := openUsageStore(path)
+	ndb, err := openNodeDB(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
-	return &UsageMeter{store: st, cells: make(map[string]*usageCell), now: time.Now}, nil
+	return &UsageMeter{store: &usageStore{db: ndb.db, own: ndb}, cells: make(map[string]*usageCell), now: time.Now}, nil
 }
 
 // Cell 返回 token 对应 uid 的计数单元；不透明 token 或无法解析时返回 nil（不计量）。
@@ -382,55 +387,8 @@ func tokenUIDUnverified(token string) (uid, iss string, ok bool) {
 // ---- 存储 ----
 
 type usageStore struct {
-	db *sql.DB // 单写连接（PROJECT_RULES §6.10）
-}
-
-func openUsageStore(path string) (*usageStore, error) {
-	dsn := "file:" + url.PathEscape(path) + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open usage store: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("read usage schema version: %w", err)
-	}
-	if version > usageSchemaVersion {
-		_ = db.Close()
-		return nil, fmt.Errorf("usage store schema %d is newer than supported %d", version, usageSchemaVersion)
-	}
-	if version < 1 {
-		if _, err := db.Exec(`
-CREATE TABLE IF NOT EXISTS usage (
-	uid          TEXT NOT NULL,
-	iss          TEXT NOT NULL,
-	period_start INTEGER NOT NULL,
-	bytes_up     INTEGER NOT NULL CHECK (bytes_up >= 0),
-	bytes_down   INTEGER NOT NULL CHECK (bytes_down >= 0),
-	seq          INTEGER NOT NULL UNIQUE,
-	PRIMARY KEY (uid, period_start)
-);
-CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
-PRAGMA user_version = 1;`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("migrate usage store: %w", err)
-		}
-	}
-	if version < 2 { // v2：当前周期累计（单节点硬限，不随 usage 清理）
-		if _, err := db.Exec(`
-CREATE TABLE IF NOT EXISTS period_usage (
-	uid          TEXT PRIMARY KEY,
-	window_start INTEGER NOT NULL,
-	bytes        INTEGER NOT NULL
-);
-PRAGMA user_version = 2;`); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("migrate usage store v2: %w", err)
-		}
-	}
-	return &usageStore{db: db}, nil
+	db  *sql.DB // 节点库的单写连接（PROJECT_RULES §6.10）
+	own *nodeDB // 非 nil 表示本存储自己打开了节点库，close 时关闭；共享的由创建者关闭
 }
 
 // add 累加 (uid, period) 的字节并分配新的 seq（单写连接 + 事务，seq 单调）。
@@ -518,4 +476,9 @@ func prunedBelowTx(tx *sql.Tx) (int64, error) {
 	return v.Int64, err
 }
 
-func (s *usageStore) close() error { return s.db.Close() }
+func (s *usageStore) close() error {
+	if s.own != nil {
+		return s.own.Close()
+	}
+	return nil
+}

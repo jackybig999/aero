@@ -12,7 +12,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -293,7 +292,7 @@ func (s *Server) usageState() usageAPIState {
 	return st
 }
 
-// setUsageAPI 运行时开关 C6 计量：开启时生成缺失的密钥与节点标识、打开 usage.db 并开始计量；
+// setUsageAPI 运行时开关 C6 计量：开启时生成缺失的密钥与节点标识、在节点库上开始计量；
 // 关闭时停止计量并做最后一次落盘。先持久化配置，持久化失败则不改变运行状态。
 func (s *Server) setUsageAPI(enabled bool) (usageAPIState, error) {
 	s.cfgMu.Lock()
@@ -311,12 +310,11 @@ func (s *Server) setUsageAPI(enabled bool) (usageAPIState, error) {
 		}
 	}
 	if enabled && s.usageMeter == nil {
-		m, err := OpenUsageMeter(filepath.Join(s.dataDir, "usage.db"))
-		if err != nil {
+		if s.nodeDB == nil {
 			s.cfgMu.Unlock()
-			return usageAPIState{}, err
+			return usageAPIState{}, errors.New("node db closed")
 		}
-		meter = m
+		meter = OpenUsageMeterOn(s.nodeDB)
 	}
 	updates := map[string]any{"usage_api": cfg.UsageAPI}
 	if cfg.MeteringKey != "" {
@@ -370,7 +368,7 @@ func (s *Server) exposeUsageAPILocked() {
 	s.usageAPI.Store(u)
 }
 
-// stopUsageLocked 停止计量：先摘除接口与数据路径钩子，再等落盘协程退出并关闭数据库（调用方持有 cfgMu）。
+// stopUsageLocked 停止计量：先摘除接口与数据路径钩子，再等落盘协程退出并做最后一次落盘（共享的节点库不由计量器关闭；调用方持有 cfgMu）。
 func (s *Server) stopUsageLocked() {
 	if s.usageMeter == nil {
 		return

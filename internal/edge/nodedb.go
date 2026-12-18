@@ -4,12 +4,15 @@
 package edge
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -24,16 +27,17 @@ import (
 // 节点库 users.db（ADR-0031 D4）：节点自己的全部持久业务数据放在这一个文件里。
 // 与中台的库没有任何关系：不同进程、不同目录、不同文件，中台只经 C13/C6 读取节点数据。
 //
-// 本文件目前放“用户”、非用户 token 与 meta（第 2 部分 2a-1、2a-2）；usage.db 之后并入同一个库。
+// 本文件放“用户”、非用户 token、C6 计量（usage/usage_meta/period_usage）与 meta（第 2 部分 2a-1、2a-2、2b-1）：节点的全部持久业务数据。
 //
 // token 的归属（2a-2，避免两处各存一份而冲突）：**用户 token 只存在于 users.token，由用户行推导出来挂进校验器，不持久化到 tokens 表**；
 // tokens 表只存非用户 token（引导用的 default token 等，标签不以 "user:" 开头）。
 const (
 	nodeDBFile          = "users.db"
-	nodeDBSchemaVersion = 2
+	nodeDBSchemaVersion = 3
 
 	metaUsersMigrated  = "users_migrated"  // 值：<时间戳>:<导入条数>:<来源文件摘要>；有它就不再从 sub_meta.json 导入
 	metaTokensMigrated = "tokens_migrated" // 同上，来源是 tokens.json
+	metaUsageMigrated  = "usage_migrated"  // 同上，来源是 usage.db（C6 计量）
 )
 
 type nodeDB struct {
@@ -65,6 +69,10 @@ func openNodeDB(dir string) (*nodeDB, error) {
 	if err := n.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if err := n.importLegacyUsage(dir); err != nil { // 旧 usage.db（C6 计量）并入；失败拒绝启动，旧文件原样保留
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate usage.db: %w", err)
 	}
 	return n, nil
 }
@@ -119,6 +127,27 @@ CREATE TABLE IF NOT EXISTS tokens (
 );
 PRAGMA user_version = 2;`); err != nil {
 			return fmt.Errorf("migrate node db v2: %w", err)
+		}
+	}
+	if version < 3 { // v3：C6 计量，三张表与原 usage.db v2 完全相同（seq 游标、清理水位、当前周期累计）
+		if _, err := n.db.Exec(`
+CREATE TABLE IF NOT EXISTS usage (
+	uid          TEXT NOT NULL,
+	iss          TEXT NOT NULL,
+	period_start INTEGER NOT NULL,
+	bytes_up     INTEGER NOT NULL CHECK (bytes_up >= 0),
+	bytes_down   INTEGER NOT NULL CHECK (bytes_down >= 0),
+	seq          INTEGER NOT NULL UNIQUE,
+	PRIMARY KEY (uid, period_start)
+);
+CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS period_usage (
+	uid          TEXT PRIMARY KEY,
+	window_start INTEGER NOT NULL,
+	bytes        INTEGER NOT NULL
+);
+PRAGMA user_version = 3;`); err != nil {
+			return fmt.Errorf("migrate node db v3: %w", err)
 		}
 	}
 	return nil
@@ -588,4 +617,374 @@ func (n *nodeDB) knownUserTokens(dir string) (map[string]bool, error) {
 		}
 	}
 	return out, nil
+}
+
+// ---- 计量库 usage.db 并入（2b-1） ----
+//
+// 三张表（usage、usage_meta、period_usage）原样复制，**seq 与清理水位 pruned_below 保持不变**：中台按 seq 游标增量拉取，
+// 游标不回退、seq 不复用，已拉取的记录不会重复、没拉取的不会丢。流程：ATTACH 旧库 → 指纹（行数/最大 seq/字节和）→
+// VACUUM INTO 归档（一致快照，含 WAL 里尚未检查点的内容；先写临时文件、落盘后改名，复用前重新核对）→ 单事务复制并核对
+// （指纹 + 三张表双向逐行比对，不符整体回滚）→ 写标记 → 提交 → 删除旧文件。任何一步失败：旧文件原样保留，下次启动重试；
+// 目标表非空而没有标记则拒绝（不盲目合并，避免 seq 冲突）。
+
+type usageFingerprint struct {
+	usageRows, usageMaxSeq, up, down int64
+	metaRows, periodRows, periodSum  int64
+}
+
+func (f usageFingerprint) String() string {
+	return fmt.Sprintf("u%d:%d:%d:%d,m%d,p%d:%d", f.usageRows, f.usageMaxSeq, f.up, f.down, f.metaRows, f.periodRows, f.periodSum)
+}
+
+// meteringTables 是并入的三张表与列（顺序固定，逐行比对与复制共用）。
+var meteringTables = []struct{ name, cols string }{
+	{"usage", "uid, iss, period_start, bytes_up, bytes_down, seq"},
+	{"usage_meta", "k, v"},
+	{"period_usage", "uid, window_start, bytes"},
+}
+
+var allMeteringTables = map[string]bool{"usage": true, "usage_meta": true, "period_usage": true}
+
+// rowQuerier 让指纹与比对既能在 *sql.Conn 上跑，也能在事务（*sql.Tx）里跑。
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// fingerprintOf 计算 schema（"main"、"legacy" 或 "arch"）里三张表的指纹；表不存在（老 v1 没有 period_usage）按空算。
+func fingerprintOf(ctx context.Context, q rowQuerier, schema string, have map[string]bool) (usageFingerprint, error) {
+	var f usageFingerprint
+	if have["usage"] {
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(seq), 0), COALESCE(SUM(bytes_up), 0), COALESCE(SUM(bytes_down), 0) FROM `+schema+`.usage`).
+			Scan(&f.usageRows, &f.usageMaxSeq, &f.up, &f.down); err != nil {
+			return f, err
+		}
+	}
+	if have["usage_meta"] {
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+schema+`.usage_meta`).Scan(&f.metaRows); err != nil {
+			return f, err
+		}
+	}
+	if have["period_usage"] {
+		if err := q.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM `+schema+`.period_usage`).Scan(&f.periodRows, &f.periodSum); err != nil {
+			return f, err
+		}
+	}
+	return f, nil
+}
+
+// sameRows 对 have 里的每张表做双向精确比对（a 有 b 没有、b 有 a 没有的行数都必须为 0）。
+// 指纹只比行数与求和，发现不了 usage_meta 的值被改、行间字节互换；这里逐行比。三张表的主键都使行唯一，所以集合比较等价于逐行相等。
+func sameRows(ctx context.Context, q rowQuerier, a, b string, have map[string]bool) error {
+	for _, t := range meteringTables {
+		if !have[t.name] {
+			continue
+		}
+		for _, d := range [][2]string{{a, b}, {b, a}} {
+			var n int64
+			query := fmt.Sprintf(`SELECT COUNT(*) FROM (SELECT %[1]s FROM %[2]s.%[3]s EXCEPT SELECT %[1]s FROM %[4]s.%[3]s)`, t.cols, d[0], t.name, d[1])
+			if err := q.QueryRowContext(ctx, query).Scan(&n); err != nil {
+				return fmt.Errorf("compare %s: %w", t.name, err)
+			}
+			if n != 0 {
+				return fmt.Errorf("table %s differs: %d row(s) only in %s", t.name, n, d[0])
+			}
+		}
+	}
+	return nil
+}
+
+// attachedTables 列出已 ATTACH 的 schema 里的表名；读不出（损坏、不是数据库）返回错误。
+func attachedTables(ctx context.Context, c *sql.Conn, schema string) (map[string]bool, error) {
+	have := map[string]bool{}
+	rows, err := c.QueryContext(ctx, `SELECT name FROM `+schema+`.sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		have[name] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return have, nil
+}
+
+func removeSQLiteFiles(path string) {
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
+			log.Printf("[EDGE] [WARN] remove %s: %v", path+suffix, err)
+		}
+	}
+}
+
+// syncPath 把文件内容刷到磁盘（Windows 上 FlushFileBuffers 需要写权限，所以用读写打开）。
+func syncPath(p string) error {
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+// syncDir 尽力刷目录项（部分平台不支持，忽略错误）。
+func syncDir(p string) {
+	if f, err := os.Open(p); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+}
+
+// verifyArchive 核对一份已存在的归档与 legacy 完全一致：指纹相同 + 三张表逐行相同。
+func verifyArchive(ctx context.Context, c *sql.Conn, path string, fp usageFingerprint, have map[string]bool) error {
+	if _, err := c.ExecContext(ctx, `ATTACH DATABASE ? AS arch`, path); err != nil {
+		return err
+	}
+	defer func() { _, _ = c.ExecContext(ctx, `DETACH DATABASE arch`) }()
+	archHave, err := attachedTables(ctx, c, "arch")
+	if err != nil {
+		return err
+	}
+	got, err := fingerprintOf(ctx, c, "arch", archHave)
+	if err != nil {
+		return err
+	}
+	if got != fp {
+		return fmt.Errorf("fingerprint %s, want %s", got, fp)
+	}
+	return sameRows(ctx, c, "legacy", "arch", have)
+}
+
+// vacuumArchive 用 VACUUM INTO 把已 ATTACH 的 legacy 库做成一致快照放进 archive/（0600）。
+// 先写到临时文件、刷盘后再改名：崩溃只会留下 .tmp，不会留下一份残缺却看起来有效的归档；
+// 同指纹的归档已存在时，复用前先 ATTACH 它与 legacy 逐行核对，不一致（残缺、被改过）就重做。
+func vacuumArchive(ctx context.Context, c *sql.Conn, dir string, fp usageFingerprint, have map[string]bool) (string, error) {
+	sum := sha256.Sum256([]byte(fp.String()))
+	dst := filepath.Join(dir, "archive", "pre-2.1.0-usage-"+hex.EncodeToString(sum[:6]))
+	out := filepath.Join(dst, "usage.db")
+	if _, err := os.Stat(out); err == nil {
+		verr := verifyArchive(ctx, c, out, fp, have)
+		if verr == nil {
+			return out, nil
+		}
+		log.Printf("[EDGE] [WARN] existing usage.db archive %s does not match the source (%v); rebuilding it", out, verr)
+		removeSQLiteFiles(out)
+	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return "", err
+	}
+	tmp := out + ".tmp"
+	removeSQLiteFiles(tmp)
+	if _, err := c.ExecContext(ctx, `VACUUM legacy INTO ?`, tmp); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		return "", err
+	}
+	if err := syncPath(tmp); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, out); err != nil {
+		return "", err
+	}
+	syncDir(dst)
+	return out, nil
+}
+
+// orphanWAL 报告 path 是“主文件 0 字节、-wal 里却有内容”：主文件被截断（断电后文件系统常见）时，SQLite 第一次读就会悄悄删掉 WAL
+// 并按空库处理，WAL 里尚未检查点的计量数据就彻底没了。遇到这种状态不能 ATTACH，必须先原样保全。
+func orphanWAL(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || st.Size() != 0 {
+		return false
+	}
+	w, err := os.Stat(path + "-wal")
+	return err == nil && w.Size() > 0
+}
+
+// moveAsideUsage 把 usage.db（含 -wal/-shm）原样移进 archive/，用于无法解读的陈旧文件：不读它的内容，只保证它不再挡路。
+func moveAsideUsage(dir, legacy string) (string, error) {
+	dst := filepath.Join(dir, "archive", fmt.Sprintf("pre-2.1.0-usage-stale-%d", time.Now().UnixNano()))
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return "", err
+	}
+	for _, suf := range []string{"", "-wal", "-shm"} {
+		err := os.Rename(legacy+suf, filepath.Join(dst, "usage.db"+suf))
+		if err == nil {
+			_ = os.Chmod(filepath.Join(dst, "usage.db"+suf), 0o600)
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	return dst, nil
+}
+
+// quarantineStaleUsage 处理“已迁移后又出现”的 usage.db（降级到 2.0.x 运行过再升级）：其中的 seq 与现库冲突，不能导入。
+// 能读就 VACUUM INTO 归档后删除；读不了（损坏、0 字节、没有表）就原样移进 archive/。两条路都不阻止启动——
+// 计量已在 users.db 里，这个文件只是遗留物，不该因为它起不来。
+func (n *nodeDB) quarantineStaleUsage(dir, legacy string) {
+	ctx := context.Background()
+	var archived string
+	var c *sql.Conn
+	var err error
+	if orphanWAL(legacy) { // 不 ATTACH：SQLite 会删掉 WAL。原样移开保全
+		err = errors.New("main file is empty but its -wal holds data")
+	} else if c, err = n.db.Conn(ctx); err == nil {
+		archived, err = archiveStaleUsage(ctx, c, dir, legacy)
+		_ = c.Close()
+	}
+	if err == nil {
+		removeSQLiteFiles(legacy)
+		log.Printf("[EDGE] [WARN] usage.db exists but metering was already migrated to %s; it was NOT imported (archived at %s). Metering recorded while running the older version is not carried over", nodeDBFile, archived)
+		return
+	}
+	moved, merr := moveAsideUsage(dir, legacy)
+	if merr != nil {
+		log.Printf("[EDGE] [WARN] stale usage.db is unreadable (%v) and could not be moved aside (%v); leaving it in place, it is ignored", err, merr)
+		return
+	}
+	log.Printf("[EDGE] [WARN] usage.db exists but metering was already migrated to %s; it was NOT imported and could not be read as a database (%v), so it was moved aside as-is to %s", nodeDBFile, err, moved)
+}
+
+func (n *nodeDB) importLegacyUsage(dir string) error {
+	legacy := filepath.Join(dir, "usage.db")
+	_, statErr := os.Stat(legacy)
+	if _, ok, err := n.metaGet(metaUsageMigrated); err != nil {
+		return err
+	} else if ok { // 已迁移：之后出现的 usage.db 只是陈旧文件
+		switch {
+		case statErr == nil:
+			n.quarantineStaleUsage(dir, legacy)
+		case !errors.Is(statErr, fs.ErrNotExist):
+			log.Printf("[EDGE] [WARN] cannot stat %s (%v); ignored because metering was already migrated", legacy, statErr)
+		}
+		return nil
+	}
+	if errors.Is(statErr, fs.ErrNotExist) { // 确认没有旧计量库：写标记（之后出现的 usage.db 按“陈旧文件”处理）
+		_, err := n.db.Exec(`INSERT INTO meta (k, v) VALUES (?, ?)`, metaUsageMigrated, fmt.Sprintf("%d:none", time.Now().Unix()))
+		return err
+	}
+	if statErr != nil { // 权限/IO 等临时错误不等于“没有旧库”：写了 none 标记，下次启动会把真实的 usage.db 当陈旧文件归档删除，计费数据就丢了
+		return fmt.Errorf("stat legacy usage.db: %w (refusing to treat it as absent)", statErr)
+	}
+
+	if orphanWAL(legacy) { // 拒绝启动、文件原样保留：运维可把主文件换成备份，或确认可丢弃后连同 -wal 一起移开
+		return fmt.Errorf("legacy usage.db is empty but %s-wal holds data (truncated main file?); refusing to start so the WAL is not discarded", legacy)
+	}
+	ctx := context.Background()
+	c, err := n.db.Conn(ctx) // ATTACH 与事务必须在同一个连接上
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, `ATTACH DATABASE ? AS legacy`, legacy); err != nil {
+		return fmt.Errorf("attach legacy usage.db: %w", err)
+	}
+	defer func() { _, _ = c.ExecContext(ctx, `DETACH DATABASE legacy`) }()
+
+	var ver int
+	if err := c.QueryRowContext(ctx, `PRAGMA legacy.user_version`).Scan(&ver); err != nil {
+		return fmt.Errorf("read legacy usage.db version: %w", err)
+	}
+	if ver > 2 {
+		return fmt.Errorf("legacy usage.db schema %d is newer than supported 2", ver)
+	}
+	have, err := attachedTables(ctx, c, "legacy")
+	if err != nil {
+		return fmt.Errorf("read legacy usage.db (corrupt?): %w", err)
+	}
+	if len(have) == 0 { // 0 字节或没有任何表：从未写入过计量，视为空库——移开并写标记，照常启动
+		if _, err := c.ExecContext(ctx, `DETACH DATABASE legacy`); err != nil {
+			return err
+		}
+		moved, err := moveAsideUsage(dir, legacy)
+		if err != nil {
+			return fmt.Errorf("move aside empty usage.db: %w", err)
+		}
+		if _, err := c.ExecContext(ctx, `INSERT INTO main.meta (k, v) VALUES (?, ?)`, metaUsageMigrated, fmt.Sprintf("%d:empty", time.Now().Unix())); err != nil {
+			return err
+		}
+		log.Printf("[EDGE] [WARN] usage.db has no tables (empty file); moved aside to %s and metering starts empty", moved)
+		return nil
+	}
+	if !have["usage"] {
+		return errors.New("legacy usage.db has no usage table (not a node metering db?)")
+	}
+	want, err := fingerprintOf(ctx, c, "legacy", have)
+	if err != nil {
+		return fmt.Errorf("fingerprint legacy usage.db: %w", err)
+	}
+	if cur, err := fingerprintOf(ctx, c, "main", allMeteringTables); err != nil {
+		return err
+	} else if cur.usageRows != 0 || cur.periodRows != 0 || cur.metaRows != 0 {
+		return fmt.Errorf("%s already holds metering rows (%s) but usage.db was never migrated; refusing to merge (seq would collide). Move usage.db aside to start fresh", nodeDBFile, cur)
+	}
+	archived, err := vacuumArchive(ctx, c, dir, want, have)
+	if err != nil {
+		return fmt.Errorf("archive usage.db: %w", err)
+	}
+
+	tx, err := c.BeginTx(ctx, nil) // DSN 的 _txlock=immediate：一开始就取写锁
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // 已提交时返回 ErrTxDone，忽略
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.usage (uid, iss, period_start, bytes_up, bytes_down, seq) SELECT uid, iss, period_start, bytes_up, bytes_down, seq FROM legacy.usage`); err != nil {
+		return fmt.Errorf("copy usage: %w", err)
+	}
+	if have["usage_meta"] {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.usage_meta (k, v) SELECT k, v FROM legacy.usage_meta`); err != nil {
+			return fmt.Errorf("copy usage_meta: %w", err)
+		}
+	}
+	if have["period_usage"] {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.period_usage (uid, window_start, bytes) SELECT uid, window_start, bytes FROM legacy.period_usage`); err != nil {
+			return fmt.Errorf("copy period_usage: %w", err)
+		}
+	}
+	got, err := fingerprintOf(ctx, tx, "main", allMeteringTables)
+	if err != nil {
+		return err
+	}
+	if got != want { // 复制后与源不一致（行数/最大 seq/字节和）：整体回滚
+		return fmt.Errorf("verification failed after copy: source %s, copied %s", want, got)
+	}
+	if err := sameRows(ctx, tx, "main", "legacy", have); err != nil { // 逐行比对：usage_meta 的值被改、行间字节互换这类指纹发现不了的差异
+		return fmt.Errorf("verification failed after copy: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.meta (k, v) VALUES (?, ?)`, metaUsageMigrated, fmt.Sprintf("%d:%s", time.Now().Unix(), want)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, _ = c.ExecContext(ctx, `DETACH DATABASE legacy`)
+	removeSQLiteFiles(legacy) // 已归档且已提交：删掉旧文件，避免留下第二个真相源
+	log.Printf("[EDGE] migrated metering from usage.db to %s (%s; archived copy at %s)", nodeDBFile, want, archived)
+	return nil
+}
+
+// archiveStaleUsage 归档一个“已迁移后又出现”的 usage.db：ATTACH（读写方式打开，但不改内容）后 VACUUM INTO 成一致快照。
+func archiveStaleUsage(ctx context.Context, c *sql.Conn, dir, legacy string) (string, error) {
+	if _, err := c.ExecContext(ctx, `ATTACH DATABASE ? AS legacy`, legacy); err != nil {
+		return "", err
+	}
+	defer func() { _, _ = c.ExecContext(ctx, `DETACH DATABASE legacy`) }()
+	have, err := attachedTables(ctx, c, "legacy")
+	if err != nil {
+		return "", err
+	}
+	if len(have) == 0 {
+		return "", errors.New("no tables (empty file)")
+	}
+	fp, err := fingerprintOf(ctx, c, "legacy", have)
+	if err != nil {
+		return "", err
+	}
+	return vacuumArchive(ctx, c, dir, fp, have)
 }
