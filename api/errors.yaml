@@ -21,6 +21,7 @@ EDGE_USER_EXISTS:           {http: 409, desc: "用户名或订阅码已存在（
 EDGE_PRECONDITION_FAILED:   {http: 412, desc: "If-Match 与资源当前版本不符，请重新读取后再改（C13）"}
 EDGE_PRECONDITION_REQUIRED: {http: 428, desc: "PATCH 用户必须带 If-Match（C13；其他动作不要求）"}
 EDGE_SESSION_SCOPE:         {http: 403, desc: "控制台会话 token 无权调用该接口（usage-api、restart 只留给 admin_key，C13）"}
+EDGE_SESSION_EXPIRED:       {http: 401, desc: "控制台会话 token 已过期或失效（只返回给持有本节点签发过的会话 token 的请求，让前端回到登录页；其余未鉴权请求仍只看到伪装站，C13/C14）"}
 EDGE_BAD_REQUEST:           {http: 400, desc: "请求体不符合契约（缺少字段、未知字段或格式错误）"}
 EDGE_NOT_READY:             {http: 503, desc: "排空中或未就绪"}
 EGRESS_UNAVAILABLE:         {http: 502, desc: "场景出口不可用（fail-closed）；只影响该次请求，不是节点不可用"}

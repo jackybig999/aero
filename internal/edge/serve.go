@@ -648,12 +648,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	subHandler.Quota = srv.localQuota
 	subStore.SetOnUsersChange(srv.onLocalUsersChange)
 	srv.restartCh = make(chan struct{})
-	if cfg.RemoteAdminV1 == nil || *cfg.RemoteAdminV1 {
-		if trimmedKey := strings.TrimSpace(cfg.AdminKey); len(trimmedKey) >= minAdminKeyLen {
-			srv.remoteAdmin = newRemoteAdmin(srv, trimmedKey)
-		} else {
-			log.Printf("[ADMIN] [WARN] remote management API disabled: admin key shorter than %d characters (run `aero key`)", minAdminKeyLen)
-		}
+	// C13 /admin/v1/*：控制台前端也调用它（会话 token），所以管理密钥有效时总是构造；remote_admin_v1=false 只关闭“管理密钥”这条入口
+	// （中台、机器），控制台会话 token 仍可用。管理密钥过短时没有控制台，也没有 C13。
+	if trimmedKey := strings.TrimSpace(cfg.AdminKey); len(trimmedKey) >= minAdminKeyLen {
+		srv.remoteAdmin = newRemoteAdmin(srv, trimmedKey, cfg.RemoteAdminV1 == nil || *cfg.RemoteAdminV1)
+	} else {
+		log.Printf("[ADMIN] [WARN] remote management API disabled: admin key shorter than %d characters (run `aero key`)", minAdminKeyLen)
 	}
 	constructed = true
 	return srv, nil

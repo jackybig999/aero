@@ -33,29 +33,82 @@ const (
 )
 
 type remoteAdmin struct {
-	s   *Server
-	key string
-	lim minuteLimiter
-	now func() time.Time
+	s          *Server
+	key        string
+	keyEnabled bool          // remote_admin_v1 开启：接受管理密钥（中台、机器）。关闭时只接受控制台会话 token，控制台前端仍可用
+	lim        minuteLimiter // 管理密钥的限流：每个密钥 120 次/分钟
+	limSession minuteLimiter // 会话 token 单独限流：浏览器刷新不得挤占中台的额度
+	now        func() time.Time
 
 	purityMu   sync.Mutex
 	lastForced time.Time
 }
 
-func newRemoteAdmin(s *Server, adminKey string) *remoteAdmin {
-	return &remoteAdmin{s: s, key: strings.TrimSpace(adminKey), lim: minuteLimiter{max: remoteAdminRatePerMinute}, now: time.Now}
+func newRemoteAdmin(s *Server, adminKey string, keyEnabled bool) *remoteAdmin {
+	return &remoteAdmin{s: s, key: strings.TrimSpace(adminKey), keyEnabled: keyEnabled,
+		lim: minuteLimiter{max: remoteAdminRatePerMinute}, limSession: minuteLimiter{max: remoteAdminRatePerMinute}, now: time.Now}
+}
+
+// isSessionToken 判断 Bearer 值是否是控制台会话 token 的形状（v1.<载荷>.<签名>）；管理密钥是随机 hex，不会长这样。
+func isSessionToken(tok string) bool {
+	return strings.HasPrefix(tok, "v1.") && strings.Count(tok, ".") == 2
+}
+
+// authScope 是通过鉴权的凭据类别：管理密钥（中台、机器）或控制台会话 token（浏览器）。
+type authScope int
+
+const (
+	scopeAdminKey authScope = iota + 1
+	scopeSession
+)
+
+// authenticate 先认控制台会话 token（形状匹配才尝试，不计封禁），再认管理密钥。
+// 持有本节点签名的过期/失效会话 token 的人得到可识别的 401（让前端回到登录页），其余未鉴权一律返回伪装站（返回 ok=false，已写好响应）。
+func (a *remoteAdmin) authenticate(w http.ResponseWriter, r *http.Request) (authScope, bool) {
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") && a.s.consoleHandler != nil &&
+		isSessionToken(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))) {
+		switch _, st := a.s.consoleHandler.authenticate(w, r); st {
+		case sessionValid:
+			return scopeSession, true
+		case sessionStale:
+			w.Header().Set("Cache-Control", "no-store")
+			writeProblem(w, http.StatusUnauthorized, "EDGE_SESSION_EXPIRED", "session expired")
+			return 0, false
+		}
+	}
+	if a.keyEnabled {
+		if a.s.adminAuth(r, a.key) { // 带了错误的 Bearer 时 adminAuth 自己计入封禁表
+			return scopeAdminKey, true
+		}
+	} else if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && !a.s.isIPBanned(r) {
+		// 管理密钥入口关闭时没有 adminAuth 可调用：错误的 Bearer（含伪造的会话 token）仍要计入封禁表，与 /console/api 一致
+		if jail := a.s.quicServer.AuthJail(); jail != nil {
+			jail.RecordFailure(remoteIP(r))
+		}
+	}
+	a.s.serveCover(w, r)
+	return 0, false
 }
 
 // serve 处理 /admin/v1/*（调用方保证 a 非 nil）。
 func (a *remoteAdmin) serve(w http.ResponseWriter, r *http.Request) {
-	if !a.s.adminAuth(r, a.key) {
-		a.s.serveCover(w, r)
+	scope, ok := a.authenticate(w, r)
+	if !ok {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if retry := a.lim.take(a.now()); retry > 0 {
+	lim := &a.lim
+	if scope == scopeSession {
+		lim = &a.limSession
+	}
+	if retry := lim.take(a.now()); retry > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		writeProblem(w, http.StatusTooManyRequests, "EDGE_RATE_LIMITED", "rate limited")
+		return
+	}
+	// 会话 token 无权调用：usage-api（会返回中台用的计量只读密钥）与 restart（C13）
+	if scope == scopeSession && (r.URL.Path == "/admin/v1/usage-api" || r.URL.Path == "/admin/v1/restart") {
+		writeProblem(w, http.StatusForbidden, "EDGE_SESSION_SCOPE", "this endpoint requires the admin key")
 		return
 	}
 	switch r.Method + " " + r.URL.Path {
@@ -111,7 +164,9 @@ func (a *remoteAdmin) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		a.s.requestRestart()
 	default:
-		a.s.serveCover(w, r)
+		if !a.serveUsers(w, r) {
+			a.s.serveCover(w, r)
+		}
 	}
 }
 
