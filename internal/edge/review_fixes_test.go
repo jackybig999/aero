@@ -274,19 +274,13 @@ func TestAdminUpsertRejectsUnsafeSlugAndUsername(t *testing.T) {
 	}
 }
 
+// newConsoleRig 返回完整 Server 上的控制台处理器：旧 /console/api/users 现在是 C13 业务函数（Server 的方法）的薄包装，
+// 不再能脱离 Server 单独运行。Validator 里有引导 token，计数断言要相对基线。
 func newConsoleRig(t *testing.T) (*ConsoleHandler, *Validator, *SubStore, string) {
 	t.Helper()
-	dir := t.TempDir()
-	v := NewValidator()
-	ts, err := openTokenStoreT(t, dir, v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ss, err := newSubStoreT(t, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return NewConsoleHandler(testConsoleKey, nil, nil, ts, ss, nil, nil, nil), v, ss, dir
+	srv, dir := setupTestConsole(t, testConsoleKey)
+	t.Cleanup(srv.Close)
+	return srv.consoleHandler, srv.tokenStore.v, srv.subStore, dir
 }
 
 func consoleCall(fn func(http.ResponseWriter, *http.Request), method, target, body string) *httptest.ResponseRecorder {
@@ -320,6 +314,7 @@ func TestConsoleCreateUserDuplicateSlugConflict(t *testing.T) {
 // 回归（E3-1）：订阅没写成时，刚签的 token 要撤销。
 func TestConsoleCreateUserUpsertFailureRevokesToken(t *testing.T) {
 	h, v, ss, _ := newConsoleRig(t)
+	base := v.Count()
 	if _, err := ss.ndb.db.Exec(`CREATE TRIGGER f_ins BEFORE INSERT ON users BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -327,14 +322,15 @@ func TestConsoleCreateUserUpsertFailureRevokesToken(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("create with failing sub store = %d", rec.Code)
 	}
-	if v.Count() != 0 {
-		t.Fatalf("orphan token left behind: %d", v.Count())
+	if v.Count() != base {
+		t.Fatalf("orphan token left behind: %d -> %d", base, v.Count())
 	}
 }
 
 // 回归（E2-3，2a-2 改写）：控制台删用户时删行失败，返回 500，订阅与 token 都保持原样；恢复后删除成功。
 func TestConsoleDeleteUserKeepsSubWhenDeleteFails(t *testing.T) {
 	h, v, ss, _ := newConsoleRig(t)
+	base := v.Count()
 	if rec := consoleCall(h.handleAPICreateUser, http.MethodPost, "/console/api/users", `{"username":"gina","code":"abc123"}`); rec.Code != 200 {
 		t.Fatalf("create = %d", rec.Code)
 	}
@@ -348,8 +344,8 @@ func TestConsoleDeleteUserKeepsSubWhenDeleteFails(t *testing.T) {
 	if _, ok := ss.GetUserSub("ginaabc123"); !ok {
 		t.Fatal("subscription deleted although the db delete failed")
 	}
-	if v.Count() != 1 {
-		t.Fatalf("token count = %d, want 1", v.Count())
+	if v.Count() != base+1 {
+		t.Fatalf("token count = %d, want %d", v.Count(), base+1)
 	}
 	if _, err := ss.ndb.db.Exec(`DROP TRIGGER f_del`); err != nil {
 		t.Fatal(err)
@@ -357,8 +353,8 @@ func TestConsoleDeleteUserKeepsSubWhenDeleteFails(t *testing.T) {
 	if rec := consoleCall(h.handleAPIDeleteUser, http.MethodDelete, "/console/api/users?slug=ginaabc123", ""); rec.Code != 200 {
 		t.Fatalf("delete after recovery = %d", rec.Code)
 	}
-	if v.Count() != 0 {
-		t.Fatalf("token count after delete = %d, want 0", v.Count())
+	if v.Count() != base {
+		t.Fatalf("token count after delete = %d, want %d", v.Count(), base)
 	}
 }
 

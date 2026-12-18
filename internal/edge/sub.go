@@ -791,7 +791,7 @@ func (s *SubStore) upsertUserSub(sub UserSub, mode upsertMode) (UserSub, error) 
 		return UserSub{}, fmt.Errorf("empty slug")
 	}
 	if (adminSlug != "" && sub.Slug == adminSlug) || (s.meta.AdminSlug != "" && sub.Slug == s.meta.AdminSlug) {
-		return UserSub{}, fmt.Errorf("slug %q conflicts with admin subscription", sub.Slug)
+		return UserSub{}, fmt.Errorf("%w: slug conflicts with admin subscription", errUserExists) // 不回显 slug（含订阅码）
 	}
 	if err := validateUserSub(sub, time.Now()); err != nil {
 		return UserSub{}, err

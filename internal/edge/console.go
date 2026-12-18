@@ -751,9 +751,28 @@ type CreateUserRequest struct {
 	ExpireAt          int64  `json:"expire_at"`
 	TrafficLimitGB    int64  `json:"traffic_limit_gb"`
 	TrafficLimitBytes int64  `json:"traffic_limit_bytes"`
+
+	// 请求里是否明确给了到期/流量上限（含显式的 0 = 不限）：旧前端每次都发 expire_days 与 traffic_limit_gb，0 就是“永久/无限”，
+	// 不能当成“没给”而套用节点缺省值。值为 null（前端输入框留空解析成 NaN）按没给处理。
+	expireGiven, trafficGiven bool
+}
+
+// jsonKeyGiven 报告 JSON 对象里是否有 keys 之一且值不是 null。
+func jsonKeyGiven(raw map[string]json.RawMessage, keys ...string) bool {
+	for _, k := range keys {
+		if v, ok := raw[k]; ok && strings.TrimSpace(string(v)) != "null" {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *CreateUserRequest) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err == nil {
+		r.expireGiven = jsonKeyGiven(raw, "expire_days", "expireDays", "expire_at", "expireAt")
+		r.trafficGiven = jsonKeyGiven(raw, "traffic_limit_gb", "trafficLimitGb", "traffic_limit_bytes", "trafficLimitBytes")
+	}
 	type Alias CreateUserRequest
 	aux := struct {
 		*Alias
@@ -818,217 +837,147 @@ func (r *CreateUserRequest) ValidateAndNormalize() error {
 	return nil
 }
 
+// 旧控制台的用户接口（/console/api/users）：已弃用别名，下一个次版本删除。实现上是对 C13 业务函数（users_ops.go / users_view.go）
+// 的薄包装——只负责旧的请求/响应格式，创建、列表、删除的规则与 /admin/v1/users 完全一致（ADR-0031 D1）。
+// 新代码与新前端请用 /admin/v1/users。
+const consoleUsersSuccessor = `</admin/v1/users>; rel="successor-version"`
+
+func markConsoleUsersDeprecated(w http.ResponseWriter) {
+	w.Header().Set("Deprecation", "true")
+	w.Header().Set("Link", consoleUsersSuccessor)
+}
+
+func writeConsoleJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": msg})
+}
+
+// consoleUserError 把业务错误映射成旧接口的 {"ok":false,"error":…}：4xx 带说明（不含 token/slug），5xx 只写通用文字并记日志。
+func consoleUserError(w http.ResponseWriter, err error) {
+	status, _ := userErrorStatus(err)
+	switch {
+	case errors.Is(err, errUserExists):
+		writeConsoleJSONError(w, http.StatusConflict, "user already exists")
+	case status >= 500:
+		log.Printf("[CONSOLE] users: %v", err)
+		writeConsoleJSONError(w, status, "internal error")
+	default:
+		writeConsoleJSONError(w, status, err.Error())
+	}
+}
+
 func (h *ConsoleHandler) handleAPICreateUser(w http.ResponseWriter, r *http.Request) {
-	if h.subStore == nil || h.tokenStore == nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"sub store or token store uninitialized"}`))
+	markConsoleUsersDeprecated(w)
+	if h.server == nil || h.subStore == nil || h.tokenStore == nil {
+		writeConsoleJSONError(w, http.StatusInternalServerError, "sub store or token store uninitialized")
 		return
 	}
-
 	var req CreateUserRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error())))
+		writeConsoleJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := req.ValidateAndNormalize(); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error())))
+		writeConsoleJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	// Generate 6-char random code if not provided
-	code := req.Code
-	if code == "" {
-		c, err := randomHexCode(6)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":"generate random code: %s"}`, err.Error())))
-			return
-		}
-		code = c
+	create := UserCreate{Username: req.Username, Code: req.Code}
+	// 没给到期/流量上限才取节点的新用户缺省值（C13 user-defaults，缺省不限期、不限量）；显式给了（含 0 = 不限）就照给的值
+	if req.ExpireAt != 0 || req.expireGiven {
+		create.ExpireAt = &req.ExpireAt
 	}
-
-	slug := req.Username + code
-
-	// 同 slug 已存在：拒绝（否则旧 token 失去订阅引用却仍有效，界面也删不掉）
-	if _, exists := h.subStore.GetUserSub(slug); exists {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"user already exists"}`))
-		return
+	if req.TrafficLimitBytes != 0 || req.trafficGiven {
+		create.TrafficLimitBytes = &req.TrafficLimitBytes
 	}
-
-	// Calculate token TTL (default 100 years for permanent valid subscriptions)
-	ttl := 100 * 365 * 24 * time.Hour
-	if req.ExpireAt > 0 {
-		rem := time.Until(time.Unix(req.ExpireAt, 0))
-		if rem > 0 {
-			ttl = rem
-		}
-	}
-
-	// 先判与管理员订阅 slug 的冲突，再登记 token：避免留下没有订阅的长期有效 token
-	if adminSlug := h.subStore.AdminSlug(); adminSlug != "" && slug == adminSlug {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"slug conflicts with admin subscription"}`))
-		return
-	}
-
-	// Generate & register user token
-	token, err := h.tokenStore.AddReturn("", "user:"+slug, ttl)
+	u, err := h.server.createUser(create)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":"add user token: %s"}`, err.Error())))
+		consoleUserError(w, err)
 		return
 	}
-
-	// Persist UserSub
-	now := time.Now().Unix()
-	userSub := UserSub{
-		Username:          req.Username,
-		Slug:              slug,
-		Token:             token,
-		ExpireAt:          req.ExpireAt,
-		TrafficLimitBytes: req.TrafficLimitBytes,
-		CreatedAt:         now,
-	}
-	if err := h.subStore.UpsertUserSub(userSub); err != nil {
-		h.tokenStore.RemoveUser(token) // 订阅没写成：撤销刚登记的 token，不留孤儿
-		log.Printf("[CONSOLE] upsert user sub: %v", err)
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"upsert user sub failed"}`))
-		return
-	}
-
-	domain := h.primaryDomain()
-	subURL := FormatZeroPortSubURL(domain, slug)
-
-	w.WriteHeader(http.StatusOK)
+	token := u.token // 创建时取得（在同一把操作锁内），不再事后按 slug 查：期间用户可能被换订阅码或删除
 	writeJSON(w, map[string]any{
 		"ok":                  true,
-		"username":            req.Username,
-		"slug":                slug,
-		"sub_url":             subURL,
+		"username":            u.Username,
+		"slug":                u.Slug,
+		"sub_url":             u.SubURL,
 		"token":               token,
-		"expire_at":           req.ExpireAt,
-		"traffic_limit_bytes": req.TrafficLimitBytes,
-		"created_at":          now,
+		"expire_at":           u.ExpireAt,
+		"traffic_limit_bytes": u.TrafficLimitBytes,
+		"created_at":          u.CreatedAt,
 	})
 }
 
 func (h *ConsoleHandler) handleAPIListUsers(w http.ResponseWriter, r *http.Request) {
-	if h.subStore == nil {
+	markConsoleUsersDeprecated(w)
+	if h.server == nil || h.subStore == nil {
 		writeJSON(w, map[string]any{"ok": true, "count": 0, "users": []any{}})
 		return
 	}
-
 	domain := h.primaryDomain()
-	userSubs := h.subStore.ListUserSubs()
-	out := make([]map[string]any, 0, len(userSubs))
-	now := time.Now().Unix()
-
-	for _, u := range userSubs {
-		isExpired := u.ExpireAt > 0 && now > u.ExpireAt
-		// 用量与超额来自本节点计量（ADR-0022）；未计量时不输出用量，也不判超额
-		used, metered, isOverQuota := h.server.localQuota(u)
-		status := "active"
-		if isExpired {
-			status = "expired"
-		} else if isOverQuota {
-			status = "quota_exceeded"
+	out := []map[string]any{}
+	for _, row := range h.server.userSnapshot(time.Now()) { // 与 C13 列表同一快照与同一状态口径；这里只要本地用户，且旧接口带 slug 与订阅链接
+		v := row.view
+		if v.Owner != ownerLocal {
+			continue
 		}
-
-		subURL := FormatZeroPortSubURL(domain, u.Slug)
 		item := map[string]any{
-			"username":            u.Username,
-			"slug":                u.Slug,
-			"sub_url":             subURL,
-			"expire_at":           u.ExpireAt,
-			"traffic_limit_bytes": u.TrafficLimitBytes,
-			"is_expired":          isExpired,
-			"is_traffic_exceeded": isOverQuota,
-			"status":              status,
-			"created_at":          u.CreatedAt,
+			"username":            v.Username,
+			"slug":                row.slug,
+			"sub_url":             FormatZeroPortSubURL(domain, row.slug),
+			"expire_at":           v.ExpireAt,
+			"traffic_limit_bytes": v.TrafficLimitBytes,
+			"is_expired":          v.Status == acctExpired,
+			"is_traffic_exceeded": v.Status == acctQuotaExceeded,
+			"status":              v.Status, // 旧值 active|expired|quota_exceeded，现在还可能是 disabled
+			"enabled":             v.Enabled,
+			"created_at":          v.CreatedAt,
 		}
-		if metered {
-			item["traffic_used_bytes"] = used
+		if v.TrafficUsedBytes != nil {
+			item["traffic_used_bytes"] = *v.TrafficUsedBytes
 		}
 		out = append(out, item)
 	}
-
-	writeJSON(w, map[string]any{
-		"ok":    true,
-		"count": len(out),
-		"users": out,
-	})
+	writeJSON(w, map[string]any{"ok": true, "count": len(out), "users": out})
 }
 
 func (h *ConsoleHandler) handleAPIDeleteUser(w http.ResponseWriter, r *http.Request) {
-	if h.subStore == nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"user store not ready"}`))
+	markConsoleUsersDeprecated(w)
+	if h.server == nil || h.subStore == nil {
+		writeConsoleJSONError(w, http.StatusNotFound, "user store not ready")
 		return
 	}
-
 	slug := strings.TrimSpace(r.URL.Query().Get("slug"))
 	username := strings.TrimSpace(r.URL.Query().Get("username"))
-
 	if slug == "" && username == "" {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"missing slug or username parameter"}`))
+		writeConsoleJSONError(w, http.StatusBadRequest, "missing slug or username parameter")
 		return
 	}
-
-	targetSlug := slug
-	var foundSub UserSub
-	var found bool
-
-	if targetSlug != "" {
-		foundSub, found = h.subStore.GetUserSub(targetSlug)
+	var target UserSub
+	found := false
+	if slug != "" {
+		target, found = h.subStore.GetUserSub(slug)
 	} else {
-		// Search by username
 		for _, u := range h.subStore.ListUserSubs() {
 			if u.Username == username {
-				targetSlug = u.Slug
-				foundSub = u
-				found = true
+				target, found = u, true
 				break
 			}
 		}
 	}
-
 	if !found {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"user not found"}`))
+		writeConsoleJSONError(w, http.StatusNotFound, "user not found")
 		return
 	}
-
-	// Delete sub：先删用户行（库）。失败则整体不变；成功后再撤销内存里的用户 token（token 由用户行推导，不落库，不会失败）
-	if err := h.subStore.DeleteUserSub(targetSlug); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"ok":false,"error":"delete sub: %s"}`, err.Error())))
+	if err := h.server.deleteUser(target.uid()); err != nil {
+		if errors.Is(err, errUserNotFound) {
+			writeConsoleJSONError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		consoleUserError(w, err)
 		return
 	}
-	if foundSub.Token != "" && h.tokenStore != nil {
-		h.tokenStore.RemoveUser(foundSub.Token)
-	}
-
-	writeJSON(w, map[string]any{
-		"ok":           true,
-		"deleted_slug": targetSlug,
-	})
+	writeJSON(w, map[string]any{"ok": true, "deleted_slug": target.Slug})
 }
 
 func randomHexCode(n int) (string, error) {

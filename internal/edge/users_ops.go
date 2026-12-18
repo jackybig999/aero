@@ -54,6 +54,7 @@ type UserWithLink struct {
 	UserView
 	Slug   string `json:"slug,omitempty"`
 	SubURL string `json:"sub_url,omitempty"`
+	token  string // 只在 createUser 的返回值里填（旧控制台创建响应要带 token）；不进任何 JSON
 }
 
 // primaryDomainOf 返回订阅链接用的主域名：配置的域名 > advertise_host > 订阅文档里第一个节点 > localhost。
@@ -216,7 +217,9 @@ func (s *Server) createUser(req UserCreate) (UserWithLink, error) {
 		_, delErr := s.subStore.DeleteUserByUID(stored.uid()) // token 没挂上：撤销刚创建的用户，不留一个连不上的账号
 		return UserWithLink{}, errors.Join(fmt.Errorf("register user token: %w", err), delErr)
 	}
-	return s.getUserWithLink(stored.uid())
+	out, err := s.getUserWithLink(stored.uid())
+	out.token = stored.Token
+	return out, err
 }
 
 // updateUser 修改本地用户（PATCH）：ifMatch 是 If-Match 头的原文；改动在同一个写锁内核对 rev 并落库。返回改后的用户（不含订阅链接）。

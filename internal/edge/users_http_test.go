@@ -6,6 +6,7 @@ package edge
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -443,5 +444,120 @@ func TestPatchNullFieldMeansUnchanged(t *testing.T) {
 	var cleared UserView // 新变量：响应里 classes 为空时被省略，复用旧变量会保留旧值
 	if err := json.Unmarshal(rec.Body.Bytes(), &cleared); err != nil || rec.Code != 200 || len(cleared.Classes) != 0 {
 		t.Fatalf("classes:[] must clear: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ---- 旧 /console/api/users：已弃用别名，薄包装，规则与 C13 完全一致 ----
+
+func TestLegacyConsoleUsersIsThinWrapperOverSharedFunctions(t *testing.T) {
+	h := newHTTPUsers(t)
+	legacy := func(method, target string, body any) *httptest.ResponseRecorder {
+		return h.req(method, target, h.session, body, nil)
+	}
+	// 弃用标记
+	rec := legacy(http.MethodGet, "/console/api/users", nil)
+	if rec.Code != 200 || rec.Header().Get("Deprecation") != "true" || !strings.Contains(rec.Header().Get("Link"), "/admin/v1/users") {
+		t.Fatalf("list: %d deprecation=%q link=%q", rec.Code, rec.Header().Get("Deprecation"), rec.Header().Get("Link"))
+	}
+	// 列表：只有本地用户，状态口径与 C13 一致（含 disabled），带 slug 与 sub_url（旧接口一直如此），不含 sub 账户
+	var l struct {
+		OK    bool             `json:"ok"`
+		Count int              `json:"count"`
+		Users []map[string]any `json:"users"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &l); err != nil || !l.OK || l.Count != 6 {
+		t.Fatalf("legacy list: %v %s", err, rec.Body.String())
+	}
+	byName := map[string]map[string]any{}
+	for _, u := range l.Users {
+		byName[u["username"].(string)] = u
+	}
+	if u := byName["bobby"]; u["status"] != "disabled" || u["enabled"] != false {
+		t.Fatalf("disabled user in legacy list: %+v", u)
+	}
+	if u := byName["carol"]; u["status"] != "expired" || u["is_expired"] != true {
+		t.Fatalf("expired user: %+v", u)
+	}
+	if u := byName["gina1"]; u["status"] != "quota_exceeded" || u["is_traffic_exceeded"] != true {
+		t.Fatalf("quota user: %+v", u)
+	}
+	if u := byName["erin1"]; u["traffic_used_bytes"] != float64(900) || u["slug"] != "erin1111111" || !strings.Contains(u["sub_url"].(string), "/sub/erin1111111") {
+		t.Fatalf("erin: %+v", u)
+	}
+
+	// 创建：取新用户缺省值（C13 user-defaults）；唯一性规则与 C13 相同（同名大小写不敏感 409）；响应保留旧格式（含 token）
+	if _, err := h.srv.setUserDefaults(UserDefaults{ExpireDays: 30, MaxDevices: 2, ExpiringDays: 7, ExhaustingPercent: 80}); err != nil {
+		t.Fatal(err)
+	}
+	rec = legacy(http.MethodPost, "/console/api/users", `{"username":"legacyuser","code":"abc123"}`)
+	var c map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil || rec.Code != 200 || c["ok"] != true || c["slug"] != "legacyuserabc123" ||
+		c["token"] == "" || c["token"] == nil || !strings.Contains(c["sub_url"].(string), "/sub/legacyuserabc123") || rec.Header().Get("Deprecation") != "true" {
+		t.Fatalf("legacy create: %d %s", rec.Code, rec.Body.String())
+	}
+	if exp := int64(c["expire_at"].(float64)); exp < time.Now().Add(29*24*time.Hour).Unix() {
+		t.Fatalf("legacy create must take user-defaults expire_days: %d", exp)
+	}
+	stored, _ := h.srv.subStore.GetUserSub("legacyuserabc123")
+	if stored.Token != c["token"] || stored.MaxDevices != 2 || !h.hasToken(stored.Token) {
+		t.Fatalf("stored: %+v", stored)
+	}
+	if rec = legacy(http.MethodPost, "/console/api/users", `{"username":"LEGACYUSER"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("same name (case-insensitive) must be 409 like C13: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec = legacy(http.MethodPost, "/console/api/users", `{"username":"x"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad username: %d", rec.Code)
+	}
+
+	// 删除：按 slug 与按用户名；和 C13 一样撤销 token；找不到 404
+	uid := stored.uid()
+	if rec = legacy(http.MethodDelete, "/console/api/users?slug=legacyuserabc123", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "legacyuserabc123") {
+		t.Fatalf("delete by slug: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, _, err := h.srv.getUser(uid); !errors.Is(err, errUserNotFound) || h.hasToken(stored.Token) {
+		t.Fatal("legacy delete did not go through the shared delete (user or token still present)")
+	}
+	if rec = legacy(http.MethodDelete, "/console/api/users?username=alice", nil); rec.Code != 200 {
+		t.Fatalf("delete by username: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec = legacy(http.MethodDelete, "/console/api/users?slug=nosuchslug1", nil); rec.Code != 404 {
+		t.Fatalf("missing: %d", rec.Code)
+	}
+	if rec = legacy(http.MethodDelete, "/console/api/users", nil); rec.Code != 400 {
+		t.Fatalf("no params: %d", rec.Code)
+	}
+}
+
+// 旧前端每次都发 expire_days 与 traffic_limit_gb，0 就是“永久/无限”：节点缺省值非 0 时，显式 0 仍然是 0；没给（或 null）才取缺省值。
+func TestLegacyConsoleCreateExplicitZeroMeansUnlimited(t *testing.T) {
+	h := newHTTPUsers(t)
+	if _, err := h.srv.setUserDefaults(UserDefaults{ExpireDays: 30, TrafficLimitBytes: 5 << 30, MaxDevices: 3, ExpiringDays: 7, ExhaustingPercent: 80}); err != nil {
+		t.Fatal(err)
+	}
+	create := func(body string) map[string]any {
+		t.Helper()
+		rec := h.req(http.MethodPost, "/console/api/users", h.session, body, nil)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
+			t.Fatalf("%s → %d %s", body, rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	for name, c := range map[string]struct {
+		body          string
+		unlimitedExp  bool
+		unlimitedData bool
+	}{
+		"frontend payload, explicit zeros": {`{"username":"zero1","expire_days":0,"traffic_limit_gb":0}`, true, true},
+		"camelCase explicit zeros":         {`{"username":"zero2","expireDays":0,"trafficLimitGb":0}`, true, true},
+		"only expiry given as zero":        {`{"username":"zero3","expire_at":0}`, true, false},
+		"nothing given":                    {`{"username":"zero4"}`, false, false},
+		"null (blank input -> NaN)":        {`{"username":"zero5","expire_days":null,"traffic_limit_gb":null}`, false, false},
+		"explicit positive values":         {`{"username":"zero6","expire_days":10,"traffic_limit_gb":1}`, false, false},
+	} {
+		got := create(c.body)
+		if (got["expire_at"].(float64) == 0) != c.unlimitedExp || (got["traffic_limit_bytes"].(float64) == 0) != c.unlimitedData {
+			t.Errorf("%s: expire_at=%v traffic_limit_bytes=%v (unlimited exp=%v data=%v expected)", name, got["expire_at"], got["traffic_limit_bytes"], c.unlimitedExp, c.unlimitedData)
+		}
 	}
 }
