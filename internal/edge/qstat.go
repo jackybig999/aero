@@ -48,10 +48,13 @@ func startQUICStats(conn *quic.Conn, tag string, port int) {
 						dLost = 0
 					}
 					secs := qstatInterval.Seconds()
-					log.Printf("[QSTAT] %s port=%d %s rtt min=%v srtt=%v latest=%v dev=%v | tx %.0fKB/s pkts=%d lost=%d (%.1f%%) | rx %.0fKB/s pkts=%d",
+					// infl=<事件>/<降窗>：本周期内 lossy 发送方因 RTT 膨胀绕过丢包容忍的丢包事件数 / 其中丢包率低于 30%、没有膨胀就完全不会降窗的次数
+					// （quic-go 最小 RTT 永不过期，若长期非零说明 lossy 实际退回了原行为；只读观测，2.1.5）
+					log.Printf("[QSTAT] %s port=%d %s rtt min=%v srtt=%v latest=%v dev=%v | tx %.0fKB/s pkts=%d lost=%d (%.1f%%) infl=%d/%d | rx %.0fKB/s pkts=%d",
 						tag, port, peerLog.Peer(conn.RemoteAddr()), cur.MinRTT.Round(time.Millisecond), cur.SmoothedRTT.Round(time.Millisecond),
 						cur.LatestRTT.Round(time.Millisecond), cur.MeanDeviation.Round(time.Millisecond),
 						float64(dTx)/1024/secs, dSent, dLost, pct(dLost, dSent),
+						cur.LossyInflatedLosses-prev.LossyInflatedLosses, cur.LossyInflatedCuts-prev.LossyInflatedCuts,
 						float64(dRx)/1024/secs, cur.PacketsReceived-prev.PacketsReceived)
 				}
 				prev = cur

@@ -826,6 +826,11 @@ type ConnectionStats struct {
 	// (does not monotonically increase, because packets that are declared lost
 	// can subsequently be received).
 	PacketsLost uint64
+
+	// LossyInflatedLosses 与 LossyInflatedCuts 是 AERO fork 的只读观测计数（仅 CongestionControl == "lossy" 时增长）：
+	// 前者是因 RTT 膨胀（判为排队）而绕过丢包容忍的丢包事件数，后者是其中丢包率低于容忍阈值（30%）、即“没有膨胀就完全不会降窗”的次数。
+	LossyInflatedLosses uint64
+	LossyInflatedCuts   uint64
 }
 
 func (c *Conn) ConnectionStats() ConnectionStats {
@@ -841,6 +846,9 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		PacketsReceived: c.connStats.PacketsReceived.Load(),
 		BytesLost:       c.connStats.BytesLost.Load(),
 		PacketsLost:     c.connStats.PacketsLost.Load(),
+
+		LossyInflatedLosses: c.connStats.LossyInflatedLosses.Load(),
+		LossyInflatedCuts:   c.connStats.LossyInflatedCuts.Load(),
 	}
 }
 

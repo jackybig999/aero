@@ -199,3 +199,74 @@ func TestNewLossTolerantSenderUsesCubicGrowth(t *testing.T) {
 	require.True(t, c.lossTolerant)
 	require.False(t, c.reno, "增长曲线用 CUBIC，不是 Reno")
 }
+
+// 观测计数（2.1.5）：只读，不改行为。RTT 膨胀且丢包率低于 30%：事件与“没有膨胀就不会降窗”各记一次，同一批丢失不重复记。
+func TestLossTolerantInflationCounters(t *testing.T) {
+	s := newTestLossTolerantSender()
+	s.enterCongestionAvoidance(t, 150)
+	s.rttStats.UpdateRTT(60*time.Millisecond, 0)
+	for range 60 {
+		s.rttStats.UpdateRTT(200*time.Millisecond, 0)
+	}
+	require.True(t, rttInflated(s.rttStats))
+	s.primeLossRatio(t, 0.01)
+	n := s.SendAvailableSendWindow()
+	s.LoseNPackets(3) // 同一批：只有第一个越过 NewReno 去重
+	s.AckNPackets(n - 3)
+	require.EqualValues(t, 1, s.sender.connStats.LossyInflatedLosses.Load())
+	require.EqualValues(t, 1, s.sender.connStats.LossyInflatedCuts.Load())
+}
+
+// 没有排队（RTT 稳定）的随机丢包：不计入。
+func TestLossTolerantInflationCountersIgnoreRandomLoss(t *testing.T) {
+	s := newTestLossTolerantSender()
+	s.enterCongestionAvoidance(t, 150)
+	s.rttStats.UpdateRTT(60*time.Millisecond, 0)
+	require.False(t, rttInflated(s.rttStats))
+	n := s.SendAvailableSendWindow()
+	s.LoseNPackets(1)
+	s.AckNPackets(n - 1)
+	require.Zero(t, s.sender.connStats.LossyInflatedLosses.Load())
+	require.Zero(t, s.sender.connStats.LossyInflatedCuts.Load())
+}
+
+// RTT 膨胀、丢包率 ≥ 30%：记事件，但不算“没有膨胀就完全不会降窗”（30%~50% 没有膨胀也会轻降，≥50% 本来就降）。
+func TestLossTolerantInflationCountersHighLossRatio(t *testing.T) {
+	for _, ratio := range []float64{0.4, 0.6} {
+		s := newTestLossTolerantSender()
+		s.enterCongestionAvoidance(t, 150)
+		s.rttStats.UpdateRTT(60*time.Millisecond, 0)
+		for range 60 {
+			s.rttStats.UpdateRTT(200*time.Millisecond, 0)
+		}
+		s.primeLossRatio(t, ratio)
+		n := s.SendAvailableSendWindow()
+		s.LoseNPackets(1)
+		s.AckNPackets(n - 1)
+		require.EqualValues(t, 1, s.sender.connStats.LossyInflatedLosses.Load(), "ratio=%v", ratio)
+		require.Zero(t, s.sender.connStats.LossyInflatedCuts.Load(), "ratio=%v", ratio)
+	}
+}
+
+// 默认（非 lossy）发送方不计数；ECN-CE（lostBytes == 0）也不计数。
+func TestLossTolerantInflationCountersOnlyForLossy(t *testing.T) {
+	s := newTestCubicSender(true)
+	s.growTo(t, 100)
+	s.rttStats.UpdateRTT(60*time.Millisecond, 0)
+	for range 60 {
+		s.rttStats.UpdateRTT(200*time.Millisecond, 0)
+	}
+	n := s.SendAvailableSendWindow()
+	s.LoseNPackets(1)
+	s.AckNPackets(n - 1)
+	require.Zero(t, s.sender.connStats.LossyInflatedLosses.Load())
+
+	l := newTestLossTolerantSender()
+	l.growTo(t, 100)
+	l.rttStats.UpdateRTT(60*time.Millisecond, 0)
+	for range 60 {
+		l.rttStats.UpdateRTT(200*time.Millisecond, 0)
+	}
+	l.sender.OnCongestionEvent(l.packetNumber, 0, l.bytesInFlight) // ECN-CE
+	require.Zero(t, l.sender.connStats.LossyInflatedLosses.Load())
+}

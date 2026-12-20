@@ -236,7 +236,19 @@ func (c *cubicSender) OnCongestionEvent(packetNumber protocol.PacketNumber, lost
 		return
 	}
 	// AERO fork（ADR-0019）：没有排队时按最近的丢包率分级响应（见 loss_tolerant.go）。
-	if c.lossTolerant && isLoss && !rttInflated(c.rttStats) {
+	// 观测（2.1.5，不改行为）：记录“因 RTT 膨胀而绕过丢包容忍”的事件（去重后每个都按原行为降窗），以及其中丢包率低于 lossTolerantRatio、
+	// 即“没有膨胀就完全不会降窗”的次数（30%~50% 区间没有膨胀也会轻降，不计入），
+	// 用来判断 quic-go 永不过期的最小 RTT 是否让 lossy 在真机上长期退回原行为。
+	inflated := false
+	if c.lossTolerant && isLoss {
+		if inflated = rttInflated(c.rttStats); inflated {
+			c.connStats.LossyInflatedLosses.Add(1)
+			if c.outcomes.ratio() < lossTolerantRatio { // 没有膨胀时这个丢包率根本不降窗
+				c.connStats.LossyInflatedCuts.Add(1)
+			}
+		}
+	}
+	if c.lossTolerant && isLoss && !inflated {
 		switch ratio := c.outcomes.ratio(); {
 		case ratio < lossTolerantRatio:
 			return // 随机丢包：不降窗口、不进入恢复
