@@ -1,3 +1,31 @@
+## AERO 2.1.5
+
+**精准修复：中台接口不再返回节点管理密钥；节点与中台日志不再记客户端明文源 IP；两处日志语义/观测补充。** 数据面与拥塞行为不变。**需要升级中台（A、B2）和节点（B1、C、D）**；客户端只多一段说明文字，可不升。
+
+### 修复
+- **中台管理接口不再返回节点管理密钥。** `GET /api/v1/aero/vps/{id}/endpoint/`、`POST …/endpoint/refresh/`、`POST /api/v1/vps/{id}/install-aero/` 的响应里，`admin_key` 原来是节点管理密钥明文（前端从不读它，只用 `has_admin`/`admin_key_set`）；现在字段保留为空串，`has_admin` 照常。已登记的密钥仍保存在中台、供后端调用节点接口。**如果你担心此前登录过中台的人看到过它**：节点上 `aero key` 轮换后在中台重新接管即可。
+- **日志不再记客户端明文源 IP。** 节点 `[QSTAT]` 的 `remote=<ip:port>` 改为 `peer=<8 位十六进制>`；节点与中台 HTTP 服务的错误日志（`TLS handshake error from …`、`panic serving …` 等）里的 `ip:port` / `[v6]:port` 同样替换。标识是 SHA-256(进程内随机盐‖IP) 的前 4 字节，只哈希 IP、不含端口：同一进程内同一 IP 标识稳定（看得出是不是同一个人），**重启后变化**，盐只在内存、不打印。回环、隧道内地址（10.88.0.0/16、fd88::/16）与监听地址（`[::]:443`）保持明文。
+  - 节点新增配置项 `log_peer_ip`（默认 `false`）：`aero-edge config set log_peer_ip true` 后重启，日志改记明文（启动时会打印提示，`aero-edge check` 报 WARN）。**中台不提供开关，直接脱敏。**
+  - 日志里不再有源 IP 后，排障要“对应用户网络”只能靠 peer 标识 + 用户自己报的时间窗口；确需明文时再临时打开 `log_peer_ip`。
+  - 新增源码守卫测试（`tests/logguard`）：日志调用的参数里不得直接出现 `RemoteAddr`/`ClientIP` 等，每个 `http.Server` 必须设 `ErrorLog`，防止以后回退。
+  - **升级前已经写进 journal 的旧日志仍含明文**，由 journald 按自己的策略轮转；不要为此清空整机日志。
+- **`[BW]` 日志不再把“只有管理员流量跑满”说成公平限速已开启。** 原来聚合速率达到触发线就打 `fair sharing ON … 0 active user(s)`，容易误以为有人被限速。现在：有普通用户被限速时才打一次 `fair sharing ON`（期末 `fair sharing OFF`）；只有管理员流量时打 `egress busy … admin traffic only`（期末 `egress busy ended`）。限速逻辑不变；状态接口字段不变（`congested` 仍表示出口聚合达到触发线，`active_users` 为 0 时无人受限）。
+
+### 观测（不改行为）
+- 节点 `[QSTAT]` 每 5 秒多一段 `infl=<事件>/<降窗>`：lossy 发送方在本周期内因 RTT 膨胀（判为排队）而绕过丢包容忍的丢包事件数，以及其中丢包率低于 30%、“没有膨胀就完全不会降窗”的次数。**怎么读**：第二个数长期非零，说明 quic-go 的最小 RTT 永不过期让 lossy 在这条线路上退回了原行为，才有理由做 minRTT 窗口化；接近 0 就不必做。客户端上行的 QSTAT 暂无此段。
+
+### 文档
+- 客户端“本地代理怎么用”里补了防漏边界：浏览器自带 DoH 走 443、不受 53 端口规则约束；直连网段内 STUN 服务器的 WebRTC UDP 探测可能不经隧道（详见 `docs/system-browser-leaks.md`，均为推断、未做实机抓包）。
+
+### 升级与回滚
+- 顺序：中台 `aero-midctl update 2.1.5`，节点 `aero update 2.1.5`（先备份）。新增的配置键 `log_peer_ip` 旧版本会忽略；没有数据迁移，可直接 `update` 回 2.1.4。
+- 升级后验证：中台各 endpoint 接口响应 `admin_key` 为空串；节点与中台新日志里不再有明文公网 IP（扫描器的 `TLS handshake error` 行变成 `peer=…`）；`aero-edge check` 有 `log_peer_ip` 一行。
+
+### 已知限制（另开单，不在 2.1.5）
+- WARP/ICMP 相关错误文本里的目的地址、客户端 `client.log` 里的 `gw=` 局域网网关未脱敏；`/sub/` 的 404 与随机路径 200 同形；客户端本地 API 的 `http.Server` 未设 `ErrorLog`（默认只绑回环，绑到非回环地址时错误日志会带对端地址）。
+- 源码守卫是静态扫描：经中间变量再打日志、`Sprintf` 先拼后打、slog 等写法抓不到（审核时已核对当前代码都不涉及）。
+- 中台删除/退款/自然到期后撤销节点副本、BBR/FEC、minRTT 窗口化、ECH/反代伪装/uTLS 仍在 backlog。
+
 ## AERO 2.1.4
 
 **修复：跨境链路上持续 5%~13% 的丢包会让下载与网页慢到几十 KB/s、浏览器一直转圈。** 只改拥塞控制的丢包容忍阈值，其余不变。**升级节点即改善下载（下行由节点发送）**；客户端升级改善上传。

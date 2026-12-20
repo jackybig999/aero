@@ -91,6 +91,7 @@
             <button type="button" class="badge-btn" data-copy="addrHttp" data-i18n="copy">复制</button>
           </div>
           <p class="hint-sm" data-i18n="localProxyNoSys">AERO 不会修改系统代理或 PAC，也不会替你改其他软件的设置；需要时请在对应软件里手动填写（或用浏览器的代理插件）。</p>
+          <p class="hint-sm" data-i18n="localProxyLeak">防漏边界：浏览器自带的“安全 DNS（DoH）”走 443 端口，不受 53 端口规则约束，建议在浏览器里关闭或改用会走代理的海外 DoH；WebRTC 对落在直连网段的 STUN 服务器的 UDP 探测可能不经隧道，高敏场景请用桌面端自带浏览器。</p>
         </div>
       </details>
 
