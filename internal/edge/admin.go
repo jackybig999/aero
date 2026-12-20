@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	Version  = "2.1.4"
+	Version  = "2.1.5"
 	Protocol = "aero/3.0"
 	APILevel = 3
 )
