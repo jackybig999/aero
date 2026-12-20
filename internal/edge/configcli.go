@@ -34,7 +34,7 @@ var (
 const minAdminKeyLen = 32
 
 // configKeys 是允许经命令行修改的配置项（其余配置由 edge 自己维护）。
-var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "congestion_control", "feed_url", "feed_key"}
+var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "congestion_control", "feed_url", "feed_key"}
 
 func readConfigMap(path string) (map[string]any, error) {
 	m := map[string]any{}
@@ -152,7 +152,7 @@ func configSetLocked(path, key, value string) (string, error) {
 			return "", fmt.Errorf("bw_total_mbps must be an integer 0..%d (0 = off)", maxBWTotalMbps)
 		}
 		m[key] = n
-	case "usage_api", "remote_admin_v1", "connect_ip":
+	case "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
 			return "", fmt.Errorf("%s must be true or false", key)
@@ -209,6 +209,15 @@ func ConfigGet(path, key string) (string, error) {
 			return strconv.Itoa(int(v)), nil
 		}
 		return "", fmt.Errorf("bw_total_mbps has invalid value %v in %s (must be an integer 0..%d)", raw, path, maxBWTotalMbps)
+	case "log_peer_ip": // 未设置视为 false（默认脱敏）；文件里是非布尔值时报错（节点解析配置会失败，不能静默显示 false）
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			return "false", nil
+		}
+		if v, isBool := raw.(bool); isBool {
+			return strconv.FormatBool(v), nil
+		}
+		return "", fmt.Errorf("log_peer_ip has invalid value %v in %s (must be true or false)", raw, path)
 	case "domain", "listen", "admin_key", "usage_api", "remote_admin_v1", "connect_ip", "metering_key", "node_id", "cert_file", "key_file", "data_dir", "feed_url":
 		if v, ok := m[key]; ok && v != nil {
 			return fmt.Sprint(v), nil
@@ -278,6 +287,11 @@ func CheckNode(path string) []CheckItem {
 		add("OK", "connect_ip_r_sessions", "%d (default)", defaultRSessions)
 	} else {
 		add("OK", "connect_ip_r_sessions", "%d", cfg.ConnectIPRSessions)
+	}
+	if cfg.LogPeerIP {
+		add("WARN", "log_peer_ip", "true：日志记录明文客户端源地址（aero-edge config set log_peer_ip false 并重启恢复脱敏）")
+	} else {
+		add("OK", "log_peer_ip", "false (log shows peer=<hash> instead of client IP)")
 	}
 	switch {
 	case cfg.BWTotalMbps < 0 || cfg.BWTotalMbps > maxBWTotalMbps:

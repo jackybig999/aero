@@ -94,6 +94,8 @@ type ServerConfig struct {
 	// C6 只读接口（api/edge-public.yaml）：开关、计量只读密钥（32 字节随机 hex，开启时自动生成并持久化）、
 	// 节点稳定标识（不是域名）。关闭时不计量、不生成。
 	UsageAPI bool `json:"usage_api,omitempty" yaml:"usage_api"`
+	// LogPeerIP 为 true 时日志记录客户端明文源地址；缺省 false，日志只写 peer=<短哈希>（2.1.5-B，peerlog.go）。
+	LogPeerIP bool `json:"log_peer_ip,omitempty" yaml:"log_peer_ip"`
 	// C4 账户状态拉取（api/sub-revocation.yaml，ADR-0022）：两者都非空时开启；中台不可达时沿用最后状态。
 	FeedURL     string `json:"feed_url,omitempty" yaml:"feed_url"`
 	FeedKey     string `json:"feed_key,omitempty" yaml:"feed_key"`
@@ -795,6 +797,10 @@ func (s *Server) CurrentCert() *tls.Certificate {
 
 // Start launches the TCP/TLS and QUIC servers
 func (s *Server) Start() error {
+	peerLog.SetPlain(s.cfg.LogPeerIP)
+	if s.cfg.LogPeerIP {
+		log.Printf("[LOG] log_peer_ip=true：日志正在记录明文客户端源地址（aero-edge config set log_peer_ip false 可恢复脱敏）")
+	}
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		NextProtos: []string{"h2", "http/1.1"},
@@ -1812,6 +1818,7 @@ func newHTTPServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
 	return &http.Server{
 		Handler:           h,
 		TLSConfig:         tlsCfg,
+		ErrorLog:          newScrubLogger(peerLog, nil), // net/http 的 "TLS handshake error from <ip>:<port>" 等会带源地址
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,

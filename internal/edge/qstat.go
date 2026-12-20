@@ -48,8 +48,8 @@ func startQUICStats(conn *quic.Conn, tag string, port int) {
 						dLost = 0
 					}
 					secs := qstatInterval.Seconds()
-					log.Printf("[QSTAT] %s port=%d remote=%v rtt min=%v srtt=%v latest=%v dev=%v | tx %.0fKB/s pkts=%d lost=%d (%.1f%%) | rx %.0fKB/s pkts=%d",
-						tag, port, conn.RemoteAddr(), cur.MinRTT.Round(time.Millisecond), cur.SmoothedRTT.Round(time.Millisecond),
+					log.Printf("[QSTAT] %s port=%d %s rtt min=%v srtt=%v latest=%v dev=%v | tx %.0fKB/s pkts=%d lost=%d (%.1f%%) | rx %.0fKB/s pkts=%d",
+						tag, port, peerLog.Peer(conn.RemoteAddr()), cur.MinRTT.Round(time.Millisecond), cur.SmoothedRTT.Round(time.Millisecond),
 						cur.LatestRTT.Round(time.Millisecond), cur.MeanDeviation.Round(time.Millisecond),
 						float64(dTx)/1024/secs, dSent, dLost, pct(dLost, dSent),
 						float64(dRx)/1024/secs, cur.PacketsReceived-prev.PacketsReceived)
