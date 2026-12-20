@@ -1449,8 +1449,10 @@ func (ep *EndpointInfo) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// public 返回给管理接口的副本：不含计量只读密钥与 feed_key 哈希。
+// public 返回给管理接口的副本：不含节点管理密钥、计量只读密钥与 feed_key 哈希。
+// 管理密钥只供中台后端调用节点 C13；前端靠 HasAdmin/admin_key_set 判断是否已登记，不需要明文。
 func (ep EndpointInfo) public() EndpointInfo {
+	ep.AdminKey = ""
 	ep.MeteringKey = ""
 	ep.FeedKeyHash = ""
 	return ep
