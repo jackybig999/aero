@@ -145,13 +145,14 @@ type fairState struct {
 	active    int     // 上一个统计周期的活跃用户数（不含管理员）
 	level     float64 // 拥塞时每个普通用户的速率水位（bytes/s）；新建的桶直接按它限速
 	overTicks int     // 连续达到触发线的周期数
+	announced bool    // 本拥塞期内是否已打过“fair sharing ON”（只在有普通用户被限速时才打，期末据此选日志）
 	scratch   []*bandwidthBucket
 }
 
 // FairStats 是自适应公平控制器的只读快照（供状态接口）。
 type FairStats struct {
 	TotalRate   float64 // 配置的节点出口带宽（bytes/s）；0 = 未启用
-	Congested   bool
+	Congested   bool    // 出口聚合已达触发线；不代表有人被限速——ActiveUsers 为 0（只有管理员流量）时无人受限
 	AggRate     float64 // 上一个统计周期的聚合速率（bytes/s，上下行合计）
 	ActiveUsers int
 }
@@ -358,9 +359,21 @@ func (l *BandwidthLimiter) tickLocked(now time.Time) {
 			l.fair.congested = false
 		}
 	}
-	if was != l.fair.congested { // 只在进入/撤销时各打一行，便于运维判断是否在限速
-		log.Printf("[BW] fair sharing %s: aggregate %.0f B/s of %.0f B/s, %d active user(s)",
-			map[bool]string{true: "ON", false: "OFF"}[l.fair.congested], agg, l.total, len(users))
+	// 日志语义：congested 只表示“出口聚合已达触发线”，不代表有人被限速——只有管理员流量时没有任何人受限。
+	// 每个拥塞期最多两行：公平限速真正开始（有普通用户）时打 ON；结束时按是否打过 ON 打 OFF 或“egress busy ended”。
+	switch {
+	case l.fair.congested && len(users) > 0 && !l.fair.announced:
+		l.fair.announced = true
+		log.Printf("[BW] fair sharing ON: aggregate %.0f B/s of %.0f B/s, %d active user(s)", agg, l.total, len(users))
+	case l.fair.congested && !was && len(users) == 0:
+		log.Printf("[BW] egress busy: aggregate %.0f B/s of %.0f B/s, admin traffic only (no ordinary users active; nobody is rate-limited)", agg, l.total)
+	case !l.fair.congested && was:
+		if l.fair.announced {
+			log.Printf("[BW] fair sharing OFF: aggregate %.0f B/s of %.0f B/s, %d active user(s)", agg, l.total, len(users))
+		} else {
+			log.Printf("[BW] egress busy ended: aggregate %.0f B/s of %.0f B/s (nobody was rate-limited)", agg, l.total)
+		}
+		l.fair.announced = false
 	}
 	if !l.fair.congested || len(users) == 0 {
 		l.fair.level = 0

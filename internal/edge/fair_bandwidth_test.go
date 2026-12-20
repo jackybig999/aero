@@ -444,3 +444,81 @@ func BenchmarkFairTick65536Buckets(b *testing.B) {
 		l.mu.Unlock()
 	}
 }
+
+// captureBWLog 把标准 log 接到缓冲区，返回读取函数（测试结束自动恢复）。
+func captureBWLog(t *testing.T) func() string {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return buf.String
+}
+
+// 只有管理员把出口跑满：聚合达触发线，但没有任何普通用户被限速，日志不得说 “fair sharing ON”，
+// 状态里 Congested 为真、ActiveUsers 为 0，管理员照常不受限。
+func TestFairAdminOnlySaturationDoesNotClaimFairSharing(t *testing.T) {
+	out := captureBWLog(t)
+	var stats FairStats
+	synctest.Test(t, func(t *testing.T) {
+		l := NewFairBandwidthLimiter(0, 1_000_000)
+		admin := &fairLoad{key: adminKeyPrefix + "boss", perSec: 3_000_000}
+		var wg sync.WaitGroup
+		admin.run(l, 12*time.Second, 0, &wg)
+		time.Sleep(8 * time.Second)
+		stats = l.FairStats() // 满载期间
+		wg.Wait()
+		if got := admin.passed.Load(); got < 3_000_000*11 {
+			t.Fatalf("管理员不应被限速：12 秒只通过 %d 字节", got)
+		}
+		time.Sleep(20 * time.Second) // 负载结束，撤销
+		l.tryTake("uid:other", 1)
+		time.Sleep(2 * time.Second)
+		l.tryTake("uid:other", 1)
+	})
+	if !stats.Congested || stats.ActiveUsers != 0 {
+		t.Fatalf("满载期间应为 Congested 且无普通用户，实际 %+v", stats)
+	}
+	text := out()
+	if strings.Contains(text, "fair sharing") {
+		t.Errorf("只有管理员流量时不得出现 fair sharing 日志：\n%s", text)
+	}
+	if strings.Count(text, "egress busy:") != 1 || !strings.Contains(text, "admin traffic only") {
+		t.Errorf("应有且仅有一行 “egress busy” 说明仅管理员流量：\n%s", text)
+	}
+	if strings.Count(text, "egress busy ended") != 1 {
+		t.Errorf("期末应有一行 “egress busy ended”：\n%s", text)
+	}
+}
+
+// 管理员与普通用户同时跑满：照常进入公平限速，只打一次 ON（含活跃用户数），期末打 OFF。
+func TestFairAdminAndUserBothSaturating(t *testing.T) {
+	out := captureBWLog(t)
+	synctest.Test(t, func(t *testing.T) {
+		l := NewFairBandwidthLimiter(0, 4_000_000)
+		admin := &fairLoad{key: adminKeyPrefix + "boss", perSec: 1_000_000}
+		user := &fairLoad{key: "uid:u1", perSec: 8_000_000}
+		var wg sync.WaitGroup
+		admin.run(l, 20*time.Second, 5*time.Second, &wg)
+		user.run(l, 20*time.Second, 10*time.Second, &wg)
+		wg.Wait()
+		time.Sleep(20 * time.Second)
+		l.tryTake("uid:other", 1)
+		time.Sleep(2 * time.Second)
+		l.tryTake("uid:other", 1)
+		// 普通用户被压到“总带宽 − 管理员用量”附近（约 3MB/s），而不是想要的 8MB/s
+		if rate := float64(user.passed.Load()) / 10; rate > 3_600_000 {
+			t.Errorf("普通用户应被限速到约 3MB/s，实际 %.0f B/s", rate)
+		}
+		if rate := float64(admin.passed.Load()) / 15; rate < 900_000 {
+			t.Errorf("管理员不应被限速，实际 %.0f B/s", rate)
+		}
+	})
+	text := out()
+	if strings.Count(text, "fair sharing ON") != 1 || !strings.Contains(text, "1 active user(s)") {
+		t.Errorf("应有且仅有一行 ON，含 1 个活跃用户：\n%s", text)
+	}
+	if strings.Count(text, "fair sharing OFF") != 1 || strings.Contains(text, "egress busy") {
+		t.Errorf("期末应为一行 OFF，且不出现 egress busy：\n%s", text)
+	}
+}
