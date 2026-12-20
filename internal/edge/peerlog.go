@@ -49,9 +49,9 @@ var (
 	tunnelV6 = netip.MustParsePrefix("fd88::/16")
 )
 
-// exempt 报告 ip 是否无需脱敏（回环与隧道内地址）。
+// exempt 报告 ip 是否无需脱敏（回环、未指定地址如监听用的 [::]:443、隧道内地址）。
 func exempt(ip netip.Addr) bool {
-	return ip.IsLoopback() || tunnelV4.Contains(ip) || tunnelV6.Contains(ip)
+	return ip.IsLoopback() || ip.IsUnspecified() || tunnelV4.Contains(ip) || tunnelV6.Contains(ip)
 }
 
 // label 返回 ip 的 8 位十六进制标识。盐不可用（系统随机数失败，实际不会发生）时返回固定占位，宁可丢信息也不泄露。

@@ -413,6 +413,7 @@ func main() {
 		Handler:      chain,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
+		ErrorLog:     sub.NewPeerScrubLogger(), // net/http 的 "TLS handshake error from <ip>:<port>" 等会带扫描器/用户的源地址
 	}
 	server.RegisterOnShutdown(feedSvc.Stop) // 挂起的 C4 长轮询（最长 25 秒）立即返回，免得排空超时
 	if (*tlsCertFlag == "") != (*tlsKeyFlag == "") {

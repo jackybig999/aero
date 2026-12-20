@@ -89,6 +89,9 @@ func TestPeerScrubHTTPErrorLines(t *testing.T) {
 	if got := m.Scrub("from 127.0.0.1:80: x"); got != "from 127.0.0.1:80: x" {
 		t.Fatalf("回环应保持: %q", got)
 	}
+	if got := m.Scrub("http: Accept error: accept tcp [::]:443: too many open files; retrying"); !strings.Contains(got, "[::]:443") {
+		t.Fatalf("监听用的未指定地址应保持: %q", got)
+	}
 	if got := m.Scrub("target 10.88.1.2:443 ok, version 1.2.3"); !strings.Contains(got, "10.88.1.2:443") {
 		t.Fatalf("隧道地址应保持: %q", got)
 	}
