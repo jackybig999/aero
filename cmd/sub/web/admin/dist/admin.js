@@ -1506,7 +1506,7 @@ async function loadAeroDiagnose(vpsId, force = false) {
 
     // 9. IP Purity & WARP Protection
     renderPurityInfo(diag.purity);
-    renderAeroWarpMode(diag.warp, diag.egress);
+    renderAeroWarpMode(diag.warp, diag.egress || null); // 旧节点没有 egress：明确传 null 以清除上一台 VPS 留下的提示
   } catch (e) {
     if (statusEl) statusEl.textContent = `诊断失败: ${e.message}`;
   }
@@ -1593,7 +1593,7 @@ function renderAeroWarpMode(st, egress) {
     sel.title = st.available ? '节点 WARP 代理可用' : '节点未检测到 WARP 代理：请在节点上执行 aero warp install';
   }
   const alertEl = $('aeroEgressAlert');
-  if (!alertEl) return;
+  if (!alertEl || egress === undefined) return; // 没传 egress（切换模式后的即时渲染）：沿用已有提示，等重新加载再更新
   if (egress && egress.healthy === false) {
     const mins = egress.degraded_since > 0 ? Math.max(0, Math.floor((Date.now() / 1000 - egress.degraded_since) / 60)) : 0;
     alertEl.innerHTML = `<span class="tag tag-red" title="节点日志里有 [EGRESS] degraded；节点上执行 aero warp status 查看">⚠ 出站已降级：WARP 不通，节点正在用 VPS 自己的 IP 直连${mins > 0 ? `（已 ${mins} 分钟）` : ''}</span>`;
