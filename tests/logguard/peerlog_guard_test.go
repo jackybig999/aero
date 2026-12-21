@@ -18,7 +18,7 @@ import (
 )
 
 // 扫描范围：会处理客户端连接并写日志的组件（相对仓库根目录）。
-var scanDirs = []string{"internal/edge", "internal/sub", "cmd/sub", "cmd/edge"}
+var scanDirs = []string{"internal/edge", "internal/sub", "cmd/sub", "cmd/edge", "cmd/client"}
 
 // 这些调用的参数会进日志或错误文本。
 var logCalls = map[string]bool{
@@ -163,8 +163,8 @@ func TestNoPlainPeerAddressInLogs(t *testing.T) {
 	if res.files < 50 {
 		t.Fatalf("只扫描到 %d 个源文件，目录或解析有问题", res.files)
 	}
-	if res.httpServers < 2 {
-		t.Fatalf("只发现 %d 个 http.Server 字面量（应至少有 edge 与中台各一个）", res.httpServers)
+	if res.httpServers < 3 {
+		t.Fatalf("只发现 %d 个 http.Server 字面量（应至少有 edge、中台、客户端本地 API 各一个）", res.httpServers)
 	}
 	if res.maskedPeers < 1 {
 		t.Fatal("没有发现经 .Peer(...) 脱敏的日志调用（QSTAT 应该有一处）")

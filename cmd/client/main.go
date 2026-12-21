@@ -636,6 +636,7 @@ func main() {
 		Addr:              *apiAddr,
 		Handler:           apiHandler,
 		ReadHeaderTimeout: apiReadHeaderTimeout,
+		ErrorLog:          client.NewAPIErrorLog(), // 非回环访问者地址脱敏（-api 改成监听局域网时才有意义）
 	}
 
 	go func() {
