@@ -153,7 +153,8 @@
       set('badgeYT', ytOK, `YouTube: ${ytOK ? `[${yt} 原生]` : (yt === 'CN' ? '[送中 CN]' : '未检出')}`);
       set('badgeGoogle', r.google_clean && !r.google_hk_redirect, `Google: ${r.google_hk_redirect ? '[重定向 HK]' : (r.google_clean ? '[洁净正常]' : '[拦截/验证码]')}`);
       set('badgeGemini', r.gemini_ok, `Gemini AI: ${r.gemini_ok ? (r.native_gemini_ok ? '[原生解锁]' : '[WARP 解锁]') : '[区域封锁]'}`);
-      set('badgeWarpRescue', r.is_warp_egress, `WARP 接管: ${r.is_warp_egress ? '[已激活保障 AI]' : '[未激活]'}`);
+      // 只是说明当前出口；关闭（VPS 直连）是默认且正常的，不该显示红点
+      set('badgeWarpRescue', true, `WARP 出口: ${r.is_warp_egress ? '[当前出口是 WARP]' : '[当前出口是 VPS 自己的 IP]'}`);
       $('purityNote').textContent = r.probe_error ? `上次体检出错：${r.probe_error}` : `上次体检：${fmtTime(checkedAt)}。“重新体检”每 10 分钟至多触发一次真实探测。`;
     },
   };
