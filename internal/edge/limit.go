@@ -790,7 +790,7 @@ func dialViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.Con
 	}
 	conn, err := net.DialTimeout(tcpNet, proxyAddr, timeout)
 	if err != nil {
-		return nil, err
+		return nil, &socksUpstreamError{kind: socksFaultConnect, err: err}
 	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
@@ -808,18 +808,18 @@ func dialViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.Con
 	// 1. SOCKS5 握手: 客户端问候 [VER=5, NMETHODS=1, METHOD=0 (No Auth)]
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 greeting failed: %w", err)
+		return nil, &socksUpstreamError{kind: socksFaultHandshake, err: fmt.Errorf("socks5 greeting failed: %w", err)}
 	}
 
 	// 读取服务端选择
 	resp := make([]byte, 2)
 	if _, err := io.ReadFull(conn, resp); err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 auth resp failed: %w", err)
+		return nil, &socksUpstreamError{kind: socksFaultHandshake, err: fmt.Errorf("socks5 auth resp failed: %w", err)}
 	}
 	if resp[0] != 0x05 || resp[1] != 0x00 {
 		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 auth rejected: 0x%02x", resp[1])
+		return nil, &socksUpstreamError{kind: socksFaultHandshake, err: fmt.Errorf("socks5 auth rejected: 0x%02x", resp[1])}
 	}
 
 	// 2. CONNECT 请求 [VER=5, CMD=1 (CONNECT), RSV=0, ATYP=..., DST.ADDR, DST.PORT]
@@ -870,7 +870,7 @@ func dialViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.Con
 	}
 	if connResp[1] != 0x00 {
 		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 connect rejected by upstream: 0x%02x", connResp[1])
+		return nil, &socksReplyError{code: connResp[1], what: "connect"}
 	}
 
 	// 消费剩余的绑定地址
@@ -1054,7 +1054,7 @@ func dialUDPViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.
 	}
 	tcpConn, err := net.DialTimeout(tcpNet, proxyAddr, timeout)
 	if err != nil {
-		return nil, err
+		return nil, &socksUpstreamError{kind: socksFaultConnect, err: err}
 	}
 	_ = tcpConn.SetDeadline(time.Now().Add(timeout))
 	if tc, ok := tcpConn.(*net.TCPConn); ok {
@@ -1065,17 +1065,17 @@ func dialUDPViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.
 	// 1. SOCKS5 握手: 客户端问候 [VER=5, NMETHODS=1, METHOD=0 (No Auth)]
 	if _, err := tcpConn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
 		_ = tcpConn.Close()
-		return nil, fmt.Errorf("socks5 greeting failed: %w", err)
+		return nil, &socksUpstreamError{kind: socksFaultHandshake, err: fmt.Errorf("socks5 greeting failed: %w", err)}
 	}
 
 	authResp := make([]byte, 2)
 	if _, err := io.ReadFull(tcpConn, authResp); err != nil {
 		_ = tcpConn.Close()
-		return nil, fmt.Errorf("socks5 auth resp failed: %w", err)
+		return nil, &socksUpstreamError{kind: socksFaultHandshake, err: fmt.Errorf("socks5 auth resp failed: %w", err)}
 	}
 	if authResp[0] != 0x05 || authResp[1] != 0x00 {
 		_ = tcpConn.Close()
-		return nil, fmt.Errorf("socks5 auth rejected: 0x%02x", authResp[1])
+		return nil, &socksUpstreamError{kind: socksFaultHandshake, err: fmt.Errorf("socks5 auth rejected: 0x%02x", authResp[1])}
 	}
 
 	// 2. UDP ASSOCIATE 请求 [VER=5, CMD=3 (UDP ASSOCIATE), RSV=0, ATYP=1, 0.0.0.0:0]
@@ -1096,7 +1096,7 @@ func dialUDPViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.
 	}
 	if respHdr[1] != 0x00 {
 		_ = tcpConn.Close()
-		return nil, fmt.Errorf("socks5 udp associate rejected by upstream: 0x%02x", respHdr[1])
+		return nil, &socksReplyError{code: respHdr[1], what: "udp associate"}
 	}
 
 	var relayIP net.IP
