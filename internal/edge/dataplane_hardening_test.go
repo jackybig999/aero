@@ -136,7 +136,6 @@ func TestRejectDialMapping(t *testing.T) {
 		{"被禁地址", fmt.Errorf("dial: %w", fmt.Errorf("%w %s (%s)", errBlockedTarget, "10.0.0.1", "private")), 403, "destination_ip_prohibited", `details="EDGE_DEST_PROHIBITED"`},
 		{"单 token 拨号上限", errDialTokenLimit, 503, "connection_limit_exceeded", ""},
 		{"拨号队列满", errDialQueueFull, 503, "connection_limit_exceeded", ""},
-		{"WARP fail-closed", fmt.Errorf("%w: via %s", errWarpFailClosed, secret), 502, "connection_refused", `details="EGRESS_UNAVAILABLE"`},
 		{"DNS 解析失败", &net.DNSError{Err: "no such host", Name: "nx.invalid"}, 502, "destination_ip_unroutable", ""},
 		{"其他拨号失败", errors.New("socks5 connect rejected by upstream via " + secret), 502, "connection_refused", ""},
 	}

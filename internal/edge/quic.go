@@ -1711,7 +1711,7 @@ func rejectLimitExceeded(w http.ResponseWriter) {
 }
 
 // rejectDial 把拨号失败映射为 §7 的拒绝响应，用 sentinel 错误判定，不依赖错误文本：
-// 解析到被禁地址 403；本地并发上限 503；WARP 出口 fail-closed 与 DNS 解析失败、其他拨号失败 502。
+// 解析到被禁地址 403；本地并发上限 503；DNS 解析失败、其他拨号失败 502（出站回落直连后不再有“出口不可用”的单独映射，ADR-0033）。
 func rejectDial(w http.ResponseWriter, err error) {
 	var dnsErr *net.DNSError
 	switch {
@@ -1719,9 +1719,6 @@ func rejectDial(w http.ResponseWriter, err error) {
 		rejectDestinationProhibited(w, "EDGE_DEST_PROHIBITED")
 	case errors.Is(err, errDialTokenLimit), errors.Is(err, errDialQueueFull):
 		rejectLimitExceeded(w)
-	case errors.Is(err, errWarpFailClosed):
-		w.Header().Set("Proxy-Status", `aero; error=connection_refused; details="EGRESS_UNAVAILABLE"`)
-		w.WriteHeader(http.StatusBadGateway)
 	case errors.As(err, &dnsErr):
 		w.Header().Set("Proxy-Status", "aero; error=destination_ip_unroutable")
 		w.WriteHeader(http.StatusBadGateway)
@@ -2030,42 +2027,39 @@ func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		targetUDP = uConn
-	} else if s.udpDialFn.Load() == nil && s.dialGuard != nil && s.dialGuard.ShouldRouteUDP(proxyReq.Target, 0) {
-		warpConn, err := s.dialGuard.DialUDPViaWARP(proxyReq.Target, 10*time.Second)
-		if err != nil {
-			rejectDial(w, err)
-			return
-		}
-		targetUDP = warpConn
 	} else {
-		resolveNet := "udp4"
-		targetHost, _, _ := net.SplitHostPort(proxyReq.Target)
-		if tip := net.ParseIP(targetHost); tip != nil && tip.To4() == nil {
-			resolveNet = "udp"
-		}
-		dstAddr, err := s.resolveUDP(resolveNet, proxyReq.Target)
-		if err != nil {
-			// 目标无法解析属于“目标不可达”（§7 的 502），不是请求格式错误。
-			w.Header().Set("Proxy-Status", "aero; error=destination_ip_unroutable")
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-
-		if !s.allowLoopbackForTest.Load() {
-			if blocked, why := IsBlockedIP(dstAddr.IP); blocked {
-				rejectDestinationProhibited(w, why)
-				return
-			}
-		}
-
-		if s.udpDialFn.Load() == nil && s.dialGuard != nil && s.dialGuard.ShouldRouteUDP(dstAddr.String(), dstAddr.Port) {
-			warpConn, err := s.dialGuard.DialUDPViaWARP(dstAddr.String(), 10*time.Second)
-			if err != nil {
+		// 先问出站：final 是 socks 且健康时经代理；返回 errEgressDirect 表示走下面原有的直连路径（final=direct、已降级，或本次发现上游故障）。
+		if s.udpDialFn.Load() == nil && s.dialGuard != nil {
+			c, err := s.dialGuard.DialUDPOutbound(proxyReq.Target, 10*time.Second)
+			switch {
+			case err == nil:
+				targetUDP = c
+			case !errors.Is(err, errEgressDirect):
 				rejectDial(w, err)
 				return
 			}
-			targetUDP = warpConn
-		} else {
+		}
+		if targetUDP == nil {
+			resolveNet := "udp4"
+			targetHost, _, _ := net.SplitHostPort(proxyReq.Target)
+			if tip := net.ParseIP(targetHost); tip != nil && tip.To4() == nil {
+				resolveNet = "udp"
+			}
+			dstAddr, err := s.resolveUDP(resolveNet, proxyReq.Target)
+			if err != nil {
+				// 目标无法解析属于“目标不可达”（§7 的 502），不是请求格式错误。
+				w.Header().Set("Proxy-Status", "aero; error=destination_ip_unroutable")
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+
+			if !s.allowLoopbackForTest.Load() {
+				if blocked, why := IsBlockedIP(dstAddr.IP); blocked {
+					rejectDestinationProhibited(w, why)
+					return
+				}
+			}
+
 			udpNet := "udp4"
 			if dstAddr.IP != nil && dstAddr.IP.To4() == nil {
 				udpNet = "udp"

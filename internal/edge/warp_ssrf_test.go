@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"testing"
 	"time"
 )
@@ -57,7 +56,7 @@ func TestDialGuard_WarpSSRFBlocked(t *testing.T) {
 			t.Fatalf("TCP %s: err=%v, want errBlockedTarget", tgt, err)
 		}
 	}
-	if _, err := dg.DialUDPViaWARP("meta.evil.test:443", time.Second); !errors.Is(err, errBlockedTarget) {
+	if _, err := dg.DialUDPOutbound("meta.evil.test:443", time.Second); !errors.Is(err, errBlockedTarget) {
 		t.Fatalf("UDP meta.evil.test: err=%v, want errBlockedTarget", err)
 	}
 	c, err := dg.DialTimeout("tcp", "public.ok.test:443", time.Second)
@@ -68,9 +67,14 @@ func TestDialGuard_WarpSSRFBlocked(t *testing.T) {
 	if len(dialedCh) != 1 || <-dialedCh != "public.ok.test:443" {
 		t.Fatalf("unexpected WARP SOCKS5 dials (remaining=%d)", len(dialedCh))
 	}
+	// 上游挂了：不再 fail-closed，回落直连；这里的直连目标 public.ok.test 无法真实解析，所以拨号仍失败，
+	// 但失败原因必须是普通的拨号错误，而不是被目的地址检查拒绝，且出站进入降级状态。
 	dg.SetWarpProxy("127.0.0.1:59996", true)
-	if _, err := dg.DialTimeout("tcp", "public.ok.test:443", 300*time.Millisecond); err == nil || !strings.Contains(err.Error(), "AERO_WARP_FAIL_CLOSED") {
-		t.Fatalf("dead WARP must remain fail-closed, got %v", err)
+	if _, err := dg.DialTimeout("tcp", "public.ok.test:443", 300*time.Millisecond); err == nil || errors.Is(err, errBlockedTarget) {
+		t.Fatalf("dead upstream should fall back to a direct dial attempt, got %v", err)
+	}
+	if _, _, _, healthy := dg.GetWarpStatus(); healthy {
+		t.Fatal("dead upstream should degrade the outbound")
 	}
 }
 
@@ -85,8 +89,8 @@ func TestDialGuard_WarpTargetUnresolvableFailsClosed(t *testing.T) {
 	dialed := make(chan struct{}, 8)
 	go func() {
 		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
-			// SetWarpProxy 会触发后台健康探测：探测只连上就关，不发数据；
-			// 真正经 SOCKS5 拨过来的连接会先发问候字节。只统计后者，免得探测的时序让测试偶发失败。
+			// 后台探测（间隔 15 秒，本测试内不会触发）与真正经 SOCKS5 拨过来的连接都会先发问候字节；
+			// 只统计发了字节的连接。
 			_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 			var b [1]byte
 			if n, _ := c.Read(b[:]); n == 1 {
@@ -110,14 +114,14 @@ func TestDialGuard_WarpTargetUnresolvableFailsClosed(t *testing.T) {
 			t.Fatalf("%s 解析不了却被放行", tgt)
 		}
 	}
-	if _, err := dg.DialUDPViaWARP("nx.test:443", time.Second); err == nil {
+	if _, err := dg.DialUDPOutbound("nx.test:443", time.Second); err == nil {
 		t.Fatal("UDP 解析失败也必须拒绝")
 	}
 	if len(dialed) != 0 {
 		t.Fatalf("被拒绝的目标不应到达 WARP 代理，实际 %d 次", len(dialed))
 	}
-	if !dg.warpHealthy.Load() {
-		t.Fatal("目标校验失败不应触发 WARP 熔断")
+	if _, _, _, healthy := dg.GetWarpStatus(); !healthy {
+		t.Fatal("目标校验失败不应使出站降级")
 	}
 }
 

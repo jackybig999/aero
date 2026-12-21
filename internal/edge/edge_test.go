@@ -202,21 +202,22 @@ func TestDialGuard_WarpSOCKS5Routing(t *testing.T) {
 
 	dg := NewDialGuard(10)
 	dg.lookupIP = staticPublicResolver
-	dg.SetWarpProxy(socksLn.Addr().String(), false)
+	dg.SetWarpProxy(socksLn.Addr().String(), true) // 接管：全部流量经出站代理
+	defer dg.Close()
 
-	// 1. 验证 AI 域名通过 WARP SOCKS5 路由出站
+	// 1. 验证目标经 SOCKS5 出站（域名由代理远端解析，原样转交）
 	conn, err := dg.DialTimeout("tcp", "gemini.google.com:443", 2*time.Second)
 	if err != nil {
-		t.Fatalf("dial gemini via warp socks5 failed: %v", err)
+		t.Fatalf("dial via socks5 outbound failed: %v", err)
 	}
 	_ = conn.Close()
 
 	mu.Lock()
 	if len(routedTargets) != 1 || routedTargets[0] != "gemini.google.com:443" {
-		t.Fatalf("expected gemini.google.com:443 to be routed through warp, got %+v", routedTargets)
+		t.Fatalf("expected gemini.google.com:443 to be routed through the socks5 outbound, got %+v", routedTargets)
 	}
 	mu.Unlock()
-	t.Logf("[SUCCESS] Confirmed gemini.google.com:443 successfully routed through WARP SOCKS5: %s", routedTargets[0])
+	t.Logf("confirmed %s was routed through the socks5 outbound", routedTargets[0])
 }
 
 func TestRateLimiter(t *testing.T) {
@@ -4674,62 +4675,45 @@ func TestSOCKS5UDPAssociate_ProtocolAndEcho(t *testing.T) {
 	}
 }
 
-func TestDialGuard_ShouldRouteUDP_And_FailClosed(t *testing.T) {
+// connect-udp 的出站选择（ADR-0033）：未配置代理出站 → 走调用方的直连路径；接管 → 全部目标经代理（不再按 AI 域名/端口区分）；
+// 上游故障 → 降级并走直连路径（不再 fail-closed 拒绝）。
+func TestDialGuard_UDPOutbound_And_Fallback(t *testing.T) {
 	dg := NewDialGuard(16)
 	dg.lookupIP = staticPublicResolver
 	defer dg.Close()
 
-	// 1. Without WARP configured -> ShouldRouteUDP always false
-	if dg.ShouldRouteUDP("gemini.google.com:443", 443) {
-		t.Errorf("expected false when WARP is not configured")
+	// 1. 没有代理出站 -> 走直连路径
+	if _, err := dg.DialUDPOutbound("gemini.google.com:443", time.Second); !errors.Is(err, errEgressDirect) {
+		t.Errorf("没有代理出站时应走直连路径，实际 %v", err)
 	}
 
-	// 2. Configure WARP proxy (WarpAll = false)
+	// 2. 旧“仅 AI”配置（all=false）按关闭处理：任何目标都走直连路径
 	proxyAddr, cleanup := startMockSOCKS5UDPRelay(t)
 	defer cleanup()
 	dg.SetWarpProxy(proxyAddr, false)
-
-	// AI domains on UDP 443 must route via WARP
-	aiTargets := []string{
-		"gemini.google.com:443",
-		"clients6.google.com:443",
-		"generativelanguage.googleapis.com:443",
-		"chatgpt.com:443",
-		"openai.com:443",
-		"deepmind.com:443",
-		"142.250.190.46:443", // Google AI CIDR
-	}
-	for _, target := range aiTargets {
-		if !dg.ShouldRouteUDP(target, 443) {
-			t.Errorf("expected ShouldRouteUDP(%s, 443) == true", target)
+	for _, target := range []string{"gemini.google.com:443", "chatgpt.com:443", "example.com:443", "142.250.190.46:443"} {
+		if _, err := dg.DialUDPOutbound(target, time.Second); !errors.Is(err, errEgressDirect) {
+			t.Errorf("all=false 应按关闭处理，%s 得到 %v", target, err)
 		}
 	}
 
-	// AI domains on non-443 must NOT route via WARP UDP
-	if dg.ShouldRouteUDP("gemini.google.com:53", 53) {
-		t.Errorf("expected ShouldRouteUDP(gemini.google.com:53, 53) == false")
+	// 3. 接管：任何目标（含非 AI、非 443 端口）都经代理
+	dg.SetWarpProxy(proxyAddr, true)
+	for _, target := range []string{"gemini.google.com:443", "example.com:443", "example.com:53"} {
+		uConn, err := dg.DialUDPOutbound(target, 2*time.Second)
+		if err != nil {
+			t.Fatalf("接管时 %s 应经代理: %v", target, err)
+		}
+		_ = uConn.Close()
 	}
 
-	// Non-AI domains on 443 must NOT route via WARP UDP
-	if dg.ShouldRouteUDP("example.com:443", 443) {
-		t.Errorf("expected ShouldRouteUDP(example.com:443, 443) == false")
+	// 4. 上游故障：降级并走直连路径，不拒绝
+	dg.SetWarpProxy("127.0.0.1:59999", true) // 没人监听的端口
+	if _, err := dg.DialUDPOutbound("chatgpt.com:443", 500*time.Millisecond); !errors.Is(err, errEgressDirect) {
+		t.Fatalf("上游故障应回落到直连路径，实际 %v", err)
 	}
-
-	// 3. Test successful DialUDPViaWARP
-	uConn, err := dg.DialUDPViaWARP("gemini.google.com:443", 2*time.Second)
-	if err != nil {
-		t.Fatalf("DialUDPViaWARP failed: %v", err)
-	}
-	_ = uConn.Close()
-
-	// 4. Test Fail-Closed when upstream WARP fails
-	dg.SetWarpProxy("127.0.0.1:59999", false) // Dead port
-	_, err = dg.DialUDPViaWARP("chatgpt.com:443", 500*time.Millisecond)
-	if err == nil {
-		t.Fatalf("expected DialUDPViaWARP to fail on dead port")
-	}
-	if !strings.Contains(err.Error(), "AERO_WARP_FAIL_CLOSED") {
-		t.Errorf("expected AERO_WARP_FAIL_CLOSED in error, got: %v", err)
+	if _, _, _, healthy := dg.GetWarpStatus(); healthy {
+		t.Error("上游故障后出站应处于降级状态")
 	}
 }
 
@@ -4746,7 +4730,7 @@ func TestConnectUDP_WARPSocks5EndToEnd(t *testing.T) {
 		Token:                      "warp_udp_h3_token",
 		AllowSelfSignedCertForTest: true,
 		WarpProxy:                  proxyAddr,
-		WarpAll:                    false,
+		WarpAll:                    true, // 接管：全部经代理出站
 	}
 
 	srv, err := NewServer(cfg)
@@ -5077,4 +5061,83 @@ func TestALPNLeakSignatureMatchesPlainClientHello(t *testing.T) {
 	if !bytes.Contains(buf[:n], []byte("\x00\x10\x00\x05\x00\x03\x02h3")) {
 		t.Errorf("明文 ClientHello 应包含 8 字节 ALPN 扩展特征码，实际 %x", buf[:n])
 	}
+}
+
+// connect-udp + 出站（ADR-0033）：接管模式下代理不可用时回落到原有直连路径（解析、目的地址检查、直连拨号），
+// 数据照常往返。（被禁目标的拒绝在 DialGuard 层测：测试服务器配置会放开 AllowLocal，端到端测不了 SSRF。）
+func TestConnectUDP_OutboundFallback(t *testing.T) {
+	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(append([]byte("ECHO:"), buf[:n]...), from)
+		}
+	}()
+
+	dial := func(t *testing.T, warpProxy, target string) (*masque.Conn, int) {
+		t.Helper()
+		edgeAddr, _ := findTestAddr()
+		srv, err := NewServer(ServerConfig{
+			Listen: edgeAddr, Domain: "127.0.0.1", DataDir: t.TempDir(), Token: "udp_fb_token",
+			AllowSelfSignedCertForTest: true, WarpProxy: warpProxy, WarpAll: true,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		t.Cleanup(func() { srv.Close() })
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+		qConn, err := quic.DialAddr(ctx, srv.quicListener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, DefaultQUICConfig())
+		if err != nil {
+			t.Fatalf("quic.DialAddr: %v", err)
+		}
+		t.Cleanup(func() { qConn.CloseWithError(0, "normal") })
+		tr := &http3.Transport{EnableDatagrams: true}
+		masqueConn := masque.NewClientConn(tr.NewClientConn(qConn))
+		tmpl := uritemplate.MustNew("https://" + srv.Addr() + "/.well-known/masque/udp/{target_host}/{target_port}/")
+		req, err := masque.NewRequest(ctx, tmpl, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce := make([]byte, 32)
+		_, _ = io.ReadFull(rand.Reader, nonce)
+		req.Header().Set("Authorization", "Bearer udp_fb_token")
+		req.Header().Set("Aero-Timestamp", strconv.FormatInt(time.Now().UnixMilli(), 10))
+		req.Header().Set("Aero-Nonce", hex.EncodeToString(nonce))
+		mConn, resp, err := masqueConn.Dial(req)
+		if resp == nil {
+			t.Fatalf("masque dial: %v", err)
+		}
+		if mConn != nil {
+			t.Cleanup(func() { mConn.Close() })
+		}
+		return mConn, resp.StatusCode
+	}
+
+	t.Run("代理不可用回落直连", func(t *testing.T) {
+		mConn, code := dial(t, "127.0.0.1:59995", echo.LocalAddr().String())
+		if code != http.StatusOK || mConn == nil {
+			t.Fatalf("回落直连应 200，实际 %d", code)
+		}
+		if _, err := mConn.WriteTo([]byte("hi"), echo.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 64)
+		_ = mConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, _, err := mConn.ReadFrom(buf)
+		if err != nil || string(buf[:n]) != "ECHO:hi" {
+			t.Fatalf("回落直连后数据应往返: %q %v", buf[:n], err)
+		}
+	})
 }

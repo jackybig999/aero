@@ -27,7 +27,7 @@ EDGE_SESSION_SCOPE:         {http: 403, desc: "控制台会话 token 无权调�
 EDGE_SESSION_EXPIRED:       {http: 401, desc: "控制台会话 token 已过期或失效（只返回给持有本节点签发过的会话 token 的请求，让前端回到登录页；其余未鉴权请求仍只看到伪装站，C13/C14）"}
 EDGE_BAD_REQUEST:           {http: 400, desc: "请求体不符合契约（缺少字段、未知字段或格式错误）"}
 EDGE_NOT_READY:             {http: 503, desc: "排空中或未就绪"}
-EGRESS_UNAVAILABLE:         {http: 502, desc: "场景出口不可用（fail-closed）；只影响该次请求，不是节点不可用"}
+EGRESS_UNAVAILABLE:         {http: 502, desc: "已弃用（2.2.0 起不再产生，ADR-0033）：原为场景出口不可用（fail-closed）；出站现在在上游故障时回落直连并提示。码保留，旧客户端仍可识别"}
 EGRESS_REBOUND:             {http: 200, desc: "环境出口已重新绑定"}
 CLIENT_UDP_BLOCKED:         {desc: "当前网络封锁 UDP，按设计不降级"}
 CLIENT_TRANSPORT_MISMATCH:  {desc: "节点返回的 Aero-Transport 与请求的类别不符，按设计不降级、不按其他方式使用"}

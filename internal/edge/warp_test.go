@@ -4,7 +4,9 @@
 package edge
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -90,32 +93,14 @@ func TestDialGuard_WarpToggle_RaceSafety(t *testing.T) {
 	wg.Wait()
 }
 
-func TestDialGuard_AIFailClosed(t *testing.T) {
-	dg := NewDialGuard(64)
-	defer dg.Close()
-
-	dg.lookupIP = staticPublicResolver
-
-	// Configure WARP to an unreachable local port
-	dg.SetWarpProxy("127.0.0.1:59998", false)
-
-	// Dialing an AI domain must fail closed immediately
-	_, err := dg.DialTimeout("tcp", "chatgpt.com:443", 500*time.Millisecond)
-	if err == nil {
-		t.Fatal("expected error dialing AI domain with WARP proxy down, got nil")
-	}
-	if !strings.Contains(err.Error(), "AERO_WARP_FAIL_CLOSED") {
-		t.Errorf("expected AERO_WARP_FAIL_CLOSED error, got: %v", err)
-	}
-
-	// Dialing a regular non-AI target with AllowLocal=true should fallback to direct dial
-	dg.AllowLocal = true
+// 域名不再特殊对待（AI 域名名单已删除，ADR-0033）：接管模式下任何域名在代理故障时都回落直连；
+// 旧“仅 AI”配置（all=false）按关闭处理，任何域名都直连，不碰代理。
+func TestDialGuard_NoDomainSpecialCasing(t *testing.T) {
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen target: %v", err)
 	}
 	defer targetLn.Close()
-
 	go func() {
 		for {
 			c, err := targetLn.Accept()
@@ -125,49 +110,80 @@ func TestDialGuard_AIFailClosed(t *testing.T) {
 			_ = c.Close()
 		}
 	}()
-
-	c, err := dg.DialTimeout("tcp", targetLn.Addr().String(), 500*time.Millisecond)
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Errorf("expected non-AI domain fallback to direct dial, got error: %v", err)
-	} else {
-		_ = c.Close()
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	var proxyHits atomic.Int32
+	go func() {
+		for {
+			c, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			proxyHits.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	dg := NewDialGuard(64)
+	defer dg.Close()
+	dg.AllowLocal = true
+	dg.lookupIP = staticPublicResolver
+
+	// all=false（旧“仅 AI”）：按关闭处理，连代理都不碰
+	dg.SetWarpProxy(proxyLn.Addr().String(), false)
+	c, err := dg.DialTimeout("tcp", targetLn.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("all=false 应直连: %v", err)
+	}
+	_ = c.Close()
+	if proxyHits.Load() != 0 {
+		t.Fatalf("all=false 不应连接代理，实际 %d 次", proxyHits.Load())
 	}
 }
 
-func TestDialGuard_AIFailClosed_TrailingDotFQDN(t *testing.T) {
+// 带尾点的域名写法（"evil.test."）同样要过目的地址检查：解析到内网/元数据地址的一律拒绝，大小写不影响。
+func TestDialGuard_TrailingDotFQDNStillChecked(t *testing.T) {
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	var proxyHits atomic.Int32
+	go func() {
+		for {
+			c, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			proxyHits.Add(1)
+			_ = c.Close()
+		}
+	}()
 	dg := NewDialGuard(64)
 	defer dg.Close()
 	dg.AllowLocal = false
-	// 目标校验要本地解析域名；注入固定的公网结果，让本测试只验证“WARP 死亡时 fail-closed”，不依赖真实 DNS。
-	dg.lookupIP = staticPublicResolver
-
-	// Dead WARP proxy port with WarpAll=true (default)
-	dg.SetWarpProxy("127.0.0.1:59998", true)
-
-	aiFQDNs := []string{
-		"chatgpt.com.:443",
-		"ChatGPT.COM.:443",
-		"openai.com.:443",
-		"api.openai.com.:443",
-		"claude.ai.:443",
-		"gemini.google.com.:443",
-		"deepmind.google.:443",
-		"perplexity.ai.:443",
-		"x.ai.:443",
+	dg.lookupIP = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if host == "meta.evil.test" {
+			return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
+		}
+		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
 	}
-
-	for _, target := range aiFQDNs {
-		conn, err := dg.DialTimeout("tcp", target, 200*time.Millisecond)
+	dg.SetWarpProxy(proxyLn.Addr().String(), true)
+	for _, target := range []string{"meta.evil.test.:443", "META.Evil.TEST.:443", "meta.evil.test:443"} {
+		conn, err := dg.DialTimeout("tcp", target, 300*time.Millisecond)
 		if conn != nil {
 			_ = conn.Close()
-			t.Fatalf("SECURITY VIOLATION: direct dial succeeded for AI domain %s with dead WARP!", target)
+			t.Fatalf("SECURITY VIOLATION: %s 解析到元数据地址却被放行", target)
 		}
-		if err == nil {
-			t.Fatalf("SECURITY VIOLATION: expected error dialing %s, got nil", target)
+		if !errors.Is(err, errBlockedTarget) {
+			t.Fatalf("%s: 期望 errBlockedTarget，实际 %v", target, err)
 		}
-		if !strings.Contains(err.Error(), "AERO_WARP_FAIL_CLOSED") {
-			t.Fatalf("CONTRACT VIOLATION: expected error containing 'AERO_WARP_FAIL_CLOSED' for %s, got: %v", target, err)
-		}
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("被拒绝的目标不应到达代理，实际 %d 次", proxyHits.Load())
 	}
 }
 

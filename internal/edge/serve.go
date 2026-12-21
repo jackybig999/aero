@@ -461,6 +461,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	connLimit := NewConnLimiter(maxConn, maxConnUser)
 	bwLimit := NewFairBandwidthLimiter(cfg.BWUser, bwTotalBytesPerSec(cfg.BWTotalMbps))
 	dialGuard := NewDialGuard(256)
+	defer func() { // 构造失败的路径上释放出站探测与配置轮询协程
+		if !constructed {
+			dialGuard.Close()
+		}
+	}()
 	if role == "egress" {
 		dialGuard.perTokMax = 256 // 同上：共用凭证下按 token 的拨号上限放宽到并发总量
 	}
@@ -468,12 +473,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		dialGuard.AllowLocal = true
 	}
 
-	// 4b. WARP 只在显式配置时启用（ADR-0006）。不探测本机端口：本机上任何恰好监听
-	// 40000/1080 的服务都会被误当作出口并接管流量。
-	warpProxy := strings.TrimSpace(cfg.WarpProxy)
-	if warpProxy != "" {
-		log.Printf("[WARP] Configured WARP proxy %s (all=%v)", warpProxy, cfg.WarpAll)
-		dialGuard.SetWarpProxy(warpProxy, cfg.WarpAll)
+	// 4b. 出站（ADR-0033）：egress.json 存在且有效时以文件为准；没有文件时由旧键 warp_proxy/warp_all 推导
+	// （只有“回环 IP:端口 且 warp_all=true”才是接管）。不探测本机端口：本机上任何恰好监听 40000/1080 的服务都不会被当作出口。
+	dialGuard.SetWarpProxy(strings.TrimSpace(cfg.WarpProxy), cfg.WarpAll)
+	dialGuard.AttachEgressFile(egressConfigPath(cfg.ConfigPath))
+	{
+		st := dialGuard.router.Status()
+		log.Printf("[EGRESS] default outbound %q (source=%s, %d outbound(s)); WARP unreachable => new connections fall back to direct", st.Final, st.Source, len(st.Outbounds))
+		if st.ConfigError != "" {
+			log.Printf("[EGRESS] [WARN] egress.json is invalid, using the previous/legacy config: %s", st.ConfigError)
+		}
 	}
 
 	rateLimit := NewRateLimiter(cfg.RateIP)
@@ -597,7 +606,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	// 8. Console, Sysinfo, Purity & WARP Installer (Milestone 3)
 	metricsCollector := NewMetricsCollector(2 * time.Second)
-	purityEngine := NewPurityEngine(warpProxy)
+	purityEngine := NewPurityEngine(strings.TrimSpace(cfg.WarpProxy)) // A4 起改为按 egress 状态
 
 	ctx, cancel := context.WithCancel(context.Background())
 

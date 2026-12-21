@@ -51,8 +51,8 @@ func TestBandwidthLimiterBucketCap(t *testing.T) {
 	}
 }
 
-// 回归（E1 建议 3）：WARP 拨号同样受全局信号量约束（原先绕过上限）。
-func TestDialGuardWarpDialHonorsGlobalSemaphore(t *testing.T) {
+// 回归（E1 建议 3）：经代理出站的拨号同样受全局信号量约束（原先绕过上限）。
+func TestDialGuardProxyDialHonorsGlobalSemaphore(t *testing.T) {
 	dg := NewDialGuard(1)
 	defer dg.Close()
 	dg.AllowLocal = true
@@ -61,7 +61,7 @@ func TestDialGuardWarpDialHonorsGlobalSemaphore(t *testing.T) {
 	defer func() { <-dg.sem }()
 	_, err := dg.DialTimeout("tcp", "chatgpt.com:443", 100*time.Millisecond)
 	if !errors.Is(err, errDialQueueFull) {
-		t.Fatalf("WARP dial with full semaphore = %v, want errDialQueueFull", err)
+		t.Fatalf("proxy dial with full semaphore = %v, want errDialQueueFull", err)
 	}
 }
 

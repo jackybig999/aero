@@ -482,25 +482,18 @@ func IsBlockedIP(ip net.IP) (bool, string) {
 	return destinationBlocked(addr, edgeLocalAddrs())
 }
 
-// WarpRouteConfig holds the upstream Cloudflare WARP proxy address and routing scope
-type WarpRouteConfig struct {
-	ProxyAddr string // e.g. "127.0.0.1:40000"
-	WarpAll   bool   // true: route all outbound traffic; false: AI & Google domains only
-}
-
-// DialGuard provides concurrency limiting, SSRF protection, and intelligent Cloudflare WARP upstream routing
+// DialGuard provides concurrency limiting, SSRF protection and outbound routing（出站选择、回落与健康状态见 egress_router.go，ADR-0033）。
 type DialGuard struct {
-	sem          chan struct{}
-	tokMu        sync.Mutex     // 保护 perTok
-	perTok       map[string]int // 每个 token 正在拨号（含排队等待）的数量
-	perTokMax    int            // 单个 token 的并发拨号上限
-	AllowLocal   bool
-	warpCfg      atomic.Pointer[WarpRouteConfig]
-	warpHealthy  atomic.Bool
-	probeTrigger chan struct{}
-	stopCh       chan struct{}
-	closeOnce    sync.Once
-	lookupIP     func(ctx context.Context, host string) ([]net.IPAddr, error)
+	sem        chan struct{}
+	tokMu      sync.Mutex     // 保护 perTok
+	perTok     map[string]int // 每个 token 正在拨号（含排队等待）的数量
+	perTokMax  int            // 单个 token 的并发拨号上限
+	AllowLocal bool
+	lookupIP   func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+	legacy atomic.Pointer[legacyWarpKeys] // 旧配置键 warp_proxy/warp_all（兼容别名，egress_compat.go）
+	store  *egressStore
+	router *egressRouter
 }
 
 // maxDialsPerToken 是单个 token 并发拨号数的绝对上限；同时不超过总量的 1/8（见 NewDialGuard），
@@ -512,7 +505,6 @@ var (
 	errDialTokenLimit = errors.New("per-token dial limit exceeded")
 	errDialQueueFull  = errors.New("dial queue full")
 	errBlockedTarget  = errors.New("blocked target IP")
-	errWarpFailClosed = errors.New("AERO_WARP_FAIL_CLOSED")
 )
 
 // NewDialGuard creates a DialGuard; maxConcurrent <= 0 defaults to 256
@@ -528,56 +520,42 @@ func NewDialGuard(maxConcurrent int) *DialGuard {
 		perTokMax = 1
 	}
 	dg := &DialGuard{
-		sem:          make(chan struct{}, maxConcurrent),
-		perTok:       make(map[string]int),
-		perTokMax:    perTokMax,
-		probeTrigger: make(chan struct{}, 1),
-		stopCh:       make(chan struct{}),
-		lookupIP:     net.DefaultResolver.LookupIPAddr,
+		sem:       make(chan struct{}, maxConcurrent),
+		perTok:    make(map[string]int),
+		perTokMax: perTokMax,
+		lookupIP:  net.DefaultResolver.LookupIPAddr,
 	}
-	dg.warpCfg.Store(&WarpRouteConfig{})
-	dg.warpHealthy.Store(true)
-	go dg.backgroundWarpHealthChecker()
+	dg.legacy.Store(&legacyWarpKeys{})
+	dg.store = newEgressStore("", dg.legacyKeys)
+	dg.store.Reload()
+	dg.router = newEgressRouter(dg.store, egressOptions{checkTarget: dg.checkTarget, dialDirect: dg.dialDirect})
+	dg.router.Start()
 	return dg
 }
 
-// Close gracefully stops the background WARP health checker
+// AttachEgressFile 让出站配置读取 egress.json（path 为空则只用旧键推导）并启动热加载；服务启动时调用一次。
+func (g *DialGuard) AttachEgressFile(path string) {
+	if g == nil {
+		return
+	}
+	g.store.setPath(path)
+	g.store.Start()
+}
+
+// Close stops the egress probe loop and config hot-reload.
 func (g *DialGuard) Close() {
 	if g != nil {
-		g.closeOnce.Do(func() {
-			close(g.stopCh)
-		})
+		g.router.Close()
+		g.store.Close()
 	}
 }
 
-// SetWarpProxy configures upstream Cloudflare WARP SOCKS5 proxy
-func (g *DialGuard) SetWarpProxy(proxyAddr string, warpAll ...bool) {
-	all := true
-	if len(warpAll) > 0 {
-		all = warpAll[0]
+// dialDirect 是直连出站（含回落直连）：目的地址在实际连接的 IP 上检查（safeDial）；测试可设 AllowLocal 放开回环。
+func (g *DialGuard) dialDirect(network, address string, timeout time.Duration) (net.Conn, error) {
+	if g != nil && g.AllowLocal {
+		return net.DialTimeout(network, address, timeout)
 	}
-	if g != nil {
-		cleanAddr := strings.TrimSpace(proxyAddr)
-		g.warpCfg.Store(&WarpRouteConfig{ProxyAddr: cleanAddr, WarpAll: all})
-		if cleanAddr != "" {
-			select {
-			case g.probeTrigger <- struct{}{}:
-			default:
-			}
-		}
-	}
-}
-
-// GetWarpStatus returns the current WARP proxy address, full-route flag, enabled state, and health
-func (g *DialGuard) GetWarpStatus() (proxy string, all bool, enabled bool, healthy bool) {
-	if g == nil {
-		return "", false, false, false
-	}
-	cfg := g.warpCfg.Load()
-	if cfg == nil || cfg.ProxyAddr == "" {
-		return "", false, false, false
-	}
-	return cfg.ProxyAddr, cfg.WarpAll, true, g.warpHealthy.Load()
+	return safeDial(network, address, timeout)
 }
 
 // acquireToken 占用 token 的一个拨号名额；超限立即返回 false，不占全局槽位。token 为空不限制。
@@ -607,7 +585,7 @@ func (g *DialGuard) releaseToken(token string) {
 	}
 }
 
-// DialTimeoutFor dials with concurrency limiting (global and per token), SSRF protection, and WARP unblocking.
+// DialTimeoutFor dials with concurrency limiting (global and per token) and the configured outbound (direct / socks, with fallback).
 // token 非空时，该 token 并发拨号数超过上限立即返回 errDialTokenLimit。
 func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.Duration) (net.Conn, error) {
 	if !g.acquireToken(token) {
@@ -615,13 +593,11 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 	}
 	defer g.releaseToken(token)
 
-	dialFn := safeDial
-	if g != nil && g.AllowLocal {
-		dialFn = net.DialTimeout
+	if g == nil {
+		return safeDial(network, address, timeout)
 	}
-
-	// 全局拨号信号量：WARP 通道与直连一样受并发上限约束，避免经 WARP 的拨号绕过上限耗尽资源。
-	if g != nil && g.sem != nil {
+	// 全局拨号信号量：经代理的出站与直连一样受并发上限约束，避免经代理的拨号绕过上限耗尽资源。
+	if g.sem != nil {
 		t := time.NewTimer(timeout)
 		select {
 		case g.sem <- struct{}{}:
@@ -631,155 +607,7 @@ func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.
 			return nil, errDialQueueFull
 		}
 	}
-
-	var warpCfg *WarpRouteConfig
-	if g != nil {
-		warpCfg = g.warpCfg.Load()
-	}
-	hasWarp := warpCfg != nil && warpCfg.ProxyAddr != ""
-
-	// WARP 出站通道：当配置远端 VPS 运行了 Cloudflare WARP SOCKS5 代理时，
-	// 若开启 warpAll 或目标属于 AI 域名，经由 WARP 出口转发，消灭数据中心 IP 标记。
-	// 进入此分支的目标一律 fail-closed：WARP 不可用时拒绝，不回落直连。
-	if g != nil && hasWarp && (warpCfg.WarpAll || isTargetAIDomain(address)) {
-		if err := g.checkWarpTarget(address, timeout); err != nil {
-			return nil, err
-		}
-		if g.warpHealthy.Load() {
-			c, err := dialViaSOCKS5(warpCfg.ProxyAddr, address, timeout)
-			if err == nil {
-				return c, nil
-			}
-			g.warpHealthy.Store(false)
-			select {
-			case g.probeTrigger <- struct{}{}:
-			default:
-			}
-			log.Printf("[WARP-CIRCUIT-OPEN] Upstream WARP dial failed for %s (%v). Circuit tripped.", address, err)
-		}
-		return nil, fmt.Errorf("%w: direct dial refused to prevent AI region leak (target: %s)", errWarpFailClosed, address)
-	}
-
-	return dialFn(network, address, timeout)
-}
-
-func (g *DialGuard) backgroundWarpHealthChecker() {
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-g.stopCh:
-			return
-		case <-ticker.C:
-		case <-g.probeTrigger:
-		}
-
-		if g == nil {
-			continue
-		}
-		cfg := g.warpCfg.Load()
-		if cfg == nil || cfg.ProxyAddr == "" {
-			continue
-		}
-
-		probeConn, err := net.DialTimeout("tcp", cfg.ProxyAddr, 1500*time.Millisecond)
-		if err == nil {
-			_ = probeConn.Close()
-			if !g.warpHealthy.Load() {
-				log.Printf("[WARP-CIRCUIT-RESET] WARP proxy %s recovered. Normal routing restored.", cfg.ProxyAddr)
-				g.warpHealthy.Store(true)
-			}
-		}
-	}
-}
-
-var googleAICIDRs = parseAICIDRs([]string{
-	"142.250.0.0/16",
-	"172.217.0.0/16",
-	"216.58.192.0/19",
-	"108.177.0.0/17",
-	"74.125.0.0/16",
-	"173.194.0.0/16",
-	"64.233.160.0/19",
-	"66.249.64.0/19",
-	"2607:f8b0::/32",
-	"2001:4860::/32",
-})
-
-func parseAICIDRs(cidrs []string) []*net.IPNet {
-	nets := make([]*net.IPNet, 0, len(cidrs))
-	for _, c := range cidrs {
-		_, ipNet, err := net.ParseCIDR(c)
-		if err == nil && ipNet != nil {
-			nets = append(nets, ipNet)
-		}
-	}
-	return nets
-}
-
-func isTargetAIDomain(address string) bool {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	}
-	host = strings.Trim(strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), "."), "[]")
-	if host == "" {
-		return false
-	}
-
-	if ip := net.ParseIP(host); ip != nil {
-		for _, ipNet := range googleAICIDRs {
-			if ipNet.Contains(ip) {
-				return true
-			}
-		}
-		return false
-	}
-
-	aiSuffixes := []string{
-		"google.com",
-		"googleapis.com",
-		"gstatic.com",
-		"googleusercontent.com",
-		"ggpht.com",
-		"youtube.com",
-		"ytimg.com",
-		"openai.com",
-		"chatgpt.com",
-		"oaistatic.com",
-		"oaiusercontent.com",
-		"anthropic.com",
-		"claude.ai",
-		"ai.google.dev",
-		"makersuite.google.com",
-		"aistudio.google.com",
-		"gemini.google.com",
-		"clients6.google.com",
-		"generativelanguage.googleapis.com",
-		"deepmind.google",
-		"deepmind.com",
-		"bing.com",
-		"copilot.microsoft.com",
-		"perplexity.ai",
-		"x.ai",
-		"grok.com",
-		"mistral.ai",
-		"groq.com",
-		"cohere.ai",
-		"together.xyz",
-		"replicate.com",
-		"openrouter.ai",
-		"fireworks.ai",
-		"cursor.sh",
-		"cursorapi.com",
-	}
-
-	for _, suffix := range aiSuffixes {
-		if host == suffix || strings.HasSuffix(host, "."+suffix) {
-			return true
-		}
-	}
-	return false
+	return g.router.DialTCP(network, address, timeout)
 }
 
 func dialViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.Conn, error) {
@@ -1261,62 +1089,16 @@ func dialUDPViaSOCKS5(proxyAddr, targetAddr string, timeout time.Duration) (net.
 	return sc, nil
 }
 
-// ShouldRouteUDP determines whether the target UDP traffic should be routed via Cloudflare WARP.
-func (g *DialGuard) ShouldRouteUDP(target string, port int) bool {
+// DialUDPOutbound 为 connect-udp 经 socks 出站拨号；返回 errEgressDirect 表示调用方走自己原有的直连路径。
+func (g *DialGuard) DialUDPOutbound(targetAddr string, timeout time.Duration) (net.Conn, error) {
 	if g == nil {
-		return false
+		return nil, errEgressDirect
 	}
-	cfg := g.warpCfg.Load()
-	if cfg == nil || cfg.ProxyAddr == "" {
-		return false
-	}
-	if cfg.WarpAll {
-		return true
-	}
-	if port == 0 {
-		_, portStr, err := net.SplitHostPort(target)
-		if err == nil {
-			if p, err := strconv.Atoi(portStr); err == nil {
-				port = p
-			}
-		}
-	}
-	if port == 443 && isTargetAIDomain(target) {
-		return true
-	}
-	return false
+	return g.router.DialUDPOutbound(targetAddr, timeout)
 }
 
-// DialUDPViaWARP dials targetAddr using SOCKS5 UDP Associate via upstream Cloudflare WARP.
-func (g *DialGuard) DialUDPViaWARP(targetAddr string, timeout time.Duration) (net.Conn, error) {
-	if g == nil {
-		return nil, fmt.Errorf("dial guard not configured")
-	}
-	cfg := g.warpCfg.Load()
-	if cfg == nil || cfg.ProxyAddr == "" {
-		return nil, fmt.Errorf("warp proxy not configured")
-	}
-	if err := g.checkWarpTarget(targetAddr, timeout); err != nil {
-		return nil, err
-	}
-	if !g.warpHealthy.Load() {
-		return nil, fmt.Errorf("%w: WARP circuit open, direct dial refused (target: %s)", errWarpFailClosed, targetAddr)
-	}
-	conn, err := dialUDPViaSOCKS5(cfg.ProxyAddr, targetAddr, timeout)
-	if err != nil {
-		g.warpHealthy.Store(false)
-		select {
-		case g.probeTrigger <- struct{}{}:
-		default:
-		}
-		log.Printf("[WARP-UDP-CIRCUIT-OPEN] Upstream WARP UDP Associate failed for %s (%v). Circuit tripped.", targetAddr, err)
-		return nil, fmt.Errorf("%w: WARP UDP Associate failed to prevent AI region leak (target: %s): %v", errWarpFailClosed, targetAddr, err)
-	}
-	return conn, nil
-}
-
-// checkWarpTarget 在 WARP 拨号前校验目标 IP 或域名解析结果，拦截内网/回环/元数据地址（SSRF 防护）。
-func (g *DialGuard) checkWarpTarget(address string, timeout time.Duration) error {
+// checkTarget 在经代理的出站拨号前校验目标 IP 或域名解析结果，拦截内网/回环/元数据地址（SSRF 防护）。
+func (g *DialGuard) checkTarget(address string, timeout time.Duration) error {
 	if g == nil || g.AllowLocal {
 		return nil
 	}
@@ -1327,10 +1109,10 @@ func (g *DialGuard) checkWarpTarget(address string, timeout time.Duration) error
 	addrs := []net.IPAddr{{IP: net.ParseIP(host)}}
 	if addrs[0].IP == nil {
 		// 不是规范 IP 字面量：必须本地解析并逐个校验。解析失败、结果为空都拒绝（fail-closed）：
-		// "127.1"、"0x7f000001" 这类非规范写法本地解析不了，却可能被 WARP 远端按 inet_aton 解释成回环。
-		// 局限：本地与 WARP 远端的解析结果可能不一致（DNS rebinding），这一层只是尽力而为。
+		// "127.1"、"0x7f000001" 这类非规范写法本地解析不了，却可能被代理远端按 inet_aton 解释成回环。
+		// 局限：本地与代理远端的解析结果可能不一致（DNS rebinding），这一层只是尽力而为（ADR-0033 §3.3）。
 		if g.lookupIP == nil {
-			return fmt.Errorf("%w: warp target %q cannot be resolved locally", errBlockedTarget, host)
+			return fmt.Errorf("%w: target cannot be resolved locally", errBlockedTarget)
 		}
 		wait := 2 * time.Second
 		if timeout > 0 && timeout < wait {
@@ -1340,10 +1122,10 @@ func (g *DialGuard) checkWarpTarget(address string, timeout time.Duration) error
 		resolved, err := g.lookupIP(ctx, host)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("warp target %q lookup failed: %w", host, err)
+			return fmt.Errorf("target lookup failed: %w", err)
 		}
 		if len(resolved) == 0 {
-			return fmt.Errorf("warp target %q lookup: %w", host, &net.DNSError{Err: "no addresses", Name: host, IsNotFound: true})
+			return fmt.Errorf("target lookup: %w", &net.DNSError{Err: "no addresses", Name: host, IsNotFound: true})
 		}
 		addrs = resolved
 	}

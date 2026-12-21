@@ -383,6 +383,14 @@ func newEgressStore(path string, legacy func() (string, bool)) *egressStore {
 	return s
 }
 
+// setPath 设置 egress.json 路径（服务启动时由配置文件位置决定）；之后的 Reload/Start 才会读取它。
+func (s *egressStore) setPath(path string) {
+	s.mu.Lock()
+	s.path = path
+	s.lastRaw, s.lastGood = nil, nil
+	s.mu.Unlock()
+}
+
 // Current 返回当前生效配置与来源；返回的配置不得修改。
 func (s *egressStore) Current() (*EgressConfig, egressSource) {
 	st := s.cur.Load()

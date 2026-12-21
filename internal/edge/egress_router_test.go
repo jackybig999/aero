@@ -181,7 +181,7 @@ type routerEnv struct {
 	probes atomic.Int32
 }
 
-// newRouterEnv 起一个 fake SOCKS5 上游与路由器；统一目的地址检查用真实的 DialGuard.checkWarpTarget。
+// newRouterEnv 起一个 fake SOCKS5 上游与路由器；统一目的地址检查用真实的 DialGuard.checkTarget。
 func newRouterEnv(t *testing.T, mode, final string) *routerEnv {
 	t.Helper()
 	e := &routerEnv{direct: &fakeDirect{}}
@@ -196,7 +196,7 @@ func newRouterEnv(t *testing.T, mode, final string) *routerEnv {
 	}
 	t.Cleanup(g.Close)
 	e.r = newEgressRouter(e.store, egressOptions{
-		checkTarget:          g.checkWarpTarget,
+		checkTarget:          g.checkTarget,
 		dialDirect:           e.direct.dial,
 		probeTimeout:         time.Second,
 		healthyProbeEvery:    20 * time.Millisecond,
@@ -709,4 +709,61 @@ func TestEgressRouterProbeResultDiscardedWhenConfigChanges(t *testing.T) {
 	if st := e.r.Status(); !st.Healthy {
 		t.Fatalf("旧出站的探测失败不应让新出站降级: %+v", st)
 	}
+}
+
+// DialGuard 接入：egress.json 改动后热加载生效（接管 → 关闭 → 写坏沿用上一份 → 再接管），拨号路径真的按文件走。
+func TestDialGuardEgressFileHotReload(t *testing.T) {
+	socks := startFakeSocks(t, "127.0.0.1:0", "ok")
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("DIRECT"))
+			_ = c.Close()
+		}
+	}()
+	path := filepath.Join(t.TempDir(), "egress.json")
+	writeEgressFile(t, path, "warp", socks.addr)
+
+	dg := NewDialGuard(8)
+	defer dg.Close()
+	dg.AllowLocal = true
+	dg.store.pollInterval = 20 * time.Millisecond
+	dg.AttachEgressFile(path)
+
+	via := func() string {
+		c, err := dg.DialTimeout("tcp", target.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		b := make([]byte, 6)
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		n, _ := io.ReadFull(c, b[:5])
+		c.Close()
+		if n == 5 && string(b[:5]) == "PROXY" {
+			return "PROXY"
+		}
+		return "DIRECT"
+	}
+	if got := via(); got != "PROXY" {
+		t.Fatalf("接管时应经代理，实际 %s", got)
+	}
+	writeEgressFile(t, path, "direct", socks.addr)
+	eventually(t, "切到关闭后直连", func() bool { return via() == "DIRECT" })
+	if err := os.WriteFile(path, []byte(`{"outbounds": [`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := via(); got != "DIRECT" {
+		t.Fatalf("写坏后应沿用上一份可用配置（关闭），实际 %s", got)
+	}
+	writeEgressFile(t, path, "warp", socks.addr)
+	eventually(t, "再切回接管", func() bool { return via() == "PROXY" })
 }
