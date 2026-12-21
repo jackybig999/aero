@@ -97,7 +97,8 @@ func TestPeerScrubHTTPErrorLines(t *testing.T) {
 	}
 }
 
-// newHTTPServer 的 ErrorLog 必须经过脱敏：真实的明文 HTTP 请求到 TLS 端口会触发 net/http 打印带源地址的错误。
+// newHTTPServer 的 ErrorLog 必须经过脱敏。本用例是手工调用 Printf 模拟 net/http 的错误行，不是真实的 TLS 握手：
+// 回环连接在豁免范围内，集成测试看不到哈希效果；真实效果靠升级后在节点上实测。
 func TestHTTPServerErrorLogScrubbed(t *testing.T) {
 	var lines []string
 	m := newPeerMasker()

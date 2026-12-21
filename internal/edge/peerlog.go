@@ -123,5 +123,6 @@ func newScrubLogger(m *peerMasker, sink func(string)) *log.Logger {
 	return log.New(w, "", 0)
 }
 
-// peerLog 是进程级的源地址脱敏器：QSTAT 与两处 http.Server 的 ErrorLog 共用同一个盐，同一 IP 标识一致。
+// peerLog 是进程级的源地址脱敏器：QSTAT 与 serve.go 里 http.Server 的 ErrorLog 共用同一个盐，同一 IP 标识一致。
+// 中台（internal/sub）是另一个进程，有自己独立的盐，两边的标识不能互相对照。
 var peerLog = newPeerMasker()
