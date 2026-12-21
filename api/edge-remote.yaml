@@ -93,7 +93,8 @@ paths:
   /admin/v1/warp:
     put:
       operationId: setWarp
-      summary: WARP 出口插件开关（只使用宿主上已安装的官方客户端，edge 不安装）
+      deprecated: true
+      summary: "已弃用（2.2.0 起兼容别名，ADR-0033；改用 /admin/v1/egress）：WARP 出口插件开关。enabled=true 且 all=true 即接管；其余（含旧“仅 AI”）都按关闭处理"
       requestBody:
         required: true
         content:
@@ -112,6 +113,43 @@ paths:
               schema: { $ref: "#/components/schemas/WarpState" }
         "409":
           description: 本机没有可用的 WARP 代理（EDGE_WARP_UNAVAILABLE）
+  /admin/v1/egress:
+    get:
+      operationId: getEgress
+      summary: "2.2.0 追加（ADR-0033，草稿，A4 实现）：出站配置与健康状态；不含任何凭据"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EgressState" }
+    put:
+      operationId: setEgressFinal
+      summary: "2.2.0 追加（草稿）：切换默认出站（route.final）。final=direct 即关闭，final=<socks 出站 tag> 即接管；不改出站列表"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [final]
+              additionalProperties: false
+              properties:
+                final: { type: string, description: 已存在的出站 tag }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EgressState" }
+        "400":
+          description: final 不是已有的出站 tag
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: 目标出站当前不可用（例如本机 40000 端口连不上），拒绝切换
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
   /admin/v1/cert/reload:
     post:
       operationId: reloadCert
@@ -415,6 +453,7 @@ components:
         feed_last_ok: { type: integer, format: int64, description: "最后一次 C4 拉取校验通过的 Unix 秒；从未成功为 0（1.0.3）" }
         feed_rev: { type: integer, format: int64, description: "本地已应用的 C4 游标（1.0.3）" }
         warp: { $ref: "#/components/schemas/WarpState" }
+        egress: { $ref: "#/components/schemas/EgressState" } # 2.2.0 追加（可选，旧节点没有）：出站状态；warp 字段在兼容期内保留
         host:
           type: object
           description: 只读采集（/proc）；edge 不修改宿主
@@ -464,6 +503,28 @@ components:
         enabled: { type: boolean }
         all: { type: boolean }
         available: { type: boolean, description: 本机是否检测到可用的 WARP 代理 }
+    EgressState:
+      type: object
+      description: "2.2.0 追加（ADR-0033）。服务端不认识 WARP：出站只有 tag 与类型；final 的 tag 由配置文件决定"
+      required: [final, active, healthy, outbounds]
+      properties:
+        final: { type: string, description: 配置里的默认出站 tag（direct = 关闭，其他 = 接管） }
+        active: { type: string, description: 当前新连接实际使用的出站 tag；degraded 时等于回落的 direct }
+        healthy: { type: boolean, description: final 出站是否健康；direct 恒为 true }
+        degraded_since: { type: integer, format: int64, description: 进入降级的 Unix 秒；healthy=true 时为 0 }
+        last_error: { type: string, description: 最近一次上游故障的类别描述；不含目标地址与凭据 }
+        source: { type: string, enum: [file, legacy], description: 配置来源：egress.json 或由旧键 warp_proxy/warp_all 推导 }
+        config_error: { type: string, description: egress.json 无效时的错误（节点沿用上一份可用配置）；没有问题时为空 }
+        outbounds:
+          type: array
+          items:
+            type: object
+            required: [tag, type]
+            properties:
+              tag: { type: string }
+              type: { type: string, enum: [direct, socks] }
+              server: { type: string, description: 仅 socks }
+              server_port: { type: integer, description: 仅 socks }
     NodeSettings:
       type: object
       required: [version, protocol, api_level, domain, advertise_host, listen, role, profile, congestion_control, bw_total_mbps, max_conn, max_conn_user, rate_ip, connect_ip, connect_ip_r_sessions, ech_enabled, auth_signed_token, remote_admin_v1, feed_host, next_hop_addr, admin_subscription_url, local_user_count, token_count, user_defaults_configured]
