@@ -253,7 +253,7 @@ func TestDestinationPortPolicyAcrossProtocols(t *testing.T) {
 	}
 }
 
-// DialGuard：单 token 并发拨号受限，超限立即失败且不占全局槽位，不影响其他 token。
+// DialGuard：单 token 并发拨号受限，名额满了排队等（等满才失败）且不占全局槽位，不影响其他 token。
 func TestDialGuardPerTokenLimit(t *testing.T) {
 	for _, tc := range []struct{ total, want int }{{256, 32}, {64, 8}, {16, 2}, {4, 1}, {1000, 32}} {
 		dg := NewDialGuard(tc.total)
@@ -271,6 +271,7 @@ func TestDialGuardPerTokenLimit(t *testing.T) {
 	dg := NewDialGuard(64)
 	defer dg.Close()
 	dg.AllowLocal = true
+	dg.tokWait = 150 * time.Millisecond
 
 	for i := 0; i < dg.perTokMax; i++ {
 		if !dg.acquireToken("heavy") {
@@ -282,8 +283,8 @@ func TestDialGuardPerTokenLimit(t *testing.T) {
 	if !errors.Is(err, errDialTokenLimit) {
 		t.Fatalf("err = %v, want errDialTokenLimit", err)
 	}
-	if time.Since(start) > time.Second {
-		t.Fatalf("over-limit dial took %v, want immediate failure", time.Since(start))
+	if el := time.Since(start); el < 100*time.Millisecond || el > 2*time.Second {
+		t.Fatalf("over-limit dial took %v, want it to queue about tokWait (150ms) then fail", el)
 	}
 	if len(dg.sem) != 0 {
 		t.Fatalf("global semaphore slots held = %d, want 0", len(dg.sem))
@@ -316,6 +317,7 @@ func TestStandardConnectDialLimitReturns503(t *testing.T) {
 	dg := NewDialGuard(16)
 	defer dg.Close()
 	dg.AllowLocal = true
+	dg.tokWait = 50 * time.Millisecond
 	qs := newDPServer(t, dg)
 	qs.SetAllowLoopbackForTest(true)
 	for i := 0; i < dg.perTokMax; i++ {
@@ -1034,4 +1036,104 @@ func TestDownlinkCoDelNoDropOnBurstAfterOneRTTStall(t *testing.T) {
 			t.Fatalf("written = %d, want %d", got, downlinkQueueLen)
 		}
 	})
+}
+
+// 2.2.2：名额满了先排队，有名额释放就继续拨号，不再立即 503（页面突发加上 WARP 的拨号延迟时不该大面积失败）。
+func TestDialGuardPerTokenQueuesUntilSlotFrees(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	dg := NewDialGuard(64)
+	defer dg.Close()
+	dg.AllowLocal = true
+	dg.tokWait = 3 * time.Second
+	for i := 0; i < dg.perTokMax; i++ {
+		if !dg.acquireToken("burst") {
+			t.Fatalf("acquire %d failed before the limit", i)
+		}
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		dg.releaseToken("burst")
+	}()
+	start := time.Now()
+	c, err := dg.DialTimeoutFor("burst", "tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial should wait for the freed slot, got %v after %v", err, time.Since(start))
+	}
+	_ = c.Close()
+	if el := time.Since(start); el < 150*time.Millisecond || el > 2*time.Second {
+		t.Fatalf("dial returned after %v, want about 200ms (the slot release)", el)
+	}
+}
+
+// 突发：同一 token 同时拨 3 倍于上限的连接、每个拨号耗时 100ms，全部应成功（只是后面的排队）。
+func TestDialGuardBurstAllSucceedWhenDialIsSlow(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dg := NewDialGuard(64)
+	defer dg.Close()
+	dg.AllowLocal = true
+	dg.tokWait = 5 * time.Second
+	slow := func(network, address string, timeout time.Duration) (net.Conn, error) {
+		time.Sleep(100 * time.Millisecond) // 模拟经 WARP 的拨号延迟
+		return net.DialTimeout(network, address, timeout)
+	}
+	dg.router.Close() // 换掉构造时起的路由器，避免泄漏它的探测协程
+	dg.router = newEgressRouter(dg.store, egressOptions{checkTarget: dg.checkTarget, dialDirect: slow})
+	dg.router.Start()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	total := dg.perTokMax * 3
+	errs := make(chan error, total)
+	var wg sync.WaitGroup
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := dg.DialTimeoutFor("burst", "tcp", ln.Addr().String(), 10*time.Second)
+			if err == nil {
+				_ = c.Close()
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	failed := 0
+	for err := range errs {
+		if err != nil {
+			failed++
+		}
+	}
+	if failed != 0 {
+		t.Fatalf("%d of %d burst dials failed, want 0 (queued, not rejected)", failed, total)
+	}
+	dg.tokMu.Lock()
+	n := len(dg.perTok)
+	dg.tokMu.Unlock()
+	if n != 0 {
+		t.Fatalf("per-token counters left = %d, want 0", n)
+	}
 }

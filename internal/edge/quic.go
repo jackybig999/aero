@@ -1895,6 +1895,9 @@ func (s *QUICServer) relayTCP(w http.ResponseWriter, r *http.Request, token stri
 				usage.Add(int64(n), 0)
 				_ = targetConn.SetWriteDeadline(time.Now().Add(idle))
 				if _, werr := targetConn.Write(buf[:n]); werr != nil {
+					if relayCtx.Err() != nil { // 目标连接是收尾时自己关的（目标已回完并关闭），不是写故障；同上，别重置响应流
+						return
+					}
 					fail()
 					return
 				}
@@ -1909,6 +1912,12 @@ func (s *QUICServer) relayTCP(w http.ResponseWriter, r *http.Request, token stri
 				}
 				if errors.Is(err, io.EOF) {
 					closeWriteSide(targetConn)
+					return
+				}
+				// relayCtx 已结束：这个读错误是收尾时自己取消读（CancelRead）造成的，不是故障。
+				// 此时 fail() 会置 failed，随后取消协程用 CancelWrite 重置响应流，把已发出但对端还没读走的数据丢掉
+				// （目标回完响应就关闭时约 1% 概率发生，客户端表现为连接成功却没收到任何数据）。
+				if relayCtx.Err() != nil {
 					return
 				}
 				fail()

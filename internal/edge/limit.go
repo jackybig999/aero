@@ -488,6 +488,8 @@ type DialGuard struct {
 	tokMu      sync.Mutex     // 保护 perTok
 	perTok     map[string]int // 每个 token 正在拨号（含排队等待）的数量
 	perTokMax  int            // 单个 token 的并发拨号上限
+	tokCond    *sync.Cond     // 名额被释放时唤醒排队的拨号（锁是 tokMu）
+	tokWait    time.Duration  // 名额已满时最多排队多久；0 用 defaultTokenDialWait（测试可缩短）
 	AllowLocal bool
 	lookupIP   func(ctx context.Context, host string) ([]net.IPAddr, error)
 
@@ -499,6 +501,11 @@ type DialGuard struct {
 // maxDialsPerToken 是单个 token 并发拨号数的绝对上限；同时不超过总量的 1/8（见 NewDialGuard），
 // 防止一个用户的批量拨号占满全局信号量，让其他用户排队到超时（估算，待实测）。
 const maxDialsPerToken = 32
+
+// defaultTokenDialWait 是单 token 拨号名额已满时的最长排队时间：页面突发（一次开几十个连接，且经 WARP 的拨号要百毫秒）
+// 先排队等名额而不是立即 503；排队时间计入整次拨号的超时预算。名额被卡死的拨号（目标不可达，最长占 10 秒）
+// 仍会让后来者等满这个时间后被拒绝（估算，待实测）。
+const defaultTokenDialWait = 5 * time.Second
 
 // 拨号路径的可判定错误：调用方据此映射 C1 §7 的拒绝响应，而不是依赖错误文本。
 var (
@@ -525,6 +532,7 @@ func NewDialGuard(maxConcurrent int) *DialGuard {
 		perTokMax: perTokMax,
 		lookupIP:  net.DefaultResolver.LookupIPAddr,
 	}
+	dg.tokCond = sync.NewCond(&dg.tokMu)
 	dg.legacy.Store(&legacyEgressKeys{})
 	dg.store = newEgressStore("", dg.legacyKeys)
 	dg.store.Reload()
@@ -583,18 +591,64 @@ func (g *DialGuard) releaseToken(token string) {
 	} else {
 		g.perTok[token]--
 	}
+	if g.tokCond != nil {
+		g.tokCond.Broadcast()
+	}
+}
+
+// acquireTokenWait 与 acquireToken 相同，但名额已满时最多排队 wait：期间有名额释放就拿到并返回 true，等满仍没有返回 false。
+func (g *DialGuard) acquireTokenWait(token string, wait time.Duration) bool {
+	if g == nil || token == "" || g.perTok == nil {
+		return true
+	}
+	deadline := time.Now().Add(wait)
+	g.tokMu.Lock()
+	defer g.tokMu.Unlock()
+	var timer *time.Timer
+	for g.perTok[token] >= g.perTokMax {
+		rem := time.Until(deadline)
+		if rem <= 0 || g.tokCond == nil {
+			if timer != nil {
+				timer.Stop()
+			}
+			return false
+		}
+		if timer == nil { // 到点唤醒一次，让等待者检查截止时间（sync.Cond 自己没有超时）
+			timer = time.AfterFunc(rem, func() {
+				g.tokMu.Lock()
+				g.tokCond.Broadcast()
+				g.tokMu.Unlock()
+			})
+		}
+		g.tokCond.Wait()
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	g.perTok[token]++
+	return true
 }
 
 // DialTimeoutFor dials with concurrency limiting (global and per token) and the configured outbound (direct / socks, with fallback).
-// token 非空时，该 token 并发拨号数超过上限立即返回 errDialTokenLimit。
+// token 非空时，该 token 并发拨号数超过上限先排队等名额（最长 defaultTokenDialWait，计入 timeout），等不到返回 errDialTokenLimit。
 func (g *DialGuard) DialTimeoutFor(token, network, address string, timeout time.Duration) (net.Conn, error) {
-	if !g.acquireToken(token) {
+	if g == nil {
+		return safeDial(network, address, timeout)
+	}
+	wait := g.tokWait
+	if wait <= 0 {
+		wait = defaultTokenDialWait
+	}
+	if wait > timeout {
+		wait = timeout
+	}
+	waitStart := time.Now()
+	if !g.acquireTokenWait(token, wait) {
 		return nil, errDialTokenLimit
 	}
 	defer g.releaseToken(token)
-
-	if g == nil {
-		return safeDial(network, address, timeout)
+	if timeout -= time.Since(waitStart); timeout <= 0 { // 排队用掉了整个预算
+		return nil, errDialTokenLimit
 	}
 	// 全局拨号信号量：经代理的出站与直连一样受并发上限约束，避免经代理的拨号绕过上限耗尽资源。
 	if g.sem != nil {
