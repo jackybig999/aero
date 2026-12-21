@@ -4,6 +4,7 @@
 package edge
 
 import (
+	"fmt"
 	"log"
 	"time"
 
@@ -34,9 +35,7 @@ func startQUICStats(conn *quic.Conn, tag string, port int) {
 				if cur.BytesSent+cur.BytesReceived < qstatMinBytes {
 					return // 哨兵探测等短连接不记
 				}
-				log.Printf("[QSTAT] %s closed port=%d total sent=%d lost=%d (%.2f%%) recv=%d minrtt=%v srtt=%v",
-					tag, port, cur.PacketsSent, cur.PacketsLost, pct(cur.PacketsLost, cur.PacketsSent), cur.PacketsReceived,
-					cur.MinRTT.Round(time.Millisecond), cur.SmoothedRTT.Round(time.Millisecond))
+				log.Print(qstatClosedLine(tag, port, peerLog.Peer(conn.RemoteAddr()), cur))
 				return
 			case <-t.C:
 				cur := conn.ConnectionStats()
@@ -61,6 +60,14 @@ func startQUICStats(conn *quic.Conn, tag string, port int) {
 			}
 		}
 	}()
+}
+
+// qstatClosedLine 生成连接关闭时的汇总行。peer 必须是 peerLog.Peer 脱敏后的片段，
+// 便于多连接时把 closed 行与周期行对上（2.1.6）。
+func qstatClosedLine(tag string, port int, peer string, cur quic.ConnectionStats) string {
+	return fmt.Sprintf("[QSTAT] %s closed port=%d %s total sent=%d lost=%d (%.2f%%) recv=%d minrtt=%v srtt=%v",
+		tag, port, peer, cur.PacketsSent, cur.PacketsLost, pct(cur.PacketsLost, cur.PacketsSent), cur.PacketsReceived,
+		cur.MinRTT.Round(time.Millisecond), cur.SmoothedRTT.Round(time.Millisecond))
 }
 
 func pct(a, b uint64) float64 {
