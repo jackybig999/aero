@@ -1,3 +1,31 @@
+## AERO 2.2.0
+
+**出站独立：只有“关闭 / 接管”两种模式，WARP 不通时自动回落 VPS 直连并明显提示。** 服务端不再认识 WARP——出站写在配置文件里，WARP 只是其中一个名字。数据面（C1）、订阅（C5）、客户端（含 chain/住宅跳转）、CONNECT-IP 路径不变。**需要升级节点和中台**（中台只是多了降级提示、去掉“仅 AI”档）；客户端可不升。设计见 `docs/adr/0033-egress-outbounds.md`，使用说明见 `docs/egress.md`。
+
+### 行为变化（请先看）
+- **只有两种模式**：关闭 = 用 VPS 自己的 IP 直连（默认、最快）；接管 = 全部出站流量经本机官方 WARP 客户端（`127.0.0.1:40000`）。**旧的“仅 AI 场景”档已取消**：旧配置里 `warp_proxy` 为回环地址且 `warp_all=true` 才继续是接管，其余（含旧“仅 AI”、空、非回环地址）一律按“关闭”处理。现状是接管的节点（`warp_proxy=127.0.0.1:40000`、`warp_all=true`）升级后**仍是接管**（有迁移测试）。内置的 AI 域名/Google CIDR 名单已删除。
+- **WARP 不通 → 回落直连，不再拒绝（取代 2026-12-01 起的 fail-closed）**：这是用户 2026-12-21 的明确决定——网络畅通优先，同时必须有醒目提示。**代价**：WARP 故障期间新连接用这台 VPS 的 IP 出去，目标站点能看到数据中心 IP。进行中的连接不受影响。提示方式：节点日志 `[EGRESS] degraded: …`（状态变化各一行，降级期间每 5 分钟提醒一次，恢复时 `recovered`）；控制台出站卡片红色横幅与总览告警；`aero warp status`、`aero-edge check` 的 WARN；中台“出站模式”旁红色提示；C13 `GET /admin/v1/egress`。
+- **不会因为目标站点而降级**：代理已完成握手后给出的任何拒绝码（目标不可达、被拒等）只算该请求失败。12-21 上午那次“全部新连接被拒”正是把这种拒绝当成了上游故障、触发了全局熔断。
+- 降级与恢复靠端到端探测：经出站真实连 `1.1.1.1:443`；降级后每 3 秒一次、连续 3 次成功才恢复；健康时每 15 秒一次、连续 3 次失败才判定“端口通但上游已断”（如 `warp-cli disconnect`）。**间隔与次数是估算值，待真机实测。**
+
+### 新增
+- **`egress.json`**（与 `edge.json` 同目录，0600）：sing-box 出站写法的子集，严格校验（未知 type/字段、重名 tag、悬空 final、缺少 direct、字段名大小写不对都报错；socks 出站目前只允许回环 IP 字面量），原子写，改后 ≤5 秒热加载，写坏时沿用上一份可用配置并给出 `config_error`。没有该文件时由旧键推导。
+- **命令**：`aero warp on|off|status`（`on` 先确认目标端口可连且 `warp-cli` 已连接；`ai` 仍被接受但按 off 并提示）；`aero-edge egress show|set-final <tag>|import <…>`（import 接受 `socks5://host:port`、`host:port`、sing-box 出站片段、Clash 代理片段；2.2.0 只收本机回环、不带凭据的 SOCKS5，带凭据/远端/未知字段会明确报错）；`aero-edge config set warp off|on|all`；`aero-edge check` 新增 egress 行。
+- **C13**（契约只追加）：`GET/PUT /admin/v1/egress`、`status.egress`（`final/active/healthy/degraded_since/last_error/source/config_error/outbounds`，不含凭据与目标地址）、新错误码 `EDGE_EGRESS_UNAVAILABLE`；旧 `PUT /admin/v1/warp` 与控制台 `/console/api/warp/*` 标 deprecated，作为兼容别名映射到新模型。`EGRESS_UNAVAILABLE`（502）不再产生，契约里标弃用。
+- **统一目的地址检查**：经代理出站的拨号前先做 SSRF 检查（内网/回环/链路本地/元数据/本机地址，非规范 IP 写法一律拒绝）；直连与回落直连由 `safeDial` 在实际连接的 IP 上检查。拨号并发上限对所有出站一视同仁。日志里不再打印目标地址（只写出站 tag 与错误类别）。
+- 源码守卫 `tests/egressguard`：拨号文件里不得出现 `warp` 标识、不得硬编码域名/CIDR 名单、socks 出站拨号必须经统一目的地址检查。
+
+### 兼容与回退
+- **兼容期**（至少一个版本）：旧键 `warp_proxy`/`warp_all` 仍被读取并在每次切换时**同时镜像写入**，所以退回 2.1.x 后“接管”仍是接管。例外：旧版本没有回落（WARP 不通会拒绝新连接）；手工编辑 `egress.json` 的改动不会被镜像到旧键，退回前请先用 `aero warp on|off` 或 `aero-edge egress set-final` 走一遍。详见 `docs/rollback.md`。
+- 升级顺序：中台 `aero-midctl update 2.2.0`，节点 `aero update 2.2.0`（先备份，`aero update` 的自动还原不含数据）。没有数据迁移；`aero update 2.1.6` 可退回。
+
+### 已知限制与取舍
+- 经代理出站的域名由代理在 VPS 上远端解析，本地检查与远端结果可能不一致（DNS rebinding），这一层是尽力而为；官方 WARP 的解析在 Cloudflare 一侧，实际风险较低。
+- `UDP ASSOCIATE` 被代理回 0x07（不支持 UDP）时，`connect-udp` 会一直失败、不回落（QUIC 应用通常退回 TCP）。
+- UDP 不加额外规则：TUN 里 `CONNECT-IP` 的 IP 数据报按标准由节点网络直接转发（代码核对，**真机未抓包**）。
+- 控制台与中台只读显示降级，中台不做 SSH 探测。
+- 客户端住宅跳转（chain）未改动；节点侧住宅出站、出站授权/计量是后续事项。
+
 ## AERO 2.1.6
 
 **日志脱敏的收尾小修，不动数据面、不改拥塞行为。** 节点与中台建议一起升；客户端多了本地 API 的错误日志脱敏，可不升。

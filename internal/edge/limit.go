@@ -491,7 +491,7 @@ type DialGuard struct {
 	AllowLocal bool
 	lookupIP   func(ctx context.Context, host string) ([]net.IPAddr, error)
 
-	legacy atomic.Pointer[legacyWarpKeys] // 旧配置键 warp_proxy/warp_all（兼容别名，egress_compat.go）
+	legacy atomic.Pointer[legacyEgressKeys] // 旧配置键 warp_proxy/warp_all（兼容别名，egress_compat.go）
 	store  *egressStore
 	router *egressRouter
 }
@@ -525,7 +525,7 @@ func NewDialGuard(maxConcurrent int) *DialGuard {
 		perTokMax: perTokMax,
 		lookupIP:  net.DefaultResolver.LookupIPAddr,
 	}
-	dg.legacy.Store(&legacyWarpKeys{})
+	dg.legacy.Store(&legacyEgressKeys{})
 	dg.store = newEgressStore("", dg.legacyKeys)
 	dg.store.Reload()
 	dg.router = newEgressRouter(dg.store, egressOptions{checkTarget: dg.checkTarget, dialDirect: dg.dialDirect})

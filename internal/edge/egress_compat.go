@@ -11,7 +11,7 @@ import (
 // 服务端拨号代码不认识 WARP：这里只是把旧键翻译成出站配置（egress_config.go 的 LegacyEgress）。
 // tests/egressguard（A5 起）把本文件列入“允许出现 warp 标识”的白名单，其他拨号相关文件不得出现。
 
-type legacyWarpKeys struct {
+type legacyEgressKeys struct {
 	proxy string
 	all   bool
 }
@@ -34,7 +34,7 @@ func (g *DialGuard) SetWarpProxy(proxyAddr string, warpAll ...bool) {
 	if len(warpAll) > 0 {
 		all = warpAll[0]
 	}
-	g.legacy.Store(&legacyWarpKeys{proxy: strings.TrimSpace(proxyAddr), all: all})
+	g.legacy.Store(&legacyEgressKeys{proxy: strings.TrimSpace(proxyAddr), all: all})
 	g.store.Reload()
 }
 
