@@ -8,10 +8,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 var peerHexRe = regexp.MustCompile(`peer=[0-9a-f]{8}\b`)
@@ -177,5 +179,35 @@ func TestConfigLogPeerIP(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("check 里没有 log_peer_ip 项")
+	}
+}
+
+// 节点自己的接口地址不脱敏（read tcp A->B 里的 A），客户端地址照常替换。
+// 本用例替换全局本机地址缓存，不得 t.Parallel。
+func TestScrubKeepsOwnInterfaceAddress(t *testing.T) {
+	prev := edgeLocalAddrCache.Load()
+	t.Cleanup(func() { edgeLocalAddrCache.Store(prev) })
+	own := netip.MustParseAddr("203.0.113.7")
+	edgeLocalAddrCache.Store(&edgeLocalAddrSnapshot{
+		addrs:   map[netip.Addr]struct{}{own: {}},
+		fetched: time.Now(),
+	})
+	m := newPeerMasker()
+	got := m.Scrub("read tcp 203.0.113.7:443->198.51.100.23:51234: i/o timeout")
+	if !strings.Contains(got, "203.0.113.7:443") {
+		t.Fatalf("节点自己的地址应保持明文: %q", got)
+	}
+	if strings.Contains(got, "198.51.100.23") || !peerHexRe.MatchString(got) {
+		t.Fatalf("客户端地址必须脱敏: %q", got)
+	}
+	// IPv4 映射的 IPv6 写法同样视为本机
+	if got := m.Scrub("x [::ffff:203.0.113.7]:443"); !strings.Contains(got, "203.0.113.7") {
+		t.Fatalf("映射写法的本机地址应保持: %q", got)
+	}
+	if p := m.Peer(udp("203.0.113.7", 1)); !strings.HasPrefix(p, "remote=") {
+		t.Fatalf("本机地址 Peer 应为 remote=: %q", p)
+	}
+	if p := m.Peer(udp("198.51.100.23", 1)); !strings.HasPrefix(p, "peer=") {
+		t.Fatalf("客户端地址 Peer 应脱敏: %q", p)
 	}
 }

@@ -8,9 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"log"
+	"net"
 	"net/netip"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 )
 
 // 中台 HTTP 服务错误日志里的客户端源地址脱敏（2.1.5-B2）。
@@ -19,7 +22,8 @@ import (
 // 公网上的扫描器因此会把自己的 IP 留在 journal 里。这里把任意 ip:port / [v6]:port 替成 peer=<8 位十六进制>：
 // SHA-256(进程内随机盐‖IP) 的前 4 字节，只哈希 IP、不含端口；同进程内同一 IP 标识稳定，重启后变化，盐永不输出。
 // 与 internal/edge/peerlog.go 同一做法但各自实现（组件隔离，check-imports 禁止互相 import）。
-// 中台不提供明文开关（用户 2026-12-20 裁决：直接脱敏）。回环与未指定地址（监听用的 [::]:9443）保持明文。
+// 中台不提供明文开关（用户 2026-12-20 裁决：直接脱敏）。回环、未指定地址（监听用的 [::]:9443）与本机自己的接口地址保持明文
+// （本机公网 IP 不是客户端隐私，"read tcp A->B" 里的 A 不该被哈希成看不懂的标识；2.1.6）。
 
 var (
 	peerSalt   [32]byte
@@ -58,6 +62,9 @@ func scrubPeers(s string, salt [32]byte, ok bool) string {
 		if ip.IsLoopback() || ip.IsUnspecified() {
 			return found
 		}
+		if _, own := ownAddrs()[ip]; own {
+			return found
+		}
 		return "peer=" + peerLabel(salt, ok, ap.Addr())
 	})
 }
@@ -81,4 +88,38 @@ func NewPeerScrubLogger() *log.Logger {
 
 func newPeerScrubLogger(sink func(string)) *log.Logger {
 	return log.New(peerScrubWriter{salt: peerSalt, ok: peerSaltOK, sink: sink}, "", 0)
+}
+
+// ownAddrs 返回本机全部接口地址，缓存 30 秒（只在写日志时调用，不在数据路径上）。
+// 变量形式便于测试替换。查询失败时沿用上一份结果（首次失败为空集合，其余脱敏规则照常）。
+var ownAddrs = newOwnAddrCache(30*time.Second, net.InterfaceAddrs)
+
+func newOwnAddrCache(ttl time.Duration, query func() ([]net.Addr, error)) func() map[netip.Addr]struct{} {
+	var (
+		mu      sync.Mutex
+		addrs   = map[netip.Addr]struct{}{}
+		fetched time.Time
+	)
+	return func() map[netip.Addr]struct{} {
+		mu.Lock()
+		defer mu.Unlock()
+		if !fetched.IsZero() && time.Since(fetched) < ttl {
+			return addrs
+		}
+		fetched = time.Now()
+		ifAddrs, err := query()
+		if err != nil {
+			return addrs
+		}
+		next := make(map[netip.Addr]struct{}, len(ifAddrs))
+		for _, a := range ifAddrs {
+			if n, ok := a.(*net.IPNet); ok {
+				if ip, ok := netip.AddrFromSlice(n.IP); ok {
+					next[ip.Unmap()] = struct{}{}
+				}
+			}
+		}
+		addrs = next
+		return addrs
+	}
 }

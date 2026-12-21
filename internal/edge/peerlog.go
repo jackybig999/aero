@@ -21,7 +21,7 @@ import (
 // 默认只写 peer=<8 位十六进制>：SHA-256(进程内随机盐‖IP) 的前 4 字节，只哈希 IP、不含端口。
 // 同一进程内同一 IP 标识稳定（能看出是不是同一个人），重启后变化，盐只在内存里、永不打印。
 // 配置项 log_peer_ip=true 时改为记录明文（运维自担隐私责任，启动时会明确提示）。
-// 回环、隧道内地址（10.88.0.0/16、fd88::/16）不是客户端公网地址，照常明文，方便排障。
+// 回环、隧道内地址（10.88.0.0/16、fd88::/16）、节点自己的接口地址不是客户端公网地址，照常明文，方便排障。
 
 // peerMasker 持有盐与“是否记录明文”开关。零值不可用，用 newPeerMasker 构造。
 type peerMasker struct {
@@ -49,9 +49,14 @@ var (
 	tunnelV6 = netip.MustParsePrefix("fd88::/16")
 )
 
-// exempt 报告 ip 是否无需脱敏（回环、未指定地址如监听用的 [::]:443、隧道内地址）。
+// exempt 报告 ip 是否无需脱敏：回环、未指定地址（监听用的 [::]:443）、隧道内地址，
+// 以及节点自己的接口地址（节点公网 IP 不是客户端隐私；net/http 的 "read tcp A->B" 里 A 是本机，不该被哈希成看不懂的标识）。
 func exempt(ip netip.Addr) bool {
-	return ip.IsLoopback() || ip.IsUnspecified() || tunnelV4.Contains(ip) || tunnelV6.Contains(ip)
+	if ip.IsLoopback() || ip.IsUnspecified() || tunnelV4.Contains(ip) || tunnelV6.Contains(ip) {
+		return true
+	}
+	_, own := edgeLocalAddrs()[ip]
+	return own
 }
 
 // label 返回 ip 的 8 位十六进制标识。盐不可用（系统随机数失败，实际不会发生）时返回固定占位，宁可丢信息也不泄露。
@@ -88,8 +93,8 @@ func (m *peerMasker) Peer(addr net.Addr) string {
 var addrPortRe = regexp.MustCompile(`(?:\b\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.]+(?:%[A-Za-z0-9_.-]+)?\]):\d{1,5}\b`)
 
 // Scrub 把 s 里的 ip:port 替换为 peer=<8hex>；明文模式原样返回。
-// 不区分源与目的：net/http 的 "read tcp <本机>:443-><客户端>:port" 里本机地址也会被替换，换来的是客户端地址一定不漏；
-// 回环与隧道内地址豁免。正则只认前面不紧贴字母数字的地址（net/http、http2 实际不会那样输出）。
+// 不区分源与目的，凡不在豁免范围内的地址都替换：net/http 的 "read tcp <本机>:443-><客户端>:port" 里本机地址属豁免（保持明文），客户端地址一定被替换；
+// 回环、隧道内地址与节点自己的接口地址豁免。正则只认前面不紧贴字母数字的地址（net/http、http2 实际不会那样输出）。
 func (m *peerMasker) Scrub(s string) string {
 	if m.Plain() {
 		return s

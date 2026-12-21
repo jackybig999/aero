@@ -4,6 +4,8 @@
 package sub
 
 import (
+	"errors"
+	"net"
 	"regexp"
 	"strings"
 	"testing"
@@ -54,5 +56,29 @@ func TestPeerScrubLoggerSingleLine(t *testing.T) {
 	lg.Printf("http: TLS handshake error from %s: EOF", "203.0.113.5:4444")
 	if len(lines) != 1 || strings.Contains(lines[0], "203.0.113.5") || strings.HasSuffix(lines[0], "\n") || !peerHexRe.MatchString(lines[0]) {
 		t.Fatalf("输出不合格: %q", lines)
+	}
+}
+
+// 本机自己的接口地址不脱敏，客户端地址照常替换；查询失败沿用上一份结果。
+// 本用例替换包级 ownAddrs，不得 t.Parallel。
+func TestPeerScrubKeepsOwnAddress(t *testing.T) {
+	prev := ownAddrs
+	t.Cleanup(func() { ownAddrs = prev })
+	fail := false
+	ownAddrs = newOwnAddrCache(0, func() ([]net.Addr, error) {
+		if fail {
+			return nil, errors.New("boom")
+		}
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("203.0.113.7"), Mask: net.CIDRMask(24, 32)}}, nil
+	})
+	var salt [32]byte
+	salt[0] = 7
+	got := scrubPeers("read tcp 203.0.113.7:9443->198.51.100.23:51234: i/o timeout", salt, true)
+	if !strings.Contains(got, "203.0.113.7:9443") || strings.Contains(got, "198.51.100.23") || !peerHexRe.MatchString(got) {
+		t.Fatalf("本机地址应明文、客户端应脱敏: %q", got)
+	}
+	fail = true // 下一次刷新失败：仍沿用上一份
+	if got := scrubPeers("from 203.0.113.7:1", salt, true); !strings.Contains(got, "203.0.113.7") {
+		t.Fatalf("查询失败应沿用上一份本机地址: %q", got)
 	}
 }
