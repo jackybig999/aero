@@ -15,6 +15,7 @@ EDGE_USAGE_CURSOR_EXPIRED:  {http: 410, desc: "计量游标早于保留期或无
 EDGE_INTERNAL:              {http: 500, desc: "节点内部错误（不含细节）"}
 EDGE_ADMIN_UNAUTHORIZED:    {http: 200, desc: "管理密钥无效（对外表现为伪装站，不暴露接口，C13）"}
 EDGE_WARP_UNAVAILABLE:      {http: 409, desc: "本机没有可用的 WARP 代理（C13）"}
+EDGE_EGRESS_UNAVAILABLE:    {http: 409, desc: "2.2.0 追加（C13）：要切换到的出站当前连不上（例如本机 40000 端口无服务），拒绝切换"}
 EDGE_USER_NOT_OWNED:        {http: 403, desc: "该用户属于中台账户（owner=sub），节点只读，不能修改/删除/重置（C13）"}
 EDGE_USER_NOT_FOUND:        {http: 404, desc: "用户不存在（C13）"}
 EDGE_USER_EXISTS:           {http: 409, desc: "用户名或订阅码已存在（C13）"}

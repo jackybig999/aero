@@ -28,7 +28,7 @@ func TestConfigSetValidatesAndPreservesOtherKeys(t *testing.T) {
 	if err != nil || len(key) != 64 {
 		t.Fatalf("random key: %q %v", key, err)
 	}
-	for _, bad := range [][2]string{{"domain", "1.2.3.4"}, {"domain", "a;rm -rf /"}, {"listen", "70000"}, {"admin_key", "short"}, {"warp", "on"}, {"cert_file", "/etc/passwd"}, {"usage_api", "yes"}} {
+	for _, bad := range [][2]string{{"domain", "1.2.3.4"}, {"domain", "a;rm -rf /"}, {"listen", "70000"}, {"admin_key", "short"}, {"warp", "bogus"}, {"cert_file", "/etc/passwd"}, {"usage_api", "yes"}} {
 		if _, err := ConfigSet(path, bad[0], bad[1]); err == nil {
 			t.Errorf("accepted %v", bad)
 		}
@@ -49,6 +49,24 @@ func TestConfigSetValidatesAndPreservesOtherKeys(t *testing.T) {
 	_, _ = ConfigSet(path, "warp", "off")
 	if v, _ := ConfigGet(path, "warp"); v != "off" {
 		t.Fatalf("warp off get = %q", v)
+	}
+	// ai 已取消（ADR-0033）：按 off 处理，旧键镜像为关闭
+	_, _ = ConfigSet(path, "warp", "all")
+	if v, err := ConfigSet(path, "warp", "ai"); err != nil || v != "off" {
+		t.Fatalf("ai 应按 off 处理: %q %v", v, err)
+	}
+	if v, _ := ConfigGet(path, "warp"); v != "off" {
+		t.Fatalf("warp ai get = %q", v)
+	}
+	b, _ = os.ReadFile(path)
+	m = nil
+	_ = json.Unmarshal(b, &m)
+	if m["warp_proxy"] != "" || m["warp_all"] != false {
+		t.Fatalf("ai 应镜像为关闭: %v", m)
+	}
+	// on 是 all 的别名
+	if v, err := ConfigSet(path, "warp", "on"); err != nil || v != "all" {
+		t.Fatalf("on: %q %v", v, err)
 	}
 }
 

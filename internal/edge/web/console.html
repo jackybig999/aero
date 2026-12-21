@@ -147,13 +147,14 @@
         <div class="panel-header"><h2>出站与路由</h2></div>
         <div class="dashboard-grid">
           <section class="card">
-            <div class="card-header"><div class="card-title"><h2>Cloudflare WARP 出站接管</h2></div><span class="badge" id="warpStatusBadge">检测中</span></div>
+            <div class="card-header"><div class="card-title"><h2>出站（Cloudflare WARP 接管）</h2></div><span class="badge" id="warpStatusBadge">检测中</span></div>
             <div class="card-body">
-              <div class="warp-safety-notice"><span>开启后，出站流量经本机已安装的官方 WARP 客户端转发，保护 VPS 真实 IP，避免被判送中或封禁。</span></div>
+              <div class="warp-safety-notice egress-degraded" id="egressBanner" hidden><span id="egressBannerText"></span></div>
+              <div class="warp-safety-notice"><span>两种模式：<b>关闭</b> = 用 VPS 自己的 IP 直连（速度最快，默认）；<b>接管</b> = 全部出站流量经本机官方 WARP 客户端转发，隐藏 VPS 的真实 IP。WARP 不通时节点会自动回落直连，网络不会中断，并在这里和日志里明显提示。</span></div>
               <div class="warp-controls">
                 <div class="switch-row">
-                  <label class="switch-label" for="warpToggle"><span>WARP 接管范围</span><small class="desc-text">仅 AI 场景：AI 服务经 WARP，其余直连；全部流量：所有出站经 WARP；关闭：全部直连</small></label>
-                  <select id="warpToggle" class="input-text" style="width:auto"><option value="off">关闭</option><option value="ai">仅 AI 场景</option><option value="all">全部流量</option></select>
+                  <label class="switch-label" for="warpToggle"><span>出站模式</span><small class="desc-text">关闭：VPS 的 IP 直连；接管：全部流量经 WARP（改动立即生效，已建立的连接不受影响）</small></label>
+                  <select id="warpToggle" class="input-text" style="width:auto"><option value="off">关闭（VPS 直连）</option><option value="all">接管（全部流量经 WARP）</option></select>
                 </div>
               </div>
               <p class="desc-text" id="warpHint">WARP 是插件：edge 只使用本机已安装的官方客户端（proxy 模式 127.0.0.1:40000），不安装、不配置它。</p>

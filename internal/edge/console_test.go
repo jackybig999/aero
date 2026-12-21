@@ -404,7 +404,7 @@ func TestConsoleAPI_WarpToggle(t *testing.T) {
 	defer srv.Close()
 
 	// 1. Enabling WARP when port 40000 is closed must return 400 Bad Request
-	req := httptest.NewRequest(http.MethodPost, "/console/api/warp/toggle", strings.NewReader(`{"enabled":true,"warp_all":false}`))
+	req := httptest.NewRequest(http.MethodPost, "/console/api/warp/toggle", strings.NewReader(`{"enabled":true,"warp_all":true}`))
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -412,6 +412,16 @@ func TestConsoleAPI_WarpToggle(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 Bad Request when port 40000 closed, got %d", rec.Code)
+	}
+
+	// 旧“仅 AI”（warp_all=false）已取消，按关闭处理：不需要代理在线，也不会接管
+	reqAI := httptest.NewRequest(http.MethodPost, "/console/api/warp/toggle", strings.NewReader(`{"enabled":true,"warp_all":false}`))
+	reqAI.Header.Set("Authorization", "Bearer "+tok)
+	reqAI.Header.Set("Content-Type", "application/json")
+	recAI := httptest.NewRecorder()
+	srv.ServeHTTP(recAI, reqAI)
+	if recAI.Code != http.StatusOK || strings.Contains(recAI.Body.String(), `"warp_enabled":true`) {
+		t.Errorf("legacy ai-only request should be treated as off: %d %s", recAI.Code, recAI.Body.String())
 	}
 
 	// 2. Disabling WARP

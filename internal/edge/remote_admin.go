@@ -136,6 +136,31 @@ func (a *remoteAdmin) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeAPIJSON(w, st)
+	case "GET /admin/v1/egress":
+		writeAPIJSON(w, a.s.egressView())
+	case "PUT /admin/v1/egress":
+		var req struct {
+			Final *string `json:"final"`
+		}
+		if !decodeStrict(w, r, &req) || req.Final == nil {
+			writeProblem(w, http.StatusBadRequest, "EDGE_BAD_REQUEST", "final is required")
+			return
+		}
+		known, reachable := a.s.egressTargetReachable(*req.Final)
+		if !known {
+			writeProblem(w, http.StatusBadRequest, "EDGE_BAD_REQUEST", "unknown outbound tag")
+			return
+		}
+		if !reachable {
+			writeProblem(w, http.StatusConflict, "EDGE_EGRESS_UNAVAILABLE", "outbound is not reachable")
+			return
+		}
+		if err := a.s.SetEgressFinal(*req.Final); err != nil {
+			log.Printf("[ADMIN] egress: %v", err)
+			writeProblem(w, http.StatusInternalServerError, "EDGE_INTERNAL", "internal error")
+			return
+		}
+		writeAPIJSON(w, a.s.egressView())
 	case "PUT /admin/v1/warp":
 		var req struct {
 			Enabled *bool `json:"enabled"`
@@ -145,7 +170,7 @@ func (a *remoteAdmin) serve(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusBadRequest, "EDGE_BAD_REQUEST", "enabled is required")
 			return
 		}
-		if *req.Enabled && !warpLocalProxyAvailable() {
+		if *req.Enabled && req.All && !a.s.takeoverReachable() { // 只有接管需要代理在线；enabled 而 all=false（旧“仅 AI”）按关闭处理
 			writeProblem(w, http.StatusConflict, "EDGE_WARP_UNAVAILABLE", "no local WARP proxy")
 			return
 		}
@@ -220,6 +245,7 @@ type remoteStatus struct {
 	FeedLastOK  int64         `json:"feed_last_ok"`
 	FeedRev     int64         `json:"feed_rev"`
 	Warp        warpState     `json:"warp"`
+	Egress      *egressView   `json:"egress,omitempty"` // 2.2.0 追加（ADR-0033）
 	Host        hostLoad      `json:"host"`
 }
 
@@ -279,6 +305,7 @@ func (s *Server) remoteStatus() remoteStatus {
 		Cert:      s.certInfo(),
 		Sessions:  sessionCounts{Active: total},
 		Warp:      s.warpState(),
+		Egress:    s.egressViewPtr(),
 	}
 	if s.connLimit != nil {
 		st.Sessions.Tunnels = s.connLimit.Active()
@@ -373,10 +400,18 @@ func (s *Server) reloadCert() (certInfo, error) {
 	return s.certInfo(), nil
 }
 
+// warpState 是旧 `status.warp` 字段（兼容期保留）：enabled/all 都表示“当前是接管”，available 是本机 40000 端口是否在线。
 func (s *Server) warpState() warpState {
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-	return warpState{Enabled: s.cfg.WarpProxy != "", All: s.cfg.WarpAll, Available: warpLocalProxyAvailable()}
+	take := s.egressView().takeover()
+	return warpState{Enabled: take, All: take, Available: warpLocalProxyAvailable()}
+}
+
+func (s *Server) egressViewPtr() *egressView {
+	if s.dialGuard == nil {
+		return nil
+	}
+	st := s.egressView()
+	return &st
 }
 
 func (s *Server) usageState() usageAPIState {

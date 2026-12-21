@@ -183,8 +183,14 @@ func TestRemoteAdminUsageToggle(t *testing.T) {
 
 func TestRemoteAdminWarpRestartAndRateLimit(t *testing.T) {
 	f := newRemoteFixture(t, nil)
-	if rec := f.do(http.MethodPut, "/admin/v1/warp", testAdminKey, map[string]bool{"enabled": true}); rec.Code != http.StatusConflict || problemCode(t, rec) != "EDGE_WARP_UNAVAILABLE" {
-		t.Fatalf("warp without local proxy: %d", rec.Code)
+	if rec := f.do(http.MethodPut, "/admin/v1/warp", testAdminKey, map[string]bool{"enabled": true, "all": true}); rec.Code != http.StatusConflict || problemCode(t, rec) != "EDGE_WARP_UNAVAILABLE" {
+		t.Fatalf("warp takeover without local proxy: %d", rec.Code)
+	}
+	// 旧“仅 AI”（enabled 而 all=false）按关闭处理：不需要代理在线，也不会接管
+	if rec := f.do(http.MethodPut, "/admin/v1/warp", testAdminKey, map[string]bool{"enabled": true}); rec.Code != http.StatusOK {
+		t.Fatalf("legacy ai-only request should be treated as off: %d %s", rec.Code, rec.Body.String())
+	} else if strings.Contains(rec.Body.String(), `"enabled":true`) {
+		t.Fatalf("旧 AI 模式不得接管: %s", rec.Body.String())
 	}
 	if rec := f.do(http.MethodPut, "/admin/v1/warp", testAdminKey, map[string]bool{"enabled": false}); rec.Code != http.StatusOK {
 		t.Fatalf("warp off: %d", rec.Code)

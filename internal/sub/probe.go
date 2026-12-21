@@ -749,8 +749,9 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 			"subscription": map[string]any{"admin_key_set": adminKeySet, "local_ok": st.Ready, "public_ok": st.Ready},
 			"nodes":        node(st.Ready, "HTTP/3 QUIC (原生单栈)"),
 			"warp":         st.Warp,
-			"log_tail": fmt.Sprintf("[Edge 诊断] %s · 运行 %d 秒 · 在线连接 %d · 活动隧道 %d · 监听端口 %v · 计量接口 %v · WARP %v",
-				st.Version, st.UptimeSec, st.Sessions.Active, st.Sessions.Tunnels, st.ListenPorts, st.UsageAPI, st.Warp.Enabled),
+			"egress":       st.Egress,
+			"log_tail": fmt.Sprintf("[Edge 诊断] %s · 运行 %d 秒 · 在线连接 %d · 活动隧道 %d · 监听端口 %v · 计量接口 %v · WARP接管 %v%s",
+				st.Version, st.UptimeSec, st.Sessions.Active, st.Sessions.Tunnels, st.ListenPorts, st.UsageAPI, st.Warp.Enabled, egressDegradedNote(st.Egress)),
 		}
 	} else {
 		// 3. 管理接口不可用：只做公开的 TLS 证书探测（不发送任何密钥），如实报告
@@ -1664,4 +1665,12 @@ func sanitizeGeoText(s string) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// egressDegradedNote 返回追加到诊断日志末尾的降级提示；节点没有 egress 字段（旧版本）或出站健康时为空。
+func egressDegradedNote(e *edgeEgressState) string {
+	if e == nil || e.Healthy {
+		return ""
+	}
+	return fmt.Sprintf(" · ⚠ 出站已降级（默认出站 %q 不通，节点正在用 VPS 自己的 IP 直连）", e.Final)
 }

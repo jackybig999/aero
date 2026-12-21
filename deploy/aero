@@ -104,6 +104,22 @@ cmd_cert() {
   ok "证书已签发到 $ACME_HOME/${d}_ecc/（默认目录，edge 自动发现）"
 }
 
+# WARP 客户端连通性（edge 不执行第三方命令，这类探测只在本脚本里做；ADR-0033）
+# 先把输出存进变量再 grep：pipefail 下 `cmd | grep -q` 会因 SIGPIPE 误判
+warp_client_connected() {
+  command -v warp-cli >/dev/null || return 1
+  local out; out=$(warp-cli --accept-tos status 2>/dev/null || true)
+  grep -qiE 'status update:[[:space:]]*connected' <<<"$out"   # "Disconnected" 不匹配
+}
+# 接管会用到的出站地址：优先 tag 为 warp 的 socks 出站（与 edge 的选择一致），没有则官方默认 127.0.0.1:40000
+warp_target_addr() {
+  local show addr; show=$("$EDGE" egress -config "$CONFIG" show 2>/dev/null || true)
+  addr=$(awk '$1=="outbound" && $2=="warp" && $3=="socks"{print $4; exit}' <<<"$show")
+  [[ -n "$addr" ]] || addr=$(awk '$1=="outbound" && $3=="socks"{print $4; exit}' <<<"$show")
+  echo "${addr:-127.0.0.1:40000}"
+}
+warp_port_open() { local a; a=$(warp_target_addr); (exec 3<>"/dev/tcp/${a%:*}/${a##*:}") 2>/dev/null; }
+
 warp_status() {
   if command -v warp-cli >/dev/null; then
     echo " WARP 客户端: 已安装（$(warp-cli --version 2>/dev/null)）"
@@ -111,8 +127,28 @@ warp_status() {
   else
     echo " WARP 客户端: 未安装"
   fi
-  echo " edge 使用 WARP: $(cfg_get warp)（off=不用，ai=仅 AI 场景，all=全部流量）"
+  local w; w=$(cfg_get warp)
+  echo " edge 出站: $([[ "$w" == all ]] && echo '接管（全部流量经本机 SOCKS 出站，通常是 WARP）' || echo '关闭（VPS 的 IP 直连）')"
+  "$EDGE" egress -config "$CONFIG" show 2>/dev/null | sed 's/^/ /' || true
+  if [[ "$w" == all ]]; then
+    if ! warp_port_open; then
+      warn "WARN: 本机 $(warp_target_addr) 连不上——edge 正在回落到 VPS 直连（出口是 VPS 自己的 IP），请检查 WARP 客户端"
+    elif ! warp_client_connected; then
+      warn "WARN: warp-cli 状态不是已连接——edge 的端到端探测会发现并回落直连，请检查 warp-cli status"
+    fi
+  fi
+  "$EDGE" check -config "$CONFIG" 2>/dev/null | grep -i 'egress' | sed 's/^/ /' || true
 }
+
+# aero warp on：先确认 40000 端口可连且 warp-cli 已连接，再写配置；改动在 ≤5 秒内热加载，不重启服务
+warp_on() {
+  need_root
+  command -v warp-cli >/dev/null || { err "没有安装 WARP 官方客户端：先执行 aero warp install"; return 1; }
+  warp_port_open || { err "$(warp_target_addr) 连不上：确认官方客户端在 proxy 模式并监听该端口（warp-cli --accept-tos mode proxy; warp-cli --accept-tos proxy port 40000）"; return 1; }
+  warp_client_connected || { err "warp-cli 状态不是已连接：先执行 warp-cli --accept-tos connect"; return 1; }
+  cfg_set warp all && ok "edge 出站: 接管（全部流量经 WARP），≤5 秒生效；WARP 不通时会自动回落 VPS 直连并告警"
+}
+warp_off() { need_root; cfg_set warp off && ok "edge 出站: 关闭（VPS 的 IP 直连），≤5 秒生效"; }
 
 warp_install() {
   need_root
@@ -140,14 +176,14 @@ warp_install() {
   warp-cli --accept-tos connect >/dev/null
   sleep 5
   warp-cli --accept-tos status | head -2
-  ok "WARP 已安装（代理模式）。启用：aero warp ai 或 aero warp all"
+  ok "WARP 已安装（代理模式）。接管全部流量：aero warp on；关闭：aero warp off"
 }
 
 warp_uninstall() {
   need_root
   command -v warp-cli >/dev/null || { ok "WARP 未安装"; return 0; }
   confirm "卸载 WARP（只移除 aero 安装时新增的软件包与官方源）?" || return 1
-  if [[ "$(cfg_get warp)" != off ]]; then cfg_set warp off; check_and_restart || true; fi
+  if [[ "$(cfg_get warp)" != off ]]; then cfg_set warp off; fi
   warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
   systemctl stop warp-svc 2>/dev/null || true   # 停止服务，让它撤销自己的策略路由
   if [[ -s "$WARP_STATE" ]]; then
@@ -170,8 +206,10 @@ cmd_warp() {
     status) warp_status ;;
     install) warp_install ;;
     uninstall) warp_uninstall ;;
-    off|ai|all) need_root; cfg_set warp "$1" && ok "edge 使用 WARP: $1"; check_and_restart ;;
-    *) err "用法: aero warp [status|install|uninstall|off|ai|all]"; return 2 ;;
+    on|all) warp_on ;;
+    off) warp_off ;;
+    ai) warn "“仅 AI 场景”已取消（只有 关闭 / 接管 两种）；按 off 处理"; warp_off ;;
+    *) err "用法: aero warp [status|install|uninstall|on|off]"; return 2 ;;
   esac
 }
 
@@ -269,7 +307,7 @@ cmd_setup() {
   echo -e "${C}== 3/7 WARP（可选）${N}"
   if command -v warp-cli >/dev/null || confirm "是否安装官方 WARP（用于保护出口 IP，可稍后用 aero warp install）?"; then
     warp_install || true
-    if command -v warp-cli >/dev/null && confirm "让 edge 使用 WARP（仅 AI 场景）?"; then cfg_set warp ai; fi
+    if command -v warp-cli >/dev/null && confirm "让 edge 使用 WARP（接管全部流量；WARP 不通时会自动回落直连）?"; then warp_on || true; fi
   fi
   echo -e "${C}== 4/7 端口${N}"
   [[ -n "$(cfg_get listen)" ]] || cfg_set listen 443
@@ -413,18 +451,16 @@ menu_warp() {
     warp_status
     echo
     menu_item 1 "安装 WARP（官方源，代理模式）"
-    menu_item 2 "edge 使用 WARP：仅 AI 场景"
-    menu_item 3 "edge 使用 WARP：全部流量"
-    menu_item 4 "edge 不使用 WARP"
-    menu_item 5 "卸载 WARP"
+    menu_item 2 "edge 使用 WARP：接管全部流量"
+    menu_item 3 "edge 不使用 WARP（VPS 的 IP 直连）"
+    menu_item 4 "卸载 WARP"
     menu_item 0 "返回上级"
-    read -r -p "请选择 [0-5]: " c </dev/tty || return 0
+    read -r -p "请选择 [0-4]: " c </dev/tty || return 0
     case "$c" in
       1) menu_run warp install ;;
-      2) menu_run warp ai ;;
-      3) menu_run warp all ;;
-      4) menu_run warp off ;;
-      5) menu_run warp uninstall ;;
+      2) menu_run warp on ;;
+      3) menu_run warp off ;;
+      4) menu_run warp uninstall ;;
       0|q|"") return 0 ;;
       *) warn "无效选择: $c" ;;
     esac
@@ -598,8 +634,8 @@ usage() {
   check              检查（全部通过才可重启）
   domain [域名]      设置节点域名
   cert               检查证书；没有时可选安装 acme.sh 并签发（默认目录）
-  warp [status|install|uninstall|off|ai|all]
-                     WARP 官方客户端（可选插件）与 edge 使用开关
+  warp [status|install|uninstall|on|off]
+                     WARP 官方客户端（可选插件）与 edge 出站开关：on=接管全部流量（WARP 不通自动回落直连并告警），off=VPS 直连
   port [端口]        主端口（默认 443，被占用时自动轮试）
   tunnel [on|off]    全局隧道 CONNECT-IP（关闭后不建 TUN、不改宿主，只提供 TCP/UDP 代理）
   cc [lossy|cubic]   拥塞控制：lossy（默认）对随机丢包不敏感，适合长距离、有丢包的链路；cubic 为上游行为，用于回退

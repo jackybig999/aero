@@ -1797,28 +1797,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return err
 }
 
-// SetWarpEgress 打开或关闭 WARP 出口插件（经本机官方客户端 SOCKS5 代理），立即生效并持久化到配置文件。
-// edge 只使用、不安装 WARP（ADR-0012 第 6 条）。
-func (s *Server) SetWarpEgress(enabled, all bool) error {
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-	cfg := s.cfg
-	if enabled {
-		cfg.WarpProxy, cfg.WarpAll = warpLocalProxy, all
-	} else {
-		cfg.WarpProxy, cfg.WarpAll = "", false
-	}
-	if err := persistServerConfig(cfg.ConfigPath, map[string]any{"warp_proxy": cfg.WarpProxy, "warp_all": cfg.WarpAll}); err != nil {
-		return fmt.Errorf("persist WARP setting: %w", err)
-	}
-	s.cfg.WarpProxy, s.cfg.WarpAll = cfg.WarpProxy, cfg.WarpAll
-	if s.dialGuard != nil {
-		s.dialGuard.SetWarpProxy(cfg.WarpProxy, cfg.WarpAll)
-	}
-	log.Printf("[WARP] egress plugin %s (all=%v)", map[bool]string{true: "enabled", false: "disabled"}[enabled], cfg.WarpAll)
-	return nil
-}
-
 // newHTTPServer 构造 TCP/443 的 HTTP 服务（伪装页、订阅、控制台、geodata）。
 // 超时：ReadHeaderTimeout 同时限制 TLS 握手；ReadTimeout 限制整个请求（含请求体）的读取，这里的请求都很小；
 // IdleTimeout 限制 keep-alive 空闲连接——不设的话，完成一次请求后挂着不动的连接会永久占用 fd 与 goroutine。

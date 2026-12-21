@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -251,10 +250,7 @@ func (e *PurityEngine) executeProbe(ctx context.Context) *PurityReport {
 		LastProbeAt: start,
 	}
 
-	// Check if warp-cli is installed
-	if _, err := exec.LookPath("warp-cli"); err == nil {
-		r.WARPInstalled = true
-	}
+	// WARPInstalled 只由“本机代理端口在线”判定（probeWARPLocal）：edge 不执行任何第三方命令（ADR-0033；warp-cli 状态探测在 deploy/aero 脚本里）。
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex

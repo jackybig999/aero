@@ -1506,7 +1506,7 @@ async function loadAeroDiagnose(vpsId, force = false) {
 
     // 9. IP Purity & WARP Protection
     renderPurityInfo(diag.purity);
-    renderAeroWarpMode(diag.warp);
+    renderAeroWarpMode(diag.warp, diag.egress);
   } catch (e) {
     if (statusEl) statusEl.textContent = `诊断失败: ${e.message}`;
   }
@@ -1570,24 +1570,38 @@ function renderPurityInfo(purity) {
   pDetails.textContent = `${ipCountryStr} · ${ytStr}${mismatchStr} · ${nativeGemStr} · ${warpGemStr}`;
 }
 
-// WARP 规则接管开关（C13 PUT /admin/v1/warp）。WARP 客户端在节点上用 `aero warp install` 安装，中台不安装。
+// 出站模式开关（C13 PUT /admin/v1/warp，2.2.0 起是兼容别名）：off=VPS 的 IP 直连，all=接管（全部流量经 WARP）。
+// WARP 客户端在节点上用 `aero warp install` 安装，中台不安装。
 async function setAeroWarpMode(mode) {
   if (!currentAeroVpsId) return alert('请先在上方下拉框选择目标 VPS 主机！');
   try {
     const st = await apiCall(`/aero/vps/${currentAeroVpsId}/warp/`, { method: 'PUT', body: JSON.stringify({ mode }) });
-    alert(`WARP 规则接管已设为：${({off:'关闭',ai:'仅 AI 场景',all:'全部流量'})[mode]}`);
+    alert(`出站模式已设为：${({off:'关闭（VPS 的 IP 直连）',all:'接管（全部流量经 WARP）'})[mode]}`);
     renderAeroWarpMode(st);
+    loadAeroDiagnose(currentAeroVpsId);
   } catch (e) {
     alert(`切换失败: ${e.message}`);
     loadAeroDiagnose(currentAeroVpsId);
   }
 }
 
-function renderAeroWarpMode(st) {
+// st = C13 的 warp 状态（enabled 即“当前是接管”）；egress = 2.2.0 起节点才有的出站状态（只读显示）。
+function renderAeroWarpMode(st, egress) {
   const sel = $('aeroWarpMode');
-  if (!sel || !st) return;
-  sel.value = !st.enabled ? 'off' : (st.all ? 'all' : 'ai');
-  sel.title = st.available ? '节点 WARP 代理可用' : '节点未检测到 WARP 代理：请在节点上执行 aero warp install';
+  if (sel && st) {
+    sel.value = st.enabled ? 'all' : 'off';
+    sel.title = st.available ? '节点 WARP 代理可用' : '节点未检测到 WARP 代理：请在节点上执行 aero warp install';
+  }
+  const alertEl = $('aeroEgressAlert');
+  if (!alertEl) return;
+  if (egress && egress.healthy === false) {
+    const mins = egress.degraded_since > 0 ? Math.max(0, Math.floor((Date.now() / 1000 - egress.degraded_since) / 60)) : 0;
+    alertEl.innerHTML = `<span class="tag tag-red" title="节点日志里有 [EGRESS] degraded；节点上执行 aero warp status 查看">⚠ 出站已降级：WARP 不通，节点正在用 VPS 自己的 IP 直连${mins > 0 ? `（已 ${mins} 分钟）` : ''}</span>`;
+  } else if (egress && egress.config_error) {
+    alertEl.innerHTML = '<span class="tag tag-amber" title="节点上的 egress.json 无效，沿用上一份可用配置">⚠ 出站配置文件无效</span>';
+  } else {
+    alertEl.innerHTML = '';
+  }
 }
 
 async function checkAeroPurity() {

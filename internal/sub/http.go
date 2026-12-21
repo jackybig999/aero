@@ -786,7 +786,7 @@ func (h *AeroHandler) BroadcastSubs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"code": 0, "message": "broadcasted successfully"})
 }
 
-// SetWarp 切换节点的 WARP 规则接管（off、ai、all），经 C13；WARP 客户端由节点上的 aero warp install 安装。
+// SetWarp 切换节点的出站模式（off=VPS 直连、all=接管），经 C13；WARP 客户端由节点上的 aero warp install 安装。旧的 ai 档已取消。
 func (h *AeroHandler) SetWarp(w http.ResponseWriter, r *http.Request) {
 	id, err := parseVPSID(r)
 	if err != nil {
@@ -796,8 +796,8 @@ func (h *AeroHandler) SetWarp(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Mode string `json:"mode"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || (req.Mode != "off" && req.Mode != "ai" && req.Mode != "all") {
-		writeJSON(w, 422, errResp(1002, "mode must be off, ai or all"))
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || (req.Mode != "off" && req.Mode != "all") {
+		writeJSON(w, 422, errResp(1002, "mode must be off or all (the \"ai\" mode was removed)"))
 		return
 	}
 	st, err := h.svc.SetWarp(r.Context(), id, req.Mode)

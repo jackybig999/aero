@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -230,5 +231,42 @@ func TestRefreshEndpointAndUsageToggleViaC13(t *testing.T) {
 	}
 	if _, err := (&VPSService{eps: eps}).RefreshEndpoint(ctx, 12345); err == nil {
 		t.Fatal("unknown vps accepted")
+	}
+}
+
+// 中台只读显示节点出站状态（ADR-0033）：2.2.0 节点的 status.egress 能解析；旧节点没有这个字段时为 nil，不影响其他字段。
+func TestEdgeRemoteStatusEgressParsing(t *testing.T) {
+	var st edgeRemoteStatus
+	body := `{"version":"2.2.0","ready":true,"warp":{"enabled":true,"all":true,"available":true},
+	  "egress":{"final":"warp","active":"direct","healthy":false,"degraded_since":1800000000,"last_error":"upstream connect failed","source":"file","config_error":"","outbounds":[{"tag":"direct","type":"direct"},{"tag":"warp","type":"socks","server":"127.0.0.1","server_port":40000}]}}`
+	if err := json.Unmarshal([]byte(body), &st); err != nil || st.Egress == nil || st.Egress.Healthy || st.Egress.Final != "warp" || st.Egress.Active != "direct" || st.Egress.DegradedSince != 1800000000 {
+		t.Fatalf("解析失败: %+v %v", st.Egress, err)
+	}
+	var old edgeRemoteStatus
+	if err := json.Unmarshal([]byte(`{"version":"2.1.5","ready":true,"warp":{"enabled":false,"all":false,"available":true}}`), &old); err != nil || old.Egress != nil || !old.Ready {
+		t.Fatalf("旧节点没有 egress 字段应为 nil: %+v %v", old.Egress, err)
+	}
+}
+
+func TestEgressDegradedNote(t *testing.T) {
+	if egressDegradedNote(nil) != "" || egressDegradedNote(&edgeEgressState{Final: "warp", Healthy: true}) != "" {
+		t.Fatal("没有 egress 或健康时不应有提示")
+	}
+	if n := egressDegradedNote(&edgeEgressState{Final: "warp", Healthy: false}); !strings.Contains(n, "降级") || !strings.Contains(n, "VPS 自己的 IP") {
+		t.Fatalf("降级提示不对: %q", n)
+	}
+}
+
+// 旧的 ai 档已取消：中台接口拒绝（422），只接受 off / all。
+func TestSetWarpHandlerRejectsAIMode(t *testing.T) {
+	h := &AeroHandler{}
+	for _, mode := range []string{"ai", "", "bogus"} {
+		r := httptest.NewRequest(http.MethodPut, "/api/v1/aero/vps/1/warp/", strings.NewReader(`{"mode":"`+mode+`"}`))
+		r.SetPathValue("id", "1")
+		w := httptest.NewRecorder()
+		h.SetWarp(w, r)
+		if w.Code != 422 {
+			t.Errorf("mode=%q: status=%d, want 422", mode, w.Code)
+		}
 	}
 }

@@ -5,14 +5,11 @@ package edge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -210,45 +207,6 @@ func TestDialGuard_ConcurrentSetWarpProxy_RaceFree(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-}
-
-// WARP 开关持久化（ADR-0012 第 6 条）：开启写入 warp_proxy/warp_all，关闭显式写空，重启后保持。
-func TestSetWarpEgressPersists(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "edge.json")
-	if err := os.WriteFile(path, []byte(`{"domain":"n.example","listen":":2083"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := &Server{cfg: ServerConfig{ConfigPath: path, Domain: "n.example", Listen: ":2083"}, dialGuard: NewDialGuard(4)}
-	defer s.dialGuard.Close()
-	read := func() map[string]any {
-		var m map[string]any
-		b, err := os.ReadFile(path)
-		if err == nil {
-			err = json.Unmarshal(b, &m)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m
-	}
-	if err := s.SetWarpEgress(true, false); err != nil {
-		t.Fatal(err)
-	}
-	if m := read(); m["warp_proxy"] != warpLocalProxy || m["warp_all"] != false || m["listen"] != ":2083" {
-		t.Fatalf("after enable: %v", m)
-	}
-	if proxy, all, enabled, _ := s.dialGuard.GetWarpStatus(); !enabled || proxy != warpLocalProxy || all {
-		t.Fatalf("dial guard not updated: proxy=%q all=%v enabled=%v", proxy, all, enabled)
-	}
-	if err := s.SetWarpEgress(false, true); err != nil {
-		t.Fatal(err)
-	}
-	if m := read(); m["warp_proxy"] != "" || m["warp_all"] != false {
-		t.Fatalf("after disable: %v", m)
-	}
-	if _, _, enabled, _ := s.dialGuard.GetWarpStatus(); enabled {
-		t.Fatal("dial guard still routes via WARP after disable")
-	}
 }
 
 // edge 不再安装或卸载 WARP：旧接口返回 410 与操作说明。

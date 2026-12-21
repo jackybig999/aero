@@ -243,8 +243,9 @@ type edgeRemoteStatus struct {
 		Active  int   `json:"active"`
 		Tunnels int64 `json:"tunnels"`
 	} `json:"sessions"`
-	UsageAPI bool          `json:"usage_api"`
-	Warp     edgeWarpState `json:"warp"`
+	UsageAPI bool             `json:"usage_api"`
+	Warp     edgeWarpState    `json:"warp"`
+	Egress   *edgeEgressState `json:"egress,omitempty"` // 2.2.0 起的节点才有（ADR-0033）；旧节点为 nil
 	Host     struct {
 		CPUPercent float64 `json:"cpu_percent"`
 		Load1      float64 `json:"load1"`
@@ -266,6 +267,17 @@ type edgeWarpState struct {
 	Enabled   bool `json:"enabled"`
 	All       bool `json:"all"`
 	Available bool `json:"available"`
+}
+
+// edgeEgressState 是节点 C13 `status.egress` 的只读副本（中台只读显示，不做 SSH 探测）。不含凭据与目标地址。
+type edgeEgressState struct {
+	Final         string `json:"final"`
+	Active        string `json:"active"`
+	Healthy       bool   `json:"healthy"`
+	DegradedSince int64  `json:"degraded_since"`
+	LastError     string `json:"last_error"`
+	Source        string `json:"source"`
+	ConfigError   string `json:"config_error"`
 }
 
 type edgeUsageState struct {
@@ -432,7 +444,8 @@ func (s *VPSService) SetUsageAPI(ctx context.Context, vpsID uint64, enabled bool
 	return us.Enabled, s.eps.SetMeteringKey(vpsID, us.MeteringKey)
 }
 
-// SetWarp 切换节点 WARP 规则接管（C13 PUT /admin/v1/warp）：off 关闭，ai 仅 AI 场景，all 全部流量。
+// SetWarp 切换节点出站模式（C13 PUT /admin/v1/warp，2.2.0 起是兼容别名）：off 关闭（VPS 的 IP 直连），all 接管（全部流量经 WARP）。
+// 旧的 ai 档已取消（ADR-0033），由调用方拒绝。
 func (s *VPSService) SetWarp(ctx context.Context, vpsID uint64, mode string) (edgeWarpState, error) {
 	ep, err := s.endpointFor(vpsID)
 	if err != nil {

@@ -562,11 +562,20 @@ func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request)
 		vpsMetrics, _ = collectPlatformMetrics(nil)
 	}
 
-	// WARP Status
+	// 出站状态（兼容期：旧 `warp` 块保留，数据来自 egress；ADR-0033）
+	var egress *egressView
 	var warpProxy string
-	var warpAll, warpEnabled, warpHealthy bool
-	if h.dialGuard != nil {
-		warpProxy, warpAll, warpEnabled, warpHealthy = h.dialGuard.GetWarpStatus()
+	var warpTakeover, warpHealthy bool
+	if h.server != nil && h.server.dialGuard != nil {
+		v := h.server.egressView()
+		egress = &v
+		warpTakeover, warpHealthy = v.takeover(), v.Healthy
+		for _, ob := range v.Outbounds {
+			if ob.Type == egressTypeSocks {
+				warpProxy = net.JoinHostPort(ob.Server, strconv.Itoa(ob.ServerPort))
+				break
+			}
+		}
 	}
 
 	// 管理员订阅 URL（免端口）：仅在已鉴权的控制台返回，未初始化账号时为空。
@@ -609,16 +618,17 @@ func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request)
 			"expire_at":           int64(0),
 			"traffic_limit_bytes": int64(0),
 		},
-		"warp": map[string]any{
-			"installed":        warpEnabled || warpLocalProxyAvailable(), // 只读状态：本机官方客户端 proxy 模式端口是否在线
-			"running":          warpEnabled,
-			"active":           warpEnabled,
+		"warp": map[string]any{ // 兼容旧前端（Deprecated）：新前端读 egress
+			"installed":        warpTakeover || warpLocalProxyAvailable(), // 只读状态：本机官方客户端 proxy 模式端口是否在线
+			"running":          warpTakeover,
+			"active":           warpTakeover,
 			"proxy_addr":       warpProxy,
-			"warp_all":         warpAll,
-			"smart_routing":    warpEnabled && !warpAll,
+			"warp_all":         warpTakeover,
+			"smart_routing":    false,
 			"healthy":          warpHealthy,
 			"update_available": false,
 		},
+		"egress": egress,
 		"geodata": func() map[string]any {
 			if h.server != nil && h.server.geoHandler != nil {
 				rulesCount, lastUpdate, etag := h.server.geoHandler.GetStatus()
@@ -724,17 +734,17 @@ func (h *ConsoleHandler) handleAPIWarpToggle(w http.ResponseWriter, r *http.Requ
 	}
 
 	if req.Enabled != nil {
-		if *req.Enabled && !warpLocalProxyAvailable() {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"ok":false,"error":"WARP local proxy 127.0.0.1:40000 is not active; install and start the official client in proxy mode first."}`))
-			return
-		}
 		warpAll := true
 		if req.WarpAll != nil {
 			warpAll = *req.WarpAll
 		} else if req.CamelAll != nil {
 			warpAll = *req.CamelAll
+		}
+		if *req.Enabled && warpAll && h.server != nil && h.server.dialGuard != nil && !h.server.takeoverReachable() {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"the WARP local proxy is not reachable; install and start the official client in proxy mode first (aero warp install)."}`))
+			return
 		}
 		if h.server == nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -752,16 +762,23 @@ func (h *ConsoleHandler) handleAPIWarpToggle(w http.ResponseWriter, r *http.Requ
 	}
 
 	var proxy string
-	var all, enabled, healthy bool
-	if h.dialGuard != nil {
-		proxy, all, enabled, healthy = h.dialGuard.GetWarpStatus()
+	var take, healthy bool
+	if h.server != nil && h.server.dialGuard != nil {
+		v := h.server.egressView()
+		take, healthy = v.takeover(), v.Healthy
+		for _, ob := range v.Outbounds {
+			if ob.Type == egressTypeSocks {
+				proxy = net.JoinHostPort(ob.Server, strconv.Itoa(ob.ServerPort))
+				break
+			}
+		}
 	}
 
-	writeJSON(w, map[string]any{
+	writeJSON(w, map[string]any{ // Deprecated 别名（ADR-0033）：warp_enabled 与 warp_all 都表示“当前是接管”
 		"ok":           true,
-		"warp_enabled": enabled,
+		"warp_enabled": take,
 		"warp_proxy":   proxy,
-		"warp_all":     all,
+		"warp_all":     take,
 		"warp_healthy": healthy,
 	})
 }

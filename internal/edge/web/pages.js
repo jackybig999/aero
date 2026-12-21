@@ -10,6 +10,7 @@
 
   const ERR_TEXT = {
     EDGE_WARP_UNAVAILABLE: '本机没有可用的 WARP 代理：先在节点上执行 aero warp install',
+    EDGE_EGRESS_UNAVAILABLE: '该出站当前连不上：确认本机 WARP 客户端在 proxy 模式并已连接（节点上执行 aero warp status）',
     EDGE_RATE_LIMITED: '操作太频繁，请稍后再试',
     EDGE_UPSTREAM_FAILED: '上游全部获取失败，现有名单保持不变',
     EDGE_PAYLOAD_TOO_LARGE: '内容超过 256 KiB',
@@ -57,29 +58,55 @@
     async loadWarp() {
       try {
         const st = await api('/admin/v1/status');
-        this.renderWarp(st.warp);
+        this.egress = st.egress || null;
+        this.renderWarp(st.egress, st.warp);
       } catch (e) { $('warpStatusBadge').textContent = '读取失败'; }
     },
-    renderWarp(w) {
+    // e = status.egress（2.2.0）；w = status.warp（兼容旧节点：没有 egress 时退回它）
+    renderWarp(e, w) {
       const badge = $('warpStatusBadge');
-      badge.textContent = w.enabled ? (w.all ? '已接管：全部流量' : '已接管：仅 AI 场景') : (w.available ? '可用，未开启' : '本机没有 WARP');
-      badge.className = `badge ${w.enabled ? (w.available ? 'badge-success' : 'badge-danger') : (w.available ? 'badge-warning' : '')}`;
+      const banner = $('egressBanner');
+      const available = !!(w && w.available);
+      const take = e ? (e.outbounds.find((o) => o.tag === e.final) || {}).type === 'socks' : !!(w && w.enabled);
+      let text;
+      let cls;
+      if (e && take && !e.healthy) { text = '已降级：WARP 不通，正在用 VPS 的 IP 直连'; cls = 'badge-danger'; }
+      else if (take) { text = '接管：全部流量经 WARP'; cls = 'badge-success'; }
+      else { text = '关闭：VPS 的 IP 直连'; cls = available ? 'badge-warning' : ''; }
+      badge.textContent = text;
+      badge.className = `badge ${cls}`;
+      const lines = [];
+      if (e && take && !e.healthy) {
+        const since = e.degraded_since > 0 ? `，已持续 ${window.AeroLogic.fmtDuration(Math.floor(Date.now() / 1000) - e.degraded_since)}` : '';
+        lines.push(`出站已降级${since}：默认出站“${e.final}”不通（${e.last_error || '未知原因'}），新连接正在用这台 VPS 自己的 IP 出去，目标站点能看到数据中心 IP。请检查 WARP 客户端（节点上执行 aero warp status）；恢复后会自动切回。`);
+      }
+      if (e && e.config_error) lines.push(`出站配置文件 egress.json 无效，节点沿用上一份可用配置：${e.config_error}`);
+      banner.hidden = lines.length === 0;
+      $('egressBannerText').textContent = lines.join(' ');
       const sel = $('warpToggle');
-      if (document.activeElement !== sel) sel.value = !w.enabled ? 'off' : (w.all ? 'all' : 'ai');
-      sel.querySelectorAll('option').forEach((o) => { o.disabled = o.value !== 'off' && !w.available; });
-      $('warpHint').textContent = w.available
+      if (document.activeElement !== sel) sel.value = take ? 'all' : 'off';
+      sel.querySelectorAll('option').forEach((o) => { o.disabled = o.value === 'all' && !take && !available; });
+      $('warpHint').textContent = available
         ? 'WARP 是插件：edge 只使用本机已安装的官方客户端（proxy 模式 127.0.0.1:40000），不安装、不配置它。'
         : '本机没有检测到可用的 WARP 代理：先在节点上执行 aero warp install 安装官方客户端，这里才能开启。';
     },
     async setWarp() {
       const mode = $('warpToggle').value;
+      const e = this.egress;
+      const json = { method: 'PUT', headers: { 'Content-Type': 'application/json' } };
       try {
-        const w = await api('/admin/v1/warp', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: mode !== 'off', all: mode === 'all' }) });
-        this.renderWarp(w);
-        C.showToast({ off: 'WARP 接管已关闭（全部直连）', ai: 'WARP 接管：仅 AI 场景', all: 'WARP 接管：全部流量' }[mode]);
+        const direct = e && (e.outbounds.find((o) => o.type === 'direct') || {}).tag;
+        const socks = e && (e.outbounds.find((o) => o.type === 'socks') || {}).tag;
+        if (e && (mode === 'off' ? direct : socks)) {
+          await api('/admin/v1/egress', { ...json, body: JSON.stringify({ final: mode === 'off' ? direct : socks }) });
+        } else { // 还没有代理出站：用兼容接口按官方默认地址新增
+          await api('/admin/v1/warp', { ...json, body: JSON.stringify({ enabled: mode !== 'off', all: mode === 'all' }) });
+        }
+        C.showToast(mode === 'off' ? '出站已设为关闭（VPS 的 IP 直连）' : '出站已设为接管（全部流量经 WARP）');
+        await this.loadWarp();
         document.dispatchEvent(new CustomEvent('aero:refresh-overview'));
-      } catch (e) {
-        C.showToast(e.message);
+      } catch (err) {
+        C.showToast(err.message);
         this.loadWarp();
       }
     },

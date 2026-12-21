@@ -214,6 +214,11 @@ eq('cert expired', L.collectAlerts({ status: { ...okStatus, cert: { not_after: n
 eq('cert 10 days', texts(L.collectAlerts({ status: { ...okStatus, cert: { not_after: now + 10 * 86400, days_left: 10 } }, now })), ['warn:settings']);
 eq('no cert', texts(L.collectAlerts({ status: { ...okStatus, cert: { not_after: 0, days_left: 0 } }, now })), ['bad:settings']);
 eq('warp on but unavailable', texts(L.collectAlerts({ status: { ...okStatus, warp: { enabled: true, all: false, available: false } }, now })), ['bad:egress']);
+eq('egress degraded', texts(L.collectAlerts({ status: { ...okStatus, egress: { final: 'warp', healthy: false, degraded_since: now - 120, last_error: 'upstream connect failed' } }, now })), ['bad:egress']);
+eq('egress degraded text mentions duration and VPS IP', L.collectAlerts({ status: { ...okStatus, egress: { final: 'warp', healthy: false, degraded_since: now - 120, last_error: 'x' } }, now })[0].text.includes('VPS 自己的 IP'), true);
+eq('egress healthy: no alert', L.collectAlerts({ status: { ...okStatus, egress: { final: 'warp', healthy: true, degraded_since: 0, last_error: '' } }, now }), []);
+eq('egress config error', texts(L.collectAlerts({ status: { ...okStatus, egress: { final: 'direct', healthy: true, config_error: 'bad json' } }, now })), ['warn:egress']);
+eq('egress present: legacy warp field ignored', L.collectAlerts({ status: { ...okStatus, egress: { final: 'direct', healthy: true }, warp: { enabled: true, all: true, available: false } }, now }), []);
 eq('disk 95%', texts(L.collectAlerts({ status: { ...okStatus, host: { disk_total: 100, disk_used: 95, mem_total: 100, mem_used: 10 } }, now })), ['bad:undefined']);
 eq('feed stalled', texts(L.collectAlerts({ status: { ...okStatus, feed_enabled: true, feed_last_ok: now - 3600 }, now })), ['warn:undefined']);
 eq('feed never ok right after start: no alarm yet', L.collectAlerts({ status: { ...okStatus, feed_enabled: true, feed_last_ok: 0, uptime_sec: 30 }, now }), []);

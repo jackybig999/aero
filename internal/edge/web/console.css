@@ -88,6 +88,8 @@ body {
   color: var(--text); font-size: 0.8rem; line-height: 1.4;
 }
 .warp-safety-notice svg { flex-shrink: 0; stroke: var(--mint); }
+.warp-safety-notice.egress-degraded { background: var(--red-soft); border-color: var(--red-line); }
+.warp-safety-notice.egress-degraded svg { stroke: var(--red); }
 .warp-controls { display: flex; flex-direction: column; gap: 14px; }
 .warp-controls .switch-row { justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 0; border: 0; cursor: default; }
 .warp-controls select { min-width: 8.5rem; }

@@ -103,15 +103,12 @@ func configSetLocked(path, key, value string) (string, error) {
 			return "", fmt.Errorf("admin key must be %d-128 characters of [A-Za-z0-9_-]", minAdminKeyLen)
 		}
 		m["admin_key"] = value
-	case "warp": // off | ai | all：只使用本机官方 WARP 客户端的代理，edge 不安装 WARP
-		switch value {
-		case "off":
-			m["warp_proxy"], m["warp_all"] = "", false
-		case "ai", "all":
-			m["warp_proxy"], m["warp_all"] = warpLocalProxy, value == "all"
-		default:
-			return "", fmt.Errorf("warp must be off, ai or all")
+	case "warp": // off | all（on）；ai 已取消，按 off 处理（ADR-0033）。只使用本机官方 WARP 客户端的代理，edge 不安装 WARP
+		v, err := configSetWarp(path, m, value)
+		if err != nil {
+			return "", err
 		}
+		value = v
 	case "token_issuer": // <kid>:<base64 Ed25519 公钥>，加入 token_issuers（C3）
 		kid, pub, _ := strings.Cut(value, ":")
 		if _, err := parseTokenIssuers(map[string]string{kid: pub}); err != nil {
@@ -171,7 +168,7 @@ func configSetLocked(path, key, value string) (string, error) {
 	return value, replaceFileAtomic(path, data, 0o600)
 }
 
-// ConfigGet 返回一项配置的当前值（warp 以 off/ai/all 表示；未设置为空串）。
+// ConfigGet 返回一项配置的当前值（warp 以 off/all 表示；未设置为空串）。
 func ConfigGet(path, key string) (string, error) {
 	m, err := readConfigMap(path)
 	if err != nil {
@@ -179,13 +176,7 @@ func ConfigGet(path, key string) (string, error) {
 	}
 	switch key {
 	case "warp":
-		if p, _ := m["warp_proxy"].(string); p == "" {
-			return "off", nil
-		}
-		if all, _ := m["warp_all"].(bool); all {
-			return "all", nil
-		}
-		return "ai", nil
+		return configGetWarp(path, m), nil
 	case "congestion_control": // 未设置或无效时返回默认值（不含环境变量覆盖），方便 aero cc 直接显示当前生效的取值
 		if v, _ := m[key].(string); ValidCongestionControl(v) {
 			return v, nil
@@ -383,16 +374,9 @@ func CheckNode(path string) []CheckItem {
 		}
 	}
 
-	switch {
-	case cfg.WarpProxy == "" && warpLocalProxyAvailable():
-		add("OK", "warp", "off (local official WARP proxy available; aero warp ai|all to use it)")
-	case cfg.WarpProxy == "":
-		add("OK", "warp", "off")
-	case warpLocalProxyAvailable():
-		add("OK", "warp", "on via %s (all=%v)", cfg.WarpProxy, cfg.WarpAll)
-	default:
-		add("FAIL", "warp", "enabled but no WARP proxy on %s (aero warp install, or aero warp off)", cfg.WarpProxy)
-	}
+	var rawCfg map[string]any
+	_ = json.Unmarshal(b, &rawCfg)
+	checkEgress(path, rawCfg, add)
 	return out
 }
 
@@ -497,4 +481,30 @@ func ConsoleURLFromConfig(path string) (string, error) {
 		}
 	}
 	return ConsoleURL(domain, port, key), nil
+}
+
+// checkEgress 报告出站状态（ADR-0033 §4）：接管时代理连不上是 WARN（节点会回落直连并提示），egress.json 无效是 FAIL。
+func checkEgress(path string, m map[string]any, add func(level, name, format string, a ...any)) {
+	if m == nil {
+		m = map[string]any{}
+	}
+	c, src, err := effectiveEgressFromFiles(path, m)
+	if err != nil {
+		add("FAIL", "egress", "%v", err)
+		return
+	}
+	fin, _ := c.Outbound(c.Route.Final)
+	if fin.Type != egressTypeSocks {
+		if ob, ok := firstSocks(c); ok && egressReachable(socksAddr(ob)) {
+			add("OK", "egress", "direct (this VPS's own IP; source=%s); outbound %q on %s is available: aero warp on", src, ob.Tag, socksAddr(ob))
+		} else {
+			add("OK", "egress", "direct (this VPS's own IP; source=%s)", src)
+		}
+		return
+	}
+	if egressReachable(socksAddr(fin)) {
+		add("OK", "egress", "all traffic via %q (%s, source=%s); if it fails, new connections fall back to direct", fin.Tag, socksAddr(fin), src)
+	} else {
+		add("WARN", "egress", "default outbound %q (%s) is not reachable now: new connections fall back to direct (this VPS's own IP) until it is up (aero warp status / aero warp off)", fin.Tag, socksAddr(fin))
+	}
 }

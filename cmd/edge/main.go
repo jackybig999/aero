@@ -31,6 +31,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "config" {
 		os.Exit(configCmd(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "egress" {
+		os.Exit(egressCmd(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "bw" {
 		os.Exit(bwCmd(os.Args[2:]))
 	}
@@ -382,6 +385,44 @@ func cleanupHostCmd(args []string) int {
 	if err := edge.CleanupHost(dir); err != nil {
 		fmt.Fprintf(os.Stderr, "cleanup-host: %v\n", err)
 		return 1
+	}
+	return 0
+}
+
+// egressCmd 实现 `aero-edge egress show|set-final|import`（ADR-0033）：直接读写 edge.json 同目录的 egress.json，
+// 运行中的 edge 在 ≤5 秒内热加载；本命令不重启服务。
+func egressCmd(args []string) int {
+	fs := flag.NewFlagSet("egress", flag.ContinueOnError)
+	path := fs.String("config", defaultConfigPath, "edge config file")
+	tag := fs.String("tag", "", "import: outbound tag (default: name in the description, else \"proxy\")")
+	setFinal := fs.Bool("set-final", false, "import: also make it the default outbound")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	a := fs.Args()
+	switch {
+	case len(a) == 1 && a[0] == "show":
+		out, err := edge.EgressShow(*path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "egress:", err)
+			return 1
+		}
+		fmt.Print(out)
+	case len(a) == 2 && a[0] == "set-final":
+		if err := edge.EgressSetFinal(*path, a[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "egress:", err)
+			return 1
+		}
+	case len(a) == 2 && a[0] == "import":
+		ob, err := edge.EgressImport(*path, a[1], *tag, *setFinal)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "egress:", err)
+			return 1
+		}
+		fmt.Printf("imported outbound %q (socks %s:%d)\n", ob.Tag, ob.Server, ob.ServerPort)
+	default:
+		fmt.Fprintln(os.Stderr, "usage: aero-edge egress [-config FILE] show | set-final <tag> | [-tag NAME] [-set-final] import <socks5://host:port | host:port | sing-box/Clash snippet>")
+		return 2
 	}
 	return 0
 }

@@ -35,8 +35,13 @@
       } else if (c && !c.not_after) {
         out.push({ level: 'bad', text: '没有可用的 TLS 证书', goto: 'settings' });
       }
+      const e = status.egress;
+      if (e && e.config_error) out.push({ level: 'warn', text: `出站配置文件 egress.json 无效，节点沿用上一份可用配置：${e.config_error}`, goto: 'egress' });
+      if (e && !e.healthy) {
+        out.push({ level: 'bad', text: `出站已降级：默认出站“${e.final}”不通（${e.last_error || '未知原因'}），新连接正在用这台 VPS 自己的 IP 直连${e.degraded_since > 0 ? `，已持续 ${fmtDuration(now - e.degraded_since)}` : ''}；请检查 WARP 客户端`, goto: 'egress' });
+      }
       const w = status.warp;
-      if (w && w.enabled && !w.available) out.push({ level: 'bad', text: 'WARP 接管已开启，但本机没有可用的 WARP 代理，走 WARP 的流量会不通', goto: 'egress' });
+      if (!e && w && w.enabled && !w.available) out.push({ level: 'bad', text: 'WARP 接管已开启，但本机没有可用的 WARP 代理，走 WARP 的流量会不通', goto: 'egress' });
       const h = status.host;
       if (h) {
         if (h.disk_total > 0 && h.disk_used / h.disk_total >= 0.9) out.push({ level: 'bad', text: `磁盘已用 ${(h.disk_used / h.disk_total * 100).toFixed(0)}%，数据库与日志可能写不进去` });
