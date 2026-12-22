@@ -6,6 +6,7 @@ package congestion
 import (
 	"time"
 
+	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/utils"
 )
 
@@ -13,7 +14,7 @@ import (
 // 把每次丢包都当作链路拥塞并把窗口乘以 0.7。在往返约 190ms、随机丢包 ≥0.1% 的跨境链路上窗口涨不起来，
 // 吞吐只有 1~5 Mbit/s。“lossy” 模式（quic.Config.CongestionControl = "lossy"）做两件事：
 //  1. 增长曲线改用 CUBIC：按时间增长，与往返时延无关；Reno 每个往返只加一个包，190ms 下恢复需要几百个往返。
-//  2. 丢包事件不一定降窗口：平滑 RTT 没有明显高于最小 RTT（没有在排队）时按最近的丢包率分级——
+//  2. 丢包事件不一定降窗口：最近的 RTT 下沿没有明显高于最小 RTT（没有在排队）时按最近的丢包率分级——
 //     低于 lossTolerantRatio 当作随机丢包，不降窗口；介于 lossTolerantRatio 与 lossHardRatio 之间只轻降；
 //     更高或在排队则按原行为降窗口。这样真拥塞（排队增长或丢包率高）时仍会退让。
 const (
@@ -66,12 +67,48 @@ func (s *lossStats) ratio() float64 {
 	return s.lost / n
 }
 
-// rttInflated 判断平滑 RTT 是否明显高于最小 RTT（说明瓶颈处在排队）。没有 RTT 样本时返回 false。
-func rttInflated(rtt *utils.RTTStats) bool {
-	minRTT, srtt := rtt.MinRTT(), rtt.SmoothedRTT()
-	if minRTT <= 0 || srtt <= 0 {
+// rttFloor 记录最近一段时间内最小的 RTT 样本（两个相邻时间段各记一个最小值，一段约一个往返）。
+// 确认密集时覆盖最近 1~2 个往返；确认稀疏时旧样本最多可留近 4 个时间段。只在记样本时轮换，空闲期间不自行过期。
+// 排队时瓶颈里一直有积压，所有样本都被抬高，下沿跟着升高；链路抖动、延迟毛刺只抬高一部分样本，下沿不动。
+type rttFloor struct {
+	cur, prev time.Duration // 0 表示该时间段没有样本
+	start     monotime.Time // 当前时间段的起点
+}
+
+// add 记一个样本；window 是一个时间段的长度（约一个往返）。
+func (f *rttFloor) add(now monotime.Time, sample, window time.Duration) {
+	if sample <= 0 {
+		return
+	}
+	if age := now.Sub(f.start); f.start.IsZero() || age >= window {
+		f.prev = f.cur
+		if f.start.IsZero() || age >= 2*window { // 中间空闲过：旧样本不再代表现状
+			f.prev = 0
+		}
+		f.cur, f.start = 0, now
+	}
+	if f.cur == 0 || sample < f.cur {
+		f.cur = sample
+	}
+}
+
+// min 返回两个时间段里的最小样本；没有样本时返回 0。
+func (f *rttFloor) min() time.Duration {
+	if f.prev == 0 || (f.cur != 0 && f.cur < f.prev) {
+		return f.cur
+	}
+	return f.prev
+}
+
+// rttInflated 判断 RTT 下沿是否明显高于最小 RTT（说明瓶颈处在排队）。recentMin 是最近样本的最小值，
+// 没有时（还没收到过确认）退回平滑 RTT。没有 RTT 样本时返回 false。
+func rttInflated(rtt *utils.RTTStats, recentMin time.Duration) bool {
+	if recentMin <= 0 {
+		recentMin = rtt.SmoothedRTT()
+	}
+	minRTT := rtt.MinRTT()
+	if minRTT <= 0 || recentMin <= 0 {
 		return false
 	}
-	margin := max(minRTT/8, rttInflationMin)
-	return srtt > minRTT+margin
+	return recentMin > minRTT+max(minRTT/8, rttInflationMin)
 }

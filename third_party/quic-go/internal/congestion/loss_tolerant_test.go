@@ -50,17 +50,17 @@ func TestLossStatsRatio(t *testing.T) {
 
 func TestRTTInflated(t *testing.T) {
 	var rtt utils.RTTStats
-	require.False(t, rttInflated(&rtt), "没有样本时不判为膨胀")
+	require.False(t, rttInflated(&rtt, 0), "没有样本时不判为膨胀")
 	rtt.UpdateRTT(190*time.Millisecond, 0)
-	require.False(t, rttInflated(&rtt))
+	require.False(t, rttInflated(&rtt, 0))
 	// 抖动 10ms：余量 max(190/4=47ms, 25ms) 之内，不算膨胀
 	rtt.UpdateRTT(200*time.Millisecond, 0)
-	require.False(t, rttInflated(&rtt))
+	require.False(t, rttInflated(&rtt, 0))
 	// 持续高 RTT（排队）：平滑 RTT 越过余量
 	for range 40 {
 		rtt.UpdateRTT(300*time.Millisecond, 0)
 	}
-	require.True(t, rttInflated(&rtt))
+	require.True(t, rttInflated(&rtt, 0))
 }
 
 // 核心：1% 的随机丢包、RTT 稳定时，窗口不会被压低（上游的 Reno 每次丢包都乘 0.7）。
@@ -96,7 +96,8 @@ func TestLossTolerantBacksOffWhenQueueBuilds(t *testing.T) {
 	for range 60 {
 		s.rttStats.UpdateRTT(200*time.Millisecond, 0) // 排队：平滑 RTT 远高于最小 RTT
 	}
-	require.True(t, rttInflated(s.rttStats))
+	s.fillFloor(200 * time.Millisecond)
+	require.True(t, rttInflated(s.rttStats, s.sender.recentRTT.min()))
 	before := s.sender.GetCongestionWindow()
 	n := s.SendAvailableSendWindow()
 	s.LoseNPackets(1)
@@ -208,7 +209,8 @@ func TestLossTolerantInflationCounters(t *testing.T) {
 	for range 60 {
 		s.rttStats.UpdateRTT(200*time.Millisecond, 0)
 	}
-	require.True(t, rttInflated(s.rttStats))
+	s.fillFloor(200 * time.Millisecond)
+	require.True(t, rttInflated(s.rttStats, s.sender.recentRTT.min()))
 	s.primeLossRatio(t, 0.01)
 	n := s.SendAvailableSendWindow()
 	s.LoseNPackets(3) // 同一批：只有第一个越过 NewReno 去重
@@ -222,7 +224,7 @@ func TestLossTolerantInflationCountersIgnoreRandomLoss(t *testing.T) {
 	s := newTestLossTolerantSender()
 	s.enterCongestionAvoidance(t, 150)
 	s.rttStats.UpdateRTT(60*time.Millisecond, 0)
-	require.False(t, rttInflated(s.rttStats))
+	require.False(t, rttInflated(s.rttStats, s.sender.recentRTT.min()))
 	n := s.SendAvailableSendWindow()
 	s.LoseNPackets(1)
 	s.AckNPackets(n - 1)
@@ -239,6 +241,7 @@ func TestLossTolerantInflationCountersHighLossRatio(t *testing.T) {
 		for range 60 {
 			s.rttStats.UpdateRTT(200*time.Millisecond, 0)
 		}
+		s.fillFloor(200 * time.Millisecond)
 		s.primeLossRatio(t, ratio)
 		n := s.SendAvailableSendWindow()
 		s.LoseNPackets(1)
@@ -256,6 +259,7 @@ func TestLossTolerantInflationCountersOnlyForLossy(t *testing.T) {
 	for range 60 {
 		s.rttStats.UpdateRTT(200*time.Millisecond, 0)
 	}
+	s.fillFloor(200 * time.Millisecond)
 	n := s.SendAvailableSendWindow()
 	s.LoseNPackets(1)
 	s.AckNPackets(n - 1)
@@ -269,4 +273,87 @@ func TestLossTolerantInflationCountersOnlyForLossy(t *testing.T) {
 	}
 	l.sender.OnCongestionEvent(l.packetNumber, 0, l.bytesInFlight) // ECN-CE
 	require.Zero(t, l.sender.connStats.LossyInflatedLosses.Load())
+}
+
+// fillFloor 把 RTT 下沿设成 d，模拟最近一个往返里的样本都是 d（持续排队）。
+func (s *testCubicSender) fillFloor(d time.Duration) {
+	s.sender.recentRTT = rttFloor{}
+	s.sender.recentRTT.add(s.clock.Now(), d, time.Second)
+}
+
+// ackWithRTT 确认 n 个包，RTT 样本为 d，走与真实路径相同的记录逻辑。
+func (s *testCubicSender) ackWithRTT(d time.Duration, n int) {
+	s.rttStats.UpdateRTT(d, 0)
+	for range n {
+		s.ackedPacketNumber++
+		s.sender.OnPacketAcked(s.ackedPacketNumber, maxDatagramSize, s.bytesInFlight, s.clock.Now())
+	}
+	s.bytesInFlight -= protocol.ByteCount(n) * maxDatagramSize
+	s.clock.Advance(time.Millisecond)
+}
+
+func TestRTTFloor(t *testing.T) {
+	var f rttFloor
+	var clock mockClock
+	clock.Advance(time.Second)
+	window := 100 * time.Millisecond
+	require.Zero(t, f.min())
+	f.add(clock.Now(), 0, window) // 无效样本不记
+	require.Zero(t, f.min())
+	f.add(clock.Now(), 200*time.Millisecond, window)
+	f.add(clock.Now(), 300*time.Millisecond, window)
+	require.Equal(t, 200*time.Millisecond, f.min())
+	clock.Advance(window) // 进入下一段：上一段的最小值仍然有效
+	f.add(clock.Now(), 300*time.Millisecond, window)
+	require.Equal(t, 200*time.Millisecond, f.min())
+	clock.Advance(window) // 再下一段：最早的样本过期，下沿抬高
+	f.add(clock.Now(), 310*time.Millisecond, window)
+	require.Equal(t, 300*time.Millisecond, f.min())
+	clock.Advance(3 * window) // 空闲很久：旧样本全部作废
+	f.add(clock.Now(), 500*time.Millisecond, window)
+	require.Equal(t, 500*time.Millisecond, f.min())
+}
+
+// 换路径后旧的 RTT 下沿作废。
+func TestLossTolerantMigrationResetsRTTFloor(t *testing.T) {
+	s := newTestLossTolerantSender()
+	s.fillFloor(200 * time.Millisecond)
+	s.sender.OnConnectionMigration()
+	require.Zero(t, s.sender.recentRTT.min())
+}
+
+// 延迟毛刺：一部分样本很高、平滑 RTT 被抬过余量，但下沿没动 —— 随机丢包仍然不降窗口。
+func TestLossTolerantIgnoresRTTSpikes(t *testing.T) {
+	s := newTestLossTolerantSender()
+	s.enterCongestionAvoidance(t, 150)
+	s.rttStats.UpdateRTT(60*time.Millisecond, 0)
+	n := s.SendAvailableSendWindow()
+	s.ackWithRTT(60*time.Millisecond, 10)
+	s.ackWithRTT(300*time.Millisecond, 10)
+	s.ackWithRTT(300*time.Millisecond, 10)
+	require.Greater(t, s.rttStats.SmoothedRTT(), 100*time.Millisecond, "前提：平滑 RTT 已被毛刺抬高")
+	s.primeLossRatio(t, 0.01)
+	before := s.sender.GetCongestionWindow()
+	s.LoseNPackets(1)
+	s.ackWithRTT(60*time.Millisecond, n-31)
+	require.GreaterOrEqual(t, s.sender.GetCongestionWindow(), before, "毛刺不是排队，不应降窗口")
+	require.Zero(t, s.sender.connStats.LossyInflatedLosses.Load())
+}
+
+// 持续排队（经真实的确认路径）：一个往返以上的样本全部抬高后，丢包要降窗口。
+func TestLossTolerantBacksOffAfterSustainedQueue(t *testing.T) {
+	s := newTestLossTolerantSender()
+	s.enterCongestionAvoidance(t, 150)
+	s.rttStats.UpdateRTT(60*time.Millisecond, 0)
+	n := s.SendAvailableSendWindow()
+	for range 8 { // 每轮前进 100ms，远超两个往返的窗口
+		s.ackWithRTT(200*time.Millisecond, 5)
+		s.clock.Advance(100 * time.Millisecond)
+	}
+	s.primeLossRatio(t, 0.01)
+	before := s.sender.GetCongestionWindow()
+	s.LoseNPackets(1)
+	s.ackWithRTT(200*time.Millisecond, n-41)
+	require.Less(t, float64(s.sender.GetCongestionWindow()), float64(before)*0.75)
+	require.EqualValues(t, 1, s.sender.connStats.LossyInflatedCuts.Load())
 }

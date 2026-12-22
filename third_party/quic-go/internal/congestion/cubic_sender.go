@@ -33,6 +33,8 @@ type cubicSender struct {
 	// lossTolerant 为真时，丢包率低且没有排队的丢包事件不降窗口（AERO fork，ADR-0019）。
 	lossTolerant bool
 	outcomes     lossStats
+	// recentRTT：最近约 1~2 个往返的 RTT 下沿，用来判断是否在排队（只在 lossTolerant 时记录）。
+	recentRTT rttFloor
 	// largestSentAtMildCut：轻降发生时已发出的最大包号。同一批丢失的包只轻降一次；
 	// 与 largestSentAtLastCutback 分开记，这样同一批里丢包率继续升高到 lossHardRatio 以上时仍能升级为原行为的降窗。
 	largestSentAtMildCut protocol.PacketNumber
@@ -210,6 +212,7 @@ func (c *cubicSender) OnPacketAcked(
 	c.largestAckedPacketNumber = max(ackedPacketNumber, c.largestAckedPacketNumber)
 	if c.lossTolerant {
 		c.outcomes.onAcked()
+		c.recentRTT.add(eventTime, c.rttStats.LatestRTT(), max(c.rttStats.SmoothedRTT(), rttInflationMin))
 	}
 	if c.InRecovery() {
 		return
@@ -241,7 +244,7 @@ func (c *cubicSender) OnCongestionEvent(packetNumber protocol.PacketNumber, lost
 	// 用来判断 quic-go 永不过期的最小 RTT 是否让 lossy 在真机上长期退回原行为。
 	inflated := false
 	if c.lossTolerant && isLoss {
-		if inflated = rttInflated(c.rttStats); inflated {
+		if inflated = rttInflated(c.rttStats, c.recentRTT.min()); inflated {
 			c.connStats.LossyInflatedLosses.Add(1)
 			if c.outcomes.ratio() < lossTolerantRatio { // 没有膨胀时这个丢包率根本不降窗
 				c.connStats.LossyInflatedCuts.Add(1)
@@ -358,6 +361,7 @@ func (c *cubicSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 
 // OnConnectionMigration is called when the connection is migrated (?)
 func (c *cubicSender) OnConnectionMigration() {
+	c.recentRTT = rttFloor{} // 换了路径，旧样本作废
 	c.hybridSlowStart.Restart()
 	c.largestSentPacketNumber = protocol.InvalidPacketNumber
 	c.largestAckedPacketNumber = protocol.InvalidPacketNumber
