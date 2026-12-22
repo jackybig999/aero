@@ -69,6 +69,7 @@ func TestSentinelPingsSessionInsteadOfDialing(t *testing.T) {
 		dials.Add(1)
 		return nil, errors.New("unreachable")
 	}
+	s.lastRTT.Store(-1)
 	for i := 0; i < 3; i++ {
 		if !s.isCurrentNodeHealthy(ctx) {
 			t.Fatalf("check %d: connected session judged unhealthy", i)
@@ -80,7 +81,7 @@ func TestSentinelPingsSessionInsteadOfDialing(t *testing.T) {
 	if got := srv.methods(); got != "HEAD HEAD HEAD " {
 		t.Fatalf("ping requests = %q", got)
 	}
-	if s.LastRTT() <= 0 {
+	if s.LastRTT() < 0 { // Windows 时钟粒度粗，回环往返可能量出 0，只要求被刷新过
 		t.Fatal("ping must refresh lastRTT")
 	}
 
