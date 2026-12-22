@@ -390,6 +390,8 @@ func TestRole(t *testing.T) {
 		roleInternet(t)
 	case "client":
 		roleClient(t)
+	case "midclient":
+		roleMidClient(t)
 	default:
 		t.Skip("only runs as a helper role")
 	}

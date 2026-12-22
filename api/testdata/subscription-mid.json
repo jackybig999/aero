@@ -1,0 +1,79 @@
+{
+  "createdAt": 1800000000,
+  "expireAt": 1893456000,
+  "expire_at": 1893456000,
+  "optimization": {
+    "defaultQoS": "ultra-low-latency",
+    "ispMatched": "",
+    "purpose": ""
+  },
+  "protocolPriority": [
+    "connect-ip:443"
+  ],
+  "servers": [
+    {
+      "address": "us.example.net:443",
+      "aiBlocked": false,
+      "alt_ports": [
+        2083,
+        2087,
+        8443,
+        2053,
+        2096,
+        10443,
+        24443,
+        34443,
+        44443
+      ],
+      "ech": "",
+      "ech_config": "",
+      "host": "us.example.net",
+      "ip": "198.51.100.7",
+      "isp_affinity": "BGP",
+      "line_type": "direct",
+      "name": "us-1",
+      "pin_spki": [],
+      "protocol": "connect-ip",
+      "purityScore": 95,
+      "serverName": "us.example.net",
+      "sni": "us.example.net",
+      "token": "aero_tok_alice"
+    },
+    {
+      "address": "jp.example.net:2083",
+      "aiBlocked": false,
+      "alt_ports": [
+        443,
+        2087,
+        8443,
+        2053,
+        2096,
+        10443,
+        24443,
+        34443,
+        44443
+      ],
+      "ech": "AEXAMPLE",
+      "ech_config": "AEXAMPLE",
+      "host": "jp.example.net",
+      "ip": "203.0.113.9",
+      "isp_affinity": "BGP",
+      "line_type": "direct",
+      "name": "jp-1",
+      "pin_spki": [],
+      "protocol": "connect-ip",
+      "purityScore": 80,
+      "serverName": "jp.example.net",
+      "sni": "jp.example.net",
+      "token": "aero_tok_alice"
+    }
+  ],
+  "slug": "aliceabc123",
+  "subTicketSeed": "",
+  "subUrl": "https://mid.example.com/sub/aliceabc123",
+  "sub_url": "https://mid.example.com/sub/aliceabc123",
+  "switchStatus": "on",
+  "token": "aero_tok_alice",
+  "userId": "alice",
+  "version": "aero/3.0"
+}

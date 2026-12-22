@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO sub account-state / revocation feed (C4)
-  version: 1.0.0
+  version: 1.1.0
   description: |
     状态：draft（2026-12-03，实现先于用户最终确认；依据用户 2026-12-03 第二批裁决与 ADR-0022）。
     用途：edge 拉取中台签名的“账户状态 / 吊销列表”。这是 ADR-0002 备选 3 已登记的吊销列表拉取，
@@ -64,6 +64,11 @@ info:
     跨节点合计超额约一个计量周期（≈2.5 分钟，估算）。
 
     删除：账户删除时下发一次 `state=disabled`（rev 前进），之后不出现在全量快照中。
+
+    节点分配（1.1.0，2026-12-22，ADR-0034；中台实现前行为不变）：feed 对每个节点下发全部账户。账户未分配到
+    请求节点时，该节点收到的条目为 `state=disabled` 且 **MUST** 保留 `token_sha256`。节点因此回 401
+    `EDGE_AUTH_TOKEN_REVOKED`（已知 token，不计封禁）；清空哈希会使不透明 token 变成未知 token 而触发封禁。
+    分配变化 **MUST** 使 rev 前进。快照中保留这些条目（它们不是删除）。
 servers:
   - url: https://{mid}
     variables:
@@ -167,3 +172,7 @@ components:
           maxItems: 64
           description: 该账户全部不透明 token 的 SHA-256（小写 hex）
           items: { type: string, pattern: "^[0-9a-f]{64}$" }
+        max_devices:
+          type: integer
+          minimum: 1
+          description: 该账户在本节点允许的并发设备数（1.1.0 追加，可选）。缺省时节点用自己的默认值。签名 token 载荷里的 max_devices 不受本字段影响。旧节点忽略它。

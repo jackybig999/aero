@@ -1,0 +1,62 @@
+{
+  "description": "C4 黄金样本：sub 的实际 feed 输出；edge 用 public_key 与 feed_key 校验 envelope 并应用。payload 是 envelope 内容的可读副本。不要手改。",
+  "envelope": "{\"kid\":\"sub-golden\",\"payload\":\"eyJ2IjoxLCJraWQiOiJzdWItZ29sZGVuIiwibm9kZV9pZCI6ImZrLTI3MWE0MTNiZDMzOWM1NzAiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsInNpbmNlIjowLCJuZXh0IjozLCJoYXNfbW9yZSI6ZmFsc2UsImZ1bGwiOnRydWUsImVudHJpZXMiOlt7InVpZCI6InVfYWxpY2UtMSIsInJldiI6MSwic3RhdGUiOiJhY3RpdmUiLCJleHBpcmVfYXQiOjE4OTM0NTYwMDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiYzI1NTczODExMmQ5OGRjOTllYmNmZDNhNWRjZWVjNmZmODMwZDY3YjI5NWNiNDQwMzAxZjAzN2Q4NjEyOTQ0ZSJdfSx7InVpZCI6InVfYm9iYnktMiIsInJldiI6Miwic3RhdGUiOiJkaXNhYmxlZCIsImV4cGlyZV9hdCI6MTg5MzQ1NjAwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNDAwLCJ1c2VkX2Vsc2V3aGVyZV9ieXRlcyI6MH0sInRva2VuX3NoYTI1NiI6WyI4YmY4MDdkOWM5NmYyZTA4ZDNmZTgzM2VkNzJmMTcxMjhhOGY2NDY3ZTAyZTljZTFmMDQ4NmUzMWQxZTE1MWFhIl19LHsidWlkIjoidV9jYXJvbC0zIiwicmV2IjozLCJzdGF0ZSI6ImV4cGlyZWQiLCJleHBpcmVfYXQiOjE3OTk5OTY0MDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiNTliNzMzMDMwOGUxMGJkZjQ0ZDkwM2NhZTUwN2IxNWFmNGM0OWJjM2JlOWE3MTkxYzAxMDg5ZTNlNDdiZjk4MiJdfV0sImp0aV9yZXZva2VkIjpbXX0\",\"sig\":\"2mhJvMR-nubTl1ob36ieU4RRJC3cqwSvnD5p4nI-woLyOE5r2wzRMm41GiELsEZsqOmwdbVF6VCYtxL_jXB7Cw\"}",
+  "feed_key": "abababababababababababababababababababababababababababababababab",
+  "kid": "sub-golden",
+  "payload": {
+    "v": 1,
+    "kid": "sub-golden",
+    "node_id": "fk-271a413bd339c570",
+    "issued_at_ms": 1800000000000,
+    "since": 0,
+    "next": 3,
+    "has_more": false,
+    "full": true,
+    "entries": [
+      {
+        "uid": "u_alice-1",
+        "rev": 1,
+        "state": "active",
+        "expire_at": 1893456000,
+        "quota": {
+          "window_start": 1799913600,
+          "limit_bytes": 107374182400,
+          "used_elsewhere_bytes": 0
+        },
+        "token_sha256": [
+          "c255738112d98dc99ebcfd3a5dceec6ff830d67b295cb440301f037d8612944e"
+        ]
+      },
+      {
+        "uid": "u_bobby-2",
+        "rev": 2,
+        "state": "disabled",
+        "expire_at": 1893456000,
+        "quota": {
+          "window_start": 1799913600,
+          "limit_bytes": 107374182400,
+          "used_elsewhere_bytes": 0
+        },
+        "token_sha256": [
+          "8bf807d9c96f2e08d3fe833ed72f17128a8f6467e02e9ce1f0486e31d1e151aa"
+        ]
+      },
+      {
+        "uid": "u_carol-3",
+        "rev": 3,
+        "state": "expired",
+        "expire_at": 1799996400,
+        "quota": {
+          "window_start": 1799913600,
+          "limit_bytes": 107374182400,
+          "used_elsewhere_bytes": 0
+        },
+        "token_sha256": [
+          "59b7330308e10bdf44d903cae507b15af4c49bc3be9a7191c01089e3e47bf982"
+        ]
+      }
+    ],
+    "jti_revoked": []
+  },
+  "public_key": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+}

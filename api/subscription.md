@@ -11,6 +11,13 @@
 ### 1.1 订阅 URL 形式（ADR-0021）
 只有两种：用户 `https://<domain>/sub/{用户名}{6位随机码}`；管理员 `https://<domain>/sub/{管理员用户名}{3位随机码}`（位数不同用于区分，管理员订阅只给维护人员）。管理员 slug 与中台生成的用户 slug 只含 `[a-z0-9]`；节点控制台本地创建的用户名沿用 `^[A-Za-z0-9_@.-]{2,64}$`。其余形式（32 位十六进制 secret、`/sub/admin`、带端口的直连 URL）一律不存在，返回 404。客户端对无端口 URL 的端口探测（ADR-0005）是取订阅的容错，不属于订阅形式；客户端不做“故障漂移”（不把订阅路径发往订阅里的其他节点地址重取订阅，2026-12-03）。
 
+### 1.2 端口（2026-12-22，ADR-0034）
+订阅任何位置都不出现端口。
+- 生产方：节点的 `address` 只写主机名（或缺省），**不下发** `alt_ports`，订阅内的链接不带端口。中台与节点的实现按
+  ADR-0034 批次 2 切换，切换前仍可能带端口与 `alt_ports`。
+- 中台现在还输出顶层 `protocolPriority: ["connect-ip:443"]`（不在本契约内，客户端不使用），批次 2 一并删除。
+- 消费方：两种形式都 **MUST** 接受。`address` 不带端口时先用 443；没有 `alt_ports` 时按 ADR-0005 的固定端口表轮试。
+
 ## 2. 文档（version = `aero/3.0`）
 字段名以下表为准（顶层 camelCase、节点 snake_case 是历史线上格式，保持不变以免影响已部署客户端）。
 
@@ -32,12 +39,12 @@
 |---|---|---|---|
 | `name` | string | 是 | 显示名 |
 | `host` | string | 是 | 节点域名（或 IP），客户端据此拨号 |
-| `address` | string | 否 | `host:port`；缺省端口为 443 |
+| `address` | string | 否 | 主机名；旧生产方写 `host:port`（§1.2）。缺省端口为 443 |
 | `ip` | string | 否 | 节点 IP（域名解析失败时的备选） |
 | `token` | string | 是 | 用户 token（C3：`aero1.` 签名 token 或过渡期的不透明 token） |
 | `sni` | string | 是 | TLS SNI 与证书校验名，通常等于节点域名。客户端实现：当节点地址（`address`/`host`）是域名时，**SNI 与证书校验名强制取该域名**，订阅里的 `sni` 仅在地址是 IP 时生效（2026-12-01 用户决定保留此行为） |
 | `protocol` | string | 是 | `connect-ip`（HTTP/3 MASQUE；不降级到 TCP） |
-| `alt_ports` | int[] | 否 | 主端口不可用时的候选端口（ADR-0005） |
+| `alt_ports` | int[] | 否 | 主端口不可用时的候选端口。新生产方不下发（§1.2），消费方用固定端口表 |
 | `transports` | string[] | 否 | 节点支持的 CONNECT-IP 传输方式：`datagram`、`capsule`（C1 §4.1）。缺省表示只支持 `datagram`；客户端不得在没有 `capsule` 的节点上开 `ai` 会话 |
 | `r_sessions` | int | 否 | 节点允许的 `ai` 类 capsule 会话数，1..16（ADR-0023）；edge 一律输出，由节点配置 `connect_ip_r_sessions` 决定（缺省 1）。客户端实际开 `min(自己的上限, r_sessions)` 条；没有该字段的旧节点按 1 条 |
 | `tcp_proxy` | string[] | 否 | 节点支持的 TCP 代理方式：`connect`（RFC 9114 §4.4 标准 CONNECT）、`connect-tcp`（draft-ietf-httpbis-connect-tcp，C1 §3.1，ADR-0030）。缺省表示只支持 `connect`；客户端只在声明了 `connect-tcp` 的节点上使用它，否则用标准 CONNECT（不探测、不降级到别的传输）。edge 一律输出 |
@@ -67,3 +74,5 @@ sub 目前还输出 `slug`、`sub_url`、`subUrl`、顶层 `token`、`subTicketS
 ## 7. 一致性
 - edge 的测试校验其输出符合 `subscription.schema.json`（只含已定义字段、必填齐全）；sub 见 §6。
 - client 的测试解析 `api/testdata/subscription-*.json` 并核对结果。
+- `subscription-mid.json`、`subscription-node.json`、`subscription-node-altport.json` 是中台与节点的实际输出（各自的测试保证逐字段一致，
+  `AERO_WRITE_GOLDEN=1` 重新生成）；`tests/contract` 扫描它们是否出现端口。

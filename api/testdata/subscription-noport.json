@@ -1,0 +1,16 @@
+{
+  "version": "aero/3.0",
+  "userId": "alice",
+  "expireAt": 1893456000,
+  "switchStatus": "on",
+  "servers": [
+    {
+      "name": "us-1",
+      "host": "us.example.net",
+      "address": "us.example.net",
+      "token": "aero1.eyJ2IjoxfQ.c2ln",
+      "sni": "us.example.net",
+      "protocol": "connect-ip"
+    }
+  ]
+}

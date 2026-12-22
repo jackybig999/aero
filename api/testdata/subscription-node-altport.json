@@ -1,0 +1,37 @@
+{
+  "createdAt": 1800000000,
+  "expireAt": 1893456000,
+  "servers": [
+    {
+      "address": "us.example.net:2083",
+      "alt_ports": [
+        443,
+        2087,
+        8443,
+        2053,
+        2096,
+        10443,
+        24443,
+        34443,
+        44443
+      ],
+      "host": "us.example.net",
+      "ip": "198.51.100.7",
+      "name": "us-1",
+      "protocol": "connect-ip",
+      "r_sessions": 1,
+      "sni": "us.example.net",
+      "tcp_proxy": [
+        "connect",
+        "connect-tcp"
+      ],
+      "token": "tok_alice",
+      "transports": [
+        "datagram",
+        "capsule"
+      ]
+    }
+  ],
+  "userId": "alice",
+  "version": "aero/3.0"
+}

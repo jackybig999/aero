@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 核心业务包覆盖率门禁（L0 §13.1）：每个包 ≥70%，且不比 tools/coverage-baseline.txt 的基线低 2 个百分点以上。
+# 基线行第三列写 ratchet 的包还不是核心业务包：只要求不下降，不要求 70%。
 # 用法：
 #   bash tools/check-coverage.sh <go test -cover 的输出文件>          检查（文本或 -json 输出均可）
 #   bash tools/check-coverage.sh update <go test -cover 的输出文件>   只抬高基线（下降不写入，须人工改文件）
@@ -32,7 +33,9 @@ tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 while IFS= read -r line; do
   case "$line" in ''|'#'*) echo "$line" >> "$tmp"; continue ;; esac
-  read -r pkg base <<< "$line"
+  read -r pkg base flag <<< "$line"
+  if [ -n "$flag" ] && [ "$flag" != ratchet ]; then echo "check-coverage: $pkg 第三列只能是 ratchet：$flag"; fail=1; fi
+  case "$flag:$pkg" in ratchet:internal/edge|ratchet:internal/client|ratchet:internal/egress) echo "check-coverage: $pkg 是核心业务包，不许标 ratchet"; fail=1 ;; esac
   cur=$(coverage_of "$pkg")
   full=$(printf '%s/%s' "$mod" "$pkg" | sed 's/[.]/\\./g')
   if grep -qE "(\"Action\":\"fail\",\"Package\":\"$full\",\"Elapsed\"|^FAIL[[:space:]]+$full([[:space:]]|$))" "$log"; then
@@ -45,13 +48,13 @@ while IFS= read -r line; do
   fi
   if [ "$mode" = update ]; then
     if awk -v c="$cur" -v b="$base" 'BEGIN{exit !(c > b)}'; then
-      echo "$pkg $cur" >> "$tmp"; echo "check-coverage: $pkg 基线 $base → $cur"
+      echo "$pkg $cur${flag:+ $flag}" >> "$tmp"; echo "check-coverage: $pkg 基线 $base → $cur"
     else
       echo "$line" >> "$tmp"; echo "check-coverage: $pkg 本次 $cur 不高于基线 $base，基线不变（要降基线请人工改 $baseline 并说明原因）"
     fi
     continue
   fi
-  if awk -v c="$cur" -v m="$min" 'BEGIN{exit !(c < m)}'; then
+  if [ "$flag" != ratchet ] && awk -v c="$cur" -v m="$min" 'BEGIN{exit !(c < m)}'; then
     echo "check-coverage: $pkg 覆盖率 $cur% 低于 $min%（L0 §13.1）"; fail=1
   elif awk -v c="$cur" -v b="$base" -v d="$maxdrop" 'BEGIN{exit !(c < b - d)}'; then
     echo "check-coverage: $pkg 覆盖率 $cur% 比基线 $base% 下降超过 $maxdrop 个百分点（L0 §13.1）"; fail=1
