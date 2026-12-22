@@ -198,6 +198,10 @@ func runMultiRoot(t *testing.T) {
 
 	// 客户端网桥：所有客户端在同一个二层网段（46.0.0.0/24），edge 在 46.0.0.1
 	must(t, "ip", "link", "add", "br-c", "type", "bridge")
+	// 固定网桥 MAC：不固定时它取端口里最小的 MAC，后接入的客户端网卡会让它改变，已经缓存了旧 MAC 的客户端
+	// 上行被丢几秒到十几秒。表现为三类偶发异常：连不上；下载 0；下载请求晚到近 10 秒，测量窗口只剩限速器生效前
+	// 那 2 秒（fairEnterTicks），测出几百上千 Mbit/s。
+	must(t, "ip", "link", "set", "br-c", "address", "02:00:00:00:46:01")
 	must(t, "ip", "addr", "add", edgeOnC+"/24", "dev", "br-c")
 	must(t, "ip", "link", "set", "br-c", "up")
 
