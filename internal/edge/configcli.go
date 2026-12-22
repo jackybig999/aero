@@ -34,7 +34,7 @@ var (
 const minAdminKeyLen = 32
 
 // configKeys 是允许经命令行修改的配置项（其余配置由 edge 自己维护）。
-var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "congestion_control", "feed_url", "feed_key"}
+var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "congestion_control", "feed_url", "feed_key", "cover_file"}
 
 func readConfigMap(path string) (map[string]any, error) {
 	m := map[string]any{}
@@ -132,6 +132,16 @@ func configSetLocked(path, key, value string) (string, error) {
 			return "", fmt.Errorf("feed key must be %d-128 characters of [A-Za-z0-9_-]", minAdminKeyLen)
 		}
 		m["feed_key"] = value
+	case "cover_file": // 自定义伪装页的绝对路径；空串恢复内置页面
+		if value != "" {
+			if !filepath.IsAbs(value) {
+				return "", fmt.Errorf("cover_file must be an absolute path")
+			}
+			if _, err := loadCoverFile(value); err != nil {
+				return "", fmt.Errorf("cover_file: %w", err)
+			}
+		}
+		m[key] = value
 	case "congestion_control":
 		if !ValidCongestionControl(value) {
 			return "", fmt.Errorf("congestion_control must be lossy or cubic")
@@ -209,7 +219,7 @@ func ConfigGet(path, key string) (string, error) {
 			return strconv.FormatBool(v), nil
 		}
 		return "", fmt.Errorf("log_peer_ip has invalid value %v in %s (must be true or false)", raw, path)
-	case "domain", "listen", "admin_key", "usage_api", "remote_admin_v1", "connect_ip", "metering_key", "node_id", "cert_file", "key_file", "data_dir", "feed_url":
+	case "domain", "listen", "admin_key", "usage_api", "remote_admin_v1", "connect_ip", "metering_key", "node_id", "cert_file", "key_file", "data_dir", "feed_url", "cover_file":
 		if v, ok := m[key]; ok && v != nil {
 			return fmt.Sprint(v), nil
 		}
@@ -278,6 +288,13 @@ func CheckNode(path string) []CheckItem {
 		add("OK", "connect_ip_r_sessions", "%d (default)", defaultRSessions)
 	} else {
 		add("OK", "connect_ip_r_sessions", "%d", cfg.ConnectIPRSessions)
+	}
+	if path := strings.TrimSpace(cfg.CoverFile); path == "" {
+		add("OK", "cover_file", "built-in cover page")
+	} else if _, err := loadCoverFile(path); err != nil {
+		add("WARN", "cover_file", "unusable, the built-in page will be served: %v", err)
+	} else {
+		add("OK", "cover_file", "%s", path)
 	}
 	if cfg.LogPeerIP {
 		add("WARN", "log_peer_ip", "true：日志记录明文客户端源地址（aero-edge config set log_peer_ip false 并重启恢复脱敏）")

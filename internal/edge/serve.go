@@ -63,6 +63,8 @@ type ServerConfig struct {
 	CongestionControl          string `json:"congestion_control,omitempty"` // lossy（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制，ADR-0019；节点用 aero cc cubic 回退
 	AdvertiseHost              string `json:"advertise_host"`               // host in subscription
 	CoverName                  string `json:"cover_name"`                   // cover site title
+	CoverFile                  string `json:"cover_file,omitempty"`         // 自定义伪装页（单个自包含 HTML）的路径；空 = 内置页面
+	coverPage                  []byte // 启动时从 CoverFile 读入
 	LineType                   string `json:"line_type,omitempty" yaml:"line_type"`
 	ISPAffinity                string `json:"isp_affinity,omitempty" yaml:"isp_affinity"`
 	IP                         string `json:"ip,omitempty" yaml:"ip"`
@@ -224,6 +226,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.BWTotalMbps < 0 || cfg.BWTotalMbps > maxBWTotalMbps {
 		return nil, fmt.Errorf("invalid bw_total_mbps %d: must be 0 (off) or 1..%d", cfg.BWTotalMbps, maxBWTotalMbps)
+	}
+	// 自定义伪装页读不出来时退回内置页面而不是拒绝启动：节点可用性优先，`aero-edge check` 会给 WARN。
+	if path := strings.TrimSpace(cfg.CoverFile); path != "" {
+		page, err := loadCoverFile(path)
+		if err != nil {
+			log.Printf("[EDGE] [WARN] cover_file unusable, serving the built-in cover page: %v", err)
+		}
+		cfg.coverPage = page
 	}
 	// 0. Multi-hop Role 与跳间凭证校验 (P7 规范)
 	role := strings.ToLower(strings.TrimSpace(cfg.Role))
@@ -598,7 +608,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	// 6. Admin & Sub HTTP Handlers
 	adminHandler := NewAdminHandler(cfg.AdminKey, validator, tokenStore, subStore)
-	subHandler := &SubHandler{Store: subStore, CoverName: cfg.CoverName}
+	subHandler := &SubHandler{Store: subStore, CoverName: cfg.CoverName, Cover: cfg.coverPage}
 
 	// 7. GeoData Handler
 	geoHandler := NewGeoDataHandler(cfg.DataDir)
@@ -1019,7 +1029,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if strings.HasPrefix(r.URL.Path, "/assets/") {
+	// 自定义页面要求自包含：内置样式表各节点相同，不再单独提供（按未知路径处理）。
+	if strings.HasPrefix(r.URL.Path, "/assets/") && !s.cfg.customCover() {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.WriteHeader(http.StatusOK)
@@ -1110,7 +1121,7 @@ func (s *Server) serveCover(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(renderCover(s.cfg.CoverName))
+	_, _ = w.Write(s.cfg.coverBody())
 }
 
 // serveMethodNotAllowed 是 TCP/443 对 CONNECT 与 POST /dns-query 的固定回应（纯 HTTP/3 门禁，TCP 不做代理）：
@@ -1119,7 +1130,7 @@ func (s *Server) serveMethodNotAllowed(w http.ResponseWriter) {
 	w.Header().Set("Allow", "GET, HEAD")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusMethodNotAllowed)
-	_, _ = w.Write(renderCover(s.cfg.CoverName))
+	_, _ = w.Write(s.cfg.coverBody())
 }
 
 // defaultCoverName 是 cover.html 里的站点名；与 cmd/edge 的 -cover-name 默认值一致。

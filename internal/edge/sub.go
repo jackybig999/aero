@@ -961,6 +961,8 @@ type SubHandler struct {
 	Quota func(UserSub) (used int64, metered, over bool)
 	// CoverName 是伪装页站点名（与 ServerConfig.CoverName 一致）；未命中的 /sub/ 请求用伪装页作正文。
 	CoverName string
+	// Cover 非空时是运维自定义的伪装页（ServerConfig.CoverFile），优先于内置页面。
+	Cover []byte
 }
 
 // notFound 对未命中的 /sub/ 路径返回 404 + 伪装页正文，而不是 Go 默认的纯文本 “404 page not found”
@@ -978,7 +980,11 @@ func (h *SubHandler) coverStatus(w http.ResponseWriter, code int, allow string) 
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
-	_, _ = w.Write(renderCover(h.CoverName))
+	page := h.Cover
+	if len(page) == 0 {
+		page = renderCover(h.CoverName)
+	}
+	_, _ = w.Write(page)
 }
 
 // TryServe handles GET /sub/{slug}：用户 {用户名}{6位随机码} 或管理员 {管理员用户名}{3位随机码}

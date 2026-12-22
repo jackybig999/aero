@@ -1427,15 +1427,11 @@ func (s *QUICServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // ServeDefault provides default HTTP/3 handling for standalone tests and edge server routing.
 func (s *QUICServer) ServeDefault(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+	if r.URL.Path == "/" || r.URL.Path == "/index.html" || (s.cfg.customCover() && strings.HasPrefix(r.URL.Path, "/assets/")) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.WriteHeader(http.StatusOK)
-		coverName := ""
-		if s.cfg != nil {
-			coverName = s.cfg.CoverName
-		}
-		_, _ = w.Write(renderCover(coverName))
+		_, _ = w.Write(s.cfg.coverBody())
 		return
 	}
 
