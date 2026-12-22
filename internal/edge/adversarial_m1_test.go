@@ -411,6 +411,8 @@ func TestAdversarial_PureQUIC_Gate_Rejection405(t *testing.T) {
 	quicReq := httptest.NewRequest(http.MethodConnect, "/connect-ip", nil)
 	quicCtx := context.WithValue(quicReq.Context(), quicConnKey{}, struct{}{})
 	quicReq = quicReq.WithContext(quicCtx)
+	// 带一个无效凭据：没带凭据的请求本来就回 405（不暴露代理），区分不出是不是被 TCP 的 405 门禁挡了。
+	quicReq.Header.Set("Authorization", "Bearer no-such-token")
 
 	quicRec := httptest.NewRecorder()
 	s.ServeHTTP(quicRec, quicReq)

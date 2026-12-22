@@ -1538,12 +1538,14 @@ func TestHTTP3BearerAuth(t *testing.T) {
 	tr := &http3.Transport{EnableDatagrams: true}
 	h3Conn := tr.NewClientConn(qConn)
 
-	// 1. Missing Bearer -> 401 Unauthorized, with WWW-Authenticate: Bearer and no Proxy-Status
+	// 1. Unknown Bearer -> 401 Unauthorized, with WWW-Authenticate: Bearer and no Proxy-Status
+	// (a request without any credential gets a plain 405, see TestNoCredentialLooksLikeMethodNotAllowed)
 	req1, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+"/dns-query", bytes.NewReader([]byte{0, 1, 2, 3}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req1.Header.Set("Content-Type", "application/dns-message")
+	req1.Header.Set("Authorization", "Bearer no-such-token")
 
 	resp1, err := h3Conn.RoundTrip(req1)
 	if err != nil {
@@ -1552,14 +1554,14 @@ func TestHTTP3BearerAuth(t *testing.T) {
 	_ = resp1.Body.Close()
 
 	if resp1.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for missing token, got %d", resp1.StatusCode)
+		t.Fatalf("expected 401 for unknown token, got %d", resp1.StatusCode)
 	}
 	if !strings.Contains(resp1.Header.Get("WWW-Authenticate"), "Bearer") {
 		t.Fatalf("expected WWW-Authenticate: Bearer, got %q", resp1.Header.Get("WWW-Authenticate"))
 	}
-	// 无 token 的 401 不带任何产品标识（主动探测者可发出同样的请求）。
+	// 无效 token 的 401 不带任何产品标识（主动探测者可发出同样的请求）。
 	if v := resp1.Header.Get("Proxy-Status"); v != "" {
-		t.Fatalf("missing-token 401 must not carry Proxy-Status, got %q", v)
+		t.Fatalf("unknown-token 401 must not carry Proxy-Status, got %q", v)
 	}
 	if strings.Contains(strings.ToLower(resp1.Header.Get("WWW-Authenticate")), "aero") {
 		t.Fatalf("WWW-Authenticate must not mention aero, got %q", resp1.Header.Get("WWW-Authenticate"))

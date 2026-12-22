@@ -114,3 +114,47 @@ func TestNewServerLoadsCoverFile(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// 不带凭据的数据面请求：与普通网站一样 405 + 伪装页，不带认证头，也不计失败（多少次都不会变 429）。
+// 带了无效 token 的仍是 401，客户端靠它换 token。
+func TestNoCredentialLooksLikeMethodNotAllowed(t *testing.T) {
+	srv := newGeoAuthServer(t)
+	do := func(method, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/dns-query", strings.NewReader("x"))
+		req.RemoteAddr = "198.51.100.90:4000"
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		rec := httptest.NewRecorder()
+		srv.quicServer.ServeDefault(rec, req)
+		return rec
+	}
+	for i := range 20 {
+		rec := do(http.MethodPost, "")
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") == "" {
+			t.Fatalf("第 %d 次: %d Allow=%q", i, rec.Code, rec.Header().Get("Allow"))
+		}
+		for _, h := range []string{"WWW-Authenticate", "Proxy-Status", "Retry-After"} {
+			if v := rec.Header().Get(h); v != "" {
+				t.Fatalf("不应带 %s: %q", h, v)
+			}
+		}
+		if !strings.Contains(rec.Body.String(), defaultCoverName) {
+			t.Fatal("正文应为伪装页")
+		}
+	}
+	if rec := do(http.MethodPost, "Bearer no-such-token"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("无效 token 应是 401，得到 %d", rec.Code)
+	}
+}
+
+// CONNECT 走同一套判定。
+func TestNoCredentialConnectIsMethodNotAllowed(t *testing.T) {
+	srv := newGeoAuthServer(t)
+	req := httptest.NewRequest(http.MethodConnect, "example.org:443", nil)
+	rec := httptest.NewRecorder()
+	srv.quicServer.ServeDefault(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("CONNECT 无凭据: %d %q", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
+}

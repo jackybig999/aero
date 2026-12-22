@@ -182,13 +182,13 @@ func TestServeConnectIPClassRejections(t *testing.T) {
 	withAliveConns(t, func(*quic.Conn) bool { return true })
 	qs := newDPServer(t, nil)
 
-	// 未认证：先 401，不暴露类别校验。
+	// 没带凭据：先按普通网站回 405，不暴露类别校验。
 	req := classReq(&quic.Conn{}, "game")
 	req.Header.Del("Authorization")
 	rec := httptest.NewRecorder()
 	qs.serveConnectIP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated bad class: %d, want 401", rec.Code)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("unauthenticated bad class: %d, want 405", rec.Code)
 	}
 
 	// 保留值与未知值：400。
@@ -623,13 +623,13 @@ func TestServeConnectIPClassIndexRejections(t *testing.T) {
 		req.Header.Set(headerClassIndex, idx)
 		return req
 	}
-	// 未认证：先 401。
+	// 没带凭据：先 405。
 	req := withIndex("ai", "9")
 	req.Header.Del("Authorization")
 	rec := httptest.NewRecorder()
 	qs.serveConnectIP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated: %d, want 401", rec.Code)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("unauthenticated: %d, want 405", rec.Code)
 	}
 	// 越界、非法、default 类带序号：400，且不占名额。
 	for _, c := range [][2]string{{"ai", "2"}, {"ai", "x"}, {"default", "0"}} {

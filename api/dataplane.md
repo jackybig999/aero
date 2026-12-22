@@ -79,7 +79,8 @@ edge 以 HTTP 状态 + `Proxy-Status`（未鉴权的 401 除外，见下表；RF
 
 | 状态 | `error` | 含义 | 客户端处理 |
 |---|---|---|---|
-| 401 | `proxy_authorization_required` | token 被吊销或过期（`details="EDGE_AUTH_TOKEN_EXPIRED"` 等，仅限本中台/本节点签发的已知 token）。**无 token 或 token 无效（验签失败、未知 kid 等）也返回 401，但只带 `WWW-Authenticate: Bearer`，不带 `Proxy-Status`、不含任何产品标识**（任何人都能发这类请求，避免被主动探测批量识别）；客户端只凭 401 状态码判断 | 重新拉取订阅换 token；同一会话不再向 edge 发请求；两次尝试至少间隔 15 秒 |
+| 405 | 无 | 请求完全没带 `Authorization`（2026-12-22 起；此前是 401）：按普通网站回应，带 `Allow: GET, HEAD` 与伪装页正文，不带任何认证或产品头，不计失败封禁。出口角色不适用（仍 401）。客户端的数据面请求都带 token，不会遇到 | 视为请求失败；不换 token |
+| 401 | `proxy_authorization_required` | token 被吊销或过期（`details="EDGE_AUTH_TOKEN_EXPIRED"` 等，仅限本中台/本节点签发的已知 token）。**token 无效（验签失败、未知 kid 等）也返回 401，但只带 `WWW-Authenticate: Bearer`，不带 `Proxy-Status`、不含任何产品标识**（任何人都能发这类请求，避免被主动探测批量识别）；客户端只凭 401 状态码判断 | 重新拉取订阅换 token；同一会话不再向 edge 发请求；两次尝试至少间隔 15 秒 |
 | 429 | —（带 `Retry-After`） | 来源 IP 因认证失败过多被暂时封禁（5 次/分钟 → 15 分钟）；IPv6 按 /64 计（同一 /64 内换地址不能绕过），IPv4 按单个地址 | 至少等待 `Retry-After` |
 | 503 | `connect_ip_disabled`、`address_pool_exhausted`、`connection_limit_exceeded`、`udp_slot_limit_exceeded` | 本节点暂不能提供该服务 | 该节点记入 10 分钟冷却名单，换到其他可达节点并立即重连；没有可换节点时至少 60 秒后重试 |
 | 403 | `destination_ip_prohibited` | 目的地址被 §5 拒绝 | 只影响该次请求，不影响会话 |

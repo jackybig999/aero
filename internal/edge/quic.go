@@ -1502,6 +1502,14 @@ func (s *QUICServer) authRequestClaims(w http.ResponseWriter, r *http.Request) (
 		}
 	}
 
+	// 完全不带凭据的请求像普通网站那样回 405：401 + WWW-Authenticate 会让主动探测者一次认出这是代理。
+	// 客户端的数据面请求都带 token；带了无效 token 的仍回 401（客户端据此换 token）。不计失败、不受封禁影响。
+	// 出口角色只接入口节点，保持原行为。
+	if (s.cfg == nil || s.cfg.Role != "egress") && r.Header.Get("Authorization") == "" {
+		s.rejectNoCredential(w)
+		return "", nil, false
+	}
+
 	if s.authJail != nil && s.authJail.IsBanned(remoteIP) {
 		w.Header().Set("Retry-After", "900")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -1669,6 +1677,14 @@ func bearerToken(r *http.Request) (string, bool) {
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 	return token, token != ""
+}
+
+// rejectNoCredential 回应没带任何凭据的数据面请求：与 TCP/443 上的 serveMethodNotAllowed 同形（405 + 伪装页）。
+func (s *QUICServer) rejectNoCredential(w http.ResponseWriter) {
+	w.Header().Set("Allow", "GET, HEAD")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusMethodNotAllowed)
+	_, _ = w.Write(s.cfg.coverBody())
 }
 
 // rejectAuth 记录失败并返回不带产品标识的 401。
