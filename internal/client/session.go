@@ -369,7 +369,8 @@ func (s *Session) Ping(ctx context.Context) (time.Duration, error) {
 	}
 
 	u := fmt.Sprintf("https://%s/healthz", s.sni)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	// HEAD：节点对外部来源回伪装页，不需要正文
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
 	if err != nil {
 		return 0, fmt.Errorf("create ping request: %w", err)
 	}
@@ -499,6 +500,19 @@ func (m *SessionManager) SetSession(s *Session) {
 		d.cancel()
 		m.finishDialLocked(d, s, nil)
 	}
+}
+
+// liveSession 返回当前可用的会话，没有则返回 nil；不拨号。
+func (m *SessionManager) liveSession() *Session {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.currentSession; s != nil && s.IsAlive() && !s.IsDraining() {
+		return s
+	}
+	return nil
 }
 
 // GetSession returns the active session or creates a new one.
@@ -713,7 +727,7 @@ func (m *SessionManager) DoHQuery(ctx context.Context, dnsReq []byte) ([]byte, e
 	return sess.DoHQuery(ctx, dnsReq)
 }
 
-// Ping measures GET /healthz RTT on the active session.
+// Ping measures HEAD /healthz RTT on the active session.
 func (m *SessionManager) Ping(ctx context.Context) (time.Duration, error) {
 	sess, err := m.GetSession(ctx)
 	if err != nil {

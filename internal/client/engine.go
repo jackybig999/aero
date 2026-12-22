@@ -889,6 +889,20 @@ func resolvePhysicalIPv4(host string) (net.IP, error) {
 	return nil, fmt.Errorf("no valid public IPv4 address found for %s", host)
 }
 
+// echForAddr 返回订阅里该节点的 ECH 配置：先按完整地址，再按主机名（端口跳频后端口会变）；没有返回 nil。
+func echForAddr(byAddr map[string][]byte, addr string) []byte {
+	if c := byAddr[addr]; len(c) > 0 {
+		return c
+	}
+	host := echOverrideKey(addr) // 订阅里的地址可能省略 :443
+	for a, c := range byAddr {
+		if echOverrideKey(a) == host && len(c) > 0 {
+			return c
+		}
+	}
+	return nil
+}
+
 // switchActiveNodeLocked 切换活动节点；调用方持 e.mu 写锁。
 // 节点 IP 只能经网络解析得到时（最坏阻塞约 6 秒），本函数会临时释放 e.mu，在锁外解析，再重新获取并复核
 // （节点代数、订阅、活动地址均未变）后提交；复核失败返回 errNodeSwitchSuperseded，放弃本次结果。
@@ -967,17 +981,8 @@ func (e *Engine) switchActiveNodeLocked(addr, tok, sni string) error {
 	e.activeToken = tok
 	e.activeSNI = sni
 	var ech []byte
-	if e.appliedSub != nil && e.appliedSub.ECHConfigs != nil {
-		if c, ok := e.appliedSub.ECHConfigs[addr]; ok && len(c) > 0 {
-			ech = c
-		} else {
-			for a, c := range e.appliedSub.ECHConfigs {
-				if h, _, _ := net.SplitHostPort(a); h == newHost && len(c) > 0 {
-					ech = c
-					break
-				}
-			}
-		}
+	if e.appliedSub != nil {
+		ech = echForAddr(e.appliedSub.ECHConfigs, addr)
 	}
 	if len(ech) > 0 {
 		SetActiveEdge(addr, tok, sni, newIP, ech)
@@ -1188,10 +1193,9 @@ func (e *Engine) startLocked(ticket uint64) error {
 
 	e.mu.RLock()
 	var ech []byte
-	if e.appliedSub != nil && e.appliedSub.ECHConfigs != nil {
-		if c, ok := e.appliedSub.ECHConfigs[activeAddr]; ok && len(c) > 0 {
-			ech = c
-		}
+	if e.appliedSub != nil {
+		// 按主机名兜底：跳过备用端口后活动地址带新端口，刷新过的订阅里只有原端口的键
+		ech = echForAddr(e.appliedSub.ECHConfigs, activeAddr)
 	}
 	var altPorts []int
 	if e.appliedSub != nil && e.appliedSub.AltPorts != nil {
@@ -1469,7 +1473,18 @@ func (e *Engine) onNetworkChange(newGW, ifName string) {
 	sentinel := e.sentinel
 	stackEng := e.stackEngine
 	mode := e.mode
+	var activeECH []byte // ECH 与 IP 和 activeAddr 同锁快照
+	var activeIP net.IP
+	if e.appliedSub != nil {
+		activeECH = echForAddr(e.appliedSub.ECHConfigs, activeAddr)
+		activeIP = lookupAppliedIPLocked(e.appliedSub, activeAddr)
+	}
 	e.mu.RUnlock()
+	if activeECH == nil {
+		if edgeAddr, _, _, _ := getActiveEdge(); echOverrideKey(edgeAddr) == echOverrideKey(activeAddr) {
+			activeECH = getActiveEdgeECH()
+		}
+	}
 
 	if stackEng != nil {
 		stackEng.SetWebRTCActive(false)
@@ -1507,14 +1522,19 @@ func (e *Engine) onNetworkChange(newGW, ifName string) {
 			return
 		}
 		cfg := DefaultTransportConfig(activeAddr, activeSNI)
-		if ip != nil {
+		cfg.ECHConfigList = activeECH
+		dialIP := activeIP
+		if dialIP == nil {
+			dialIP = ip
+		}
+		if dialIP != nil {
 			port := 443
 			if _, portStr, err := net.SplitHostPort(activeAddr); err == nil {
 				if p, perr := strconv.Atoi(portStr); perr == nil && p > 0 {
 					port = p
 				}
 			}
-			cfg.RemoteUDPAddr = &net.UDPAddr{IP: ip, Port: port}
+			cfg.RemoteUDPAddr = &net.UDPAddr{IP: dialIP, Port: port}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1780,7 +1800,7 @@ func ispToName(isp string) string {
 	}
 }
 
-// PingActiveNode 向当前活跃节点发送 HTTP/3 GET /healthz 探活请求，度量往返 RTT 并更新 sentinel.lastRTT
+// PingActiveNode 向当前活跃节点发送 HTTP/3 HEAD /healthz 探活请求，度量往返 RTT 并更新 sentinel.lastRTT
 func (e *Engine) PingActiveNode(ctx context.Context) (time.Duration, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc

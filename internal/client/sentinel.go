@@ -37,7 +37,19 @@ type nodeSentinel struct {
 	failoverMu sync.Mutex
 	// unreachableMsg 是哨兵写入引擎 lastErr 的文案（受 mu 保护）；空表示哨兵没有设置错误。
 	unreachableMsg string
+
+	// pingFn 在现有数据会话上做一次往返；suspectInterval 是探活失败后的复查间隔。
+	pingFn          func(ctx context.Context, addr string) (rtt time.Duration, known bool, err error)
+	suspectInterval time.Duration
 }
+
+const (
+	// sentinelPingTimeout：会话往返超过这个时间就改用独立拨号确认。
+	sentinelPingTimeout = 3 * time.Second
+	// sentinelSuspectInterval：探活失败后的复查间隔。一次失败的探活要先后等会话往返和独立拨号两次超时，
+	// 缩短复查间隔使判定节点故障的总用时不比原来长。
+	sentinelSuspectInterval = 3 * time.Second
+)
 
 // unreachableErrText 全部候选节点不可用时展示的错误；数据面保持，由重连协程负责恢复会话。
 const unreachableErrText = "no reachable node: all candidates failed, retrying with backoff"
@@ -55,7 +67,20 @@ func newNodeSentinel(e *Engine) *nodeSentinel {
 		checkInterval:    10 * time.Second,
 		backoffDurations: backoffDurations,
 		dialFn:           Dial,
+		pingFn:           e.pingSession,
+		suspectInterval:  sentinelSuspectInterval,
 	}
+}
+
+// pingSession 在到 addr 所在主机的当前数据会话上做一次往返。known=false 表示没有可用会话；不会触发拨号。
+// 必须是往返：只看“有没有收到包”发现不了上行单向丢包（节点的保活和重传仍在到达）。
+func (e *Engine) pingSession(ctx context.Context, addr string) (time.Duration, bool, error) {
+	sess := e.sessionMgr.liveSession()
+	if sess == nil || echOverrideKey(sess.addr) != echOverrideKey(addr) { // 只比主机名：端口跳频后端口可能不同
+		return 0, false, nil
+	}
+	rtt, err := sess.Ping(ctx)
+	return rtt, true, err
 }
 
 // wakeup 重置退避并唤醒探活循环
@@ -107,6 +132,9 @@ func (s *nodeSentinel) nextInterval(base time.Duration) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.backoffIdx <= 0 {
+		if s.failureCount > 0 && s.failureCount < 3 && s.suspectInterval > 0 {
+			return min(base, s.suspectInterval)
+		}
 		return base
 	}
 	durations := s.backoffDurations
@@ -216,26 +244,51 @@ func isPassiveHealthy(addr string, pool ISessionPool) bool {
 	return time.Since(time.UnixMilli(last)) <= 15*time.Second
 }
 
-// isCurrentNodeHealthy 判定当前节点健康状态：先被动感知，未命中则发起独立轻量 Dial 探活
+// isCurrentNodeHealthy 判定当前节点健康状态：有数据会话时在它上面做一次往返，否则看会话池；
+// 都判不了健康时才发起独立轻量 Dial 探活（每次探活都是一次完整握手，连接正常时不应发生）。
 func (s *nodeSentinel) isCurrentNodeHealthy(ctx context.Context) bool {
+	// 地址、SNI、ECH、IP 在同一把锁里取：分开取时中途切换节点会拼出“A 的地址 + B 的 ECH”，节点名明文外泄
 	s.engine.mu.RLock()
 	addr := s.engine.activeAddr
 	sni := s.engine.activeSNI
 	pool := s.engine.sessionPool
+	var ech []byte
+	var ip net.IP
+	if sub := s.engine.appliedSub; sub != nil {
+		ech = echForAddr(sub.ECHConfigs, addr)
+		ip = lookupAppliedIPLocked(sub, addr)
+	}
 	s.engine.mu.RUnlock()
 
 	if addr == "" {
 		return false
 	}
 
-	// 1. 被动感知：检查最后活跃时间在 15s 内且连接正常
-	if isPassiveHealthy(addr, pool) {
-		return true
+	// 1. 有数据会话：在它上面做一次往返（不新建连接）；没有会话时退回会话池（最后活跃在 15s 内且连接正常）
+	if s.pingFn != nil {
+		pingCtx, pingCancel := context.WithTimeout(ctx, sentinelPingTimeout)
+		rtt, known, err := s.pingFn(pingCtx, addr)
+		pingCancel()
+		if known && err == nil {
+			s.lastRTT.Store(rtt.Nanoseconds())
+			return true
+		}
+		if !known && isPassiveHealthy(addr, pool) {
+			return true
+		}
 	}
 
-	// 2. 主动探活：未命中则使用 DefaultTransportConfig 发起独立轻量 Dial
-	_, _, _, ip := getActiveEdge()
+	// 2. 主动探活：独立轻量 Dial。订阅里没记下 IP 或 ECH 时退回活动 edge 的值（仅当它指向同一主机）
+	if edgeAddr, _, _, edgeIP := getActiveEdge(); echOverrideKey(edgeAddr) == echOverrideKey(addr) {
+		if ip == nil {
+			ip = edgeIP
+		}
+		if ech == nil {
+			ech = getActiveEdgeECH()
+		}
+	}
 	cfg := DefaultTransportConfig(addr, sni)
+	cfg.ECHConfigList = ech // 探活也要带 ECH，否则节点名会明文出现在 SNI 里
 	if ip != nil {
 		port := 443
 		if _, portStr, err := net.SplitHostPort(addr); err == nil {
@@ -280,8 +333,12 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 	s.engine.mu.RLock()
 	currentAddr := s.engine.activeAddr
 	var servers []ServerConfig
+	var echs [][]byte // 与 servers 一一对应
 	if s.engine.appliedSub != nil {
 		servers = append(servers, s.engine.appliedSub.Servers...)
+		for _, srv := range servers {
+			echs = append(echs, echForAddr(s.engine.appliedSub.ECHConfigs, srv.Address))
+		}
 	}
 	s.engine.mu.RUnlock()
 
@@ -301,7 +358,7 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 	}
 
 	// 无锁探测各候选节点
-	for _, srv := range servers {
+	for i, srv := range servers {
 		if srv.Address == "" || srv.Address == currentAddr || s.engine.nodeUnavailable(srv.Address) {
 			continue
 		}
@@ -334,6 +391,7 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 		}
 
 		cfg := DefaultTransportConfig(srv.Address, srv.SNI)
+		cfg.ECHConfigList = echs[i]
 		cfg.RemoteUDPAddr = &net.UDPAddr{IP: candIP, Port: candPort}
 		if len(srv.AltPorts) > 0 {
 			cfg.AltPorts = srv.AltPorts
@@ -357,6 +415,9 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 					}
 					if s.engine.appliedSub.SNIs != nil {
 						s.engine.appliedSub.SNIs[targetAddr] = srv.SNI
+					}
+					if s.engine.appliedSub.ECHConfigs != nil && len(echs[i]) > 0 {
+						s.engine.appliedSub.ECHConfigs[targetAddr] = echs[i] // 别处按完整地址查，漏写会退成明文 SNI
 					}
 					if s.engine.appliedSub.AltPorts != nil && len(srv.AltPorts) > 0 {
 						s.engine.appliedSub.AltPorts[targetAddr] = srv.AltPorts
