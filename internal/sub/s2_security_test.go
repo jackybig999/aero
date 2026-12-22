@@ -53,7 +53,7 @@ func (e *s2Env) configureCreem() {
 }
 
 func (e *s2Env) user(name string, staff bool) (*User, string) {
-	u, err := e.userSvc.Register(CreateUserParams{Username: name, Password: "Password123#", Email: name + "@aero-net.com", IsStaff: staff})
+	u, err := e.userSvc.Register(CreateUserParams{Username: name, Password: "Password123#", Email: name + "@example.net", IsStaff: staff})
 	if err != nil {
 		e.t.Fatalf("register %s: %v", name, err)
 	}
@@ -116,7 +116,7 @@ func (e *s2Env) incomeStatus(orderNo string) string {
 func TestS2_PublicRegister_IgnoresPrivilegedFields(t *testing.T) {
 	e := newS2Env(t)
 	body := func(name string) string {
-		return fmt.Sprintf(`{"username":%q,"password":"Password123#","email":"%s@aero-net.com","is_staff":true,"plan_name":"白嫖十年","plan_months":120,"price_cents":1}`, name, name)
+		return fmt.Sprintf(`{"username":%q,"password":"Password123#","email":"%s@example.net","is_staff":true,"plan_name":"白嫖十年","plan_months":120,"price_cents":1}`, name, name)
 	}
 
 	// 匿名

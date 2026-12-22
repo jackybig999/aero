@@ -79,7 +79,7 @@ func TestR3_RandomFailurePropagates(t *testing.T) {
 		t.Fatal("GenerateShortUUID must return the read error")
 	}
 	svc := NewUserService(NewMemoryUserStore(), "r3-hmac")
-	if _, err := svc.Register(CreateUserParams{Username: "r3rand", Password: "Password123#", Email: "r3rand@aero-net.com"}); err == nil {
+	if _, err := svc.Register(CreateUserParams{Username: "r3rand", Password: "Password123#", Email: "r3rand@example.net"}); err == nil {
 		t.Fatal("Register must fail instead of storing a predictable slug/token")
 	}
 }

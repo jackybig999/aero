@@ -362,9 +362,9 @@ func TestChinaIPMatcherAndISP(t *testing.T) {
 // 验收项：物理 SNI 锁定
 func TestQUICConfigPhysicalSNILock(t *testing.T) {
 	// 物理 SNI 锁死测试：输入带伪装 SNI 的配置，必须锁死为真实 host
-	cfg := DefaultTransportConfig("my-node.aero-net.com:443", "edge.microsoft.com")
-	if cfg.TLSServerName != "my-node.aero-net.com" {
-		t.Fatalf("expected physical SNI to be locked to my-node.aero-net.com, got %s", cfg.TLSServerName)
+	cfg := DefaultTransportConfig("my-node.example.net:443", "edge.microsoft.com")
+	if cfg.TLSServerName != "my-node.example.net" {
+		t.Fatalf("expected physical SNI to be locked to my-node.example.net, got %s", cfg.TLSServerName)
 	}
 }
 
@@ -1820,7 +1820,7 @@ func TestPhase4Gate1_ClientHelloScrambling(t *testing.T) {
 
 // 阶段 4 门禁 2：ECH 订阅驱动协商（crypto/hpke 与 crypto/tls 内存通道验证）
 func TestPhase4Gate2_ECHSubscriptionDriven(t *testing.T) {
-	// 1. 生成测试证书 (publicName: "public.aero-net.com", inner ServerName: "internal.aero-net.com")
+	// 1. 生成测试证书 (publicName: "public.example.net", inner ServerName: "internal.example.net")
 	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("failed to generate ecdsa key: %v", err)
@@ -1828,7 +1828,7 @@ func TestPhase4Gate2_ECHSubscriptionDriven(t *testing.T) {
 
 	publicTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1001),
-		DNSNames:     []string{"public.aero-net.com"},
+		DNSNames:     []string{"public.example.net"},
 		NotBefore:    time.Now().Add(-1 * time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 	}
@@ -1843,7 +1843,7 @@ func TestPhase4Gate2_ECHSubscriptionDriven(t *testing.T) {
 
 	internalTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1002),
-		DNSNames:     []string{"internal.aero-net.com"},
+		DNSNames:     []string{"internal.example.net"},
 		NotBefore:    time.Now().Add(-1 * time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 	}
@@ -1893,7 +1893,7 @@ func TestPhase4Gate2_ECHSubscriptionDriven(t *testing.T) {
 		return builder.BytesOrPanic()
 	}
 
-	echConfig := marshalECHConfig(0xfe0d, 1, pubBytes, "public.aero-net.com", 64)
+	echConfig := marshalECHConfig(0xfe0d, 1, pubBytes, "public.example.net", 64)
 
 	builder := cryptobyte.NewBuilder(nil)
 	builder.AddUint16LengthPrefixed(func(builder *cryptobyte.Builder) {
@@ -1920,10 +1920,10 @@ func TestPhase4Gate2_ECHSubscriptionDriven(t *testing.T) {
 		EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{echKey},
 	}
 
-	// a) 当客户端配置 EncryptedClientHelloConfigList 时，握手成功，断言 state.ECHAccepted == true，inner ServerName == "internal.aero-net.com"
+	// a) 当客户端配置 EncryptedClientHelloConfigList 时，握手成功，断言 state.ECHAccepted == true，inner ServerName == "internal.example.net"
 	clientConfigECH := &tls.Config{
 		MinVersion:                     tls.VersionTLS13,
-		ServerName:                     "internal.aero-net.com",
+		ServerName:                     "internal.example.net",
 		RootCAs:                        rootCAs,
 		EncryptedClientHelloConfigList: echConfigList,
 	}
@@ -1961,20 +1961,20 @@ func TestPhase4Gate2_ECHSubscriptionDriven(t *testing.T) {
 	if !clientStateECH.ECHAccepted {
 		t.Fatalf("expected clientStateECH.ECHAccepted == true, got false")
 	}
-	if clientStateECH.ServerName != "internal.aero-net.com" {
-		t.Fatalf("expected clientStateECH.ServerName == %q, got %q", "internal.aero-net.com", clientStateECH.ServerName)
+	if clientStateECH.ServerName != "internal.example.net" {
+		t.Fatalf("expected clientStateECH.ServerName == %q, got %q", "internal.example.net", clientStateECH.ServerName)
 	}
 	if !serverStateECH.ECHAccepted {
 		t.Fatalf("expected serverStateECH.ECHAccepted == true, got false")
 	}
-	if serverStateECH.ServerName != "internal.aero-net.com" {
-		t.Fatalf("expected serverStateECH.ServerName == %q, got %q", "internal.aero-net.com", serverStateECH.ServerName)
+	if serverStateECH.ServerName != "internal.example.net" {
+		t.Fatalf("expected serverStateECH.ServerName == %q, got %q", "internal.example.net", serverStateECH.ServerName)
 	}
 
 	// b) 当未配置 ECHConfigList 时，握手按普通 TLS 1.3 正常成功，state.ECHAccepted == false
 	clientConfigPlain := &tls.Config{
 		MinVersion: tls.VersionTLS13,
-		ServerName: "internal.aero-net.com",
+		ServerName: "internal.example.net",
 		RootCAs:    rootCAs,
 	}
 
@@ -2011,14 +2011,14 @@ func TestPhase4Gate2_ECHSubscriptionDriven(t *testing.T) {
 	if clientStatePlain.ECHAccepted {
 		t.Fatalf("expected clientStatePlain.ECHAccepted == false, got true")
 	}
-	if clientStatePlain.ServerName != "internal.aero-net.com" {
-		t.Fatalf("expected clientStatePlain.ServerName == %q, got %q", "internal.aero-net.com", clientStatePlain.ServerName)
+	if clientStatePlain.ServerName != "internal.example.net" {
+		t.Fatalf("expected clientStatePlain.ServerName == %q, got %q", "internal.example.net", clientStatePlain.ServerName)
 	}
 	if serverStatePlain.ECHAccepted {
 		t.Fatalf("expected serverStatePlain.ECHAccepted == false, got true")
 	}
-	if serverStatePlain.ServerName != "internal.aero-net.com" {
-		t.Fatalf("expected serverStatePlain.ServerName == %q, got %q", "internal.aero-net.com", serverStatePlain.ServerName)
+	if serverStatePlain.ServerName != "internal.example.net" {
+		t.Fatalf("expected serverStatePlain.ServerName == %q, got %q", "internal.example.net", serverStatePlain.ServerName)
 	}
 }
 
@@ -2517,9 +2517,9 @@ func TestWireContract_Strict(t *testing.T) {
 		"servers": [
 			{
 				"name": "HK-Node-CT",
-				"address": "hk.aero-net.com:443",
-				"ip": "154.213.18.99",
-				"sni": "hk.aero-net.com",
+				"address": "hk.example.net:443",
+				"ip": "203.0.113.99",
+				"sni": "hk.example.net",
 				"token": "tok_ct_123456",
 				"protocol": "connect-ip",
 				"line_type": "VIP",
@@ -2529,7 +2529,7 @@ func TestWireContract_Strict(t *testing.T) {
 			{
 				"name": "JP-Node-CU",
 				"address": "154.213.19.100:2083",
-				"sni": "jp.aero-net.com",
+				"sni": "jp.example.net",
 				"token": "tok_cu_654321",
 				"protocol": "connect-ip",
 				"lineType": "BGP",
@@ -2550,11 +2550,11 @@ func TestWireContract_Strict(t *testing.T) {
 
 	// 1. 验证 Node 1 (snake_case 原生字段)
 	s1 := sub.Servers[0]
-	if s1.Address != "hk.aero-net.com:443" {
-		t.Errorf("s1.Address = %q, want hk.aero-net.com:443", s1.Address)
+	if s1.Address != "hk.example.net:443" {
+		t.Errorf("s1.Address = %q, want hk.example.net:443", s1.Address)
 	}
-	if s1.IP != "154.213.18.99" {
-		t.Errorf("s1.IP = %q, want 154.213.18.99 (0-DNS 物理公网 IP 严禁丢失或为空)", s1.IP)
+	if s1.IP != "203.0.113.99" {
+		t.Errorf("s1.IP = %q, want 203.0.113.99 (0-DNS 物理公网 IP 严禁丢失或为空)", s1.IP)
 	}
 	if s1.ISPAffinity != "CT" {
 		t.Errorf("s1.ISPAffinity = %q, want CT", s1.ISPAffinity)
@@ -2589,15 +2589,15 @@ func TestWireContract_Strict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplySubscription failed: %v", err)
 	}
-	if applied.IPs["hk.aero-net.com:443"] != "154.213.18.99" {
-		t.Errorf("applied.IPs['hk.aero-net.com:443'] = %q, want 154.213.18.99", applied.IPs["hk.aero-net.com:443"])
+	if applied.IPs["hk.example.net:443"] != "203.0.113.99" {
+		t.Errorf("applied.IPs['hk.example.net:443'] = %q, want 203.0.113.99", applied.IPs["hk.example.net:443"])
 	}
 	if applied.IPs["154.213.19.100:2083"] != "154.213.19.100" {
 		t.Errorf("applied.IPs['154.213.19.100:2083'] = %q, want 154.213.19.100", applied.IPs["154.213.19.100:2083"])
 	}
-	ports1 := applied.AltPorts["hk.aero-net.com:443"]
+	ports1 := applied.AltPorts["hk.example.net:443"]
 	if len(ports1) != 3 || ports1[0] != 2083 {
-		t.Errorf("applied.AltPorts['hk.aero-net.com:443'] = %v, want [2083, 2087, 8443]", ports1)
+		t.Errorf("applied.AltPorts['hk.example.net:443'] = %v, want [2083, 2087, 8443]", ports1)
 	}
 
 	// 4. 验证 Engine.GetNodes 状态与语义
@@ -2616,8 +2616,8 @@ func TestWireContract_Strict(t *testing.T) {
 	if n1.Connected {
 		t.Errorf("n1.Connected should be false when engine is stopped")
 	}
-	if n1.IP != "154.213.18.99" {
-		t.Errorf("n1.IP = %q, want 154.213.18.99", n1.IP)
+	if n1.IP != "203.0.113.99" {
+		t.Errorf("n1.IP = %q, want 203.0.113.99", n1.IP)
 	}
 	if n1.ISPAffinity != "CT" {
 		t.Errorf("n1.ISPAffinity = %q, want CT", n1.ISPAffinity)
@@ -2638,7 +2638,7 @@ func TestMultiPortHopping_And_PortAlignment(t *testing.T) {
 				Name:        "colo",
 				Host:        "example.com",
 				Address:     "example.com:443",
-				IP:          "154.213.18.99",
+				IP:          "203.0.113.99",
 				Token:       "tok_test_hop",
 				SNI:         "example.com",
 				Protocol:    "connect-ip",

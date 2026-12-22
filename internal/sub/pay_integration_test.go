@@ -69,7 +69,7 @@ func TestCreemWebhook_WireContract_Success(t *testing.T) {
 	user, err := userSvc.Register(CreateUserParams{
 		Username: "creem_user",
 		Password: "Password123#",
-		Email:    "creem@aero-net.com",
+		Email:    "creem@example.net",
 	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -176,7 +176,7 @@ func TestLemonSqueezyWebhook_WireContract_Success(t *testing.T) {
 	user, err := userSvc.Register(CreateUserParams{
 		Username: "ls_user",
 		Password: "Password123#",
-		Email:    "ls@aero-net.com",
+		Email:    "ls@example.net",
 	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -266,7 +266,7 @@ func TestWebhook_ConcurrentReplayProtection(t *testing.T) {
 	user, _ := userSvc.Register(CreateUserParams{
 		Username: "replay_user",
 		Password: "Password123#",
-		Email:    "replay@aero-net.com",
+		Email:    "replay@example.net",
 	})
 
 	secret := "replay_sec_333"
@@ -353,7 +353,7 @@ func TestWebhook_FraudAmountTampering(t *testing.T) {
 	user, _ := userSvc.Register(CreateUserParams{
 		Username: "fraud_target",
 		Password: "Password123#",
-		Email:    "fraud@aero-net.com",
+		Email:    "fraud@example.net",
 	})
 
 	secret := "fraud_test_sec_777"
@@ -437,7 +437,7 @@ func TestWebhook_RefundReverseCircuitBreaker(t *testing.T) {
 	user, _ := userSvc.Register(CreateUserParams{
 		Username: "refund_user",
 		Password: "Password123#",
-		Email:    "refund@aero-net.com",
+		Email:    "refund@example.net",
 	})
 
 	secret := "refund_sec_888"
@@ -646,7 +646,7 @@ func TestPayInHandler_ChannelsAndCheckout(t *testing.T) {
 	user, _ := userSvc.Register(CreateUserParams{
 		Username: "checkout_client",
 		Password: "Password123#",
-		Email:    "client@aero-net.com",
+		Email:    "client@example.net",
 	})
 	token := userSvc.GenerateSessionToken(user)
 
@@ -847,7 +847,7 @@ func TestOrderNo_CSPRNGCollisionFree(t *testing.T) {
 	u, err := userSvc.Register(CreateUserParams{
 		Username: "order_col_user",
 		Password: "Password123#",
-		Email:    "order_col@aero-net.com",
+		Email:    "order_col@example.net",
 	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -915,7 +915,7 @@ func TestCheckout_StrictJSONUnknownFields(t *testing.T) {
 	u, err := userSvc.Register(CreateUserParams{
 		Username: "strict_json_user",
 		Password: "Password123#",
-		Email:    "strict@aero-net.com",
+		Email:    "strict@example.net",
 	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -946,7 +946,7 @@ func TestCrossDB_ReconciliationOutbox(t *testing.T) {
 	user, err := userSvc.Register(CreateUserParams{
 		Username: "reconcile_user",
 		Password: "Password123#",
-		Email:    "reconcile@aero-net.com",
+		Email:    "reconcile@example.net",
 	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -1098,7 +1098,7 @@ func TestCheckout_RejectsMisconfiguredPlan(t *testing.T) {
 	if err := aeroDB.UpdatePlan(1, nil, nil, &zero, nil, nil); err != nil {
 		t.Fatalf("update plan: %v", err)
 	}
-	u, err := userSvc.Register(CreateUserParams{Username: "bad_plan_user", Password: "Password123#", Email: "badplan@aero-net.com"})
+	u, err := userSvc.Register(CreateUserParams{Username: "bad_plan_user", Password: "Password123#", Email: "badplan@example.net"})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}

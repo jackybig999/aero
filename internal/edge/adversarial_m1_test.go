@@ -417,7 +417,7 @@ func TestAdversarial_PureQUIC_Gate_Rejection405(t *testing.T) {
 	quicRec := httptest.NewRecorder()
 	s.ServeHTTP(quicRec, quicReq)
 
-	// Since quicServer.ServeDefault runs without valid auth token, it returns 401 or 400, NEVER 405
+	// With a (bogus) Bearer token quicServer.ServeDefault returns 401 or 400, NEVER 405
 	if quicRec.Code == http.StatusMethodNotAllowed {
 		t.Fatal("legitimate QUIC request was erroneously blocked by 405 gate")
 	}

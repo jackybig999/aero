@@ -26,6 +26,7 @@ func TestLoadCoverFile(t *testing.T) {
 		"empty":    write("empty.html", nil),
 		"too big":  write("big.html", make([]byte, maxCoverFileSize+1)),
 		"a folder": dir,
+		"a pipe":   mkfifo(t, filepath.Join(dir, "pipe")),
 	} {
 		if _, err := loadCoverFile(path); err == nil {
 			t.Errorf("%s: want error", name)
@@ -143,6 +144,22 @@ func TestNoCredentialLooksLikeMethodNotAllowed(t *testing.T) {
 			t.Fatal("正文应为伪装页")
 		}
 	}
+	for _, auth := range []string{"x", "Basic dXNlcjpwYXNz", "Bearer ", "bearer abc"} {
+		if rec := do(http.MethodPost, auth); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("Authorization=%q 应按没带 token 处理，得到 %d", auth, rec.Code)
+		}
+	}
+	// 该 IP 因多次乱写 token 被封后，不带 token 的请求看到的仍是 405，不露出 429。
+	for range 10 {
+		do(http.MethodPost, "Bearer no-such-token")
+	}
+	if rec := do(http.MethodPost, "Bearer no-such-token"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("前提：该 IP 应已被封，得到 %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("被封 IP 不带 token 应仍是 405，得到 %d", rec.Code)
+	}
+	srv.quicServer.authJail = nil // 下面单独验证无效 token 的回应
 	if rec := do(http.MethodPost, "Bearer no-such-token"); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("无效 token 应是 401，得到 %d", rec.Code)
 	}

@@ -50,7 +50,7 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 	ep1 := EndpointInfo{
 		VPSID:     1,
 		Name:      "Node-Non443-8443",
-		Host:      "edge8443.aero-net.com",
+		Host:      "edge8443.example.net",
 		IP:        "103.88.1.1",
 		Port:      8443,
 		Installed: true,
@@ -58,7 +58,7 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 	ep2 := EndpointInfo{
 		VPSID:     2,
 		Name:      "Node-Non443-2083",
-		Host:      "edge2083.aero-net.com",
+		Host:      "edge2083.example.net",
 		IP:        "103.88.1.2",
 		Port:      2083,
 		Installed: true,
@@ -66,7 +66,7 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 	ep3 := EndpointInfo{
 		VPSID:     3,
 		Name:      "Node-Non443-2087",
-		Host:      "edge2087.aero-net.com",
+		Host:      "edge2087.example.net",
 		IP:        "103.88.1.3",
 		Port:      2087,
 		Installed: true,
@@ -288,14 +288,14 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		testEP := EndpointInfo{
 			VPSID:     createdHost.ID,
 			Name:      "Node-VPS-10",
-			Host:      "initial.aero-net.com",
+			Host:      "initial.example.net",
 			Port:      8443,
 			Installed: true,
 		}
 		_ = epStoreTest.Upsert(testEP)
 
 		vpsSvc := NewVPSService(memVPS, box, epStoreTest)
-		updateErr := vpsSvc.UpdateDomain(createdHost.ID, "new-domain.aero-net.com:8443")
+		updateErr := vpsSvc.UpdateDomain(createdHost.ID, "new-domain.example.net:8443")
 		if updateErr != nil {
 			t.Fatalf("UpdateDomain failed: %v", updateErr)
 		}
@@ -306,8 +306,8 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		if updatedEP.Port != 8443 {
 			t.Errorf("data plane Port was lost after UpdateDomain! expected 8443, got %d", updatedEP.Port)
 		}
-		if updatedEP.Host != "new-domain.aero-net.com" {
-			t.Errorf("UpdateDomain failed to clean ep.Host! got %q, expected %q", updatedEP.Host, "new-domain.aero-net.com")
+		if updatedEP.Host != "new-domain.example.net" {
+			t.Errorf("UpdateDomain failed to clean ep.Host! got %q, expected %q", updatedEP.Host, "new-domain.example.net")
 		}
 
 		vpsSubBuilder := NewSubBuilder(uDB, epStoreTest, nil, sniMgr)
@@ -323,8 +323,8 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		if !ok || len(vpsServers) == 0 {
 			t.Fatalf("expected servers in vpsDoc")
 		}
-		if vpsServers[0]["address"] != "new-domain.aero-net.com:8443" {
-			t.Errorf("expected address new-domain.aero-net.com:8443, got %v", vpsServers[0]["address"])
+		if vpsServers[0]["address"] != "new-domain.example.net:8443" {
+			t.Errorf("expected address new-domain.example.net:8443, got %v", vpsServers[0]["address"])
 		}
 	})
 

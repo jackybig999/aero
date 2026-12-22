@@ -111,7 +111,7 @@ else
   probe h3_sub --http3-only "$url/sub/x$RANDOM"
   check h3_sub "GET /sub/ 未命中" '^(200|404)$'
   probe h3_doh --http3-only -X POST --data-binary 'x' -H 'Content-Type: application/dns-message' "$url/dns-query"
-  check h3_doh "无鉴权 POST /dns-query" '^(401|404|405)$'
+  check h3_doh "无鉴权 POST /dns-query" '^(404|405)$'
   probe h3_bad --http3-only -X POST --data-binary 'x' -H 'Authorization: Bearer garbage' "$url/dns-query"
   check h3_bad "乱写 token 的 POST /dns-query" '^(401|404|405)$'
   echo "  已知独有路径（应与随机路径同形）"

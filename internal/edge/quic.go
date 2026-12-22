@@ -1502,10 +1502,10 @@ func (s *QUICServer) authRequestClaims(w http.ResponseWriter, r *http.Request) (
 		}
 	}
 
-	// 完全不带凭据的请求像普通网站那样回 405：401 + WWW-Authenticate 会让主动探测者一次认出这是代理。
+	// 没带 Bearer token 的请求（没有 Authorization、别的认证方案、空 token）像普通网站那样回 405：401 + WWW-Authenticate 会让主动探测者一次认出这是代理。
 	// 客户端的数据面请求都带 token；带了无效 token 的仍回 401（客户端据此换 token）。不计失败、不受封禁影响。
 	// 出口角色只接入口节点，保持原行为。
-	if (s.cfg == nil || s.cfg.Role != "egress") && r.Header.Get("Authorization") == "" {
+	if _, hasToken := bearerToken(r); !hasToken && (s.cfg == nil || s.cfg.Role != "egress") {
 		s.rejectNoCredential(w)
 		return "", nil, false
 	}
@@ -1692,7 +1692,7 @@ func (s *QUICServer) rejectAuth(w http.ResponseWriter, remoteIP, details string)
 	if s.authJail != nil {
 		s.authJail.RecordFailure(remoteIP)
 	}
-	// 无 token 或 token 无效：任何人都能发出这类请求，所以响应里不得出现 aero 字样（主动探测者可据此批量认出节点）。
+	// token 无效（出口角色还包括没带凭据）：任何人都能发出这类请求，所以响应里不得出现 aero 字样（主动探测者可据此批量认出节点）。
 	// 状态码仍是 401：客户端只凭它判断“需要新 token”（rejection.go AuthFailure）。details 参数保留（调用点不变），不再写入响应。
 	// 已知 token 的过期/吊销/超额由 rejectKnownToken 处理，保留 Proxy-Status（只有持合法签名的人才能走到那里）。
 	_ = details

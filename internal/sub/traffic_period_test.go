@@ -392,7 +392,7 @@ func TestFulfillmentResetsTrafficPeriod(t *testing.T) {
 	payDB, aeroDB, _, _, wh, _, userSvc, _ := setupTestPaymentEnv(t)
 	c := newLedger(t, aeroDB)
 	userSvc.SetTrafficLedger(c)
-	u, err := userSvc.Register(CreateUserParams{Username: "fulfill_u", Password: "Password123#", Email: "f@aero-net.com"})
+	u, err := userSvc.Register(CreateUserParams{Username: "fulfill_u", Password: "Password123#", Email: "f@example.net"})
 	if err != nil {
 		t.Fatal(err)
 	}

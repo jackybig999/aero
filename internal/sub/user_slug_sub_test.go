@@ -64,7 +64,7 @@ func TestUserSlugSubscriptionAndMultiVPS(t *testing.T) {
 	epStore.Upsert(EndpointInfo{
 		VPSID:     1,
 		Name:      "HK-Edge-01",
-		Host:      "hk.aero-net.com",
+		Host:      "hk.example.net",
 		IP:        "103.10.10.1",
 		Port:      443,
 		Installed: true,
@@ -72,7 +72,7 @@ func TestUserSlugSubscriptionAndMultiVPS(t *testing.T) {
 	epStore.Upsert(EndpointInfo{
 		VPSID:     2,
 		Name:      "JP-Edge-02",
-		Host:      "jp.aero-net.com",
+		Host:      "jp.example.net",
 		IP:        "104.20.20.2",
 		Port:      8443,
 		Installed: true,

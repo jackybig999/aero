@@ -13,18 +13,19 @@ const maxCoverFileSize = 1 << 20
 
 // loadCoverFile 读取运维提供的单个 HTML 页面。内置伪装页随源码公开、各节点一模一样，换成自己的页面才认不出来。
 func loadCoverFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	st, err := f.Stat()
+	// 先 Stat 再打开：打开一个没有写端的管道会永远阻塞，节点启动、check、config set 都会卡住。
+	st, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, maxCoverFileSize+1))
 	if err != nil {
 		return nil, err
