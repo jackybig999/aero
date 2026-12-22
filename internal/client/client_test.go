@@ -2636,11 +2636,11 @@ func TestMultiPortHopping_And_PortAlignment(t *testing.T) {
 		Servers: []ServerConfig{
 			{
 				Name:        "colo",
-				Host:        "myconsun.de5.net",
-				Address:     "myconsun.de5.net:443",
+				Host:        "example.com",
+				Address:     "example.com:443",
 				IP:          "154.213.18.99",
 				Token:       "tok_test_hop",
-				SNI:         "myconsun.de5.net",
+				SNI:         "example.com",
 				Protocol:    "connect-ip",
 				AltPorts:    []int{2083, 2087, 8443},
 				LineType:    "direct",
@@ -2664,7 +2664,7 @@ func TestMultiPortHopping_And_PortAlignment(t *testing.T) {
 	var dialedPorts []int
 	var dialMu sync.Mutex
 	SetQUICDialHook(func(ctx context.Context, pconn net.PacketConn, remoteAddr net.Addr, tlsCfg *tls.Config, quicCfg *quic.Config) (*quic.Conn, error) {
-		if tlsCfg == nil || tlsCfg.ServerName != "myconsun.de5.net" {
+		if tlsCfg == nil || tlsCfg.ServerName != "example.com" {
 			return nil, fmt.Errorf("unrelated test dial ignored")
 		}
 		dialMu.Lock()
@@ -2717,12 +2717,12 @@ func TestMultiPortHopping_And_PortAlignment(t *testing.T) {
 	if st.ActualPort != 2083 {
 		t.Errorf("st.ActualPort = %d, want 2083", st.ActualPort)
 	}
-	if st.ActiveNode != "myconsun.de5.net:2083" {
-		t.Errorf("st.ActiveNode = %q, want myconsun.de5.net:2083", st.ActiveNode)
+	if st.ActiveNode != "example.com:2083" {
+		t.Errorf("st.ActiveNode = %q, want example.com:2083", st.ActiveNode)
 	}
 	activeEdgeAddr, _, _, _ := getActiveEdge()
-	if activeEdgeAddr != "myconsun.de5.net:2083" {
-		t.Errorf("activeEdgeAddr = %q, want myconsun.de5.net:2083", activeEdgeAddr)
+	if activeEdgeAddr != "example.com:2083" {
+		t.Errorf("activeEdgeAddr = %q, want example.com:2083", activeEdgeAddr)
 	}
 }
 

@@ -61,17 +61,17 @@ func TestRelayTraffic_TCP_PassthroughHTTPWithDomesticIPv6Candidate(t *testing.T)
 func TestDNS_EdgeHost_AAAA_InstantEmptyResponse(t *testing.T) {
 	split := NewSplitEngine()
 	dnsHandler := NewDNSHandler(split)
-	dnsHandler.SetEdge("us.myconsun.de5.net", net.ParseIP("198.51.100.1"))
+	dnsHandler.SetEdge("us.example.com", net.ParseIP("198.51.100.1"))
 
 	// A query returns A response with 198.51.100.1
-	reqA := buildDNSQuery("us.myconsun.de5.net", 0x0001)
+	reqA := buildDNSQuery("us.example.com", 0x0001)
 	respA := dnsHandler.HandleQuery(reqA, net.ParseIP("10.88.0.2"), 53)
 	if respA == nil {
 		t.Fatalf("expected non-nil A response for edgeHost")
 	}
 
 	// AAAA query (0x001C) must immediately return an empty NOERROR response (not nil!) to prevent 10s timeouts
-	reqAAAA := buildDNSQuery("us.myconsun.de5.net", 0x001C)
+	reqAAAA := buildDNSQuery("us.example.com", 0x001C)
 	respAAAA := dnsHandler.HandleQuery(reqAAAA, net.ParseIP("10.88.0.2"), 53)
 	if respAAAA == nil {
 		t.Fatalf("expected non-nil empty response for edgeHost AAAA query to prevent 10s timeout, got nil")
