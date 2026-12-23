@@ -7,3 +7,4 @@ internal/edge 79.1
 internal/client 78.6
 # 中台：改动多且涉及分配与计费（ADR-0034）。覆盖率未到 70%，暂只防下降；达到后去掉 ratchet 并列入核心业务包。
 internal/sub 62.9 ratchet
+internal/pay 82.8
