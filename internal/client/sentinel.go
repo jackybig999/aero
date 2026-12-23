@@ -342,7 +342,8 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 	}
 	s.engine.mu.RUnlock()
 
-	if currentAddr != entryAddr {
+	// 按主机名比：订阅刷新可能只换了同一节点的端口，那不算切换
+	if echOverrideKey(currentAddr) != echOverrideKey(entryAddr) {
 		// 等锁期间另一方已完成切换
 		return true
 	}
@@ -420,10 +421,11 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 						s.engine.appliedSub.ECHConfigs[targetAddr] = echs[i] // 别处按完整地址查，漏写会退成明文 SNI
 					}
 					if s.engine.appliedSub.AltPorts != nil && len(srv.AltPorts) > 0 {
-						s.engine.appliedSub.AltPorts[targetAddr] = srv.AltPorts
+						s.engine.appliedSub.AltPorts[targetAddr] = portsAfterHop(candPort, srv.AltPorts, actualPort)
 					}
 					for i := range s.engine.appliedSub.Servers {
 						if s.engine.appliedSub.Servers[i].Address == srv.Address {
+							s.engine.appliedSub.Servers[i].AltPorts = portsAfterHop(candPort, srv.AltPorts, actualPort)
 							s.engine.appliedSub.Servers[i].Address = targetAddr
 							break
 						}

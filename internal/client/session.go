@@ -655,10 +655,12 @@ func dialActiveEdgeSession(ctx context.Context) (*Session, func(), error) {
 	if client.ActualPort() > 0 && client.ActualPort() != port {
 		h, _, _ := net.SplitHostPort(addr)
 		newAddr := net.JoinHostPort(h, strconv.Itoa(client.ActualPort()))
+		alts := portsAfterHop(port, getActiveEdgeAltPorts(), client.ActualPort())
 		addr = newAddr
 		ech := cfg.ECHConfigList
 		// 实际端口写回活动 edge 放在会话被采用之后：被 Reset 放弃的旧拨号不得覆盖新的活动 edge。
 		adopted = func() {
+			SetActiveEdgeAltPorts(alts)
 			if len(ech) > 0 {
 				SetActiveEdge(newAddr, tok, sni, ip, ech)
 			} else {

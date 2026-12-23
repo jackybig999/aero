@@ -346,6 +346,10 @@ func runMidRoot(t *testing.T) {
 		_ = client.Process.Kill()
 		t.Fatalf("client role timed out\n%s", readFile(dir, "role-midclient.log"))
 	}
+	// 客户端把节点主端口存进配置（node-1 在 2083，不论 QUIC 由哪个端口胜出）；443 的节点不留记录
+	if got, want := readFile(dir, filepath.Join("client-data", "node_ports.json")), `{"node1.example.test":2083}`; got != want {
+		t.Errorf("节点端口记录 = %q, want %q", got, want)
+	}
 
 	// 反向对照（放最后，会让节点2 封掉本机）：未知 token 反复访问后连合法 token 也被拒，证明上面的封禁检查有效。
 	if !accepts(nodes[1], adminToken) {

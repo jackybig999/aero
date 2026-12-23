@@ -446,6 +446,7 @@ func ApplySubscription(s *Subscription) (*Applied, error) {
 			// 物理 SNI 始终等于节点域名
 			srv.SNI = host
 		}
+		addr, srv.AltPorts = withRememberedPort(addr, srv.AltPorts)
 		srv.Address = addr
 		validServers = append(validServers, srv)
 		addrs = append(addrs, addr)

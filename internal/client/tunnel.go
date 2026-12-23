@@ -184,6 +184,7 @@ func (tc *TunnelClient) getActiveQUICClient(ctx context.Context) (*Client, error
 		if tokP != nil {
 			tok = *tokP
 		}
+		SetActiveEdgeAltPorts(portsAfterHop(port, getActiveEdgeAltPorts(), client.ActualPort()))
 		if len(ech) > 0 {
 			SetActiveEdge(alignedAddr, tok, sni, ip, ech)
 		} else {

@@ -774,6 +774,7 @@ dialDone:
 	client.lastActive.Store(time.Now().UnixMilli())
 	startQUICStats(conn, "client", actualPort)
 	watchDeviceKick(conn)
+	checkNodePort(cfg.Address, conn.RemoteAddr(), actualPort)
 	return client, nil
 }
 

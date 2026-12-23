@@ -660,10 +660,13 @@ func lookupAppliedIPLocked(applied *Applied, addr string) net.IP {
 	return nil
 }
 
-// refreshActiveNodeLocked 就地刷新活动节点的凭证（含刷新后的签名 token）与 IP；调用方持 e.mu 写锁。
+// refreshActiveNodeLocked 就地刷新活动节点的凭证（含刷新后的签名 token）、端口与 IP；调用方持 e.mu 写锁。
 // 不切换、不排空：已有会话继续使用旧值，下次启动与重连使用新值。
 func (e *Engine) refreshActiveNodeLocked(applied *Applied, srv ServerConfig) {
-	addr := e.activeAddr
+	// 同一节点的端口以刚应用的订阅为准（含记住的端口）：节点列表、下次启动和哨兵都按完整地址比较
+	addr := srv.Address
+	e.activeAddr = addr
+	SetActiveEdgeAltPorts(applied.AltPorts[addr])
 	e.activeToken, e.activeSNI = srv.Token, srv.SNI
 	SetActiveEdgePinSPKI(srv.PinSPKI)
 
@@ -787,6 +790,12 @@ func (e *Engine) SwitchActiveNode(addr string) error {
 	e.mu.Lock()
 
 	if e.activeAddr == addr {
+		e.mu.Unlock()
+		return nil
+	}
+	// 界面列表还停在当前节点的旧端口上（订阅里已没有这个地址）：就是当前节点，不切换、不排空会话
+	if e.appliedSub != nil && e.activeAddr != "" && echOverrideKey(addr) == echOverrideKey(e.activeAddr) &&
+		!slices.ContainsFunc(e.appliedSub.Servers, func(s ServerConfig) bool { return s.Address == addr }) {
 		e.mu.Unlock()
 		return nil
 	}
@@ -1297,10 +1306,11 @@ func (e *Engine) startLocked(ticket uint64) error {
 				e.appliedSub.ECHConfigs[alignedAddr] = ech
 			}
 			if e.appliedSub.AltPorts != nil && len(altPorts) > 0 {
-				e.appliedSub.AltPorts[alignedAddr] = altPorts
+				e.appliedSub.AltPorts[alignedAddr] = portsAfterHop(port, altPorts, actualPort)
 			}
 			for i := range e.appliedSub.Servers {
 				if e.appliedSub.Servers[i].Address == activeAddr {
+					e.appliedSub.Servers[i].AltPorts = portsAfterHop(port, altPorts, actualPort)
 					e.appliedSub.Servers[i].Address = alignedAddr
 					break
 				}
