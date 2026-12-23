@@ -246,10 +246,13 @@ type edgeRemoteStatus struct {
 		Active  int   `json:"active"`
 		Tunnels int64 `json:"tunnels"`
 	} `json:"sessions"`
-	UsageAPI bool             `json:"usage_api"`
-	Warp     edgeWarpState    `json:"warp"`
-	Egress   *edgeEgressState `json:"egress,omitempty"` // 2.2.0 起的节点才有（ADR-0033）；旧节点为 nil
-	Host     struct {
+	UsageAPI bool `json:"usage_api"`
+	// C4 拉取情况：最后一次校验通过的时刻（节点时钟，Unix 秒），安装验收用
+	FeedEnabled bool             `json:"feed_enabled"`
+	FeedLastOK  int64            `json:"feed_last_ok"`
+	Warp        edgeWarpState    `json:"warp"`
+	Egress      *edgeEgressState `json:"egress,omitempty"` // 2.2.0 起的节点才有（ADR-0033）；旧节点为 nil
+	Host        struct {
 		CPUPercent float64 `json:"cpu_percent"`
 		Load1      float64 `json:"load1"`
 		MemTotal   uint64  `json:"mem_total"`
@@ -436,10 +439,17 @@ func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*Endpoi
 				ep.MeteringKey = us.MeteringKey
 			}
 		}
-		if err := s.eps.Upsert(ep); err != nil {
+		// 只写刷新得到的字段：查询期间别处可能改过登记（安装任务换了 C4 密钥哈希）
+		got, ok, err := s.eps.Modify(vpsID, func(cur *EndpointInfo) {
+			cur.Port, cur.Version, cur.Installed, cur.MeteringKey = ep.Port, ep.Version, ep.Installed, ep.MeteringKey
+		})
+		if err != nil {
 			return nil, err
 		}
-		return &ep, nil
+		if !ok {
+			return nil, fmt.Errorf("vps %d 的登记已删除", vpsID)
+		}
+		return &got, nil
 	}
 	return nil, fmt.Errorf("vps %d 管理接口不可达: %w", vpsID, lastErr)
 }

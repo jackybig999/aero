@@ -1193,7 +1193,7 @@ async function saveVPS() {
       method: 'POST',
       body: JSON.stringify({ name, role, ip, ssh_port, ssh_username, ssh_password, domain, remark })
     });
-    alert('VPS 节点已登记（域名校验通过 · 密码 AES 加密存储）');
+    alert('VPS 节点已登记（密码 AES 加密存储），正在自动安装。进度与失败原因在 AERO 部署页的任务列表查看。');
     $('addVpsModal').classList.remove('active');
     $('vpsSshPass').value = '';
     loadVPS();
@@ -2056,6 +2056,14 @@ async function pollAeroTask(taskId) {
   }
 }
 
+// 安装失败后处理掉原因再重试：就是对同一台主机重新跑一次安装。
+function retryAeroInstall(vpsId) {
+  currentAeroVpsId = String(vpsId);
+  const sel = $('aeroVpsSelect');
+  if (sel) sel.value = currentAeroVpsId;
+  deployAero('install');
+}
+
 async function loadAeroTasks() {
   const wrap = $('aeroTasksWrap');
   const tbody = $('aeroTasksTableBody');
@@ -2088,7 +2096,10 @@ async function loadAeroTasks() {
           </td>
           <td>${escapeHtml(t.stage || '—')}</td>
           <td><span class="tag ${t.status === 'success' ? 'tag-green' : (t.status === 'failed' ? 'tag-red' : 'tag-blue')}">${t.status}</span></td>
-          <td><button class="btn btn-sm" onclick="openAeroTaskDrawer(${t.id}, '${escapeHtml(actKey)}')">查看</button></td>
+          <td>
+            <button class="btn btn-sm" onclick="openAeroTaskDrawer(${t.id}, '${escapeHtml(actKey)}')">查看</button>
+            ${actKey === 'install' && t.status === 'failed' ? `<button class="btn btn-sm" onclick="retryAeroInstall(${Number(t.vps_id)})">重试</button>` : ''}
+          </td>
         </tr>
       `;
     }).join('');

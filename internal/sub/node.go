@@ -1537,6 +1537,21 @@ func (s *EndpointStore) Upsert(ep EndpointInfo) error {
 	return s.persistLocked()
 }
 
+// Modify 在锁内改一条已有登记：读出旧快照再整条 Upsert 会盖掉并发写入的字段（如 C4 密钥哈希）。
+// 节点未登记时什么都不做（ok=false）。
+func (s *EndpointStore) Modify(vpsID uint64, change func(*EndpointInfo)) (EndpointInfo, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ep, ok := s.items[vpsID]
+	if !ok {
+		return EndpointInfo{}, false, nil
+	}
+	change(&ep)
+	ep.UpdatedAt = time.Now()
+	s.items[vpsID] = ep
+	return ep, true, s.persistLocked()
+}
+
 // SetMeteringKey 只更新节点的计量只读密钥（不覆盖并发写入的其他字段）；节点未登记时忽略。
 func (s *EndpointStore) SetMeteringKey(vpsID uint64, key string) error {
 	s.mu.Lock()
@@ -1579,14 +1594,17 @@ func (s *EndpointStore) List() []EndpointInfo {
 // ----------------------------------------------------------------------
 
 type VPSService struct {
-	store     VPSStore
-	box       *SecretBox
-	eps       *EndpointStore
-	nodeSvc   *NodeService
-	userStore UserStore
-	issuer    *TokenIssuer  // 全新安装时把公钥写入节点 token_issuers（auth_signed_token 仍默认关闭）
-	assigner  *NodeAssigner // 节点分配（ADR-0034）；nil 时下单的节点不校验也不生效
-	feedURL   string        // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
+	store       VPSStore
+	box         *SecretBox
+	eps         *EndpointStore
+	nodeSvc     *NodeService
+	userStore   UserStore
+	issuer      *TokenIssuer  // 全新安装时把公钥写入节点 token_issuers（auth_signed_token 仍默认关闭）
+	assigner    *NodeAssigner // 节点分配（ADR-0034）；nil 时下单的节点不校验也不生效
+	feedURL     string        // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
+	version     string        // 中台自身版本；节点安装同一版本
+	acmeEmail   string        // 节点签发证书用的 Let's Encrypt 账户邮箱；空表示中台没配
+	autoInstall bool          // 添加 VPS 后自动安装
 
 	revokeMu  sync.Mutex // 撤销队列（sub.go EnqueueRevoke）：单个 worker 串行处理，不为每次删除起一个 goroutine
 	revokeQ   []revokeJob
@@ -1596,6 +1614,11 @@ type VPSService struct {
 // SetTokenIssuer 设置 C3 签发方，供安装流程写入节点配置的公钥。
 func (s *VPSService) SetTokenIssuer(ti *TokenIssuer) {
 	s.issuer = ti
+}
+
+// SetVersion 设置中台版本：节点安装与中台同版本的 Release。
+func (s *VPSService) SetVersion(v string) {
+	s.version = v
 }
 
 // SetFeedURL 设置 C4 拉取地址；只接受 https（节点严格校验证书，ADR-0022）。空串表示不给节点配置 C4。
@@ -1675,6 +1698,12 @@ func (s *VPSService) Create(p CreateVPSParams) (*VPSHost, error) {
 			defer cancel()
 			_, _ = s.ProbePurity(ctx, id)
 		}(host.ID)
+		if s.autoInstall {
+			// 端口传 0：节点默认 443，被占用时自己按端口表轮试。进度与失败原因在部署任务列表
+			if _, err := s.StartInstall(host.ID, 0, host.Name); err != nil {
+				log.Printf("[DEPLOY] auto install vps %d not started: %v", host.ID, err)
+			}
+		}
 	}
 	return host, nil
 }
@@ -1683,6 +1712,11 @@ func (s *VPSService) List() ([]*VPSHost, error)       { return s.store.List() }
 func (s *VPSService) Get(id uint64) (*VPSHost, error) { return s.store.Get(id) }
 
 func (s *VPSService) Delete(id uint64) error {
+	// 安装/卸载进行中不许删：后台任务会把刚删掉的节点重新登记
+	if !tryLockVPS(id) {
+		return errVPSBusy
+	}
+	defer unlockVPS(id)
 	vps, _ := s.store.Get(id)
 	ip := ""
 	if vps != nil {
@@ -1724,6 +1758,11 @@ func validateVPSDomain(domain string) error {
 }
 
 func (s *VPSService) UpdateDomain(id uint64, domain string) error {
+	// 安装任务按开始时读到的域名写节点与登记，进行中不许改
+	if !tryLockVPS(id) {
+		return errVPSBusy
+	}
+	defer unlockVPS(id)
 	domain = strings.TrimSpace(domain)
 	cleanDomain := domain
 	if h, _, err := net.SplitHostPort(domain); err == nil {
@@ -1740,10 +1779,7 @@ func (s *VPSService) UpdateDomain(id uint64, domain string) error {
 			s.nodeSvc.UpdateHostByVPS(id, cleanDomain)
 		}
 		if s.eps != nil && cleanDomain != "" {
-			if ep, ok := s.eps.Get(id); ok {
-				ep.Host = cleanDomain
-				_ = s.eps.Upsert(ep)
-			}
+			_, _, _ = s.eps.Modify(id, func(ep *EndpointInfo) { ep.Host = cleanDomain })
 		}
 	}
 	return err
@@ -1918,6 +1954,8 @@ func (h *VPSHandler) Patch(w http.ResponseWriter, r *http.Request) {
 			status = 404
 		case errors.Is(err, errVPSInvalid):
 			status = 422
+		case errors.Is(err, errVPSBusy):
+			status = 409
 		}
 		writeJSON(w, status, errResp(1003, what+": "+err.Error()))
 	}
@@ -1949,7 +1987,10 @@ func (h *VPSHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 422, errResp(1002, "invalid vps id"))
 		return
 	}
-	if err := h.svc.Delete(id); err != nil {
+	if err := h.svc.Delete(id); errors.Is(err, errVPSBusy) {
+		writeJSON(w, http.StatusConflict, errResp(1005, err.Error()))
+		return
+	} else if err != nil {
 		writeJSON(w, 500, errResp(1003, err.Error()))
 		return
 	}

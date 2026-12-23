@@ -509,7 +509,7 @@ func (h *AeroHandler) VPSOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AeroHandler) SourceStatus(w http.ResponseWriter, r *http.Request) {
-	st := DetectAeroSource()
+	st := releaseSource(h.svc.version)
 	writeJSON(w, 200, map[string]any{"code": 0, "data": st})
 }
 
@@ -619,15 +619,11 @@ func (h *AeroHandler) Install(w http.ResponseWriter, r *http.Request) {
 		writeCredentialsError(w, err)
 		return
 	}
-	if !tryLockVPS(req.VPSID) {
-		writeJSON(w, http.StatusConflict, errResp(1005, "该主机已有安装/卸载任务在进行"))
+	task, err := h.svc.StartInstall(req.VPSID, req.Port, cred.Name)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, errResp(1005, err.Error()))
 		return
 	}
-	task := globalTaskManager.CreateTask("install", req.VPSID, cred.Name, DefaultInstallSteps())
-	go func() {
-		defer unlockVPS(req.VPSID)
-		RunInstallTask(task.ID, req.VPSID, req.Port, h.svc)
-	}()
 	writeJSON(w, 201, map[string]any{"code": 0, "data": task})
 }
 

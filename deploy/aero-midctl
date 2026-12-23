@@ -57,9 +57,10 @@ find_cert() {
 # issue_cert DOMAIN EMAIL：没有 acme.sh 时安装官方版（https://get.acme.sh），再用 80 端口 standalone 签发 Let's Encrypt 证书。
 # 调用方已确认用户同意（给了 --email 或交互确认）；80 被占用就放弃，不停别的服务。
 ACME="$ACME_HOME/acme.sh"
+# 与中台 -acme-email 的校验一致：邮箱会写进 mid.env，中台安装节点时拿它给节点签发证书
+EMAIL_RE='^[A-Za-z0-9_][A-Za-z0-9._%+-]*@[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
 issue_cert() {
   local d="$1" email="$2"
-  [[ "$email" =~ ^[^[:space:]@-][^[:space:]@]*@[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || { err "邮箱无效: $email"; return 1; }
   if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE '[:.]80$'; then
     err "80 端口已被其他程序占用，standalone 无法签发（不会停止其他服务）。请改用 DNS 方式自行签发，再用 --cert/--key 指定。"
     return 1
@@ -97,6 +98,7 @@ cmd_setup() {
       *) err "未知参数: $1"; return 1 ;;
     esac
   done
+  [[ -z "$email" || "$email" =~ $EMAIL_RE ]] || { err "邮箱无效: $email"; return 1; }
   if [[ -n "$cert" || -n "$key" ]]; then
     [[ -n "$cert" && -n "$key" ]] || { err "--cert 与 --key 必须同时给出"; return 1; }
     given=1
@@ -150,7 +152,11 @@ cmd_setup() {
   env_set MID_CERT_SRC "$csrc" && env_set MID_KEY_SRC "$ksrc" \
     && env_set MID_DOMAIN "$domain" && env_set MID_PORT "$port" \
     && env_set MID_ARGS "-tls-cert $TLSDIR/fullchain.pem -tls-key $TLSDIR/key.pem -feed-url $feed" || { err "写入 $ENVF 失败"; return 1; }
+  if [[ -n "$email" ]]; then
+    env_set AERO_ACME_EMAIL "$email" || { err "写入 $ENVF 失败"; return 1; }
+  fi
   ok "已写入配置：域名 $domain，端口 $port"
+  [[ -n "$(env_get AERO_ACME_EMAIL)" ]] || warn "没有配置证书邮箱：中台安装节点时不会代签证书（需要时执行 aero-midctl setup --email <邮箱>）。"
 
   systemctl enable aero-mid >/dev/null 2>&1
   systemctl restart aero-mid || { err "启动失败，查看: journalctl -u aero-mid -n 40"; return 1; }
@@ -319,6 +325,7 @@ cmd_help() {
 aero-midctl — AERO 中台运维
   setup --domain <域名> [--email <邮箱>] [--port N] [--cert F --key F]
                          写配置、同步证书、启动并做 HTTPS 自检；找不到证书时加 --email 由 acme.sh 签发。
+                         --email 会记下来，中台安装节点时用它给节点签发证书。
                          可重复执行：换域名就用新域名再跑一次（别忘了改收付款网关的 webhook 与各节点的 feed_url）
   status                 服务、备份、证书、监听
   start | stop | restart | logs [行数]

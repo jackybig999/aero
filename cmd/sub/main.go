@@ -60,6 +60,7 @@ func main() {
 	tlsCertFlag := flag.String("tls-cert", "", "TLS certificate file (PEM, full chain); with -tls-key serves HTTPS directly and reloads on renewal")
 	tlsKeyFlag := flag.String("tls-key", "", "TLS private key file (PEM)")
 	feedURLFlag := flag.String("feed-url", "", "public https URL of this platform's C4 account feed, e.g. https://mid.example.com/v1/edge/feed (needs a domain and a valid certificate; written to nodes at install)")
+	acmeEmailFlag := flag.String("acme-email", "", "Let's Encrypt account email used to issue certificates on nodes during install (or env AERO_ACME_EMAIL)")
 	flag.Parse()
 
 	if *showVer {
@@ -232,6 +233,15 @@ func main() {
 	vpsSvc.SetNodeService(nodeSvc)
 	vpsSvc.SetUserStore(userDB)
 	vpsSvc.SetTokenIssuer(tokenIssuer)
+	vpsSvc.SetVersion(Version)
+	vpsSvc.SetAutoInstall(true) // 添加 VPS 后自动安装（ADR-0034 步骤 3.4）
+	acmeEmail := *acmeEmailFlag
+	if acmeEmail == "" {
+		acmeEmail = os.Getenv("AERO_ACME_EMAIL")
+	}
+	if err := vpsSvc.SetACMEEmail(acmeEmail); err != nil {
+		log.Fatalf("-acme-email: %v", err)
+	}
 	if err := vpsSvc.SetFeedURL(*feedURLFlag); err != nil {
 		log.Fatalf("-feed-url: %v", err)
 	}

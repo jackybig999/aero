@@ -312,6 +312,11 @@ $CTL setup --domain new.example.com --port 443 --email 'bad email' > "$T/s.log" 
 check "邮箱无效被拒绝" test $? -ne 0
 $CTL setup --domain new.example.com --port 443 --email a@b.co > "$T/s.log" 2>&1
 check "换域名后旧的证书源被清空" grep -q '^MID_CERT_SRC=$' "$R/etc/mid.env"
+check "--email 记进 mid.env（中台给节点签发证书用）" grep -qx 'AERO_ACME_EMAIL=a@b.co' "$R/etc/mid.env"
+$CTL setup --domain new.example.com --port 443 > /dev/null 2>&1
+check "重跑 setup 不带 --email 时保留邮箱" grep -qx 'AERO_ACME_EMAIL=a@b.co' "$R/etc/mid.env"
+$CTL setup --domain new.example.com --port 443 --email "a'b@b.co" > "$T/s.log" 2>&1
+check "带引号的邮箱被拒绝，原邮箱不变" bash -c "grep -q '邮箱无效' '$T/s.log' && grep -qx 'AERO_ACME_EMAIL=a@b.co' '$R/etc/mid.env'"
 check "给 --email 时签发并启动（换域名重跑 setup）" bash -c "grep -q '^MID_DOMAIN=new.example.com' '$R/etc/mid.env' && grep -q 'feed-url https://new.example.com/v1/edge/feed' '$R/etc/mid.env'"
 unset ACME_HOME CERTBOT_LIVE
 

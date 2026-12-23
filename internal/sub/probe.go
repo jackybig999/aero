@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -971,23 +972,25 @@ var (
 	cachedSourceTime   time.Time
 )
 
-func DetectAeroSource() SourceStatus {
+// githubAPIBase 是查询官方 Release 的接口前缀（测试里替换成本地服务，避免联网）。
+var githubAPIBase = "https://api.github.com"
+
+// releaseSource 查询与中台同版本的官方 Release：节点与中台装同一版本（ADR-0034 步骤 3.6），不装 latest。
+func releaseSource(version string) SourceStatus {
+	const repo = "jackybig999/aero"
+	if !releaseVersionPattern.MatchString(version) {
+		return SourceStatus{SourceType: "none", Repo: repo, Prompt: fmt.Sprintf("中台版本号无效: %q", version)}
+	}
+	tag := "v" + version
 	cachedSourceMu.RLock()
-	if time.Since(cachedSourceTime) < 30*time.Second && cachedSourceStatus.Repo != "" {
+	if time.Since(cachedSourceTime) < 30*time.Second && cachedSourceStatus.HasSource && cachedSourceStatus.ReleaseTag == tag {
 		res := cachedSourceStatus
 		cachedSourceMu.RUnlock()
 		return res
 	}
 	cachedSourceMu.RUnlock()
 
-	repo := "jackybig999/aero"
-	status := queryGitHubRelease(repo)
-	if !status.HasSource {
-		repoStatus := queryGitHubRepo(repo)
-		if repoStatus.HasSource {
-			status = repoStatus
-		}
-	}
+	status := queryGitHubRelease(repo, tag)
 
 	cachedSourceMu.Lock()
 	cachedSourceStatus = status
@@ -997,51 +1000,10 @@ func DetectAeroSource() SourceStatus {
 	return status
 }
 
-func queryGitHubRepo(repo string) SourceStatus {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s", repo)
-	client := &http.Client{Timeout: 5 * time.Second}
-	req, err := http.NewRequest("GET", apiURL, nil)
-	if err != nil {
-		return SourceStatus{HasSource: false, SourceType: "none", Repo: repo, Prompt: fmt.Sprintf("构建 GitHub 官方源请求失败: %v", err)}
-	}
-	req.Header.Set("User-Agent", "AERO-MidPlatform/1.0")
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
+var releaseVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 
-	token := os.Getenv("AERO_GITHUB_TOKEN")
-	if token == "" {
-		token = os.Getenv("GITHUB_TOKEN")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return SourceStatus{HasSource: false, SourceType: "none", Repo: repo, Prompt: fmt.Sprintf("官方源连接超时: %v", err)}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusOK {
-		return SourceStatus{
-			HasSource:   true,
-			SourceType:  "github-repo",
-			Repo:        repo,
-			ReleaseTag:  "main",
-			DownloadURL: fmt.Sprintf("https://raw.githubusercontent.com/%s/main/deploy/edge-install.sh", repo),
-			Prompt:      fmt.Sprintf("GitHub 官方公开源已就绪（%s:main 官方流水线）", repo),
-		}
-	}
-
-	return SourceStatus{
-		HasSource:  false,
-		SourceType: "none",
-		Repo:       repo,
-		Prompt:     fmt.Sprintf("官方源（GitHub: %s）未公开或返回状态码 %d", repo, resp.StatusCode),
-	}
-}
-
-func queryGitHubRelease(repo string) SourceStatus {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+func queryGitHubRelease(repo, tag string) SourceStatus {
+	apiURL := fmt.Sprintf("%s/repos/%s/releases/tags/%s", githubAPIBase, repo, tag)
 	client := &http.Client{Timeout: 5 * time.Second}
 	req, err := http.NewRequest("GET", apiURL, nil)
 	if err != nil {
@@ -1069,7 +1031,7 @@ func queryGitHubRelease(repo string) SourceStatus {
 			HasSource:  false,
 			SourceType: "none",
 			Repo:       repo,
-			Prompt:     fmt.Sprintf("官方源（GitHub: %s）连接超时或未发布。请先向 GitHub 推送 Release，严禁本地私拷分发。", repo),
+			Prompt:     fmt.Sprintf("官方源（GitHub: %s）连接失败，请稍后重试: %v", repo, err),
 		}
 	}
 	defer resp.Body.Close()
@@ -1079,7 +1041,7 @@ func queryGitHubRelease(repo string) SourceStatus {
 			HasSource:  false,
 			SourceType: "none",
 			Repo:       repo,
-			Prompt:     fmt.Sprintf("官方源（GitHub: %s）尚未发布任何可用 Release 资产。若仓库为私有，需在环境变量或 .env 中配置 GITHUB_TOKEN，或将 GitHub 仓库设为公开（Public）。", repo),
+			Prompt:     fmt.Sprintf("官方源（GitHub: %s）没有发布 %s（节点须与中台装同一版本，请先发布该版本）。若仓库为私有，需在环境变量或 .env 中配置 GITHUB_TOKEN，或将 GitHub 仓库设为公开（Public）。", repo, tag),
 		}
 	}
 
@@ -1088,7 +1050,7 @@ func queryGitHubRelease(repo string) SourceStatus {
 			HasSource:  false,
 			SourceType: "none",
 			Repo:       repo,
-			Prompt:     fmt.Sprintf("官方源（GitHub: %s）返回状态码 %d，暂无可用 Release。", repo, resp.StatusCode),
+			Prompt:     fmt.Sprintf("官方源（GitHub: %s）查询 %s 返回状态码 %d。", repo, tag, resp.StatusCode),
 		}
 	}
 
@@ -1133,7 +1095,7 @@ func queryGitHubRelease(repo string) SourceStatus {
 			SourceType: "none",
 			Repo:       repo,
 			ReleaseTag: gh.TagName,
-			Prompt:     fmt.Sprintf("GitHub 官方源（%s）最新版本 %s 缺少 Linux aero-edge 发布包！", repo, gh.TagName),
+			Prompt:     fmt.Sprintf("GitHub 官方源（%s）版本 %s 缺少 Linux aero-edge 发布包！", repo, gh.TagName),
 		}
 	}
 
@@ -1186,13 +1148,20 @@ func (m *TaskManager) CreateTask(kind string, vpsID uint64, vpsName string, step
 	return task
 }
 
+// snapshotTask 复制任务供调用方读取：后台流水线还在改原任务的步骤与日志。须持有 m.mu。
+func snapshotTask(t *DeployTask) *DeployTask {
+	cpy := *t
+	cpy.Steps = slices.Clone(t.Steps)
+	cpy.Logs = slices.Clone(t.Logs)
+	return &cpy
+}
+
 func (m *TaskManager) List() []*DeployTask {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	res := make([]*DeployTask, len(m.tasks))
 	for i, t := range m.tasks {
-		cpy := *t
-		res[i] = &cpy
+		res[i] = snapshotTask(t)
 	}
 	return res
 }
@@ -1202,8 +1171,7 @@ func (m *TaskManager) Get(id uint64) (*DeployTask, bool) {
 	defer m.mu.RUnlock()
 	for _, t := range m.tasks {
 		if t.ID == id {
-			cpy := *t
-			return &cpy, true
+			return snapshotTask(t), true
 		}
 	}
 	return nil, false
@@ -1305,9 +1273,12 @@ func DefaultInstallSteps() []DeployStep {
 	return []DeployStep{
 		{Key: "source_check", Title: "安装源前置检测", Status: "pending"},
 		{Key: "ssh_connect", Title: "SSH 连通与环境检测", Status: "pending"},
+		{Key: "preflight", Title: "安装前检查（域名解析、证书条件）", Status: "pending"},
 		{Key: "binary_deploy", Title: "安装服务端（edge-install.sh，SHA256 校验）", Status: "pending"},
 		{Key: "service_config", Title: "节点配置（域名、管理密钥）", Status: "pending"},
+		{Key: "node_cert", Title: "节点证书", Status: "pending"},
 		{Key: "verify_health", Title: "检查通过后启动", Status: "pending"},
+		{Key: "verify_accounts", Title: "节点拉到账户数据", Status: "pending"},
 	}
 }
 
@@ -1325,14 +1296,11 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 
 	// 步骤 1：官方源前置检测
 	globalTaskManager.SetStep(taskID, "source_check", "running", "检测官方发布源...", 10, "官方源检测")
-	globalTaskManager.AppendLog(taskID, "[源检测] 正在连接检测官方发布源 (jackybig999/aero)...")
+	globalTaskManager.AppendLog(taskID, fmt.Sprintf("[源检测] 正在查询官方发布源中与中台同版本的 Release（v%s）...", svc.version))
 
-	src := DetectAeroSource()
+	src := releaseSource(svc.version)
 	if !src.HasSource {
-		errMsg := "官方源检测未通过: 未找到可用发布源或官方核心组件"
-		globalTaskManager.AppendLog(taskID, "[源检测 提示] "+src.Prompt)
-		globalTaskManager.SetStep(taskID, "source_check", "failed", "官方源异常", 0, "源检测失败")
-		globalTaskManager.Finish(taskID, "failed", errMsg)
+		failInstall(taskID, "source_check", "官方源检测未通过: "+src.Prompt)
 		return
 	}
 
@@ -1364,30 +1332,53 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 	defer client.Close()
 
 	globalTaskManager.AppendLog(taskID, "[SSH 连通] 安全终端连接建立成功，目标系统环境正常。")
-	globalTaskManager.SetStep(taskID, "ssh_connect", "success", "已连通", 40, "拉取官方源")
+	globalTaskManager.SetStep(taskID, "ssh_connect", "success", "已连通", 30, "安装前检查")
+
+	// 安装前检查：不通过就停在这里，不改节点
+	globalTaskManager.SetStep(taskID, "preflight", "running", "检查域名与证书条件...", 35, "安装前检查")
+	domain := strings.TrimSpace(cred.Domain)
+	if !nodeDomainPattern.MatchString(domain) {
+		failInstall(taskID, "preflight", "节点未配置域名：证书与中台管理都按域名进行（只有 IP 的节点无法校验身份）。请先为该 VPS 填写域名并解析到节点（Cloudflare 灰云）。")
+		return
+	}
+	detail, installed, err := svc.preflightNode(client, domain, cred.IP)
+	if err != nil {
+		failInstall(taskID, "preflight", err.Error())
+		return
+	}
+	globalTaskManager.AppendLog(taskID, "[检查] "+detail)
+	globalTaskManager.SetStep(taskID, "preflight", "success", detail, 40, "拉取官方源")
 
 	// 步骤 3 起（ADR-0016）：安装只安装服务端——在节点上运行同一版本 Release 中的 edge-install.sh
 	// （按 SHA256SUMS 校验后安装程序、运维命令 aero 与服务单元，不安装其他软件、不改系统）。
-	// 证书、WARP 等由运维在节点上用 `aero setup` 完成；检查通过才启动服务。
+	// 证书缺失时经节点的 `aero cert` 签发；WARP 等仍由运维在节点上用 `aero setup` 完成；检查通过才启动服务。
 	globalTaskManager.SetStep(taskID, "binary_deploy", "running", "安装服务端...", 45, "安装服务端")
-	if src.SourceType != "github" || strings.TrimSpace(src.ReleaseTag) == "" || src.ReleaseTag == "main" {
+	if src.SourceType != "github" || strings.TrimSpace(src.ReleaseTag) == "" {
 		errMsg := "未找到可用的 GitHub Release（只安装经校验的发布产物）"
 		globalTaskManager.SetStep(taskID, "binary_deploy", "failed", errMsg, 40, "官方源不可用")
 		globalTaskManager.Finish(taskID, "failed", errMsg)
 		return
 	}
 	tag := strings.TrimSpace(src.ReleaseTag)
-	domain := strings.TrimSpace(cred.Domain)
-	if !nodeDomainPattern.MatchString(domain) {
-		errMsg := "节点未配置域名：证书与中台管理都按域名进行（只有 IP 的节点无法校验身份）。请先为该 VPS 填写域名并解析到节点（Cloudflare 灰云）。"
-		globalTaskManager.SetStep(taskID, "binary_deploy", "failed", errMsg, 40, "缺少域名")
-		globalTaskManager.Finish(taskID, "failed", errMsg)
+	ensureCert := func() bool {
+		globalTaskManager.SetStep(taskID, "node_cert", "running", "检查并签发证书...", 0, "节点证书")
+		certDetail, err := svc.ensureNodeCert(client, domain)
+		if err != nil {
+			failInstall(taskID, "node_cert", err.Error())
+			return false
+		}
+		globalTaskManager.AppendLog(taskID, "[证书] "+certDetail)
+		globalTaskManager.SetStep(taskID, "node_cert", "success", certDetail, 0, "")
+		return true
+	}
+	// 已装过的节点，安装脚本会先用现有配置做检查，不过就整个还原：证书（首装签发失败后的重试、
+	// 证书过期后的升级）要在它之前备好。全新节点的 aero 命令由安装脚本带来，装完再签。
+	if installed && !ensureCert() {
 		return
 	}
 	if out, err := runEdgeInstaller(client, src.Repo, tag); err != nil {
 		globalTaskManager.AppendLog(taskID, "[安装 错误] "+out)
-		globalTaskManager.SetStep(taskID, "binary_deploy", "failed", err.Error(), 40, "安装失败")
-		globalTaskManager.Finish(taskID, "failed", err.Error())
+		failInstall(taskID, "binary_deploy", err.Error()+": "+failedChecks(out))
 		return
 	} else {
 		globalTaskManager.AppendLog(taskID, "[安装] "+strings.TrimSpace(out))
@@ -1410,76 +1401,92 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 		}
 		adminKey = k
 	}
-	// C4：每次安装生成新的 feed_key（中台只存哈希）；未配置 -feed-url 时节点不开启 C4
-	feedKey := ""
-	if svc.feedURL != "" {
-		k, err := randomHex(32)
-		if err != nil {
-			globalTaskManager.Finish(taskID, "failed", err.Error())
-			return
-		}
-		feedKey = k
-	}
-	if err := configureEdge(client, domain, adminKey, customPort, svc.issuer, svc.feedURL, feedKey); err != nil {
+	if err := configureEdge(client, domain, adminKey, customPort, svc.issuer); err != nil {
 		errMsg := fmt.Sprintf("写入节点配置失败: %v", err)
 		globalTaskManager.SetStep(taskID, "service_config", "failed", errMsg, 65, "配置失败")
 		globalTaskManager.Finish(taskID, "failed", errMsg)
 		return
 	}
 	globalTaskManager.AppendLog(taskID, "[配置] 已经 aero-edge config 写入域名、管理密钥与签发公钥（密钥未出现在命令行）。")
-	globalTaskManager.SetStep(taskID, "service_config", "success", "配置就绪", 80, "检查与启动")
+	globalTaskManager.SetStep(taskID, "service_config", "success", "配置就绪", 80, "节点证书")
 
-	port := customPort
-	if port <= 0 {
-		port = 443
+	// 检查通过前只记管理密钥（重试时沿用）。Installed、端口与 C4 密钥保持原值：新节点没跑起来就不算
+	// 已安装；已装节点升级失败也不能记成未安装（账户会被迁走），正在运行的进程仍用旧 feed_key。
+	var ep EndpointInfo
+	if svc.eps != nil {
+		ep, _ = svc.eps.Get(vpsID)
 	}
-	ep := EndpointInfo{VPSID: vpsID, Name: cred.Name, Host: domain, IP: cred.IP, Port: port, AdminKey: adminKey,
-		HasAdmin: true, Installed: true, Version: strings.TrimPrefix(tag, "v"), UpdatedAt: time.Now()}
-	if feedKey != "" {
-		ep.FeedKeyHash = sha256Hex(feedKey)
+	ep.VPSID, ep.Name, ep.Host, ep.IP = vpsID, cred.Name, domain, cred.IP
+	ep.AdminKey, ep.HasAdmin, ep.Version = adminKey, true, strings.TrimPrefix(tag, "v")
+	if ep.Port <= 0 {
+		ep.Port = 443
 	}
 	if svc.eps != nil {
 		if err := svc.eps.Upsert(ep); err != nil {
-			globalTaskManager.AppendLog(taskID, "[资产 警告] 记录节点信息失败: "+err.Error())
+			failInstall(taskID, "service_config", "记录节点信息失败: "+err.Error())
+			return
 		}
 	}
+	defer InvalidateDiagCache(vpsID)
 
-	// 步骤 5：节点检查（aero-edge check）全部通过才启动；未通过（通常是证书）则等待运维在节点上执行 aero setup。
+	if !ensureCert() {
+		return
+	}
+
+	// 节点检查（aero-edge check）全部通过才启动。
 	globalTaskManager.SetStep(taskID, "verify_health", "running", "检查节点...", 85, "检查与启动")
-	checkOut, started, err := checkAndStartEdge(client)
+	checkOut, passed, err := checkEdge(client)
 	globalTaskManager.AppendLog(taskID, "[检查]\n"+strings.TrimSpace(checkOut))
 	if err != nil {
-		globalTaskManager.SetStep(taskID, "verify_health", "failed", err.Error(), 85, "启动失败")
-		globalTaskManager.Finish(taskID, "failed", err.Error())
+		failInstall(taskID, "verify_health", "节点检查没有执行成功: "+err.Error())
 		return
 	}
-	if !started {
-		msg := "服务端已安装，检查未全部通过，服务未启动。请在节点上执行 aero setup（证书、可选 WARP 等），完成后在中台点击“刷新节点”。"
-		globalTaskManager.AppendLog(taskID, "[待配置] "+msg)
-		globalTaskManager.SetStep(taskID, "verify_health", "success", "待节点配置", 100, "已安装")
-		globalTaskManager.Finish(taskID, "success", "")
+	if !passed {
+		failInstall(taskID, "verify_health", "节点检查未通过，服务未启动："+failedChecks(checkOut)+"。处理后点“重试”。")
 		return
 	}
+	// C4：feed_key 每次安装换新，中台只存哈希。节点启动时才读它，所以紧挨着重启写入并登记。
+	if err := svc.rotateNodeFeed(client, vpsID, customPort); err != nil {
+		failInstall(taskID, "verify_health", "写入账户拉取配置失败: "+err.Error())
+		return
+	}
+	if startOut, err := startEdge(client); err != nil {
+		globalTaskManager.AppendLog(taskID, "[启动]\n"+strings.TrimSpace(startOut))
+		failInstall(taskID, "verify_health", err.Error()+": "+lastLines(startOut, 4))
+		return
+	}
+	globalTaskManager.SetStep(taskID, "verify_health", "success", "服务运行正常", 90, "验收")
+	globalTaskManager.SetStep(taskID, "verify_accounts", "running", "等待节点拉取账户数据...", 92, "验收")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if got, err := svc.RefreshEndpoint(ctx, vpsID); err == nil {
-		ep = *got
-		globalTaskManager.AppendLog(taskID, fmt.Sprintf("[验收] 管理接口可达：v%s，端口 %d。", got.Version, got.Port))
-		// 纳管即开启计量（ADR-0022 决定 9）：跨节点用量与单节点硬限的 used_elsewhere 依赖各节点 C6
-		if on, err := svc.SetUsageAPI(ctx, vpsID, true); err != nil || !on {
-			globalTaskManager.AppendLog(taskID, fmt.Sprintf("[计量 警告] 开启 usage_api 失败（该节点流量暂不计入跨节点合计）: %v", err))
-		} else {
-			globalTaskManager.AppendLog(taskID, "[计量] 已开启 usage_api。")
-		}
-	} else {
-		globalTaskManager.AppendLog(taskID, "[验收 警告] 服务已启动，但管理接口暂不可达（检查防火墙与 DNS）: "+err.Error())
+	got, err := svc.refreshAfterStart(ctx, vpsID)
+	if err != nil {
+		failInstall(taskID, "verify_accounts", "服务已启动，但中台连不上节点管理接口（检查节点防火墙与 DNS）: "+err.Error())
+		return
 	}
-	svc.markNodeOnline(vpsID, &VPSHost{ID: vpsID, Name: cred.Name, IP: cred.IP, Domain: domain}, ep.Port)
+	globalTaskManager.AppendLog(taskID, fmt.Sprintf("[验收] 管理接口可达：v%s，端口 %d。", got.Version, got.Port))
+	// 纳管即开启计量（ADR-0022 决定 9）：跨节点用量与单节点硬限的 used_elsewhere 依赖各节点 C6
+	if on, err := svc.SetUsageAPI(ctx, vpsID, true); err != nil || !on {
+		globalTaskManager.AppendLog(taskID, fmt.Sprintf("[计量 警告] 开启 usage_api 失败（该节点流量暂不计入跨节点合计）: %v", err))
+	} else {
+		globalTaskManager.AppendLog(taskID, "[计量] 已开启 usage_api。")
+	}
+	svc.markNodeOnline(vpsID, &VPSHost{ID: vpsID, Name: cred.Name, IP: cred.IP, Domain: domain}, got.Port)
+	if err := svc.waitNodeAccounts(client, vpsID); err != nil {
+		failInstall(taskID, "verify_accounts", err.Error())
+		return
+	}
 
-	InvalidateDiagCache(vpsID)
 	globalTaskManager.AppendLog(taskID, "===> AERO Edge 部署完成 <===")
-	globalTaskManager.SetStep(taskID, "verify_health", "success", "服务运行正常", 100, "安装完成")
+	globalTaskManager.SetStep(taskID, "verify_accounts", "success", "节点已拉到账户数据", 100, "安装完成")
 	globalTaskManager.Finish(taskID, "success", "")
+}
+
+// failInstall 把步骤与任务都记为失败，原因原样给管理员看；改好后在任务列表点“重试”。
+func failInstall(taskID uint64, step, reason string) {
+	globalTaskManager.AppendLog(taskID, "[失败] "+reason)
+	globalTaskManager.SetStep(taskID, step, "failed", reason, 0, "")
+	globalTaskManager.Finish(taskID, "failed", reason)
 }
 
 // nodeDomainPattern 限定节点域名（证书与中台管理都按域名；也用于安全地拼入远程命令）。
@@ -1506,39 +1513,33 @@ AERO_VERSION=%s bash "$T/edge-install.sh"
 	return out, nil
 }
 
-// configureEdge 经 aero-edge config 设置域名、管理密钥（标准输入）、签发公钥、可选主端口与 C4 拉取地址/密钥。
-func configureEdge(client *ssh.Client, domain, adminKey string, customPort int, issuer *TokenIssuer, feedURL, feedKey string) error {
-	set := func(key, value string) error {
-		_, err := runSSHInput(client, "/usr/local/bin/aero-edge config set "+key+" -", value, 15*time.Second)
+// configureEdge 经 aero-edge config 设置域名、管理密钥（标准输入）、签发公钥与可选主端口。
+// C4 拉取地址与密钥另由 rotateNodeFeed 在检查通过后写入。
+func configureEdge(client *ssh.Client, domain, adminKey string, customPort int, issuer *TokenIssuer) error {
+	if err := setEdgeConfig(client, "domain", domain); err != nil {
 		return err
 	}
-	if err := set("domain", domain); err != nil {
-		return err
-	}
-	if err := set("admin_key", adminKey); err != nil {
+	if err := setEdgeConfig(client, "admin_key", adminKey); err != nil {
 		return err
 	}
 	if customPort > 0 {
-		if err := set("listen", strconv.Itoa(customPort)); err != nil {
-			return err
-		}
-	}
-	if feedURL != "" && feedKey != "" {
-		if err := set("feed_url", feedURL); err != nil {
-			return err
-		}
-		if err := set("feed_key", feedKey); err != nil {
+		if err := setEdgeConfig(client, "listen", strconv.Itoa(customPort)); err != nil {
 			return err
 		}
 	}
 	if issuer != nil {
-		return set("token_issuer", issuer.Kid()+":"+issuer.PublicKeyBase64())
+		return setEdgeConfig(client, "token_issuer", issuer.Kid()+":"+issuer.PublicKeyBase64())
 	}
 	return nil
 }
 
-// checkAndStartEdge 运行 aero-edge check；全部通过才启用并（重新）启动服务。返回检查输出与是否已启动。
-func checkAndStartEdge(client *ssh.Client) (string, bool, error) {
+func setEdgeConfig(client *ssh.Client, key, value string) error {
+	_, err := runSSHInput(client, "/usr/local/bin/aero-edge config set "+key+" -", value, 15*time.Second)
+	return err
+}
+
+// checkEdge 运行 aero-edge check。返回输出与是否全部通过（有 FAIL 项不算执行错误）。
+func checkEdge(client *ssh.Client) (string, bool, error) {
 	out, err := runSSH(client, "/usr/local/bin/aero-edge check -config /etc/aero/edge.json", 30*time.Second)
 	if err != nil {
 		if _, isExit := err.(*ssh.ExitError); isExit {
@@ -1546,14 +1547,37 @@ func checkAndStartEdge(client *ssh.Client) (string, bool, error) {
 		}
 		return out, false, err
 	}
-	start := `systemctl enable aero-edge >/dev/null 2>&1; systemctl restart aero-edge
-for i in $(seq 1 20); do systemctl is-active --quiet aero-edge && journalctl -u aero-edge --since "-30s" --no-pager | grep -q "Server started" && { echo STARTED; exit 0; }; sleep 1; done
-journalctl -u aero-edge -n 20 --no-pager; exit 1`
-	sout, err := runSSH(client, start, 40*time.Second)
-	if err != nil {
-		return out + "\n" + sout, false, fmt.Errorf("服务未能启动")
-	}
 	return out, true, nil
+}
+
+// startEdge 启用并（重新）启动服务，只认本次重启之后的启动日志（安装脚本升级时刚重启过一次）。
+func startEdge(client *ssh.Client) (string, error) {
+	start := `sleep 1; since=$(date '+%Y-%m-%d %H:%M:%S')
+systemctl enable aero-edge >/dev/null 2>&1; systemctl restart aero-edge
+for i in $(seq 1 20); do systemctl is-active --quiet aero-edge && journalctl -u aero-edge --since "$since" --no-pager | grep -q "Server started" && { echo STARTED; exit 0; }; sleep 1; done
+journalctl -u aero-edge -n 20 --no-pager; exit 1`
+	out, err := runSSH(client, start, 45*time.Second)
+	if err != nil {
+		return out, fmt.Errorf("服务未能启动")
+	}
+	return out, nil
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 // runSSHInput 执行 cmd，并把 input 写入其标准输入（用于传递密钥，避免出现在命令行）。
@@ -1565,7 +1589,7 @@ func runSSHInput(client *ssh.Client, cmd, input string, timeout time.Duration) (
 	defer sess.Close()
 	sess.Stdin = strings.NewReader(input)
 	ch := make(chan error, 1)
-	var buf bytes.Buffer
+	var buf lockedBuffer // stdout、stderr 由两个协程同时写，超时返回时它们可能还在写
 	sess.Stdout, sess.Stderr = &buf, &buf
 	go func() { ch <- sess.Run(cmd) }()
 	select {
