@@ -4,6 +4,7 @@
 package edge
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -61,6 +62,8 @@ type accountEntry struct {
 	Slug  string   `json:"slug,omitempty"`
 	Token string   `json:"token,omitempty"`
 	Hosts []string `json:"hosts,omitempty"`
+	// PaidUntil 是给用户看的已付到期日（0 = 同 ExpireAt）；放行与否只看 ExpireAt。
+	PaidUntil int64 `json:"paid_until,omitempty"`
 
 	iss     string   // 计量签发方：C4 条目为 sub，本地用户为 edge（不持久化）
 	classes []string // 仅本地用户：授权的场景类别（与签名 token 的 classes 同一语义）；空 = 不限制（与旧版本一致）
@@ -92,7 +95,7 @@ func (e *accountEntry) valid() bool {
 }
 
 // accountFileVersion 在账户条目增加字段时递增。
-const accountFileVersion = 1
+const accountFileVersion = 2
 
 // accountFile 是持久化格式。
 type accountFile struct {
@@ -441,7 +444,7 @@ func (t *AccountTable) bySlug(slug string) (accountEntry, bool) {
 type subEntry struct {
 	UID                string
 	Rev                int64
-	ExpireAt           int64
+	ExpireAt           int64 // 显示用：有已付到期日时取它
 	WindowStart        int64
 	LimitBytes         int64
 	UsedElsewhereBytes int64
@@ -455,7 +458,7 @@ func (t *AccountTable) SubEntries() []subEntry {
 	t.mu.RLock()
 	out := make([]subEntry, 0, len(t.entries))
 	for _, e := range t.entries {
-		out = append(out, subEntry{e.UID, e.Rev, e.ExpireAt, e.Quota.WindowStart, e.Quota.LimitBytes, e.Quota.UsedElsewhereBytes})
+		out = append(out, subEntry{e.UID, e.Rev, cmp.Or(e.PaidUntil, e.ExpireAt), e.Quota.WindowStart, e.Quota.LimitBytes, e.Quota.UsedElsewhereBytes})
 	}
 	t.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })

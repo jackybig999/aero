@@ -81,6 +81,6 @@ func dispatchAccount(store *pay.Store) func(context.Context, string) (sub.Dispat
 			return sub.DispatchAccount{}, err
 		}
 		return sub.DispatchAccount{Username: e.Username, Disabled: e.Status != "active", Closed: e.Status == "closed",
-			ExpireAt: e.ServiceUntil, PeriodStart: e.PeriodStart, TrafficLimit: e.TrafficLimit, MaxDevices: e.MaxDevices}, nil
+			ExpireAt: e.ServiceUntil, PaidUntil: e.PaidUntil, PeriodStart: e.PeriodStart, TrafficLimit: e.TrafficLimit, MaxDevices: e.MaxDevices}, nil
 	}
 }

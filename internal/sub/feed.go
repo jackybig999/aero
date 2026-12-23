@@ -496,6 +496,8 @@ type feedEntry struct {
 	Slug  string   `json:"slug,omitempty"`
 	Token string   `json:"token,omitempty"`
 	Hosts []string `json:"hosts,omitempty"`
+	// PaidUntil 是给用户看的已付到期日；ExpireAt 在自动续费时另含宽限。
+	PaidUntil int64 `json:"paid_until,omitempty"`
 }
 
 type feedJTI struct {

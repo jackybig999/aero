@@ -94,8 +94,8 @@ func (f *dfx) addNode(id uint64) {
 }
 
 func (f *dfx) paid(uid, name string) {
-	f.accts[uid] = DispatchAccount{Username: name, ExpireAt: f.clock.Unix() + 30*86400, PeriodStart: f.clock.Unix(),
-		TrafficLimit: 1 << 30, MaxDevices: 3}
+	f.accts[uid] = DispatchAccount{Username: name, ExpireAt: f.clock.Unix() + 30*86400, PaidUntil: f.clock.Unix() + 27*86400,
+		PeriodStart: f.clock.Unix(), TrafficLimit: 1 << 30, MaxDevices: 3}
 }
 
 func (f *dfx) publish(uid string) {
@@ -182,7 +182,7 @@ func TestDispatchOnlyAssignedNodes(t *testing.T) {
 		t.Fatalf("hosts 应主在前: %v %v", primary.Hosts, standby.Hosts)
 	}
 	if !slices.Equal(primary.TokenSHA256, []string{sha256Hex(primary.Token)}) || primary.MaxDevices != 3 ||
-		primary.Quota.LimitBytes != 1<<30 || standby.Quota.LimitBytes != 1<<30 || standby.Quota.UsedElsewhereBytes != 0 {
+		primary.Quota.LimitBytes != 1<<30 || primary.PaidUntil != primary.ExpireAt-3*86400 || standby.Quota.LimitBytes != 1<<30 || standby.Quota.UsedElsewhereBytes != 0 {
 		t.Fatalf("%+v", primary)
 	}
 	// 事实没变：不产生新的 rev。

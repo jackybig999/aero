@@ -62,6 +62,16 @@ func TestFeedAccountSubscription(t *testing.T) {
 		return w.Code, doc
 	}
 
+	// 主备标记与已付到期日原样进订阅；放行看服务期限（含宽限），显示看已付到期日。
+	paid := time.Now().Add(-time.Hour).Unix()
+	apply(func(e *accountEntry) { e.PaidUntil = paid })
+	if code, doc := get(); code != http.StatusOK || !doc.Failover || doc.PaidUntil != paid || doc.ExpireAt <= paid {
+		t.Fatalf("宽限期内: code=%d doc=%+v", code, doc)
+	}
+	if list := table.SubEntries(); len(list) != 1 || list[0].ExpireAt != paid {
+		t.Errorf("控制台应显示已付到期日: %+v", list)
+	}
+
 	apply(nil)
 	code, doc := get()
 	if code != http.StatusOK || len(doc.Servers) != 2 || doc.TrafficLimitBytes != 0 {

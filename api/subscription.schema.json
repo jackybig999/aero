@@ -9,6 +9,10 @@
   ],
   "additionalProperties": false,
   "properties": {
+    "paidUntil": {
+      "type": "integer",
+      "description": "给用户看的已付到期日 Unix 秒；缺省同 expireAt（expireAt 是服务期限，自动续费时含宽限）。"
+    },
     "failover": {
       "type": "boolean",
       "description": "true：servers 是主备关系（首个为主节点），其域名同时是主链接取不到时的备用订阅地址（C5 §1.1）。"

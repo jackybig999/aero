@@ -319,6 +319,19 @@ func TestStartPicksReachableNode(t *testing.T) {
 	}
 }
 
+// 显示已付到期日；能否使用仍按服务期限。
+func TestPaidUntilIsDisplayed(t *testing.T) {
+	s := &Subscription{ExpireAt: 4102444800, PaidUntil: 4102185600, Servers: []ServerConfig{{Address: "n1.example.com:443", Token: "t"}}}
+	a, err := ApplySubscription(s)
+	if err != nil || a.ExpireAt != 4102185600 {
+		t.Fatalf("%+v %v", a, err)
+	}
+	s.PaidUntil = 1 // 宽限期内：已付到期日过了也照常可用
+	if _, err := ApplySubscription(s); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // 订阅文档里的字段原样经过解析。
 func TestFailoverFieldDecodes(t *testing.T) {
 	var s Subscription

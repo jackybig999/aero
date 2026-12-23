@@ -415,7 +415,7 @@ func TestManualChannelAndReconcile(t *testing.T) {
 	}
 }
 
-// 回调丢失由定时查询补单；换套餐在当前期结束后生效；回调原文到期清除。
+// 回调丢失由定时查询补单；换套餐立即生效、到期日顺延；回调原文到期清除。
 func TestMaintainSyncTermsAndPurge(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
@@ -433,14 +433,8 @@ func TestMaintainSyncTermsAndPurge(t *testing.T) {
 	o, err := f.v.Buy(ctx, f.uid, "quarter", "mock", false)
 	f.ok(err)
 	f.callback(f.paid(o, "p2", ""))
-	if e := f.ent(); e.PlanCode != "month" || e.MaxDevices != 3 || e.PaidUntil != unix(2027, 5, 28) {
-		t.Fatalf("当前期内仍是旧套餐: %+v", e)
-	}
-	f.clock = time.Unix(unix(2027, 2, 28), 0).Add(time.Minute)
-	f.published = 0
-	f.ok(f.v.Maintain(ctx))
-	if e := f.ent(); e.PlanCode != "quarter" || e.MaxDevices != 5 || f.published == 0 {
-		t.Errorf("到期后切换套餐: %+v published=%d", e, f.published)
+	if e := f.ent(); e.PlanCode != "quarter" || e.MaxDevices != 5 || e.PaidUntil != unix(2027, 5, 28) {
+		t.Fatalf("应立即换套餐并顺延: %+v", e)
 	}
 
 	f.want("SELECT COUNT(*) FROM payment_events WHERE payload_enc IS NULL", 0)
@@ -715,4 +709,185 @@ func TestRecordRefundForeignCurrency(t *testing.T) {
 	f.ok(f.v.ConfirmManual(ctx, "admin", o.No, "bank-1", 900, "EUR"))
 	f.ok(f.v.RecordRefund(ctx, "admin", o.No, "bank-2", 900))
 	f.want("SELECT COUNT(*) FROM orders WHERE status='refunded'", 1)
+}
+
+const gb = int64(1) << 30
+
+// shop 上架几种套餐并返回“下单并付款”。
+func (f *fixture) shop() func(plan, ref string) Order {
+	f.t.Helper()
+	ctx := context.Background()
+	for _, p := range []Plan{
+		{Code: "gb100", Name: "100G", Terms: Terms{Months: 1, TrafficLimit: 100 * gb, MaxDevices: 2}},
+		{Code: "year", Name: "年付100G", Terms: Terms{Months: 12, TrafficLimit: 100 * gb, MaxDevices: 5}},
+		{Code: "free", Name: "不限", Terms: Terms{Months: 1, TrafficLimit: Unlimited, MaxDevices: 3}},
+		{Code: "day_free", Name: "一天不限", Terms: Terms{Days: 1, TrafficLimit: Unlimited, MaxDevices: 1}},
+		{Code: "day_50", Name: "一天50台", Terms: Terms{Days: 1, TrafficLimit: 10 * gb, MaxDevices: 50}},
+	} {
+		p.PriceCents, p.Currency, p.OnSale = 1000, "USD", true
+		f.ok(f.v.SavePlan(ctx, "admin", p))
+	}
+	return func(plan, ref string) Order {
+		f.t.Helper()
+		o, err := f.v.Buy(ctx, f.uid, plan, "mock", false)
+		f.ok(err)
+		f.callback(f.paid(o, ref, ""))
+		return o
+	}
+}
+
+// 同档叠加；换档立即生效但只占自己的时长，原来剩下的时间后移。
+func TestPurchaseTakesEffectAtOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	buy := f.shop()
+	buy("gb100", "a1")
+	first := f.ent()
+	f.clock = f.clock.Add(10 * day)
+	second := buy("gb100", "a2")
+	if e := f.ent(); e.TrafficLimit != 200*gb || e.PeriodStart != first.PeriodStart || e.PaidUntil != unix(2027, 3, 28) {
+		t.Fatalf("同档应立即叠加: %+v", e)
+	}
+	// 一半退款：叠加的流量与时长都按比例收回。
+	f.ok(f.v.Refund(ctx, "admin", second.No, 0, second.AmountCents/2))
+	stacked := f.ent()
+	if stacked.TrafficLimit != 150*gb || stacked.PaidUntil >= unix(2027, 3, 28) || stacked.PaidUntil <= first.PaidUntil {
+		t.Fatalf("部分退款: %+v", stacked)
+	}
+	// 升级到不限：立即不限、重新起算；原来剩下的时间排在后面。
+	f.clock = f.clock.Add(day)
+	up := f.clock
+	buy("free", "a3")
+	free := f.ent()
+	month := addMonths(up, 1).Unix() - up.Unix()
+	if free.TrafficLimit != Unlimited || free.MaxDevices != 3 || free.PeriodStart != up.Unix() || free.PaidUntil != stacked.PaidUntil+month {
+		t.Fatalf("升级: %+v", free)
+	}
+	// 降档同样立即生效。
+	buy("gb100", "a4")
+	final := f.ent()
+	if final.TrafficLimit != 100*gb || final.MaxDevices != 2 || final.PeriodStart != up.Unix() || final.PaidUntil != free.PaidUntil+month {
+		t.Fatalf("降档应立即生效、原时长不丢: %+v", final)
+	}
+	// 走完这一期回到不限流量的剩余部分，再回到最早的限量期。
+	f.clock = addMonths(up, 1).Add(time.Minute)
+	f.ok(f.v.Maintain(ctx))
+	if e := f.ent(); e.TrafficLimit != Unlimited || e.MaxDevices != 3 {
+		t.Fatalf("应回到不限: %+v", e)
+	}
+	oldest := final.PaidUntil - (stacked.PaidUntil - up.Unix())
+	f.clock = time.Unix(oldest, 0).Add(time.Minute)
+	f.ok(f.v.Maintain(ctx))
+	if e := f.ent(); e.TrafficLimit != 150*gb || e.MaxDevices != 2 || e.PeriodStart != oldest {
+		t.Fatalf("应回到原套餐: %+v", e)
+	}
+}
+
+// 自动续费扣的钱要用得上：不能排到换档后移的旧套餐后面。
+func TestRenewalIsNotQueuedBehindOldPlan(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	buy := f.shop()
+	buy("year", "y1")
+	year := f.ent()
+	f.clock = f.clock.Add(10 * day)
+	o, err := f.v.Buy(ctx, f.uid, "free", "mock", true)
+	f.ok(err)
+	f.callback(f.paid(o, "s1", "sub-1"))
+	end1 := addMonths(f.clock, 1)
+	renewed := func(at time.Time, ref string) {
+		t.Helper()
+		f.clock = at
+		if ref != "" {
+			f.callback(f.paid(o, ref, "sub-1"))
+		}
+		f.ok(f.v.Maintain(ctx))
+		if e := f.ent(); e.PlanCode != "free" || e.TrafficLimit != Unlimited {
+			t.Fatalf("%s: 续费的套餐应在用: %+v", ref, e)
+		}
+	}
+	renewed(end1.Add(-day), "s2") // 渠道提前扣款
+	renewed(end1.Add(time.Minute), "")
+	renewed(addMonths(end1, 1).Add(time.Minute), "s3") // 到点后才扣到，此时已轮到年付剩余
+	if got := f.ent().PaidUntil; got < year.PaidUntil+85*int64(day/time.Second) {
+		t.Fatalf("年付剩余不应丢: %d %d", got, year.PaidUntil)
+	}
+}
+
+// 短期的高档单不能把它的条款套到长期套餐的剩余时间上。
+func TestShortPlanDoesNotUpgradeLongOne(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	buy := f.shop()
+	buy("year", "y1")
+	year := f.ent()
+	f.clock = f.clock.Add(10 * day)
+	buy("day_free", "d1") // 只生效一天
+	if e := f.ent(); e.TrafficLimit != Unlimited || e.MaxDevices != 1 || e.PaidUntil != year.PaidUntil+int64(day/time.Second) {
+		t.Fatalf("应立即生效: %+v", e)
+	}
+	f.clock = f.clock.Add(day + time.Minute)
+	f.ok(f.v.Maintain(ctx))
+	if e := f.ent(); e.TrafficLimit != 100*gb || e.MaxDevices != 5 {
+		t.Fatalf("一天不限流量套到了全年: %+v", e)
+	}
+	o := buy("day_50", "d2")
+	if e := f.ent(); e.MaxDevices != 50 || e.TrafficLimit != 10*gb {
+		t.Fatalf("应立即生效: %+v", e)
+	}
+	f.clock = f.clock.Add(day + time.Minute)
+	f.ok(f.v.Maintain(ctx))
+	if e := f.ent(); e.MaxDevices != 5 || e.TrafficLimit != 100*gb {
+		t.Fatalf("一天后应回到年付: %+v", e)
+	}
+	f.ok(f.v.Refund(ctx, "admin", o.No, 0, o.AmountCents))
+	if e := f.ent(); e.PaidUntil != year.PaidUntil+int64(day/time.Second) {
+		t.Fatalf("全退后应只撤掉那一天: %+v", e)
+	}
+}
+
+// 退掉被并入的首单、拒付再冲回：结果只由仍然有效的订单决定。
+func TestStackedOrderRefundAndDispute(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	buy := f.shop()
+	first := buy("gb100", "a1")
+	f.clock = f.clock.Add(10 * day)
+	at := f.clock
+	buy("gb100", "a2")
+	both := f.ent()
+	f.callback(Event{ID: "d1", Kind: EventDisputed, OrderNo: first.No, MovementRef: "cb1", AmountCents: first.AmountCents, Currency: "USD"})
+	if e := f.ent(); e.TrafficLimit != 100*gb || e.PeriodStart != at.Unix() || e.PaidUntil != addMonths(at, 1).Unix() {
+		t.Fatalf("拒付首单后只剩第二单: %+v", e)
+	}
+	f.callback(Event{ID: "w1", Kind: EventDisputeWon, OrderNo: first.No, MovementRef: "cb1", AmountCents: first.AmountCents, Currency: "USD"})
+	if e := f.ent(); e.TrafficLimit != both.TrafficLimit || e.PaidUntil != both.PaidUntil || e.PeriodStart != both.PeriodStart {
+		t.Fatalf("冲回后应复原: %+v", e)
+	}
+	f.ok(f.v.Refund(ctx, "admin", first.No, 0, first.AmountCents))
+	if e := f.ent(); e.TrafficLimit != 100*gb || e.PaidUntil != addMonths(at, 1).Unix() {
+		t.Fatalf("全退首单: %+v", e)
+	}
+}
+
+// 当前期还很长时，同档续费扣到的流量马上可用，到期日按月顺延。
+func TestSameTierRenewalAddsAtOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	buy := f.shop()
+	buy("year", "y1")
+	f.ok(f.v.SavePlan(ctx, "admin", Plan{Code: "m5", Name: "月付5台", Terms: Terms{Months: 1, TrafficLimit: 100 * gb, MaxDevices: 5},
+		PriceCents: 500, Currency: "USD", OnSale: true}))
+	year := f.ent()
+	o, err := f.v.Buy(ctx, f.uid, "m5", "mock", true)
+	f.ok(err)
+	until := []int64{unix(2028, 2, 29), unix(2028, 3, 29), unix(2028, 4, 29)} // 首单加两次续费
+	for i, ref := range []string{"s1", "s2", "s3"} {
+		f.callback(f.paid(o, ref, "sub-1"))
+		e := f.ent()
+		if e.TrafficLimit != int64(i+2)*100*gb || e.PaidUntil != until[i] || e.PeriodStart != year.PeriodStart {
+			t.Fatalf("%s: %+v %s", ref, e, time.Unix(e.PaidUntil, 0).UTC())
+		}
+		f.clock = addMonths(f.clock, 1)
+	}
 }

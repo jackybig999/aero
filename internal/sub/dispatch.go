@@ -59,11 +59,13 @@ const (
 	publishTimeout   = 10 * time.Second
 )
 
-// DispatchAccount 是下发需要的账户事实。ExpireAt 含续费宽限，0 = 没有可用套餐。
+// DispatchAccount 是下发需要的账户事实。ExpireAt 是服务期限（含续费宽限，0 = 没有可用套餐）；
+// PaidUntil 是给用户看的已付到期日。
 type DispatchAccount struct {
 	Username                            string
 	Disabled, Closed                    bool
 	ExpireAt, PeriodStart, TrafficLimit int64
+	PaidUntil                           int64
 	MaxDevices                          int
 }
 
@@ -381,7 +383,8 @@ func (d *Dispatcher) render(ctx context.Context, tx *sql.Tx, uid string, acct Di
 		}
 		b, err := json.Marshal(feedEntry{UID: uid, State: accountActive, ExpireAt: acct.ExpireAt,
 			Quota:       feedQuota{WindowStart: acct.PeriodStart, LimitBytes: acct.TrafficLimit}, // 备用给全额：别处用量恒 0
-			TokenSHA256: []string{sha256Hex(token)}, MaxDevices: acct.MaxDevices, Slug: slug, Token: token, Hosts: list})
+			TokenSHA256: []string{sha256Hex(token)}, MaxDevices: acct.MaxDevices, Slug: slug, Token: token, Hosts: list,
+			PaidUntil: acct.PaidUntil})
 		if err != nil {
 			return nil, err
 		}

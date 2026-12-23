@@ -763,7 +763,8 @@ func (s *Server) feedAccount(slug string) (UserSub, bool) {
 		return UserSub{}, false
 	}
 	u := UserSub{Username: slug, Slug: slug, UID: e.UID, Token: e.Token, ExpireAt: e.ExpireAt,
-		TrafficLimitBytes: max(e.Quota.LimitBytes, 0), Servers: s.subStore.serversFor(e.Hosts)}
+		TrafficLimitBytes: max(e.Quota.LimitBytes, 0), Servers: s.subStore.serversFor(e.Hosts),
+		Failover: len(e.Hosts) > 0, PaidUntil: e.PaidUntil}
 	if e.State == acctExpired {
 		u.ExpireAt = 1 // 中台已判到期
 	}

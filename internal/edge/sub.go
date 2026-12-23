@@ -60,6 +60,9 @@ type SubDocument struct {
 	TrafficUsedBytes  int64       `json:"trafficUsedBytes,omitempty"`
 	Servers           []SubServer `json:"servers"`
 	CreatedAt         int64       `json:"createdAt,omitempty"`
+	// Failover：servers 是主备关系（首个为主节点），见 api/subscription.md §1.1。
+	Failover  bool  `json:"failover,omitempty"`
+	PaidUntil int64 `json:"paidUntil,omitempty"` // 给用户看的已付到期日；ExpireAt 是服务期限
 }
 
 func (s *SubDocument) UnmarshalJSON(data []byte) error {
@@ -164,6 +167,9 @@ type UserSub struct {
 	// PushedAt 是最近一次被中台经旧 /admin/subs 推送的 Unix 秒（0 = 从未）。非 0 即“中台管理”：username/到期/限额/token 以中台为准，
 	// 节点改了会被下次推送还原，换订阅码会让推送被拒。只由推送写入，库里其它写入不改；不进 JSON（请求体不得自称被中台管理）。
 	PushedAt int64 `json:"-"`
+	// Failover、PaidUntil 只由中台下发的账户带（见 feedAccount），不落库。
+	Failover  bool  `json:"-"`
+	PaidUntil int64 `json:"-"`
 }
 
 // errInvalidUserField 表示用户字段越界（信任边界上拒绝，调用方应返回 400）。
@@ -893,6 +899,8 @@ func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error
 		TrafficUsedBytes:  usedBytes,
 		Servers:           servers,
 		CreatedAt:         sub.CreatedAt,
+		Failover:          sub.Failover,
+		PaidUntil:         sub.PaidUntil,
 	}
 	return json.Marshal(doc.withCapabilities(rSessions))
 }

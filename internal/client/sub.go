@@ -4,6 +4,7 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -191,7 +192,9 @@ type Subscription struct {
 	SwitchStatus      string   `json:"switchStatus,omitempty" yaml:"switch_status"`
 	// Failover 为真表示 servers 是主备关系（首个为主节点，其余只在主节点不可用时用），
 	// 其域名同时是主链接取不到时的备用订阅地址（C5 §1.1，ADR-0035）。
-	Failover  bool           `json:"failover,omitempty" yaml:"failover"`
+	Failover bool `json:"failover,omitempty" yaml:"failover"`
+	// PaidUntil 是给用户看的已付到期日；ExpireAt 是服务期限（自动续费时含宽限）。
+	PaidUntil int64          `json:"paidUntil,omitempty" yaml:"paid_until"`
 	Signature string         `json:"signature,omitempty" yaml:"sig"` // 已废弃（C5 §5）：读取但忽略
 	Servers   []ServerConfig `json:"servers" yaml:"nodes"`
 	CreatedAt int64          `json:"createdAt,omitempty" yaml:"created_at"`
@@ -432,7 +435,7 @@ func ApplySubscription(s *Subscription) (*Applied, error) {
 		AltPorts:   make(map[string][]int),
 		FromCache:  s.FromCache,
 		Failover:   s.Failover,
-		ExpireAt:   s.ExpireAt, TrafficLimitBytes: s.TrafficLimitBytes, TrafficUsedBytes: s.TrafficUsedBytes,
+		ExpireAt:   cmp.Or(s.PaidUntil, s.ExpireAt), TrafficLimitBytes: s.TrafficLimitBytes, TrafficUsedBytes: s.TrafficUsedBytes,
 	}
 	var addrs []string
 	var validServers []ServerConfig

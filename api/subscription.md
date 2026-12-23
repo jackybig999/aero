@@ -29,6 +29,7 @@
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
+| `paidUntil` | int64 | 否 | 给用户看的已付到期日 Unix 秒；显示用它，缺省用 `expireAt`。是否可用仍按 `expireAt`（服务期限，自动续费时含宽限） |
 | `failover` | bool | 否 | true：`servers` 是主备关系（首个为主节点），其域名同时是备用订阅地址（§1.1）。缺省：普通列表 |
 | `version` | string | 是 | 固定 `aero/3.0` |
 | `userId` | string | 否 | 订阅所属用户（管理员订阅为 `admin`） |

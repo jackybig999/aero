@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -78,7 +79,14 @@ type segment struct {
 	terms      Terms
 }
 
-// segments 按付款时间依次推算每张已付订单覆盖的时段。
+// sameTier：限量与否、设备数都相同。
+func sameTier(a, b Terms) bool {
+	return (a.TrafficLimit == Unlimited) == (b.TrafficLimit == Unlimited) && a.MaxDevices == b.MaxDevices
+}
+
+// segments 按付款时间依次推算已付订单覆盖的时段。新单（含自动续费）立即生效；付款时还有一期在用时：
+//   - 同档：并入这一期，到期顺延、流量叠加，起点不变（节点接着原用量计，用完的马上又能用）。
+//   - 换档：从付款时起生效它自己的时长，原来这期没走完的部分接在它后面——新条款不套到原时长上，原时长也不丢。
 func segments(ctx context.Context, tx *sql.Tx, uid string) (out []segment, err error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT plan_code,months,days,traffic_limit,max_devices,amount_cents,currency,refunded_cents,renewal,period_end,paid_at,
@@ -100,26 +108,62 @@ func segments(ctx context.Context, tx *sql.Tx, uid string) (out []segment, err e
 			return nil, err
 		}
 		paid := time.Unix(paidAt, 0).UTC()
-		g.start = paid
-		// 未到期续费接在后面；续费单在宽限期内付清也从原到期日起算。
-		if paid.Before(end) || (renewal && !end.IsZero() && !paid.After(end.Add(RenewGrace))) {
-			g.start = end
-		}
-		g.end = addMonths(g.start, g.terms.Months).Add(time.Duration(g.terms.Days) * day)
-		switch {
-		case refunded > 0 && income > 0:
-			// 保留比例按实收算；多付的差额退掉不缩短。
+		// 部分退款的保留比例按实收算；多付的差额退掉不缩短。
+		kept := 1.0
+		if refunded > 0 && income > 0 {
 			base := income
 			if incomeCurrency == currency {
 				base = min(income, amount)
 			}
-			kept := min(1, float64(income-refunded)/float64(base))
-			g.end = g.start.Add(time.Duration(float64(g.end.Sub(g.start)) * kept)).Truncate(time.Second)
-		case periodEnd > g.end.Unix():
-			g.end = time.Unix(periodEnd, 0).UTC()
+			kept = min(1, float64(income-refunded)/float64(base))
 		}
-		end = g.end
-		out = append(out, g)
+		if g.terms.TrafficLimit != Unlimited {
+			g.terms.TrafficLimit = max(1, int64(float64(g.terms.TrafficLimit)*kept))
+		}
+		// stop 是从 from 起加上本单时长后的终点。
+		stop := func(from time.Time) time.Time {
+			to := addMonths(from, g.terms.Months).Add(time.Duration(g.terms.Days) * day)
+			switch {
+			case kept < 1:
+				to = from.Add(time.Duration(float64(to.Sub(from)) * kept)).Truncate(time.Second)
+			case periodEnd > to.Unix():
+				to = time.Unix(periodEnd, 0).UTC()
+			}
+			return to
+		}
+		shift := func(from int, d time.Duration) {
+			for i := from; i < len(out); i++ {
+				out[i].start, out[i].end = out[i].start.Add(d), out[i].end.Add(d)
+			}
+		}
+
+		cur := slices.IndexFunc(out, func(s segment) bool { return paid.Before(s.end) })
+		switch {
+		case cur < 0: // 没有在用的一期
+			g.start = paid
+			// 续费单在宽限期内付清也从原到期日起算。
+			if renewal && !end.IsZero() && !paid.After(end.Add(RenewGrace)) {
+				g.start = end
+			}
+			g.end = stop(g.start)
+			out = append(out, g)
+		case sameTier(out[cur].terms, g.terms):
+			to := stop(out[cur].end)
+			added := to.Sub(out[cur].end)
+			out[cur].end, out[cur].code = to, g.code
+			if g.terms.TrafficLimit != Unlimited {
+				out[cur].terms.TrafficLimit += g.terms.TrafficLimit
+			}
+			shift(cur+1, added)
+		default: // 换档
+			g.start, g.end = paid, stop(paid)
+			rest := out[cur]
+			added := g.end.Sub(paid)
+			rest.start, rest.end = g.end, rest.end.Add(added)
+			shift(cur+1, added)
+			out = slices.Replace(out, cur, cur+1, g, rest) // 原来这期已走过的部分不再需要
+		}
+		end = out[len(out)-1].end
 	}
 	return out, rows.Err()
 }
