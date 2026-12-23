@@ -4,11 +4,7 @@
 package edge
 
 import (
-	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -274,7 +270,6 @@ type EnsureSubParams struct {
 	IP          string
 	Token       string
 	SNI         string
-	PinSPKI     []string
 	LineType    string
 	ISPAffinity string
 	ECH         string
@@ -546,7 +541,6 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 		Token:       p.Token,
 		SNI:         p.SNI,
 		Protocol:    "connect-ip",
-		PinSPKI:     p.PinSPKI,
 		LineType:    p.LineType,
 		ISPAffinity: p.ISPAffinity,
 		ECH:         echVal,
@@ -595,6 +589,9 @@ func (d SubDocument) withCapabilities(rSessions int) SubDocument {
 		servers[i].Transports = supportedTransports()
 		servers[i].TCPProxy = supportedTCPProxy()
 		servers[i].RSessions = rSessions
+		// 不下发证书指纹：客户端照常做系统 CA 与主机名校验；指纹在证书换私钥后会让连接失败，
+		// 多节点时客户端还会要求每个节点命中同一组指纹。
+		servers[i].PinSPKI = nil
 	}
 	d.Servers = servers
 	return d
@@ -848,8 +845,7 @@ func (s *SubStore) deleteUserSub(slug string) error {
 	return nil
 }
 
-// serversFor 按账户的节点域名排出订阅里的服务器（顺序即主备顺序）。一律不带证书指纹：客户端把整份订阅的
-// 指纹并成一个集合要求每个节点命中，而本节点不知道别人的指纹（与中台推送用户时的行为一致，系统 CA 校验照常）。
+// serversFor 按账户的节点域名排出订阅里的服务器（顺序即主备顺序）。
 func (s *SubStore) serversFor(hosts []string) []SubServer {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -865,7 +861,6 @@ func (s *SubStore) serversFor(hosts []string) []SubServer {
 			return strings.EqualFold(sv.SNI, h) || strings.EqualFold(sv.Address, h) || strings.EqualFold(sv.Host, h)
 		}); i >= 0 {
 			entry = own[i]
-			entry.PinSPKI = nil
 		}
 		out = append(out, entry)
 	}
@@ -900,19 +895,6 @@ func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error
 		CreatedAt:         sub.CreatedAt,
 	}
 	return json.Marshal(doc.withCapabilities(rSessions))
-}
-
-// ExtractSPKIPin extracts SPKI SHA-256 base64 pin from TLS certificate
-func ExtractSPKIPin(cert *tls.Certificate) (string, error) {
-	if cert == nil || len(cert.Certificate) == 0 {
-		return "", fmt.Errorf("empty certificate")
-	}
-	parsed, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
-	return base64.StdEncoding.EncodeToString(sum[:]), nil
 }
 
 // ==========================================
@@ -1045,12 +1027,12 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // BootstrapSubscription ensures data directory, updates sub_meta.json, writes client-sub.json, and returns SubStore
-func BootstrapSubscription(cfg ServerConfig, cert *tls.Certificate) (*SubStore, string, error) {
-	return bootstrapSubscription(cfg, cert, nil)
+func BootstrapSubscription(cfg ServerConfig) (*SubStore, string, error) {
+	return bootstrapSubscription(cfg, nil)
 }
 
 // bootstrapSubscription 同 BootstrapSubscription；ndb 非 nil 时共享该库连接（调用方负责关闭），否则自己打开。
-func bootstrapSubscription(cfg ServerConfig, cert *tls.Certificate, ndb *nodeDB) (*SubStore, string, error) {
+func bootstrapSubscription(cfg ServerConfig, ndb *nodeDB) (*SubStore, string, error) {
 	dir := cfg.DataDir
 	if dir == "" {
 		dir = "./data"
@@ -1082,13 +1064,6 @@ func bootstrapSubscription(cfg ServerConfig, cert *tls.Certificate, ndb *nodeDB)
 		sni = "localhost"
 	}
 
-	var pins []string
-	if cert != nil {
-		if pin, err := ExtractSPKIPin(cert); err == nil && pin != "" {
-			pins = []string{pin}
-		}
-	}
-
 	// 本节点条目的 ech 只取自私钥（没有私钥为空）；配置里的 ech 字符串不再下发
 	if cfg.ECH != "" && cfg.echConfigList == "" {
 		log.Printf("[EDGE] [WARN] config key \"ech\" is set but this node has no ECH private key (ech_enabled=false); it is ignored and not published")
@@ -1103,7 +1078,6 @@ func bootstrapSubscription(cfg ServerConfig, cert *tls.Certificate, ndb *nodeDB)
 		IP:          cfg.IP,
 		Token:       cfg.Token,
 		SNI:         sni,
-		PinSPKI:     pins,
 		LineType:    cfg.LineType,
 		ISPAffinity: cfg.ISPAffinity,
 		ECH:         cfg.ECH,

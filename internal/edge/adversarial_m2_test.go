@@ -341,7 +341,7 @@ func TestAdversarial_ZeroPort_URL_Enforcement_And_SubscriptionContract(t *testin
 		Domain:                     "edge.aero.test",
 		Token:                      "master_token_sec123",
 		AllowSelfSignedCertForTest: true,
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("BootstrapSubscription: %v", err)
 	}

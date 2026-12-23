@@ -22,7 +22,7 @@ func TestFeedAccountSubscription(t *testing.T) {
 		}
 	})
 	if err := store.Ensure(EnsureSubParams{Name: "default", Address: "node2.example.com", IP: "192.0.2.2",
-		Token: "node-token-0123456789", SNI: "node2.example.com", PinSPKI: []string{"pin2"}}); err != nil {
+		Token: "node-token-0123456789", SNI: "node2.example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	table, err := NewAccountTable("")
@@ -171,5 +171,33 @@ func TestLocalUserFollowsNodeAddress(t *testing.T) {
 		if len(doc.Servers) != 1 || doc.Servers[0].IP != "192.0.2.99" || doc.Servers[0].Token != token {
 			t.Errorf("%s: %+v", slug, doc.Servers)
 		}
+	}
+}
+
+// 任何出口都不下发证书指纹，库里或推送留下的旧值也一样。
+func TestNoPinInAnySubscription(t *testing.T) {
+	store, err := NewSubStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	stored := SubServer{Name: "n", Host: "node.example.com", Token: "tok-user-0123456789", SNI: "node.example.com", PinSPKI: []string{"old-pin"}}
+	if err := store.Ensure(EnsureSubParams{Name: "default", Address: "node.example.com", Token: "node-token-0123456789", SNI: "node.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := store.UserDocumentJSON(UserSub{Slug: "u123456", Token: stored.Token, Servers: []SubServer{stored}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc SubDocument
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Servers) != 1 || len(doc.Servers[0].PinSPKI) != 0 {
+		t.Errorf("servers=%+v", doc.Servers)
 	}
 }

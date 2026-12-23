@@ -448,7 +448,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	cfg.Token = tok
 	cfg.AdvertiseHost = adv
 	cfg.Domain = sni
-	subStore, _, err := bootstrapSubscription(cfg, cert, ndb)
+	subStore, _, err := bootstrapSubscription(cfg, ndb)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap subscription: %w", err)
 	}

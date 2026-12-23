@@ -36,7 +36,7 @@ func newSubAuthTestHandler(t *testing.T) (*SubHandler, *SubStore) {
 		Domain:                     "edge.aero.test",
 		Token:                      subAuthTestToken,
 		AllowSelfSignedCertForTest: true,
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("BootstrapSubscription: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestSubFormsOnlyUser6AndAdmin3_Q31(t *testing.T) {
 		Domain:                     "edge.aero.test",
 		Token:                      subAuthTestToken,
 		AllowSelfSignedCertForTest: true,
-	}, nil)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestSubStore_LegacySecretIgnoredAndDropped(t *testing.T) {
 	}
 	store, _, err := BootstrapSubscription(ServerConfig{
 		DataDir: dir, Listen: ":443", Domain: "edge.aero.test", Token: subAuthTestToken, AllowSelfSignedCertForTest: true,
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("BootstrapSubscription: %v", err)
 	}

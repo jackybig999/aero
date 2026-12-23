@@ -49,7 +49,7 @@
 | `transports` | string[] | 否 | 节点支持的 CONNECT-IP 传输方式：`datagram`、`capsule`（C1 §4.1）。缺省表示只支持 `datagram`；客户端不得在没有 `capsule` 的节点上开 `ai` 会话 |
 | `r_sessions` | int | 否 | 节点允许的 `ai` 类 capsule 会话数，1..16（ADR-0023）；edge 一律输出，由节点配置 `connect_ip_r_sessions` 决定（缺省 1）。客户端实际开 `min(自己的上限, r_sessions)` 条；没有该字段的旧节点按 1 条 |
 | `tcp_proxy` | string[] | 否 | 节点支持的 TCP 代理方式：`connect`（RFC 9114 §4.4 标准 CONNECT）、`connect-tcp`（draft-ietf-httpbis-connect-tcp，C1 §3.1，ADR-0030）。缺省表示只支持 `connect`；客户端只在声明了 `connect-tcp` 的节点上使用它，否则用标准 CONNECT（不探测、不降级到别的传输）。edge 一律输出 |
-| `pin_spki` | string[] | 否 | 证书公钥固定（base64 SHA-256）；空表示只做常规校验 |
+| `pin_spki` | string[] | 否 | 证书公钥固定（base64 SHA-256）；空表示只做常规校验。edge 不再下发（2026-12-23），消费方仍须支持 |
 | `line_type`、`isp_affinity` | string | 否 | 线路类型与运营商亲和，用于排序 |
 | `ech` | string | 否 | ECH 配置（base64）；`ech_config` 为同义旧名 |
 | `country`、`purityScore`、`aiBlocked`、`warp_active`、`tags` | | 否 | 展示与排序用元数据 |
