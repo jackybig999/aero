@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO sub account-state / revocation feed (C4)
-  version: 1.2.0
+  version: 1.3.0
   description: |
     状态：draft（2026-12-03，实现先于用户最终确认；依据用户 2026-12-03 第二批裁决与 ADR-0022）。
     用途：edge 拉取中台签名的“账户状态 / 吊销列表”。这是 ADR-0002 备选 3 已登记的吊销列表拉取，
@@ -69,6 +69,14 @@ info:
     请求节点时，该节点收到的条目为 `state=disabled` 且 **MUST** 保留 `token_sha256`。节点因此回 401
     `EDGE_AUTH_TOKEN_REVOKED`（已知 token，不计封禁）；清空哈希会使不透明 token 变成未知 token 而触发封禁。
     分配变化 **MUST** 使 rev 前进。快照中保留这些条目（它们不是删除）。
+
+    按节点下发（1.3.0，2026-12-23，ADR-0035；中台接管本接口前行为不变）：线上格式不变，中台行为改为：
+    节点只收到分给它（或曾经分给它）的账户；rev 按节点计，起点在中台给该节点建档时取 Unix 秒，中台每次启动时
+    再抬高。`since` 早于起点或大于当前最大 rev 时返回全量快照（`snapshot=1` 的后续页不按起点判全量），因此
+    中台重启或从备份恢复后各节点全量一次。停用、注销、移出节点都是一条
+    `state=disabled`、`expire_at=1`、保留 `token_sha256` 且不带 slug/token/hosts 的条目，长期留在快照里
+    （覆盖上文“删除”一段），不做压缩。从未开通的账户不下发。换节点时，旧节点的条目保持有效，直到新主节点
+    确认（其后续请求的 `since` 不小于含该账户的 rev）或旧节点超过 5 分钟没有拉取。
 servers:
   - url: https://{mid}
     variables:

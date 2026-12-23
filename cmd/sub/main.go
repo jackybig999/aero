@@ -256,6 +256,14 @@ func main() {
 	rootCtx, stopRoot := context.WithCancel(context.Background())
 	defer stopRoot()
 
+	// 中台新组件（ADR-0035）：账务与按节点下发。步骤 5 之前没有对外接口，起不来不能连累现有功能。
+	closeAccounts, err := startAccounts(rootCtx, dataDir, tokenIssuer, epStore.DispatchNodes)
+	if err != nil {
+		log.Printf("[PAY] accounts and dispatch are disabled: %v", err)
+	} else {
+		defer closeAccounts()
+	}
+
 	// 6. VPS Asset Management & Probe Engine
 	box, err := sub.NewSecretBox(dataDir)
 	if err != nil {

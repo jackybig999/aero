@@ -17,6 +17,7 @@ const (
 // Entitlement 是账号当前权益。PaidUntil 给用户看；ServiceUntil 下发给节点（含自动续费宽限）。
 type Entitlement struct {
 	UID, Status, PlanCode   string
+	Username                string // 注销后为空
 	PaidUntil, ServiceUntil int64
 	PeriodStart             int64
 	TrafficLimit            int64
@@ -26,23 +27,40 @@ type Entitlement struct {
 // Entitlement 读出账号缓存的权益。
 func (s *Store) Entitlement(ctx context.Context, uid string) (Entitlement, error) {
 	e := Entitlement{UID: uid}
-	var plan sql.NullString
+	var plan, name sql.NullString
 	var live int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT status,plan_code,expire_at,period_start,traffic_limit,max_devices,
+		`SELECT status,username,plan_code,expire_at,period_start,traffic_limit,max_devices,
 		 (SELECT COUNT(*) FROM agreements a WHERE a.uid=users.uid AND a.status IN ('active','past_due'))
 		 FROM users WHERE uid=?`, uid).
-		Scan(&e.Status, &plan, &e.PaidUntil, &e.PeriodStart, &e.TrafficLimit, &e.MaxDevices, &live)
+		Scan(&e.Status, &name, &plan, &e.PaidUntil, &e.PeriodStart, &e.TrafficLimit, &e.MaxDevices, &live)
 	if errors.Is(err, sql.ErrNoRows) {
 		return e, ErrNotFound
 	} else if err != nil {
 		return e, fmt.Errorf("entitlement: %w", err)
 	}
-	e.PlanCode, e.ServiceUntil = plan.String, e.PaidUntil
+	e.Username, e.PlanCode, e.ServiceUntil = name.String, plan.String, e.PaidUntil
 	if live > 0 && e.PaidUntil > 0 {
 		e.ServiceUntil += int64(RenewGrace / time.Second)
 	}
 	return e, nil
+}
+
+// UIDs 列出全部账号（含停用与注销），供下发定时核对。
+func (s *Store) UIDs(ctx context.Context) (uids []string, err error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT uid FROM users ORDER BY uid")
+	if err != nil {
+		return nil, fmt.Errorf("list accounts: %w", err)
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, fmt.Errorf("list accounts: %w", err)
+		}
+		uids = append(uids, uid)
+	}
+	return uids, rows.Err()
 }
 
 // addMonths 按日历月相加，目标月没有那一天时取该月最后一天。

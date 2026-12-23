@@ -222,8 +222,8 @@ func (v *Service) adminLog(ctx context.Context, actor, action, target string) er
 	return v.tx(ctx, func(tx *sql.Tx) error { return v.audit(ctx, tx, actor, action, target) })
 }
 
-// refUnused 检查流水号没有被用在另一张单上；对同一张单重复提交放行。
-func (v *Service) refUnused(ctx context.Context, channel, eventID, orderNo string) error {
+// refUnused 检查流水号没有被别的单或别的金额用过；同一张单同样金额的重复提交放行。
+func (v *Service) refUnused(ctx context.Context, channel, eventID, orderNo string, amountCents int64) error {
 	var sealed []byte
 	var handled sql.NullString
 	err := v.db.QueryRowContext(ctx, "SELECT payload_enc,order_no FROM payment_events WHERE channel=? AND event_id=?",
@@ -245,6 +245,10 @@ func (v *Service) refUnused(ctx context.Context, channel, eventID, orderNo strin
 			return err
 		}
 		used = se.Event.OrderNo
+		// 事件按编号去重，改了金额再提交不会记账：不能让操作人以为改好了。
+		if se.Event.AmountCents != amountCents {
+			return fmt.Errorf("%w: reference already used with amount %d", ErrConflict, se.Event.AmountCents)
+		}
 	}
 	if used != orderNo {
 		return fmt.Errorf("%w: reference already used by order %s", ErrConflict, used)
@@ -261,7 +265,7 @@ func (v *Service) ConfirmManual(ctx context.Context, actor, orderNo, externalRef
 	if actor == "" || externalRef == "" || o.Channel != manualName {
 		return fmt.Errorf("%w: manual confirmation", ErrInvalid)
 	}
-	if err := v.refUnused(ctx, manualName, "paid:"+externalRef, orderNo); err != nil {
+	if err := v.refUnused(ctx, manualName, "paid:"+externalRef, orderNo, amountCents); err != nil {
 		return err
 	}
 	if err := v.adminLog(ctx, actor, fmt.Sprintf("confirm_payment %d %s ref=%s", amountCents, currency, externalRef), orderNo); err != nil {
@@ -329,7 +333,7 @@ func (v *Service) RecordRefund(ctx context.Context, actor, orderNo, externalRef 
 	if actor == "" || externalRef == "" || amountCents <= 0 {
 		return fmt.Errorf("%w: refund record", ErrInvalid)
 	}
-	if err := v.refUnused(ctx, o.Channel, "refunded:"+externalRef, orderNo); err != nil {
+	if err := v.refUnused(ctx, o.Channel, "refunded:"+externalRef, orderNo, amountCents); err != nil {
 		return err
 	}
 	var currency string

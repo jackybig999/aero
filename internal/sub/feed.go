@@ -492,6 +492,10 @@ type feedEntry struct {
 	Quota       feedQuota `json:"quota"`
 	TokenSHA256 []string  `json:"token_sha256"`
 	MaxDevices  int       `json:"max_devices,omitempty"`
+	// 节点代中台回订阅用（C4 1.2.0）；只有按节点下发（dispatch.go）填。
+	Slug  string   `json:"slug,omitempty"`
+	Token string   `json:"token,omitempty"`
+	Hosts []string `json:"hosts,omitempty"`
 }
 
 type feedJTI struct {
@@ -641,13 +645,19 @@ func (f *FeedService) sign(p *feedPayload) ([]byte, error) {
 	}
 	f.lastIssued = ms
 	f.mu.Unlock()
-	p.Kid, p.IssuedAtMs = f.issuer.Kid(), ms
+	p.IssuedAtMs = ms
+	return encodeFeed(f.issuer, p)
+}
+
+// encodeFeed 把载荷编码成签名信封（两套下发共用）。
+func encodeFeed(issuer *TokenIssuer, p *feedPayload) ([]byte, error) {
+	p.Kid = issuer.Kid()
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, err
 	}
 	enc := base64.RawURLEncoding.EncodeToString(raw)
-	sig := ed25519.Sign(f.issuer.priv, []byte(feedSignPrefix+enc))
+	sig := ed25519.Sign(issuer.priv, []byte(feedSignPrefix+enc))
 	return json.Marshal(feedEnvelope{Kid: p.Kid, Payload: enc, Sig: base64.RawURLEncoding.EncodeToString(sig)})
 }
 
@@ -719,14 +729,7 @@ func (f *FeedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ep, ok := f.authenticate(r)
 	if !ok {
-		limitKey := feedLimitKey(r)
-		if retry := loginLimiter.blocked(limitKey, time.Now()); retry > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
-		}
-		loginLimiter.fail(limitKey, time.Now())
-		http.NotFound(w, r)
+		rejectFeed(w, r)
 		return
 	}
 	q := r.URL.Query()
@@ -799,6 +802,18 @@ func (f *FeedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *FeedService) fail(w http.ResponseWriter, err error) {
 	log.Printf("[FEED] %v", err)
 	w.WriteHeader(http.StatusInternalServerError)
+}
+
+// rejectFeed 回应密钥缺失或错误：404（与未知路径不可区分），按来源限速。
+func rejectFeed(w http.ResponseWriter, r *http.Request) {
+	limitKey := feedLimitKey(r)
+	if retry := loginLimiter.blocked(limitKey, time.Now()); retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	loginLimiter.fail(limitKey, time.Now())
+	http.NotFound(w, r)
 }
 
 func feedLimitKey(r *http.Request) string {

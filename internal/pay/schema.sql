@@ -81,10 +81,5 @@ CREATE TABLE recon_items (              -- 与网关交易记录逐笔核对的�
   resolved_by TEXT, PRIMARY KEY (run_at, channel, gateway_ref)
 ) STRICT;
 CREATE TABLE channels (channel TEXT PRIMARY KEY, secrets_enc BLOB NOT NULL, enabled INTEGER NOT NULL CHECK (enabled IN (0,1))) STRICT;
-CREATE TABLE assignments (              -- 一台一行，可扩展到多台备用
-  uid TEXT NOT NULL REFERENCES users(uid), node_id INTEGER NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('primary','standby')), PRIMARY KEY (uid, node_id)
-) STRICT;
-CREATE UNIQUE INDEX one_primary ON assignments(uid) WHERE role='primary';
 CREATE TABLE audit_log (id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
 CREATE INDEX orders_by_user ON orders(uid, created_at);

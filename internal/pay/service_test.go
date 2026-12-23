@@ -390,6 +390,9 @@ func TestManualChannelAndReconcile(t *testing.T) {
 		f.ok(f.v.ConfirmManual(ctx, "admin", o.No, "bank-1", 999, "USD"))
 	}
 	f.want("SELECT COUNT(*) FROM ledger", 1)
+	if err := f.v.ConfirmManual(ctx, "admin", o.No, "bank-1", 1999, "USD"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("同一流水号改了金额应报错: %v", err)
+	}
 	f.ok(f.v.RecordRefund(ctx, "admin", o.No, "bank-2", 999))
 	if f.ent().PaidUntil != 0 {
 		t.Error("登记退款后应撤销")

@@ -185,3 +185,28 @@ func TestOpenRefusesWrongKey(t *testing.T) {
 	}
 	mustFail("换了别的密钥")
 }
+
+// 下发组件要的两样：全部账号（含停用），权益里带用户名。
+func TestUIDsAndEntitlementUsername(t *testing.T) {
+	ctx := context.Background()
+	s := open(t, t.TempDir())
+	if uids, err := s.UIDs(ctx); err != nil || len(uids) != 0 {
+		t.Fatalf("uids=%v err=%v", uids, err)
+	}
+	uid, err := s.Register(ctx, NewAccount{Username: "Alice", Email: "alice@example.com", Password: "passw0rdx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, err := s.Entitlement(ctx, uid); err != nil || e.Username != "alice" || e.ServiceUntil != 0 {
+		t.Fatalf("entitlement=%+v err=%v", e, err)
+	}
+	if uids, err := s.UIDs(ctx); err != nil || len(uids) != 1 || uids[0] != uid {
+		t.Fatalf("uids=%v err=%v", uids, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UIDs(ctx); err == nil {
+		t.Fatal("库已关时应报错")
+	}
+}
