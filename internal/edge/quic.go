@@ -1605,8 +1605,8 @@ func (s *QUICServer) checkToken(token string) (*TokenClaims, error) {
 	}
 	switch known, valid := s.validator.Lookup(token); {
 	case valid:
-		if uid, ok := acct.LocalUIDForToken(token); ok { // 控制台本地用户：到期与流量上限（ADR-0022 决定 6）
-			return nil, acct.Check(uid, "")
+		if p, ok := acct.LocalProfileForToken(token); ok { // 控制台本地用户：到期与流量上限（ADR-0022 决定 6）
+			return nil, acct.Check(p.uid, "")
 		}
 		return nil, nil
 	case known:
@@ -1659,8 +1659,8 @@ func (s *QUICServer) usageIdentity(token string) (uid, iss string, ok bool) {
 	if uid, ok := acct.UIDForToken(token); ok {
 		return uid, "sub", true
 	}
-	if uid, ok := acct.LocalUIDForToken(token); ok {
-		return uid, "edge", true
+	if p, ok := acct.LocalProfileForToken(token); ok {
+		return p.uid, "edge", true
 	}
 	return "", "", false
 }

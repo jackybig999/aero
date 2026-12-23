@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -56,6 +57,10 @@ type accountEntry struct {
 	TokenSHA256 []string `json:"token_sha256"`
 	// MaxDevices 是设备数上限：C4 条目可选字段 max_devices（1.1.0），本地用户取用户行；0 = 节点缺省 defaultLocalMaxDevices
 	MaxDevices int `json:"max_devices,omitempty"`
+	// Slug、Token、Hosts：本节点代中台回订阅所需（C4 可选字段）；Hosts 是该账户的节点域名，主节点在前。
+	Slug  string   `json:"slug,omitempty"`
+	Token string   `json:"token,omitempty"`
+	Hosts []string `json:"hosts,omitempty"`
 
 	iss     string   // 计量签发方：C4 条目为 sub，本地用户为 edge（不持久化）
 	classes []string // 仅本地用户：授权的场景类别（与签名 token 的 classes 同一语义）；空 = 不限制（与旧版本一致）
@@ -86,8 +91,12 @@ func (e *accountEntry) valid() bool {
 	return true
 }
 
+// accountFileVersion 在账户条目增加字段时递增。
+const accountFileVersion = 1
+
 // accountFile 是持久化格式。
 type accountFile struct {
+	V          int              `json:"v"` // 条目字段版本；旧版本写的文件没有，加载时全量重拉
 	Rev        int64            `json:"rev"`
 	IssuedAtMs int64            `json:"issued_at_ms"`
 	LastOK     int64            `json:"last_ok"`
@@ -153,6 +162,9 @@ func (t *AccountTable) reset(f *accountFile) {
 		return
 	}
 	t.rev, t.issuedAtMs, t.lastOK = f.Rev, f.IssuedAtMs, f.LastOK
+	if f.V < accountFileVersion {
+		t.rev = 0 // 旧版本落盘时丢掉了新字段；旧条目照常生效，下次拉取补全
+	}
 	for _, e := range f.Entries {
 		if e != nil && e.valid() {
 			t.putLocked(e)
@@ -182,7 +194,7 @@ func (t *AccountTable) putLocked(e *accountEntry) {
 }
 
 func (t *AccountTable) snapshotLocked() *accountFile {
-	f := &accountFile{Rev: t.rev, IssuedAtMs: t.issuedAtMs, LastOK: t.lastOK, JTI: t.jti,
+	f := &accountFile{V: accountFileVersion, Rev: t.rev, IssuedAtMs: t.issuedAtMs, LastOK: t.lastOK, JTI: t.jti,
 		Entries: make([]*accountEntry, 0, len(t.entries))}
 	for _, e := range t.entries {
 		f.Entries = append(f.Entries, e)
@@ -218,7 +230,7 @@ func (t *AccountTable) Apply(p *feedPage) error {
 	prevStaging := t.staging
 	changed := false
 	if p.Full { // full=true 总是从 rev 0 开始的新快照的第一页：重新暂存
-		t.staging = &accountFile{JTI: map[string]int64{}}
+		t.staging = &accountFile{V: accountFileVersion, JTI: map[string]int64{}}
 	}
 	if t.staging != nil {
 		t.mergeStaging(p)
@@ -405,6 +417,26 @@ func (t *AccountTable) ClearOverQuota(uid string) {
 	t.mu.Unlock()
 }
 
+// bySlug 按订阅码找中台账户。停用的、token 与下发哈希对不上的一律视为没有。
+// 线性查找：/sub 请求按来源 IP 限速，账户数有限，不另建索引。
+func (t *AccountTable) bySlug(slug string) (accountEntry, bool) {
+	if t == nil || slug == "" {
+		return accountEntry{}, false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, e := range t.entries {
+		if e.Slug != slug || e.State == acctDisabled || e.Token == "" {
+			continue
+		}
+		sum := sha256.Sum256([]byte(e.Token))
+		if slices.Contains(e.TokenSHA256, hex.EncodeToString(sum[:])) {
+			return *e, true
+		}
+	}
+	return accountEntry{}, false
+}
+
 // subEntry 是 C4 账户条目的只读视图（用户列表用；不含 token 哈希）。
 type subEntry struct {
 	UID                string
@@ -447,18 +479,6 @@ func (t *AccountTable) LocalProfileForToken(token string) (localProfile, bool) {
 		p.maxDevices, p.classes, p.tier = e.MaxDevices, e.classes, e.tier
 	}
 	return p, true
-}
-
-// LocalUIDForToken 返回本地用户 token 对应的本地 uid（token 本身仍须经校验器校验（用户 token 由 users.token 推导挂载））。
-func (t *AccountTable) LocalUIDForToken(token string) (string, bool) {
-	if t == nil {
-		return "", false
-	}
-	sum := sha256.Sum256([]byte(token))
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	uid, ok := t.localTok[hex.EncodeToString(sum[:])]
-	return uid, ok
 }
 
 // SetLocal 替换本地用户条目（节点控制台创建、带流量上限的用户，ADR-0022 决定 6 的同一代码路径）。
@@ -531,7 +551,7 @@ func (t *AccountTable) RefreshQuota(u LocalUsage) error {
 	for _, m := range []map[string]*accountEntry{t.entries, t.local} {
 		for uid, e := range m {
 			// 本地用户不限量也计数（控制台显示真实用量）；C4 不限量账户不需要本地计数
-			if _, dup := want[uid]; dup || (e.Quota.LimitBytes < 0 && e.iss != "edge") {
+			if _, dup := want[uid]; dup || (e.Quota.LimitBytes < 0 && e.iss != "edge" && e.Slug == "") {
 				continue
 			}
 			// 非 active 的账户也保留计数：中台下发 quota_exceeded 后调高限额（不重开周期）时累计不丢

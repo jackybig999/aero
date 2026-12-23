@@ -409,9 +409,27 @@ func TestRotateLink(t *testing.T) {
 
 	u := f.mustCreate(UserCreate{Username: "rot1", Code: "oldold"})
 	stored, _ := f.srv.subStore.GetUserSub(u.Slug)
-	if len(stored.Servers) == 0 || stored.Servers[0].Token != stored.Token {
-		t.Fatalf("setup: the subscription's server entry must carry the user token: %+v", stored.Servers)
+	// 订阅文档里的节点条目每次现取（不固化进用户记录），token 用该用户的。
+	docTokens := func(us UserSub) {
+		t.Helper()
+		body, err := f.srv.subStore.UserDocumentJSON(us, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc SubDocument
+		if err := json.Unmarshal(body, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if len(doc.Servers) == 0 {
+			t.Fatal("subscription has no servers")
+		}
+		for _, sv := range doc.Servers {
+			if sv.Token != us.Token {
+				t.Fatalf("subscription server entry carries a wrong token: %+v", sv)
+			}
+		}
 	}
+	docTokens(stored)
 	// 持旧 token 的在线连接
 	oldConn := new(quic.Conn)
 	f.srv.quicServer.connTracker.BindOrVerify(oldConn, stored.Token, u.UID, 3)
@@ -437,11 +455,7 @@ func TestRotateLink(t *testing.T) {
 	if f.hasToken(stored.Token) || !f.hasToken(now.Token) {
 		t.Fatalf("old token still valid=%v / new token valid=%v", f.hasToken(stored.Token), f.hasToken(now.Token))
 	}
-	for _, sv := range now.Servers {
-		if sv.Token != now.Token {
-			t.Fatalf("subscription server entry still carries a stale token: %+v", sv)
-		}
-	}
+	docTokens(now)
 	if len(closed) != 1 || closed[0] != oldConn {
 		t.Fatalf("connection holding the old token was not closed: %d", len(closed))
 	}

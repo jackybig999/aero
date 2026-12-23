@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -70,9 +71,7 @@ func (s *SubDocument) UnmarshalJSON(data []byte) error {
 	aux := struct {
 		*Alias
 		SnakeTrafficLimit int64  `json:"traffic_limit_bytes"`
-		CamelTrafficLimit int64  `json:"trafficLimitBytes"`
 		SnakeTrafficUsed  int64  `json:"traffic_used_bytes"`
-		CamelTrafficUsed  int64  `json:"trafficUsedBytes"`
 		SnakeExpireAt     int64  `json:"expire_at"`
 		SnakeUserID       string `json:"user_id"`
 		SnakeCreatedAt    int64  `json:"created_at"`
@@ -82,19 +81,11 @@ func (s *SubDocument) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	if s.TrafficLimitBytes == 0 {
-		if aux.SnakeTrafficLimit != 0 {
-			s.TrafficLimitBytes = aux.SnakeTrafficLimit
-		} else if aux.CamelTrafficLimit != 0 {
-			s.TrafficLimitBytes = aux.CamelTrafficLimit
-		}
+	if s.TrafficLimitBytes == 0 && aux.SnakeTrafficLimit != 0 {
+		s.TrafficLimitBytes = aux.SnakeTrafficLimit
 	}
-	if s.TrafficUsedBytes == 0 {
-		if aux.SnakeTrafficUsed != 0 {
-			s.TrafficUsedBytes = aux.SnakeTrafficUsed
-		} else if aux.CamelTrafficUsed != 0 {
-			s.TrafficUsedBytes = aux.CamelTrafficUsed
-		}
+	if s.TrafficUsedBytes == 0 && aux.SnakeTrafficUsed != 0 {
+		s.TrafficUsedBytes = aux.SnakeTrafficUsed
 	}
 	if s.ExpireAt == 0 && aux.SnakeExpireAt != 0 {
 		s.ExpireAt = aux.SnakeExpireAt
@@ -240,7 +231,6 @@ func (u *UserSub) UnmarshalJSON(data []byte) error {
 	aux := struct {
 		*Alias
 		SnakeTrafficLimit int64 `json:"traffic_limit_bytes"`
-		CamelTrafficLimit int64 `json:"trafficLimitBytes"`
 		SnakeExpireAt     int64 `json:"expire_at"`
 		SnakeCreatedAt    int64 `json:"created_at"`
 	}{
@@ -249,12 +239,8 @@ func (u *UserSub) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	if u.TrafficLimitBytes == 0 {
-		if aux.SnakeTrafficLimit != 0 {
-			u.TrafficLimitBytes = aux.SnakeTrafficLimit
-		} else if aux.CamelTrafficLimit != 0 {
-			u.TrafficLimitBytes = aux.CamelTrafficLimit
-		}
+	if u.TrafficLimitBytes == 0 && aux.SnakeTrafficLimit != 0 {
+		u.TrafficLimitBytes = aux.SnakeTrafficLimit
 	}
 	if u.ExpireAt == 0 && aux.SnakeExpireAt != 0 {
 		u.ExpireAt = aux.SnakeExpireAt
@@ -402,6 +388,14 @@ func newSubStoreOn(dir string, ndb *nodeDB) (*SubStore, error) {
 	users, err := ndb.loadUsers()
 	if err != nil {
 		return fail(fmt.Errorf("load users: %w", err))
+	}
+	// 早期版本建用户时把节点默认条目固化进了记录，节点换 IP 或域名后这些用户仍拿旧地址：
+	// 丢掉这份副本，出订阅时现取节点当前条目。
+	for slug, u := range users {
+		if u.PushedAt == 0 && len(u.Servers) == 1 && u.Servers[0].Name == "default" && u.Servers[0].Token == u.Token {
+			u.Servers = nil
+			users[slug] = u
+		}
 	}
 	s.meta.UserSubs = users
 	if imported { // 用户已进库：把它们从 sub_meta.json 里去掉（归档副本留在 archive/）
@@ -776,13 +770,6 @@ func (s *SubStore) upsertUserSub(sub UserSub, mode upsertMode) (UserSub, error) 
 	if sub.CreatedAt == 0 {
 		sub.CreatedAt = time.Now().Unix()
 	}
-	// If no specific servers assigned, inherit default server and replace token
-	if len(sub.Servers) == 0 && len(s.meta.Document.Servers) > 0 {
-		defaultSrv := s.meta.Document.Servers[0]
-		defaultSrv.Token = sub.Token
-		sub.Servers = []SubServer{defaultSrv}
-	}
-
 	sub.Signature = "" // 已废弃（C5 §5）
 	// 先写库：失败则内存副本不变（不会出现“内存里有、重启后消失”或相反）。库沿用已有用户的 uid，新用户在此生成。
 	stored, err := s.ndb.putUser(sub)
@@ -861,6 +848,30 @@ func (s *SubStore) deleteUserSub(slug string) error {
 	return nil
 }
 
+// serversFor 按账户的节点域名排出订阅里的服务器（顺序即主备顺序）。一律不带证书指纹：客户端把整份订阅的
+// 指纹并成一个集合要求每个节点命中，而本节点不知道别人的指纹（与中台推送用户时的行为一致，系统 CA 校验照常）。
+func (s *SubStore) serversFor(hosts []string) []SubServer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	own := s.meta.Document.Servers
+	if len(own) == 0 {
+		return nil
+	}
+	var out []SubServer
+	for _, h := range hosts {
+		// 别的节点只沿用协议名；IP、ECH、线路标签都是本节点独有的。
+		entry := SubServer{Name: h, Host: h, Address: h, SNI: h, Protocol: own[0].Protocol}
+		if i := slices.IndexFunc(own, func(sv SubServer) bool {
+			return strings.EqualFold(sv.SNI, h) || strings.EqualFold(sv.Address, h) || strings.EqualFold(sv.Host, h)
+		}); i >= 0 {
+			entry = own[i]
+			entry.PinSPKI = nil
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // UserDocumentJSON formats a UserSub into subscription JSON；usedBytes 为本周期真实用量（未计量时 0，仅展示）。
 func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error) {
 	servers := sub.Servers
@@ -871,7 +882,7 @@ func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error
 	servers, _ = s.applyOwnECHLocked(servers) // 本节点条目的 ech 以私钥为准（别的节点的不碰）
 	rSessions := s.rSessionsLocked()
 	s.mu.RUnlock()
-	if sub.Token != "" && len(servers) > 0 {
+	if len(servers) > 0 { // 无条件覆盖：用节点默认条目时绝不能带出节点自己的 token
 		userServers := make([]SubServer, len(servers))
 		copy(userServers, servers)
 		for i := range userServers {
@@ -913,6 +924,8 @@ type SubHandler struct {
 	Store *SubStore
 	// Quota 返回本地用户本周期真实用量（metered=false 表示未计量）与是否已超额；nil 视为未计量
 	Quota func(UserSub) (used int64, metered, over bool)
+	// Account 按订阅码查中台下发的账户，命中时优先于本地同名用户；nil = 不支持。
+	Account func(slug string) (UserSub, bool)
 	// CoverName 是伪装页站点名（与 ServerConfig.CoverName 一致）；未命中的 /sub/ 请求用伪装页作正文。
 	CoverName string
 	// Cover 非空时是运维自定义的伪装页（ServerConfig.CoverFile），优先于内置页面。
@@ -973,7 +986,15 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	// 1. Check user slug (/sub/{username}{6random})
-	if userSub, found := h.Store.GetUserSub(secret); found {
+	var userSub UserSub
+	found := false
+	if h.Account != nil {
+		userSub, found = h.Account(secret)
+	}
+	if !found {
+		userSub, found = h.Store.GetUserSub(secret)
+	}
+	if found {
 		if userSub.IsExpired() {
 			http.Error(w, "subscription expired", http.StatusForbidden)
 			return true

@@ -929,7 +929,7 @@ func TestLocalUserQuotaEnforcedFromMeter(t *testing.T) {
 	if err := store.DeleteUserSub("loc123456"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := h.srv.accounts.LocalUIDForToken("tok_local1"); ok {
+	if _, ok := h.srv.accounts.LocalProfileForToken("tok_local1"); ok {
 		t.Fatal("deleted local user still mapped")
 	}
 }

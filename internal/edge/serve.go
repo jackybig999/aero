@@ -686,6 +686,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		log.Printf("[EDGE] [WARN] load last_seen: %v", err)
 	}
 	subHandler.Quota = srv.localQuota
+	subHandler.Account = srv.feedAccount
 	subStore.SetOnUsersChange(srv.onLocalUsersChange)
 	srv.restartCh = make(chan struct{})
 	// C13 /admin/v1/*：控制台前端也调用它（会话 token），所以管理密钥有效时总是构造；remote_admin_v1=false 只关闭“管理密钥”这条入口
@@ -753,6 +754,20 @@ func (s *Server) localQuota(u UserSub) (used int64, metered, over bool) {
 		}
 	}
 	return used, metered, over
+}
+
+// feedAccount 把中台下发的账户当作一个订阅用户，之后的到期、限额、出文档与本地用户同一条路径。
+func (s *Server) feedAccount(slug string) (UserSub, bool) {
+	e, ok := s.accounts.bySlug(slug)
+	if !ok || s.subStore == nil {
+		return UserSub{}, false
+	}
+	u := UserSub{Username: slug, Slug: slug, UID: e.UID, Token: e.Token, ExpireAt: e.ExpireAt,
+		TrafficLimitBytes: max(e.Quota.LimitBytes, 0), Servers: s.subStore.serversFor(e.Hosts)}
+	if e.State == acctExpired {
+		u.ExpireAt = 1 // 中台已判到期
+	}
+	return u, true
 }
 
 // pickBootstrapToken 在没有配置 token 时从库里已有的非用户 token 里选引导 token：优先标签为 "default" 的，

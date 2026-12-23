@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO sub account-state / revocation feed (C4)
-  version: 1.1.0
+  version: 1.2.0
   description: |
     状态：draft（2026-12-03，实现先于用户最终确认；依据用户 2026-12-03 第二批裁决与 ADR-0022）。
     用途：edge 拉取中台签名的“账户状态 / 吊销列表”。这是 ADR-0002 备选 3 已登记的吊销列表拉取，
@@ -172,6 +172,19 @@ components:
           maxItems: 64
           description: 该账户全部不透明 token 的 SHA-256（小写 hex）
           items: { type: string, pattern: "^[0-9a-f]{64}$" }
+        slug:
+          type: string
+          pattern: "^[a-z0-9_]{3,64}$"
+          description: 订阅码（1.2.0 追加，可选）。给出时节点在 /sub/{slug} 回该账户的订阅。旧节点忽略它。
+        token:
+          type: string
+          maxLength: 128
+          description: 写进订阅文档的连接 token，其 SHA-256 必须在 token_sha256 里（1.2.0 追加，可选）。
+        hosts:
+          type: array
+          maxItems: 8
+          items: { type: string, maxLength: 253 }
+          description: 该账户的节点域名，主节点在前，含本节点（1.2.0 追加，可选）。缺省时订阅只含本节点。
         max_devices:
           type: integer
           minimum: 1
