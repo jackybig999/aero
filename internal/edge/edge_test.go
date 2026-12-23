@@ -4144,12 +4144,11 @@ func TestEdge_M2_AdminSub_PermanentAndUnlimited(t *testing.T) {
 	}
 	token := "adm_test_token_999"
 	err = store.Ensure(EnsureSubParams{
-		Name:     "default",
-		Host:     "edge.aero.test",
-		Address:  "edge.aero.test:443",
-		Token:    token,
-		SNI:      "edge.aero.test",
-		AltPorts: StandardCandidatePorts,
+		Name:    "default",
+		Host:    "edge.aero.test",
+		Address: "edge.aero.test:443",
+		Token:   token,
+		SNI:     "edge.aero.test",
 	})
 	if err != nil {
 		t.Fatalf("Ensure: %v", err)
@@ -4224,12 +4223,11 @@ func TestEdge_M2_UserSub_NormalAndQuotaEnforcement(t *testing.T) {
 	}
 	serverToken := "srv_tok_user_sub"
 	_ = store.Ensure(EnsureSubParams{
-		Name:     "default",
-		Host:     "edge.aero.test",
-		Address:  "edge.aero.test",
-		Token:    serverToken,
-		SNI:      "edge.aero.test",
-		AltPorts: StandardCandidatePorts,
+		Name:    "default",
+		Host:    "edge.aero.test",
+		Address: "edge.aero.test",
+		Token:   serverToken,
+		SNI:     "edge.aero.test",
 	})
 
 	slug := "jacky888xyz"

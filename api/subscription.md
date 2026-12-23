@@ -13,9 +13,9 @@
 
 ### 1.2 端口（2026-12-22，ADR-0034）
 订阅任何位置都不出现端口。
-- 生产方：节点的 `address` 只写主机名（或缺省），**不下发** `alt_ports`，订阅内的链接不带端口。中台与节点的实现按
-  ADR-0034 批次 2 切换，切换前仍可能带端口与 `alt_ports`。
-- 中台现在还输出顶层 `protocolPriority: ["connect-ip:443"]`（不在本契约内，客户端不使用），批次 2 一并删除。
+- 生产方：节点的 `address`、`host` 只写主机名（或缺省），**不下发** `alt_ports`，订阅内的链接不带端口。中台与节点
+  已按此实现（ADR-0034 批次 2）；更早版本的生产方仍带端口与 `alt_ports`。
+- 节点主端口必须是 443 或端口表内的端口；表外端口的节点，客户端按无端口订阅找不到它。
 - 消费方：两种形式都 **MUST** 接受。`address` 不带端口时先用 443；没有 `alt_ports` 时按 ADR-0005 的固定端口表轮试。
 
 ## 2. 文档（version = `aero/3.0`）
@@ -68,7 +68,7 @@
 届时新增字段而不复用 `signature`。
 
 ## 6. 待清理（中台，之后处理）
-sub 目前还输出 `slug`、`sub_url`、`subUrl`、顶层 `token`、`subTicketSeed`、`expire_at`、`protocolPriority`、`role`、`unrestricted`、
+sub 目前还输出 `slug`、`sub_url`、`subUrl`、顶层 `token`、`subTicketSeed`、`expire_at`、`role`、`unrestricted`、
 `riskWarning`、节点的 `serverName`、`ech_config`；客户端不使用它们。sub 收敛到本契约后再启用 sub 侧的一致性测试。
 
 ## 7. 一致性

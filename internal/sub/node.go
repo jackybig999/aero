@@ -332,6 +332,10 @@ func (h *NodeHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if req.Port <= 0 {
 		req.Port = 443
 	}
+	if !isEdgeTablePort(int(req.Port)) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": fmt.Sprintf("port must be one of %v", edgeCandidatePorts)})
+		return
+	}
 	if req.MaxUsers <= 0 {
 		req.MaxUsers = 100
 	}
@@ -1459,9 +1463,10 @@ func (ep EndpointInfo) public() EndpointInfo {
 }
 
 type EndpointStore struct {
-	mu    sync.RWMutex
-	path  string
-	items map[uint64]EndpointInfo
+	mu        sync.RWMutex
+	path      string
+	items     map[uint64]EndpointInfo
+	relocated map[uint64]time.Time // 上次按端口表找节点的时刻（edge_relocate.go）
 }
 
 type endpointSnapshot struct {

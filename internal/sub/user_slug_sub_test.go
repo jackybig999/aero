@@ -120,9 +120,9 @@ func TestUserSlugSubscriptionAndMultiVPS(t *testing.T) {
 		if ip, ok := srv["ip"].(string); !ok || ip == "" {
 			t.Errorf("expected server 'ip' to be non-empty, got %v", srv["ip"])
 		}
-		// 验证跳频备用端口必须包含默认备用端口
-		if ports, ok := srv["alt_ports"].([]any); !ok || len(ports) == 0 {
-			t.Errorf("expected server 'alt_ports' to be non-empty array, got %v", srv["alt_ports"])
+		// 订阅不带端口（ADR-0034）
+		if ports, ok := srv["alt_ports"]; ok {
+			t.Errorf("subscription must not carry alt_ports, got %v", ports)
 		}
 		// 验证运营商优选标签必须下发
 		if isp, ok := srv["isp_affinity"].(string); !ok || isp == "" {

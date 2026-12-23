@@ -89,6 +89,9 @@ func configSetLocked(path, key, value string) (string, error) {
 		if err != nil || p < 1 || p > 65535 {
 			return "", fmt.Errorf("invalid port %q", value)
 		}
+		if !isTablePort(p) {
+			return "", fmt.Errorf("port %d is not allowed: use 443 or one of %v (clients only look for the node on these ports)", p, StandardCandidatePorts)
+		}
 		value = ":" + strconv.Itoa(p)
 		m["listen"] = value
 	case "admin_key":
@@ -358,6 +361,11 @@ func CheckNode(path string) []CheckItem {
 	listen := cfg.Listen
 	if listen == "" {
 		listen = ":443"
+	}
+	if _, portStr, err := net.SplitHostPort(listen); err == nil {
+		if p, err := strconv.Atoi(portStr); err == nil && p > 0 && !isTablePort(p) {
+			add("WARN", "listen_port", "%d is outside the port table: clients and the center cannot find the node on it; use 443 or one of %v", p, StandardCandidatePorts)
+		}
 	}
 	switch running, err := edgeInstanceRunning(dataDir); {
 	case err != nil:

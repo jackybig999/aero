@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
-// Unit tests for password hashing with crypto/rand, admin key, and ECH/alt_ports injection.
+// Unit tests for password hashing with crypto/rand, admin key, and ECH injection.
 package sub
 
 import (
@@ -61,8 +61,8 @@ func TestAdminKeyGenerationAndPersistence(t *testing.T) {
 	}
 }
 
-// 4. 验证订阅生成器注入 ECH 与备用端口跳频
-func TestSubscriptionDocECHAndAltPorts(t *testing.T) {
+// 4. 验证订阅生成器注入 ECH、不下发备用端口
+func TestSubscriptionDocECHWithoutAltPorts(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "sub_ech_test_*")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
@@ -118,17 +118,9 @@ func TestSubscriptionDocECHAndAltPorts(t *testing.T) {
 	}
 	_ = echVal // string value
 
-	// Verify alt_ports is injected with default hopping ports
-	altPortsRaw, hasAltPorts := srv["alt_ports"]
-	if !hasAltPorts {
-		t.Fatalf("missing 'alt_ports' field in server subscription dict")
-	}
-	altPorts, ok := altPortsRaw.([]int)
-	if !ok {
-		t.Fatalf("alt_ports is not []int: %T", altPortsRaw)
-	}
-	if len(altPorts) < 3 || altPorts[0] != 2083 || altPorts[1] != 2087 || altPorts[2] != 8443 {
-		t.Fatalf("unexpected alt_ports values: %v", altPorts)
+	// 订阅不带端口与 alt_ports（ADR-0034），端口由客户端按固定表对齐
+	if v, ok := srv["alt_ports"]; ok {
+		t.Fatalf("subscription must not carry alt_ports, got %v", v)
 	}
 }
 

@@ -287,11 +287,6 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 				continue
 			}
 
-			port := ep.Port
-			if port <= 0 {
-				port = 443
-			}
-
 			token := signedToken
 			if token == "" && user.SubToken != "" {
 				token = user.SubToken
@@ -343,14 +338,11 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 				}
 			}
 
-			// 候选备选端口池 (覆盖常见的标准 443 及完整候选端口池)
-			altPorts := portsFrom(port)[1:]
-
 			// 方案 A 物理域名锁死: ServerName 始终等于物理节点域名
 			srv := map[string]any{
 				"name":         name,
 				"host":         host,
-				"address":      fmt.Sprintf("%s:%d", host, port),
+				"address":      host, // 订阅不带端口：客户端按固定端口表对齐（ADR-0034）
 				"ip":           nodeIP,
 				"token":        token,
 				"sni":          host,
@@ -361,7 +353,6 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 				"protocol":     "connect-ip",
 				"ech":          ep.ECH(),
 				"ech_config":   ep.ECH(),
-				"alt_ports":    altPorts,
 			}
 			if vps != nil {
 				srv["purityScore"] = vps.PurityScore
@@ -452,19 +443,18 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 	}
 
 	doc := map[string]any{
-		"version":          "aero/3.0",
-		"userId":           user.Username,
-		"slug":             user.SubSlug,
-		"sub_url":          subUrl,
-		"subUrl":           subUrl,
-		"token":            user.SubToken,
-		"subTicketSeed":    user.SubTicketSeed,
-		"expireAt":         expireUnix,
-		"expire_at":        expireUnix,
-		"switchStatus":     "on",
-		"createdAt":        user.CreatedAt.Unix(),
-		"protocolPriority": []string{"connect-ip:443"},
-		"servers":          servers,
+		"version":       "aero/3.0",
+		"userId":        user.Username,
+		"slug":          user.SubSlug,
+		"sub_url":       subUrl,
+		"subUrl":        subUrl,
+		"token":         user.SubToken,
+		"subTicketSeed": user.SubTicketSeed,
+		"expireAt":      expireUnix,
+		"expire_at":     expireUnix,
+		"switchStatus":  "on",
+		"createdAt":     user.CreatedAt.Unix(),
+		"servers":       servers,
 		"optimization": map[string]any{
 			"defaultQoS": "ultra-low-latency",
 			"ispMatched": isp,

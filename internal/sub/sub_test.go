@@ -5,7 +5,6 @@ package sub
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -143,9 +142,8 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 			if !exists {
 				t.Fatalf("expected server for host %s in servers list", ep.Host)
 			}
-			expectedAddr := fmt.Sprintf("%s:%d", ep.Host, ep.Port)
-			if srv["address"] != expectedAddr {
-				t.Errorf("data plane address mutated! expected %s, got %v", expectedAddr, srv["address"])
+			if srv["address"] != ep.Host {
+				t.Errorf("address must be the bare host (ADR-0034), want %s, got %v", ep.Host, srv["address"])
 			}
 			if srv["ip"] != ep.IP {
 				t.Errorf("expected ip %s, got %v", ep.IP, srv["ip"])
@@ -153,21 +151,8 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 			if srv["serverName"] != ep.Host {
 				t.Errorf("expected serverName %s, got %v", ep.Host, srv["serverName"])
 			}
-			altPorts, ok := srv["alt_ports"].([]int)
-			if !ok || len(altPorts) == 0 {
-				t.Fatalf("expected srv %s alt_ports to be []int, got %v", ep.Host, srv["alt_ports"])
-			}
-			has443 := false
-			for _, p := range altPorts {
-				if p == 443 {
-					has443 = true
-				}
-				if p == ep.Port {
-					t.Errorf("alt_ports should not contain primary port %d, got %v", ep.Port, altPorts)
-				}
-			}
-			if ep.Port != 443 && !has443 {
-				t.Errorf("expected alt_ports for %s to include fallback port 443, got %v", ep.Host, altPorts)
+			if v, ok := srv["alt_ports"]; ok {
+				t.Errorf("subscription must not carry alt_ports, got %v", v)
 			}
 		}
 	})
@@ -324,8 +309,8 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		if !ok || len(vpsServers) == 0 {
 			t.Fatalf("expected servers in vpsDoc")
 		}
-		if vpsServers[0]["address"] != "new-domain.example.net:8443" {
-			t.Errorf("expected address new-domain.example.net:8443, got %v", vpsServers[0]["address"])
+		if vpsServers[0]["address"] != "new-domain.example.net" {
+			t.Errorf("expected address new-domain.example.net, got %v", vpsServers[0]["address"])
 		}
 	})
 
@@ -396,8 +381,8 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 		if len(servers) != 1 {
 			t.Fatalf("expected 1 server (IP node skipped), got %d", len(servers))
 		}
-		if servers[0]["address"] != "dirty-domain.aero.com:8443" {
-			t.Errorf("expected clean server address dirty-domain.aero.com:8443, got %v", servers[0]["address"])
+		if servers[0]["address"] != "dirty-domain.aero.com" {
+			t.Errorf("expected clean server address dirty-domain.aero.com, got %v", servers[0]["address"])
 		}
 	})
 }

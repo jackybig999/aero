@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,11 +48,12 @@ func edgeDo(ctx context.Context, host, ip string, port int, method, path, key st
 	}
 	tlsCfg := edgeTLSConfig.Clone()
 	tlsCfg.ServerName = host
+	dial := edgeDial // net/http 的拨号协程可能活得比本次调用久，不让它事后再读包变量
 	client := &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return edgeDial(ctx, network, addr, timeout)
+				return dial(ctx, network, addr, timeout)
 			},
 			TLSClientConfig:     tlsCfg,
 			TLSHandshakeTimeout: timeout,
@@ -371,6 +374,9 @@ func (s *VPSService) endpointFor(vpsID uint64) (EndpointInfo, error) {
 // edgeCandidatePorts 与 edge 的 StandardCandidatePorts 顺序一致（C12，ADR-0005 端口轮试）。
 var edgeCandidatePorts = []int{443, 2083, 2087, 8443, 2053, 2096, 10443, 24443, 34443, 44443}
 
+// isEdgeTablePort 报告 p 能否作节点主端口：443 或固定端口表内（ADR-0034）。
+func isEdgeTablePort(p int) bool { return slices.Contains(edgeCandidatePorts, p) }
+
 // portsFrom 返回以 first 开头、其后为其余候选端口的列表。
 func portsFrom(first int) []int {
 	out := make([]int, 0, len(edgeCandidatePorts)+1)
@@ -420,6 +426,9 @@ func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*Endpoi
 		if len(st.ListenPorts) > 0 {
 			ep.Port = st.ListenPorts[0]
 		}
+		if !isEdgeTablePort(ep.Port) {
+			log.Printf("[EDGE] vps %d: main port %d is outside the port table; clients cannot find this node on it", vpsID, ep.Port)
+		}
 		ep.MeteringKey = ""
 		if st.UsageAPI {
 			var us edgeUsageState
@@ -442,7 +451,7 @@ func (s *VPSService) SetUsageAPI(ctx context.Context, vpsID uint64, enabled bool
 		return false, err
 	}
 	var us edgeUsageState
-	if err := edgeAPI(ctx, ep, http.MethodPut, "/admin/v1/usage-api", map[string]bool{"enabled": enabled}, &us); err != nil {
+	if err := s.eps.call(ctx, &ep, http.MethodPut, "/admin/v1/usage-api", map[string]bool{"enabled": enabled}, &us); err != nil {
 		return false, err
 	}
 	return us.Enabled, s.eps.SetMeteringKey(vpsID, us.MeteringKey)
@@ -456,7 +465,7 @@ func (s *VPSService) SetWarp(ctx context.Context, vpsID uint64, mode string) (ed
 		return edgeWarpState{}, err
 	}
 	var st edgeWarpState
-	err = edgeAPI(ctx, ep, http.MethodPut, "/admin/v1/warp", map[string]bool{"enabled": mode != "off", "all": mode == "all"}, &st)
+	err = s.eps.call(ctx, &ep, http.MethodPut, "/admin/v1/warp", map[string]bool{"enabled": mode != "off", "all": mode == "all"}, &st)
 	if err == nil {
 		InvalidateDiagCache(vpsID)
 	}

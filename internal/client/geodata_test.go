@@ -5,11 +5,16 @@ package client
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -392,5 +397,99 @@ func TestFetchGeoSourceDoesNotSendTokenOverPlainHTTP(t *testing.T) {
 	}
 	if v := gotAuth.Load().(string); v != "" {
 		t.Fatalf("明文 http 不应发送 token，服务端收到 Authorization=%q", v)
+	}
+}
+
+// 节点监听在端口表内的非 443 端口、订阅里只有缺省端口时，名单仍能下载（ADR-0005、ADR-0034）。
+func TestSyncGeoDataTriesPortTable(t *testing.T) {
+	geoTestEnv(t)
+	srv := httptest.NewTLSServer(&gameServer{body: "udp 3074\n", ct: "text/plain", etag: `"g1"`}) // 直连与游戏两个名单
+	defer srv.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	geoRootCAsForTest.Store(pool)
+	defer geoRootCAsForTest.Store(nil)
+
+	var mu sync.Mutex
+	var dialed []string
+	SetPhysicalDialerHook(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		dialed = append(dialed, addr)
+		mu.Unlock()
+		if addr != "203.0.113.9:2087" {
+			return nil, errors.New("connection refused")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, srv.Listener.Addr().String())
+	})
+	defer SetPhysicalDialerHook(nil)
+
+	eng := NewEngine()
+	defer eng.Close()
+	eng.mu.Lock()
+	eng.appliedSub = &Applied{Servers: []ServerConfig{{Address: "example.com:443", SNI: "example.com", IP: "203.0.113.9", Token: "tok"}}}
+	eng.mu.Unlock()
+
+	n, updated, err := eng.SyncGeoData(context.Background())
+	if err != nil || !updated || n == 0 {
+		t.Fatalf("SyncGeoData = (%d,%v,%v)", n, updated, err)
+	}
+	want := []string{"203.0.113.9:443", "203.0.113.9:2083", "203.0.113.9:2087"}
+	mu.Lock()
+	if !reflect.DeepEqual(dialed, want) {
+		t.Errorf("拨号顺序 = %v, want %v", dialed, want)
+	}
+	dialed = nil
+	mu.Unlock()
+
+	if updated, err := eng.SyncGameRules(context.Background()); err != nil || !updated {
+		t.Fatalf("SyncGameRules = (%v,%v)", updated, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(dialed, want) {
+		t.Errorf("游戏名单拨号顺序 = %v, want %v", dialed, want)
+	}
+}
+
+// 所有节点的原端口排在任何候选端口之前：前面的节点连不上时不能耗光时限。
+func TestExpandGeoPortsMainPortsFirst(t *testing.T) {
+	got := expandGeoPorts([]geoSource{
+		{url: "https://a.example.com" + geoDataAPIPath, nodeHost: "a.example.com"},
+		{url: "https://b.example.com" + geoDataAPIPath, nodeHost: "b.example.com"},
+		{url: "https://mid.example.com" + geoDataAPIPath},
+	})
+	if len(got) != 3+2*len(StandardCandidatePorts) {
+		t.Fatalf("来源数 = %d", len(got))
+	}
+	for i, s := range got {
+		if s.alt != (i >= 3) {
+			t.Fatalf("第 %d 个来源 alt=%v: %s", i, s.alt, s.url)
+		}
+	}
+}
+
+// 展开只针对节点来源；主端口排第一且不重复，拨号 IP 跟着换端口。
+func TestGeoPortVariants(t *testing.T) {
+	node := geoSource{url: "https://n.example.com:8443" + geoDataAPIPath, nodeHost: "n.example.com", dialAddr: "203.0.113.9:8443", token: "t"}
+	got := geoPortVariants(node)
+	if len(got) != len(StandardCandidatePorts)+1 {
+		t.Fatalf("候选数 = %d", len(got))
+	}
+	if got[0].url != node.url || got[0].dialAddr != node.dialAddr || got[0].alt {
+		t.Errorf("主端口应原样排第一: %+v", got[0])
+	}
+	if got[1].url != "https://n.example.com"+geoDataAPIPath || got[1].dialAddr != "203.0.113.9:443" || !got[1].alt || got[1].token != "t" {
+		t.Errorf("第二个应为 443: %+v", got[1])
+	}
+	seen := map[string]bool{}
+	for _, s := range got {
+		if seen[s.url] {
+			t.Errorf("重复: %s", s.url)
+		}
+		seen[s.url] = true
+	}
+	if other := geoPortVariants(geoSource{url: "https://mid.example.com" + geoDataAPIPath}); len(other) != 1 {
+		t.Errorf("非节点来源不应展开: %+v", other)
 	}
 }

@@ -223,7 +223,7 @@ func TestRefreshEndpointAndUsageToggleViaC13(t *testing.T) {
 	_ = eps.SetMeteringKey(ep.VPSID, "")
 	c := &UsageCollector{eps: eps}
 	stored, _ := eps.Get(ep.VPSID)
-	if key := c.fetchMeteringKey(ctx, stored); key != "mk-123" {
+	if key := c.fetchMeteringKey(ctx, &stored); key != "mk-123" {
 		t.Fatalf("collector key fetch: %q", key)
 	}
 	if again, _ := eps.Get(ep.VPSID); again.MeteringKey != "mk-123" {
@@ -268,5 +268,21 @@ func TestSetWarpHandlerRejectsAIMode(t *testing.T) {
 		if w.Code != 422 {
 			t.Errorf("mode=%q: status=%d, want 422", mode, w.Code)
 		}
+	}
+}
+
+// 安装与节点登记只接受端口表内的主端口（ADR-0034）。
+func TestInstallAndCreateRejectPortOutsideTable(t *testing.T) {
+	h := NewAeroHandler(NewVPSService(NewMemoryVPSStore(), nil, nil))
+	rec := httptest.NewRecorder()
+	h.Install(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"vps_id":1,"port":444}`)))
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("install port 444 = %d, want 422", rec.Code)
+	}
+	nh := NewNodeHandler(nil)
+	rec = httptest.NewRecorder()
+	nh.Create(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"n","ip":"203.0.113.1","port":8080}`)))
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("create node port 8080 = %d, want 422", rec.Code)
 	}
 }

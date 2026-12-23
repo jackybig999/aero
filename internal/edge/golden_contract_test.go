@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -74,7 +75,7 @@ func TestGoldenMidFeedApplies(t *testing.T) {
 }
 
 // C5：节点订阅的实际输出。AERO_WRITE_GOLDEN=1 时重新生成；客户端测试与 tests/contract 读同一批文件。
-// 两个样本：443（地址本来就不带端口）与表内的 2083（地址带端口）。
+// 两个样本：443 与表内的 2083；节点监听在哪个端口，订阅里都不带端口（ADR-0034）。
 func TestGoldenNodeSubscription(t *testing.T) {
 	checkNodeGolden(t, "subscription-node.json", "us.example.net:443")
 	checkNodeGolden(t, "subscription-node-altport.json", "us.example.net:2083")
@@ -122,5 +123,32 @@ func checkNodeGolden(t *testing.T, name, address string) {
 	}
 	if !reflect.DeepEqual(want, got) {
 		t.Fatalf("节点订阅与黄金样本 %s 不一致：\n%s", name, body)
+	}
+}
+
+// 落盘的旧用户订阅（中台推送过的多节点条目）带端口与 alt_ports，输出时一样去掉（ADR-0034）。
+func TestUserSubscriptionStripsStoredPorts(t *testing.T) {
+	store, err := newSubStoreT(t, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertUserSub(UserSub{Username: "old", Slug: "old123456", Token: "tok_old",
+		Servers: []SubServer{{Name: "jp", Host: "jp.example.net:2083", Address: "jp.example.net:2083", SNI: "jp.example.net", Token: "x", Protocol: "connect-ip"}}}); err != nil {
+		t.Fatal(err)
+	}
+	us, _ := store.GetUserSub("old123456")
+	body, err := store.UserDocumentJSON(us, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc SubDocument
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Servers) != 1 || doc.Servers[0].Address != "jp.example.net" || doc.Servers[0].Host != "jp.example.net" {
+		t.Fatalf("servers = %+v", doc.Servers)
+	}
+	if strings.Contains(string(body), "2083") || strings.Contains(string(body), "alt_ports") {
+		t.Fatalf("订阅里不应有端口: %s", body)
 	}
 }

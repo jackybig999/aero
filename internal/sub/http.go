@@ -610,8 +610,8 @@ func (h *AeroHandler) Install(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 422, errResp(1002, "vps_id required"))
 		return
 	}
-	if req.Port != 0 && (req.Port < 1 || req.Port > 65535) {
-		writeJSON(w, 422, errResp(1002, "port must be 1-65535"))
+	if req.Port != 0 && !isEdgeTablePort(req.Port) {
+		writeJSON(w, 422, errResp(1002, fmt.Sprintf("port must be one of %v", edgeCandidatePorts)))
 		return
 	}
 	cred, err := h.svc.store.GetCredentials(req.VPSID)

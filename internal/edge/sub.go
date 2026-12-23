@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -121,7 +120,6 @@ type SubServer struct {
 	PinSPKI     []string `json:"pin_spki,omitempty"`
 	LineType    string   `json:"line_type,omitempty"`
 	ISPAffinity string   `json:"isp_affinity,omitempty"`
-	AltPorts    []int    `json:"alt_ports,omitempty"`
 	ECH         string   `json:"ech,omitempty" yaml:"ech"`
 	// Transports 是本节点支持的 CONNECT-IP 传输方式（C5 §3、C1 §4.1）。它由运行中的程序决定，
 	// 不写入 sub_meta.json，只在输出订阅时填入，升级后无需迁移。
@@ -293,7 +291,6 @@ type EnsureSubParams struct {
 	PinSPKI     []string
 	LineType    string
 	ISPAffinity string
-	AltPorts    []int
 	ECH         string
 	ECHConfig   string
 }
@@ -529,51 +526,6 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 	if host == "" {
 		host = p.Address
 	}
-	var primaryPort int
-	if h, portStr, err := net.SplitHostPort(host); err == nil {
-		if pNum, err := strconv.Atoi(portStr); err == nil && pNum > 0 {
-			primaryPort = pNum
-		}
-		if portStr == "443" || portStr == "" {
-			host = h
-		}
-	}
-	if primaryPort <= 0 && p.Address != "" {
-		if _, portStr, err := net.SplitHostPort(p.Address); err == nil {
-			if pNum, err := strconv.Atoi(portStr); err == nil && pNum > 0 {
-				primaryPort = pNum
-			}
-		}
-	}
-	if primaryPort <= 0 {
-		primaryPort = 443
-	}
-
-	altPorts := p.AltPorts
-	if len(altPorts) == 0 {
-		candidates := StandardCandidatePorts
-		if primaryPort == 443 {
-			altPorts = append([]int(nil), candidates...)
-		} else {
-			altPorts = []int{443}
-			for _, cp := range candidates {
-				if cp != primaryPort {
-					altPorts = append(altPorts, cp)
-				}
-			}
-		}
-	} else {
-		filtered := make([]int, 0, len(altPorts))
-		seen := make(map[int]bool)
-		for _, cp := range altPorts {
-			if cp > 0 && cp != primaryPort && !seen[cp] {
-				seen[cp] = true
-				filtered = append(filtered, cp)
-			}
-		}
-		altPorts = filtered
-	}
-
 	ip := p.IP
 	if ip == "" {
 		if parsed := net.ParseIP(host); parsed != nil && parsed.To4() != nil {
@@ -592,19 +544,10 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 		echVal = s.ownECH
 	}
 
-	srvAddr := p.Address
-	if primaryPort == 443 {
-		if h, _, err := net.SplitHostPort(srvAddr); err == nil {
-			srvAddr = h
-		} else if strings.HasSuffix(srvAddr, ":443") {
-			srvAddr = strings.TrimSuffix(srvAddr, ":443")
-		}
-	}
-
 	srv := SubServer{
 		Name:        p.Name,
 		Host:        host,
-		Address:     srvAddr,
+		Address:     p.Address,
 		IP:          ip,
 		Token:       p.Token,
 		SNI:         p.SNI,
@@ -612,7 +555,6 @@ func (s *SubStore) Ensure(p EnsureSubParams) error {
 		PinSPKI:     p.PinSPKI,
 		LineType:    p.LineType,
 		ISPAffinity: p.ISPAffinity,
-		AltPorts:    altPorts,
 		ECH:         echVal,
 	}
 
@@ -639,11 +581,23 @@ func (s *SubStore) saveLocked() error {
 	return writeFileAtomic(s.metaPath(), data, 0o600)
 }
 
-// withCapabilities 返回订阅文档的副本，每个节点都带上本程序支持的传输方式与 ai 类会话数；不修改原文档。
+// stripPort 去掉 "host:port" 里的端口；本来就没有端口时原样返回。
+func stripPort(v string) string {
+	if h, _, err := net.SplitHostPort(v); err == nil {
+		return h
+	}
+	return v
+}
+
+// withCapabilities 返回订阅文档的副本：每个节点都带上本程序支持的传输方式与 ai 类会话数，并去掉端口
+// （订阅任何时候不带端口，端口由客户端按固定表对齐，ADR-0034）。所有订阅输出都经这里，落盘的旧条目
+// 里带的端口也在此去掉。不修改原文档。
 func (d SubDocument) withCapabilities(rSessions int) SubDocument {
 	servers := make([]SubServer, len(d.Servers))
 	copy(servers, d.Servers)
 	for i := range servers {
+		servers[i].Host = stripPort(servers[i].Host)
+		servers[i].Address = stripPort(servers[i].Address)
 		servers[i].Transports = supportedTransports()
 		servers[i].TCPProxy = supportedTCPProxy()
 		servers[i].RSessions = rSessions
@@ -1102,21 +1056,6 @@ func bootstrapSubscription(cfg ServerConfig, cert *tls.Certificate, ndb *nodeDB)
 	if host == "" || host == "cdn-aero.com" || host == "localhost" {
 		host = "127.0.0.1"
 	}
-	tlsPort := 443
-	if cfg.Listen != "" {
-		if _, portStr, err := net.SplitHostPort(cfg.Listen); err == nil {
-			if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
-				tlsPort = p
-			}
-		}
-	}
-	var addr string
-	if tlsPort == 443 || tlsPort <= 0 {
-		addr = host
-	} else {
-		addr = fmt.Sprintf("%s:%d", host, tlsPort)
-	}
-
 	sni := cfg.Domain
 	if sni == "" {
 		sni = "localhost"
@@ -1129,14 +1068,6 @@ func bootstrapSubscription(cfg ServerConfig, cert *tls.Certificate, ndb *nodeDB)
 		}
 	}
 
-	altPorts := cfg.AltPorts
-	if len(altPorts) == 0 && len(cfg.AltListenPorts) > 0 {
-		altPorts = append([]int(nil), cfg.AltListenPorts...)
-	}
-	if len(altPorts) == 0 {
-		altPorts = append([]int(nil), StandardCandidatePorts...)
-	}
-
 	// 本节点条目的 ech 只取自私钥（没有私钥为空）；配置里的 ech 字符串不再下发
 	if cfg.ECH != "" && cfg.echConfigList == "" {
 		log.Printf("[EDGE] [WARN] config key \"ech\" is set but this node has no ECH private key (ech_enabled=false); it is ignored and not published")
@@ -1147,14 +1078,13 @@ func bootstrapSubscription(cfg ServerConfig, cert *tls.Certificate, ndb *nodeDB)
 	}
 	if err := store.Ensure(EnsureSubParams{
 		Name:        "default",
-		Address:     addr,
+		Address:     host,
 		IP:          cfg.IP,
 		Token:       cfg.Token,
 		SNI:         sni,
 		PinSPKI:     pins,
 		LineType:    cfg.LineType,
 		ISPAffinity: cfg.ISPAffinity,
-		AltPorts:    altPorts,
 		ECH:         cfg.ECH,
 	}); err != nil {
 		_ = store.Close()

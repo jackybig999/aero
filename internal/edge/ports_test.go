@@ -132,3 +132,21 @@ func TestStandardCandidatePorts_ParityWithClient(t *testing.T) {
 		}
 	}
 }
+
+// 节点主端口只能设为 443 或端口表内的端口（ADR-0034）。
+func TestConfigSetListenRequiresTablePort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "edge.json")
+	for _, ok := range []string{"443", ":2083", "44443"} {
+		if _, err := ConfigSet(path, "listen", ok); err != nil {
+			t.Errorf("listen %s 应接受: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"444", "8080", "65535"} {
+		if _, err := ConfigSet(path, "listen", bad); err == nil {
+			t.Errorf("listen %s 应拒绝（端口表外）", bad)
+		}
+	}
+	if v, err := ConfigGet(path, "listen"); err != nil || v != ":44443" {
+		t.Errorf("被拒后应保留原值: %q %v", v, err)
+	}
+}

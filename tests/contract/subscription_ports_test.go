@@ -75,9 +75,9 @@ func TestSubscriptionsHaveNoPorts(t *testing.T) {
 		enforced   bool
 	}{
 		{"subscription-noport.json", "契约样本", true},
-		{"subscription-mid.json", "ADR-0034 批次 2（中台订阅去端口）", false},
-		{"subscription-node.json", "ADR-0034 批次 2（节点订阅去端口）", false},
-		{"subscription-node-altport.json", "ADR-0034 批次 2（节点订阅去端口）", false},
+		{"subscription-mid.json", "ADR-0034 批次 2（中台订阅去端口）", true},
+		{"subscription-node.json", "ADR-0034 批次 2（节点订阅去端口）", true},
+		{"subscription-node-altport.json", "ADR-0034 批次 2（节点订阅去端口）", true},
 	} {
 		b, err := os.ReadFile(filepath.Join("..", "..", "api", "testdata", c.file))
 		if err != nil {

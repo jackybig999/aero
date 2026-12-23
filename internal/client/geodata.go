@@ -37,6 +37,10 @@ const (
 	// 规则文件约 1.5 MB（gzip 后约 0.5 MB），慢链路上 30 秒读不完，放宽到 2 分钟
 	geoPerTryLimit = 2 * time.Minute
 	geoMaxSources  = 5 // 一次同步最多尝试的节点数
+
+	// 节点主端口之外的候选端口用短时限（估算，未实测）：被丢包或阻断时不能一个端口耗掉十几秒
+	geoAltDialTimeout  = 2500 * time.Millisecond
+	geoAltReplyTimeout = 5 * time.Second // TLS 握手、响应头各自的时限
 )
 
 // 同步节奏。声明为变量只是为了让测试缩短等待；生产不修改。
@@ -65,6 +69,7 @@ type geoSource struct {
 	token      string // 该节点的 token；节点的名单接口只给持有效 token 的客户端，没有 token 看到的是伪装站
 	ech        []byte // 订阅里该节点的 ECH 配置（按节点地址取，不是按主机名）；非空时请求带 ECH，节点名不再明文出现
 	echKey     string // 与 Dial 相同的 echOverrides 键（节点地址的主机名）
+	alt        bool   // 同一节点在主端口之外的候选端口（geoPortVariants 展开）
 }
 
 // geoAuthHeader 返回请求该来源时的 Authorization 头；没有 token 或来源不是 https 时返回空串（不把凭据发到明文链路）。
@@ -93,6 +98,46 @@ func geoURLHost(host, port string) string {
 		return host
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// geoPortVariants 把节点来源按端口展开：原端口在前，其余按固定端口表（ADR-0005、ADR-0034）。
+// 订阅不带端口时地址里只有缺省的 443，节点实际可能监听在表内的别的端口上。
+// 非节点来源（显式 URL、订阅主机）不展开。
+func geoPortVariants(src geoSource) []geoSource {
+	out := []geoSource{src}
+	u, err := url.Parse(src.url)
+	if src.nodeHost == "" || err != nil {
+		return out
+	}
+	main := u.Port()
+	if main == "" {
+		main = "443"
+	}
+	for _, p := range append([]int{subDefaultPort}, StandardCandidatePorts...) {
+		port := strconv.Itoa(p)
+		if port == main {
+			continue
+		}
+		v := src
+		v.alt = true
+		v.url = "https://" + geoURLHost(u.Hostname(), port) + u.Path
+		if src.dialAddr != "" {
+			ip, _ := splitHostPortDefault(src.dialAddr)
+			v.dialAddr = net.JoinHostPort(ip, port)
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// expandGeoPorts 先排所有来源的原端口，再排各节点的候选端口：前面的节点连不上时，不能让它的
+// 一长串候选端口用光同步时限，轮不到后面健康的节点。
+func expandGeoPorts(srcs []geoSource) []geoSource {
+	out := append([]geoSource(nil), srcs...)
+	for _, s := range srcs {
+		out = append(out, geoPortVariants(s)[1:]...)
+	}
+	return out
 }
 
 // geoSources 返回按优先级排列的下载来源：
@@ -290,11 +335,20 @@ func (e *Engine) fetchGeoSource(ctx context.Context, src geoSource, currentETag 
 			tc.EncryptedClientHelloConfigList = list
 			tc.ClientSessionCache = nil // 不与别的连接共用会话缓存：缓存以 ServerName 为键，ECH 连接的票据不应被不带 ECH 的连接恢复
 		}
+		handshake, header := 10*time.Second, 10*time.Second
+		if src.alt {
+			handshake, header = geoAltReplyTimeout, geoAltReplyTimeout
+		}
 		tr := &http.Transport{
 			Proxy: nil,
 			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
 				if src.dialAddr != "" {
 					addr = src.dialAddr
+				}
+				if src.alt {
+					var cancel context.CancelFunc
+					c, cancel = context.WithTimeout(c, geoAltDialTimeout)
+					defer cancel()
 				}
 				return DialPhysicalDirect(c, network, addr)
 			},
@@ -302,8 +356,8 @@ func (e *Engine) fetchGeoSource(ctx context.Context, src geoSource, currentETag 
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          2,
 			IdleConnTimeout:       10 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 10 * time.Second,
+			TLSHandshakeTimeout:   handshake,
+			ResponseHeaderTimeout: header,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
 		transports = append(transports, tr)
@@ -409,14 +463,20 @@ func (e *Engine) SyncGeoData(ctx context.Context) (int, bool, error) {
 
 	currentETag := e.geoCurrentETag()
 	var failures []string
-	for _, src := range srcs {
+	// 候选端口的失败不记进 failures（多半只是端口没开），否则界面上的错误信息会被放大约十倍
+	fail := func(src geoSource, reason string) {
+		if !src.alt {
+			failures = append(failures, fmt.Sprintf("%s: %s", src.url, reason))
+		}
+	}
+	for _, src := range expandGeoPorts(srcs) {
 		if ctx.Err() != nil {
 			failures = append(failures, ctx.Err().Error())
 			break
 		}
 		body, etag, notModified, err := e.fetchGeoSource(ctx, src, currentETag)
 		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", src.url, err))
+			fail(src, err.Error())
 			continue
 		}
 		if notModified {
@@ -431,7 +491,7 @@ func (e *Engine) SyncGeoData(ctx context.Context) (int, bool, error) {
 			if idx.rejected != "" {
 				reason = "response rejected: " + idx.rejected
 			}
-			failures = append(failures, fmt.Sprintf("%s: %s", src.url, reason))
+			fail(src, reason)
 			continue
 		}
 		// 再落盘，成功后才替换内存中的规则

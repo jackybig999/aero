@@ -53,6 +53,12 @@ const (
 type midNode struct {
 	id                                  int
 	name, domain, ip, adminKey, feedKey string
+	port                                int // 节点主端口；订阅里不带端口，客户端须自己按端口表找到（ADR-0034）
+}
+
+// url 返回节点上 path 的地址。
+func (n *midNode) url(path string) string {
+	return fmt.Sprintf("https://%s:%d%s", n.domain, n.port, path)
 }
 
 // TestMidE2E 是入口：编译程序后在新命名空间中重新执行自身（role=midroot）完成编排。
@@ -110,8 +116,8 @@ func TestMidE2E(t *testing.T) {
 func runMidRoot(t *testing.T) {
 	dir := os.Getenv(dirEnv)
 	nodes := []*midNode{
-		{id: 1, name: "node-1", domain: "node1.example.test", ip: "47.0.0.1"},
-		{id: 2, name: "node-2", domain: "node2.example.test", ip: "47.0.0.2"},
+		{id: 1, name: "node-1", domain: "node1.example.test", ip: "47.0.0.1", port: 2083}, // 非 443：续费换到它
+		{id: 2, name: "node-2", domain: "node2.example.test", ip: "47.0.0.2", port: 443},
 	}
 	must(t, "ip", "link", "set", "lo", "up")
 	hosts := "127.0.0.1 localhost\n::1 localhost\n" + midIP + " " + midDomain + "\n"
@@ -146,7 +152,7 @@ func runMidRoot(t *testing.T) {
 		vpsHosts[fmt.Sprint(n.id)] = map[string]any{"id": n.id, "name": n.name, "role": "edge", "ip": n.ip, "domain": n.domain, "status": "online"}
 		sum := sha256.Sum256([]byte(n.feedKey))
 		endpoints = append(endpoints, map[string]any{"vps_id": n.id, "name": n.name, "region": "AS0 e2e", "host": n.domain, "ip": n.ip,
-			"port": 443, "admin_key": n.adminKey, "installed": true, "feed_key_sha256": hex.EncodeToString(sum[:])})
+			"port": n.port, "admin_key": n.adminKey, "installed": true, "feed_key_sha256": hex.EncodeToString(sum[:])})
 	}
 	writeJSONFile(t, filepath.Join(midData, "vps.json"), map[string]any{"next": len(nodes) + 1, "hosts": vpsHosts})
 	writeJSONFile(t, filepath.Join(midData, "aero_endpoints.json"), map[string]any{"items": endpoints})
@@ -177,18 +183,18 @@ func runMidRoot(t *testing.T) {
 			t.Fatalf("edge admin init: %v\n%s", err, out)
 		}
 		cfg := filepath.Join(dir, n.name+".json")
-		writeJSONFile(t, cfg, map[string]any{"domain": n.domain, "advertise_host": n.domain, "listen": n.ip + ":443",
+		writeJSONFile(t, cfg, map[string]any{"domain": n.domain, "advertise_host": n.domain, "listen": fmt.Sprintf("%s:%d", n.ip, n.port),
 			"cert_file": certFile, "key_file": keyFile, "data_dir": data, "admin_key": n.adminKey, "connect_ip": false,
 			"feed_url": "https://" + midDomain + "/v1/edge/feed", "feed_key": n.feedKey, "token_issuers": issuer.Issuers})
 		edge := startProc(t, dir, n.name, []string{"SSL_CERT_FILE=" + caFile}, filepath.Join(dir, "edge"), "-config", cfg)
 		defer stopProc(t, edge, n.name)
 		if !waitTrue(t, 30*time.Second, func() bool {
-			code, _ := api.raw(http.MethodGet, "https://"+n.domain+"/", "", nil)
+			code, _ := api.raw(http.MethodGet, n.url("/"), "", nil)
 			return code != 0
 		}) {
 			t.Fatalf("%s did not start\n%s", n.name, readFile(dir, n.name+".log"))
 		}
-		baseline[n.domain] = api.probeNode(n.domain, "") // 不带凭据的应答（伪装站）
+		baseline[n.domain] = api.probeNode(n, "") // 不带凭据的应答（伪装站）
 	}
 
 	// 用户注册、下单（选节点2）、模拟支付
@@ -224,8 +230,9 @@ func runMidRoot(t *testing.T) {
 	code, body := api.raw(http.MethodGet, subURL, "", nil)
 	var doc struct {
 		Servers []struct {
-			Host  string `json:"host"`
-			Token string `json:"token"`
+			Host    string `json:"host"`
+			Address string `json:"address"`
+			Token   string `json:"token"`
 		} `json:"servers"`
 	}
 	if code != 200 || json.Unmarshal(body, &doc) != nil || len(doc.Servers) == 0 || doc.Servers[0].Token == "" {
@@ -235,6 +242,9 @@ func runMidRoot(t *testing.T) {
 	listed := map[string]bool{}
 	for _, s := range doc.Servers {
 		listed[s.Host] = true
+		if s.Address != s.Host || bytes.Contains(body, []byte("alt_ports")) {
+			t.Errorf("订阅不应带端口: %s", body)
+		}
 	}
 	if !listed[nodes[1].domain] {
 		t.Fatalf("订阅里没有用户选的节点: %v", listed)
@@ -247,7 +257,7 @@ func runMidRoot(t *testing.T) {
 	for _, n := range nodes {
 		api.waitFeedApplied(n, token)
 	}
-	accepts := func(n *midNode, tok string) bool { return api.probeNode(n.domain, tok) != baseline[n.domain] }
+	accepts := func(n *midNode, tok string) bool { return api.probeNode(n, tok) != baseline[n.domain] }
 	if !accepts(nodes[1], token) {
 		t.Fatalf("节点2 不认已付款用户的 token\n%s", readFile(dir, nodes[1].name+".log"))
 	}
@@ -496,11 +506,11 @@ func (a *midAPI) login(user, pass string) string {
 }
 
 // probeNode 取节点的直连名单：只有节点认可的 token 能取到，否则与匿名访问一样返回伪装站。
-func (a *midAPI) probeNode(domain, token string) string {
+func (a *midAPI) probeNode(n *midNode, token string) string {
 	a.t.Helper()
-	code, body := a.raw(http.MethodGet, "https://"+domain+"/api/v1/geodata/direct", token, nil)
+	code, body := a.raw(http.MethodGet, n.url("/api/v1/geodata/direct"), token, nil)
 	if code == 0 {
-		a.t.Fatalf("probe %s: %s", domain, body)
+		a.t.Fatalf("probe %s: %s", n.domain, body)
 	}
 	sum := sha256.Sum256(body)
 	return fmt.Sprintf("%d %x", code, sum[:8])
@@ -508,7 +518,7 @@ func (a *midAPI) probeNode(domain, token string) string {
 
 func (a *midAPI) nodeUsers(n *midNode, owner string) []string {
 	a.t.Helper()
-	code, body := a.raw(http.MethodGet, "https://"+n.domain+"/admin/v1/users?owner="+owner, n.adminKey, nil)
+	code, body := a.raw(http.MethodGet, n.url("/admin/v1/users?owner="+owner), n.adminKey, nil)
 	var list struct {
 		Items []struct {
 			Owner    string `json:"owner"`
@@ -574,7 +584,7 @@ func (a *midAPI) waitFeedApplied(n *midNode, token string) {
 		a.t.Fatalf("中台 feed 里没有这个 token\n%s", readFile(a.dir, "mid.log"))
 	}
 	if !waitTrue(a.t, 30*time.Second, func() bool {
-		code, body := a.raw(http.MethodGet, "https://"+n.domain+"/admin/v1/status", n.adminKey, nil)
+		code, body := a.raw(http.MethodGet, n.url("/admin/v1/status"), n.adminKey, nil)
 		var st struct {
 			FeedRev int64 `json:"feed_rev"`
 		}

@@ -7,24 +7,10 @@
     "ispMatched": "",
     "purpose": ""
   },
-  "protocolPriority": [
-    "connect-ip:443"
-  ],
   "servers": [
     {
-      "address": "us.example.net:443",
+      "address": "us.example.net",
       "aiBlocked": false,
-      "alt_ports": [
-        2083,
-        2087,
-        8443,
-        2053,
-        2096,
-        10443,
-        24443,
-        34443,
-        44443
-      ],
       "ech": "",
       "ech_config": "",
       "host": "us.example.net",
@@ -40,19 +26,8 @@
       "token": "aero_tok_alice"
     },
     {
-      "address": "jp.example.net:2083",
+      "address": "jp.example.net",
       "aiBlocked": false,
-      "alt_ports": [
-        443,
-        2087,
-        8443,
-        2053,
-        2096,
-        10443,
-        24443,
-        34443,
-        44443
-      ],
       "ech": "AEXAMPLE",
       "ech_config": "AEXAMPLE",
       "host": "jp.example.net",

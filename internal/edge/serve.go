@@ -68,7 +68,6 @@ type ServerConfig struct {
 	LineType                   string `json:"line_type,omitempty" yaml:"line_type"`
 	ISPAffinity                string `json:"isp_affinity,omitempty" yaml:"isp_affinity"`
 	IP                         string `json:"ip,omitempty" yaml:"ip"`
-	AltPorts                   []int  `json:"alt_ports,omitempty" yaml:"alt_ports"`
 	AllowSelfSignedCertForTest bool   `json:"-"`                              // 仅允许单元测试显式开启，生产环境严禁自签
 	Role                       string `json:"role,omitempty"`                 // single|ingress|egress, default single
 	ExperimentalIngress        bool   `json:"experimental_ingress,omitempty"` // role=ingress 生产不启用（api/dataplane.md §8）：必须显式打开此实验开关才允许启动
@@ -393,6 +392,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if addr, moved := selectListenAddr(cfg.Listen, StandardCandidatePorts, checkPortAvailable); moved {
 		log.Printf("[EDGE] [PORT] %s is occupied by another program; using %s", cfg.Listen, addr)
 		cfg.Listen = addr
+	}
+	// 存量配置里的表外端口只告警、照常启动（ADR-0034）
+	if _, p, err := net.SplitHostPort(cfg.Listen); err == nil {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 && !isTablePort(n) {
+			log.Printf("[EDGE] [PORT] [WARN] main port %d is outside the port table; clients and the center cannot find this node on it", n)
+		}
 	}
 
 	// 2c. AdminKey 自治生成与持久化保底

@@ -125,23 +125,27 @@ func (c *UsageCollector) PollOnce(ctx context.Context) {
 			continue
 		}
 		if ep.MeteringKey == "" { // 节点开启计量后经 C13 取得只读密钥
-			if ep.MeteringKey = c.fetchMeteringKey(ctx, ep); ep.MeteringKey == "" {
+			if ep.MeteringKey = c.fetchMeteringKey(ctx, &ep); ep.MeteringKey == "" {
 				continue
 			}
 		}
-		if err := c.pollNode(ctx, ep); err != nil && ctx.Err() == nil {
+		err := c.pollNode(ctx, ep)
+		if (errors.Is(err, errEdgeUnreachable) || errors.Is(err, errEdgeAPIUnavailable)) && c.eps.relocate(ctx, &ep) {
+			err = c.pollNode(ctx, ep)
+		}
+		if err != nil && ctx.Err() == nil {
 			log.Printf("[USAGE] poll vps %d (%s): %v", ep.VPSID, ep.Host, err)
 		}
 	}
 }
 
 // fetchMeteringKey 经 C13 读取节点的计量只读密钥并登记；节点未开启计量或接口不可用时返回空。
-func (c *UsageCollector) fetchMeteringKey(ctx context.Context, ep EndpointInfo) string {
+func (c *UsageCollector) fetchMeteringKey(ctx context.Context, ep *EndpointInfo) string {
 	if ep.AdminKey == "" {
 		return ""
 	}
 	var us edgeUsageState
-	if err := edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/usage-api", nil, &us); err != nil || !us.Enabled || us.MeteringKey == "" {
+	if err := c.eps.call(ctx, ep, http.MethodGet, "/admin/v1/usage-api", nil, &us); err != nil || !us.Enabled || us.MeteringKey == "" {
 		return ""
 	}
 	if err := c.eps.SetMeteringKey(ep.VPSID, us.MeteringKey); err != nil {
@@ -213,7 +217,7 @@ func (c *UsageCollector) fetch(ctx context.Context, ep EndpointInfo, cursor stri
 	req.Header.Set("Authorization", "Bearer "+ep.MeteringKey)
 	res, err := c.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errEdgeUnreachable, err)
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, usagePageBodyLimit))
@@ -223,8 +227,10 @@ func (c *UsageCollector) fetch(ctx context.Context, ep EndpointInfo, cursor stri
 	switch {
 	case res.StatusCode == http.StatusGone:
 		return nil, errUsageCursorGone
+	case strings.HasPrefix(res.Header.Get("Content-Type"), "text/html"):
+		// 伪装站：密钥错误、接口未开启，或登记端口已被别的网站占用；不能当作数据
+		return nil, fmt.Errorf("%w: http %d", errEdgeAPIUnavailable, res.StatusCode)
 	case res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "application/json":
-		// 密钥错误或接口未开启时节点返回伪装站（200 text/html），不能当作数据
 		return nil, fmt.Errorf("http %d (%s)", res.StatusCode, res.Header.Get("Content-Type"))
 	}
 	var page usagePageResp

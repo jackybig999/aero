@@ -57,9 +57,9 @@ func TestGoldenSubscriptions(t *testing.T) {
 		return s
 	}
 	for name, want := range map[string]map[string]string{ // 样本 → 节点拨号地址 → token
-		"subscription-mid.json":          {"us.example.net:443": "aero_tok_alice", "jp.example.net:2083": "aero_tok_alice"},
+		"subscription-mid.json":          {"us.example.net:443": "aero_tok_alice", "jp.example.net:443": "aero_tok_alice"},
 		"subscription-node.json":         {"us.example.net:443": "tok_alice"},
-		"subscription-node-altport.json": {"us.example.net:2083": "tok_alice"},
+		"subscription-node-altport.json": {"us.example.net:443": "tok_alice"},
 		"subscription-noport.json":       {"us.example.net:443": "aero1.eyJ2IjoxfQ.c2ln"},
 	} {
 		applied, err := ApplySubscription(read(name))

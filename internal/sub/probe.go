@@ -125,7 +125,7 @@ func (s *VPSService) ProbePurity(ctx context.Context, id uint64) (*PurityResult,
 		Results   edgePurityReport `json:"results"`
 	}
 	res := PurityResult{VPSID: id, ProbeAt: time.Now()}
-	if err := edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/purity?refresh=true", nil, &p); err != nil {
+	if err := s.eps.call(ctx, &ep, http.MethodGet, "/admin/v1/purity?refresh=true", nil, &p); err != nil {
 		res.ProbeError = err.Error()
 		_ = s.store.UpdatePurity(id, &res)
 		return &res, err
@@ -230,7 +230,7 @@ func (s *VPSService) Probe(ctx context.Context, id uint64) (*HostMetrics, error)
 	}
 	start := time.Now()
 	var st edgeRemoteStatus
-	err = edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/status", nil, &st)
+	err = s.eps.call(ctx, &ep, http.MethodGet, "/admin/v1/status", nil, &st)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		_ = s.store.UpdateMetrics(id, nil, false, err.Error(), latency)
@@ -735,7 +735,15 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 	// 2. 节点状态只经 C13 读取（ADR-0016：中台不登录节点）
 	ep, _ := s.endpointFor(id)
 	var st edgeRemoteStatus
-	if apiErr := edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/status", nil, &st); apiErr == nil {
+	// 没有端点库时 endpointFor 返回空登记，直接用 edgeAPI 得到同样的“没有管理密钥”错误
+	status := func() error { return edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/status", nil, &st) }
+	if s.eps != nil {
+		status = func() error { return s.eps.call(ctx, &ep, http.MethodGet, "/admin/v1/status", nil, &st) }
+	}
+	if apiErr := status(); apiErr == nil {
+		if ep.Port > 0 {
+			targetPort = ep.Port // 可能刚按端口表找到了新端口
+		}
 		s.markNodeOnline(id, vps, targetPort)
 		ports := make([]map[string]any, 0, len(st.ListenPorts))
 		for _, p := range st.ListenPorts {
@@ -810,7 +818,7 @@ func (s *VPSService) RenewCert(ctx context.Context, id uint64, force bool) (map[
 		return nil, err
 	}
 	var ci edgeCertInfo
-	if err := edgeAPI(ctx, ep, http.MethodPost, "/admin/v1/cert/reload", nil, &ci); err != nil {
+	if err := s.eps.call(ctx, &ep, http.MethodPost, "/admin/v1/cert/reload", nil, &ci); err != nil {
 		return nil, err
 	}
 	InvalidateDiagCache(id)
@@ -827,7 +835,7 @@ func (s *VPSService) RestartEdge(ctx context.Context, id uint64) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	if err := edgeAPI(ctx, ep, http.MethodPost, "/admin/v1/restart", nil, nil); err != nil {
+	if err := s.eps.call(ctx, &ep, http.MethodPost, "/admin/v1/restart", nil, nil); err != nil {
 		return nil, err
 	}
 	InvalidateDiagCache(id)

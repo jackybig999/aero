@@ -58,26 +58,31 @@ func (e *Engine) SyncGameRules(ctx context.Context) (bool, error) {
 	}
 	currentETag := e.gameCurrentETag()
 	var failures []string
-	for _, src := range srcs {
+	fail := func(src geoSource, reason string) { // 与直连名单一致：候选端口的失败不记
+		if !src.alt {
+			failures = append(failures, fmt.Sprintf("%s: %s", src.url, reason))
+		}
+	}
+	for _, src := range expandGeoPorts(srcs) {
 		if ctx.Err() != nil {
 			failures = append(failures, ctx.Err().Error())
 			break
 		}
 		body, etag, notModified, err := e.fetchGeoSource(ctx, src, currentETag)
 		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", src.url, err))
+			fail(src, err.Error())
 			continue
 		}
 		if notModified {
 			return false, nil
 		}
 		if len(body) > gameRulesMaxBytes {
-			failures = append(failures, fmt.Sprintf("%s: body exceeds %d bytes limit", src.url, gameRulesMaxBytes))
+			fail(src, fmt.Sprintf("body exceeds %d bytes limit", gameRulesMaxBytes))
 			continue
 		}
 		// 先校验：没有任何有效规则就拒绝，绝不用空数据冲掉现有名单
 		if parseGameRules(body) == nil {
-			failures = append(failures, fmt.Sprintf("%s: no valid game rules in response", src.url))
+			fail(src, "no valid game rules in response")
 			continue
 		}
 		dir := geoDataDir()

@@ -239,7 +239,7 @@ cmd_cc() {
 cmd_port() {
   need_root
   local p="${1:-}"
-  [[ -n "$p" ]] || read -r -p "主端口（默认 443；被占用时 edge 自动轮试候选端口）: " p </dev/tty
+  [[ -n "$p" ]] || read -r -p "主端口（默认 443，只能是 443/2083/2087/8443/2053/2096/10443/24443/34443/44443；被占用时自动轮试）: " p </dev/tty
   cfg_set listen "${p:-443}" && ok "主端口: $(cfg_get listen)"
   check_and_restart
 }
@@ -636,7 +636,7 @@ usage() {
   cert               检查证书；没有时可选安装 acme.sh 并签发（默认目录）
   warp [status|install|uninstall|on|off]
                      WARP 官方客户端（可选插件）与 edge 出站开关：on=接管全部流量（WARP 不通自动回落直连并告警），off=VPS 直连
-  port [端口]        主端口（默认 443，被占用时自动轮试）
+  port [端口]        主端口（443 或端口表内，默认 443，被占用时自动轮试）
   tunnel [on|off]    全局隧道 CONNECT-IP（关闭后不建 TUN、不改宿主，只提供 TCP/UDP 代理）
   cc [lossy|cubic]   拥塞控制：lossy（默认）对随机丢包不敏感，适合长距离、有丢包的链路；cubic 为上游行为，用于回退
   bw [status|measure|off|<Mbit/s>]
