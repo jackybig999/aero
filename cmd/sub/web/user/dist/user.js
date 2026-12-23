@@ -353,6 +353,23 @@
       </div>
     `;
 
+    // 单节点账户可以自助换节点（中台探测不到节点在用户这边连不上）
+    const canSwitch = data.role !== 'superadmin' && serverCount === 1;
+    const switchNodeHtml = `
+      <div class="card" style="margin-top:16px">
+        <div class="card-header"><span class="card-title">🔁 换节点</span></div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:12px">
+          当前节点连不上或很慢时换一台。订阅链接不变；每 10 分钟限换一次。
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <select id="switchNodeSelect" class="input-text" style="flex:1;min-width:200px">
+            <option value="0">自动换一台</option>
+          </select>
+          <button class="btn btn-ghost" id="btnSwitchNode">换节点</button>
+        </div>
+      </div>
+    `;
+
     listEl.innerHTML = `
       <div class="card" style="margin-bottom:16px">
         <div class="card-header">
@@ -374,7 +391,10 @@
         </div>
       </div>
       ${serversTableHtml}
+      ${canSwitch ? switchNodeHtml : ''}
     `;
+
+    if (canSwitch) bindSwitchNode();
 
     if (subUrl) {
       document.getElementById('btnCopySub').addEventListener('click', () => {
@@ -383,6 +403,31 @@
         navigator.clipboard.writeText(input.value);
         showToast('订阅链接已复制到剪贴板', 'success');
       });
+    }
+  }
+
+  async function bindSwitchNode() {
+    const select = document.getElementById('switchNodeSelect');
+    const button = document.getElementById('btnSwitchNode');
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await apiRequest('/user/node/', { method: 'POST', body: JSON.stringify({ node_id: Number(select.value) }) });
+        showToast('已换节点，客户端刷新订阅后生效', 'success');
+        loadSubscription();
+      } catch (err) {
+        showToast(`换节点失败: ${err.message}`, 'error');
+        button.disabled = false;
+      }
+    });
+    try {
+      const resp = await apiRequest('/nodes/available/');
+      const nodes = resp.data || (Array.isArray(resp) ? resp : []);
+      nodes.filter(n => n.vps_id > 0).forEach(n => {
+        select.add(new Option(n.name || n.address || n.ip, String(n.vps_id)));
+      });
+    } catch (err) {
+      showToast(`节点列表加载失败: ${err.message}`, 'error');
     }
   }
 

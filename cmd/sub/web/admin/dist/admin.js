@@ -393,6 +393,7 @@ function initEvents() {
   $('btnSaveVPS')?.addEventListener('click', saveVPS);
   $('btnRefreshProbeAll')?.addEventListener('click', () => refreshVpsAll());
   $('btnVerifyAllDomains')?.addEventListener('click', () => verifyAllDomains());
+  $('btnUpgradeAll')?.addEventListener('click', () => upgradeAllNodes());
 
   $('vpsSelectAll')?.addEventListener('change', (e) => {
     const on = e.target.checked;
@@ -1301,6 +1302,19 @@ async function refreshVpsAll() {
   }
   if (btn) { btn.textContent = oldText; btn.disabled = false; }
   loadVPS();
+}
+
+async function upgradeAllNodes() {
+  if (!await modalConfirm('把版本与中台不同的节点逐台升级到中台版本？升级时该节点会短暂重启；任一台失败即停止。', '逐台升级节点')) return;
+  try {
+    const resp = await apiCall('/aero/upgrade-all/', { method: 'POST' });
+    const nodes = (resp && resp.data && resp.data.nodes) || (resp && resp.nodes) || [];
+    modalAlert(nodes.length
+      ? `开始升级 ${nodes.length} 台：${nodes.map(n => n.name).join('、')}。进度见 AERO 运维页的任务列表。`
+      : '所有节点都已是中台版本。');
+  } catch (err) {
+    modalAlert(`批量升级没有开始: ${err.message}`);
+  }
 }
 
 async function verifyAllDomains() {

@@ -199,6 +199,18 @@ $CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem
 check "mid.env 末尾无换行时新键不粘连" bash -c "grep -qx 'LASTLINE=nonewline' '$R/etc/mid.env' && grep -q '^MID_DOMAIN=mid.example.com' '$R/etc/mid.env'"
 AERO_MID_HEALTH_TRIES=1 FAKE_HEALTH_RC=1 $CTL setup --domain mid.example.com --port 443 --cert "$T/c.pem" --key "$T/k.pem" > /dev/null 2>&1
 check "HTTPS 自检失败时 setup 返回非 0" test $? -ne 0
+
+# telegram：格式不对不写；测试消息发不出去不保存（真实 aero-mid 访问不到假 token）；off 清空
+printf 'bad\n1\n' | $CTL telegram > "$T/tg.log" 2>&1
+check "telegram 拒绝格式不对的 token" bash -c "! grep -q '^AERO_TG_BOT_TOKEN=' '$R/etc/mid.env'"
+printf '#!/usr/bin/env bash\n[[ "$1" == alert-test && -n "$AERO_TG_BOT_TOKEN" && -n "$AERO_TG_CHAT_ID" ]]\n' > "$T/alert-ok"
+chmod +x "$T/alert-ok"; cp "$R/bin/aero-mid" "$T/aero-mid.real"; cp "$T/alert-ok" "$R/bin/aero-mid"
+printf '123456:abcdefghijklmnopqrstuvwxyz\n-100\n' | $CTL telegram > "$T/tg.log" 2>&1
+check "telegram 测试消息成功后写入 mid.env" bash -c "grep -q '^AERO_TG_CHAT_ID=-100$' '$R/etc/mid.env' && grep -q '^AERO_TG_BOT_TOKEN=123456:' '$R/etc/mid.env'"
+check "telegram 不回显 token" bash -c "! grep -q abcdefghij '$T/tg.log'"
+$CTL telegram off > /dev/null 2>&1
+check "telegram off 清空配置" grep -q '^AERO_TG_BOT_TOKEN=$' "$R/etc/mid.env"
+cp "$T/aero-mid.real" "$R/bin/aero-mid"
 make_db "$R/var"; echo hmackey > "$R/var/hmac.key"
 $CTL backup > "$T/bk.log" 2>&1
 check "手动备份成功" bash -c "ls '$R'/bk/*/aero.db"

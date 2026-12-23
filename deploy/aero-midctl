@@ -29,7 +29,8 @@ env_set() {
   tmp=$(mktemp "$ETC/.mid.env.XXXXXX") || return 1
   before=$(wc -l < "$ENVF")
   if grep -q "^$k=" "$ENVF"; then
-    awk -v k="$k" -v v="$v" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$ENVF" > "$tmp" || { rm -f "$tmp"; return 1; }
+    # 值经环境传给 awk：里面可能是 bot token，不能出现在命令行（ps 可见）
+    K="$k" V="$v" awk 'BEGIN{FS=OFS="="; k=ENVIRON["K"]; v=ENVIRON["V"]} $1==k {print k "=" v; next} {print}' "$ENVF" > "$tmp" || { rm -f "$tmp"; return 1; }
   else
     # 原文件末尾没有换行时先补一个，免得新键粘到最后一行上
     { cat "$ENVF" && { [[ -z "$(tail -c1 "$ENVF")" ]] || echo; } && echo "$k=$v"; } > "$tmp" || { rm -f "$tmp"; return 1; }
@@ -205,6 +206,29 @@ cmd_backup() {
   fi
 }
 
+# Telegram 告警：token 从标准输入读、只写进 mid.env；先发一条测试消息，发得出去才保存。
+cmd_telegram() {
+  need_root
+  local token chat
+  if [[ "${1:-}" == off ]]; then
+    env_set AERO_TG_BOT_TOKEN "" && env_set AERO_TG_CHAT_ID "" || { err "写入 $ENVF 失败"; return 1; }
+    systemctl restart aero-mid || { err "重启失败，查看: journalctl -u aero-mid -n 40"; return 1; }
+    ok "已关闭告警"
+    return 0
+  fi
+  [[ -t 0 ]] && echo -n "Bot token（输入不回显）: "
+  read -r -s token; [[ -t 0 ]] && echo
+  [[ -t 0 ]] && echo -n "管理员 chat id: "
+  read -r chat
+  [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]] || { err "bot token 格式不对（向 @BotFather 申请，形如 123456:ABC...）"; return 1; }
+  [[ "$chat" =~ ^(-?[0-9]+|@[A-Za-z0-9_]+)$ ]] || { err "chat id 格式不对（数字或 @频道名）"; return 1; }
+  AERO_TG_BOT_TOKEN="$token" AERO_TG_CHAT_ID="$chat" "$BIN" alert-test >/dev/null \
+    || { err "测试消息没发出去，配置未保存。先给机器人发一条消息，并确认本机能访问 api.telegram.org"; return 1; }
+  env_set AERO_TG_BOT_TOKEN "$token" && env_set AERO_TG_CHAT_ID "$chat" || { err "写入 $ENVF 失败"; return 1; }
+  systemctl restart aero-mid || { err "重启失败，查看: journalctl -u aero-mid -n 40"; return 1; }
+  ok "告警已开启，测试消息已发送"
+}
+
 cmd_backups() { ls -1 "$BACKUPS" 2>/dev/null | grep -E '^[0-9]{8}T[0-9]{6}Z$' || echo "（没有备份）"; }
 
 cmd_restore() {
@@ -334,6 +358,7 @@ aero-midctl — AERO 中台运维
   backups                列出备份
   restore <时间戳|目录>  用备份恢复（当前数据先移到 pre-restore-*，不删除）
   keys <输出文件>        导出密钥（hmac/admin/cred），请离线保存，勿与数据库备份放一起
+  telegram [off]         配置管理员告警（节点故障、付款未开通、备份过期、证书将到期）；off 关闭
   cert-sync              把 acme.sh 的新证书复制给中台（每日定时器也会做）
   admin-password         显示管理员初始密码
   uninstall              卸载
@@ -352,6 +377,7 @@ case "${1:-help}" in
   backups) cmd_backups ;;
   restore) cmd_restore "${2:-}" ;;
   keys) cmd_keys "${2:-}" ;;
+  telegram) cmd_telegram "${2:-}" ;;
   cert-sync) cmd_cert_sync ;;
   admin-password) cmd_admin_password ;;
   uninstall) cmd_uninstall ;;

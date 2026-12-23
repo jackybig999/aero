@@ -258,19 +258,28 @@ func (s *VPSService) SetAutoInstall(on bool) {
 	s.autoInstall = on
 }
 
+// prepareInstall 占住主机并建安装任务；run 执行流水线并释放主机，调用方必须调用它一次。
+func (s *VPSService) prepareInstall(vpsID uint64, port int, name string) (task *DeployTask, run func(), err error) {
+	if !tryLockVPS(vpsID) {
+		return nil, nil, errVPSBusy
+	}
+	t := globalTaskManager.CreateTask("install", vpsID, name, DefaultInstallSteps())
+	snapshot, _ := globalTaskManager.Get(t.ID)
+	return snapshot, func() {
+		defer unlockVPS(vpsID)
+		RunInstallTask(t.ID, vpsID, port, s)
+	}, nil
+}
+
 // StartInstall 建安装任务并在后台执行，手动与自动安装共用。同一主机同时只有一个任务，
 // 所以后台协程数不超过主机数；流水线每一步都有超时。
 func (s *VPSService) StartInstall(vpsID uint64, port int, name string) (*DeployTask, error) {
-	if !tryLockVPS(vpsID) {
-		return nil, errVPSBusy
+	task, run, err := s.prepareInstall(vpsID, port, name)
+	if err != nil {
+		return nil, err
 	}
-	task := globalTaskManager.CreateTask("install", vpsID, name, DefaultInstallSteps())
-	snapshot, _ := globalTaskManager.Get(task.ID)
-	go func() {
-		defer unlockVPS(vpsID)
-		RunInstallTask(task.ID, vpsID, port, s)
-	}()
-	return snapshot, nil
+	go run()
+	return task, nil
 }
 
 // rotateNodeFeed 给节点换一把 C4 密钥并登记哈希；一并记下本次指定的端口。

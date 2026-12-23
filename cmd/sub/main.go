@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -29,6 +30,27 @@ var embeddedWebFS embed.FS
 
 const Version = "2.2.5"
 
+// backupDir 是备份定时器写入的目录（deploy/aero-midctl 的 BACKUPS）。
+func backupDir() string {
+	if d := os.Getenv("AERO_BACKUP_DIR"); d != "" {
+		return d
+	}
+	return "/var/backups/aero-mid"
+}
+
+func sendTestAlert() error {
+	tg, err := sub.NewTelegram(os.Getenv("AERO_TG_BOT_TOKEN"), os.Getenv("AERO_TG_CHAT_ID"))
+	if err != nil {
+		return err
+	}
+	if tg == nil {
+		return errors.New("AERO_TG_BOT_TOKEN and AERO_TG_CHAT_ID are not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return tg.Send(ctx, "AERO 中台\n测试告警：Telegram 配置可用")
+}
+
 func main() {
 
 	// 子命令 verify：对给定的 SQLite 文件做完整性检查（恢复前确认备份可用）。
@@ -48,6 +70,15 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(dest)
+		return
+	}
+	// 子命令 alert-test：按环境里的配置发一条测试告警（aero-midctl telegram 用）。
+	if len(os.Args) > 1 && os.Args[1] == "alert-test" {
+		if err := sendTestAlert(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("ok")
 		return
 	}
 	cleanupPushed := flag.String("cleanup-pushed", "", "list | apply: show or delete the node-side user copies that earlier versions pushed (apply archives them in -data first), then exit")
@@ -102,6 +133,12 @@ func main() {
 			log.Fatalf("pushed-user cleanup: %v", err)
 		}
 		return
+	}
+
+	// Telegram 告警的 token 只从环境读，不走命令行参数（会被 ps 看到）
+	telegram, err := sub.NewTelegram(os.Getenv("AERO_TG_BOT_TOKEN"), os.Getenv("AERO_TG_CHAT_ID"))
+	if err != nil { // 告警配置错了不能让中台（含收款）起不来
+		log.Printf("[ALERT] %v; alerts are disabled", err)
 	}
 
 	hmacSecret := os.Getenv("HMAC_SECRET")
@@ -412,6 +449,12 @@ func main() {
 		log.Printf("[RECONCILE] Startup completed %d pending revocations", n)
 	}
 	payWebhookHandler.StartReconciliationLoop(rootCtx, 5*time.Minute)
+
+	// ADR-0034：每分钟探测节点，故障节点上的账户自动迁走，问题发给管理员
+	health := sub.NewHealthMonitor(vpsSvc, feedSvc)
+	watcher := &sub.Watcher{Health: health, Assigner: assigner, VPS: vpsDB, Pay: payWebhookHandler, PayDB: payDB,
+		Sender: telegram, BackupDir: backupDir(), CertFile: *tlsCertFlag}
+	go health.Run(rootCtx, watcher.Tick)
 
 	payInHandler := sub.NewPayInHandler(payInSvc)
 	payInHandler.SetDeps(userDB, billingSvc, userSvc, vpsSvc)

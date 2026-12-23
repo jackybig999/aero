@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +34,9 @@ type PayWebhookHandler struct {
 	// reconcileCursor 是对账分页的游标（上一轮检查到的 income.id），受 reconcileMu 保护。
 	reconcileCursor int64
 	revokeMu        sync.Mutex // 串行化履约与吊销（webhook 与对账循环）：防止同一订单重复扣减，且吊销不会抢在履约之前
+	// unfulfilled 是对账时补开通失败的订单号（unfulfilledMu 保护）
+	unfulfilledMu sync.Mutex
+	unfulfilled   map[string]bool // 值为 true 表示已转人工、不再自动重试
 }
 
 // NewPayWebhookHandler constructs a new PayWebhookHandler.
@@ -910,6 +915,7 @@ func (h *PayWebhookHandler) ReconcileUnfulfilledOrders() (int, error) {
 func (h *PayWebhookHandler) reconcileOne(inc IncomeRecord) bool {
 	if inc.RenewalOf != "" {
 		if inc.SubID != "" {
+			h.clearUnfulfilled(inc.OrderNo)
 			return false
 		}
 	} else {
@@ -919,7 +925,17 @@ func (h *PayWebhookHandler) reconcileOne(inc IncomeRecord) bool {
 			log.Printf("[RECONCILE_ALERT] load order %s: %v", inc.OrderNo, err)
 			return false
 		}
-		if ord.Status == "completed" || ord.Status == orderStatusManualReview { // 转人工的订单不再自动重试（M3）
+		if ord.Status == "completed" {
+			h.clearUnfulfilled(inc.OrderNo)
+			return false
+		}
+		if ord.Status == orderStatusManualReview { // 转人工的订单不再自动重试（M3）
+			// 没有清除入口：只报近期的，老单不能长期占着名额、每次重启重发
+			if time.Since(ord.CreatedAt) <= reviewAlertWindow {
+				h.noteUnfulfilled(inc.OrderNo, true)
+			} else {
+				h.clearUnfulfilled(inc.OrderNo)
+			}
 			return false
 		}
 	}
@@ -928,9 +944,80 @@ func (h *PayWebhookHandler) reconcileOne(inc IncomeRecord) bool {
 	fulfilled, err := h.fulfillOrder(inc.OrderNo)
 	if err != nil {
 		log.Printf("[RECONCILE_ALERT] fulfill order %s: %v", inc.OrderNo, err)
+		h.noteUnfulfilled(inc.OrderNo, errors.Is(err, errOrderNeedsReview))
 		return false
 	}
+	h.clearUnfulfilled(inc.OrderNo)
 	return fulfilled
+}
+
+// noteUnfulfilled 记下对账时补开通没成功的订单，供告警用；manual 表示已转人工。
+// 两类各自限量，转人工的旧单占满名额也不会挤掉新的失败单。
+func (h *PayWebhookHandler) noteUnfulfilled(orderNo string, manual bool) {
+	h.unfulfilledMu.Lock()
+	defer h.unfulfilledMu.Unlock()
+	if h.unfulfilled == nil {
+		h.unfulfilled = map[string]bool{}
+	}
+	if _, ok := h.unfulfilled[orderNo]; !ok {
+		same := 0
+		for _, m := range h.unfulfilled {
+			if m == manual {
+				same++
+			}
+		}
+		if same >= paymentAlertMax {
+			return
+		}
+	}
+	h.unfulfilled[orderNo] = manual
+}
+
+func (h *PayWebhookHandler) clearUnfulfilled(orderNo string) {
+	h.unfulfilledMu.Lock()
+	defer h.unfulfilledMu.Unlock()
+	delete(h.unfulfilled, orderNo)
+}
+
+// unfulfilledOrder 是一笔已收款、没开通的订单。
+type unfulfilledOrder struct {
+	OrderNo string
+	Manual  bool
+}
+
+// Unfulfilled 返回仍未开通的订单。对账之后它们可能已经由 webhook 开通或退款，这里按现状复核。
+func (h *PayWebhookHandler) Unfulfilled() []unfulfilledOrder {
+	h.unfulfilledMu.Lock()
+	noted := maps.Clone(h.unfulfilled)
+	h.unfulfilledMu.Unlock()
+	var out []unfulfilledOrder
+	for _, no := range slices.Sorted(maps.Keys(noted)) {
+		if h.settled(no) {
+			h.clearUnfulfilled(no)
+			continue
+		}
+		out = append(out, unfulfilledOrder{OrderNo: no, Manual: noted[no]})
+	}
+	return out
+}
+
+// settled 报告订单是否已不需要开通（已退款、续费已履约或订单已完成）；读不到时按仍未开通。
+func (h *PayWebhookHandler) settled(orderNo string) bool {
+	if h.payDB == nil || h.userStore == nil {
+		return false
+	}
+	inc, err := h.payDB.GetIncomeByOrderNo(orderNo)
+	if err != nil || inc == nil {
+		return false
+	}
+	if inc.Status != "completed" {
+		return true
+	}
+	if inc.RenewalOf != "" {
+		return inc.SubID != ""
+	}
+	ord, err := h.userStore.GetOrderByOrderNo(orderNo)
+	return err == nil && ord.Status == "completed"
 }
 
 const (

@@ -1235,6 +1235,7 @@ func (h *UserHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/login/", h.Login)
 	mux.HandleFunc("GET /api/v1/auth/me/", h.GetMe)
 	mux.HandleFunc("GET /api/v1/user/subscription/", h.GetMySubscription)
+	mux.HandleFunc("POST /api/v1/user/node/", h.SwitchMyNode)
 	mux.HandleFunc("POST /api/v1/users/", h.CreateUser)
 	mux.HandleFunc("GET /api/v1/users/", h.ListUsers)
 	mux.HandleFunc("GET /api/v1/users/{id}/", h.GetUser)

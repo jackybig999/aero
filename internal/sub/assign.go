@@ -105,6 +105,10 @@ type NodeAssigner struct {
 	vps   VPSStore // nil 时不看在线状态
 	now   func() time.Time
 	mu    sync.Mutex
+	// switched 是用户上次自助换节点的时刻（限频，mu 保护；只在内存）
+	switched map[uint64]time.Time
+	// mostDownAt 是最近一次“超过一半节点故障”的时刻（mu 保护）
+	mostDownAt time.Time
 	// pulledAt 返回节点最近一次拉取 C4 的时刻（FeedService.SetAssigner 接入）；nil 时不检查
 	pulledAt func(vpsID uint64) time.Time
 }
@@ -219,14 +223,9 @@ func (a *NodeAssigner) CanServe(u *User, chosen uint64) (bool, error) {
 	return false, nil
 }
 
-// pickLocked 在可用节点里挑账户最少的；探测失败的排在后面。
-func (a *NodeAssigner) pickLocked() (uint64, error) {
-	hosts, err := a.hosts()
-	if err != nil {
-		return 0, err
-	}
+// loadLocked 数每台节点上生效中的单节点账户。
+func (a *NodeAssigner) loadLocked(now time.Time) (map[uint64]int, error) {
 	load := map[uint64]int{}
-	now := a.now()
 	if err := forEachUserPage(a.users, feedScanPageSize, func(users []*User) error {
 		for _, u := range users {
 			if pinnedToOneNode(u) && entitled(u, now) {
@@ -235,8 +234,13 @@ func (a *NodeAssigner) pickLocked() (uint64, error) {
 		}
 		return nil
 	}); err != nil {
-		return 0, fmt.Errorf("count accounts per node: %w", err)
+		return nil, fmt.Errorf("count accounts per node: %w", err)
 	}
+	return load, nil
+}
+
+// pickFrom 在可用节点里挑账户最少的；探测失败的排在后面，exclude 里的不选。
+func (a *NodeAssigner) pickFrom(load map[uint64]int, hosts map[uint64]*VPSHost, now time.Time, exclude map[uint64]bool) (uint64, error) {
 	type candidate struct {
 		id       uint64
 		probeBad bool
@@ -244,7 +248,7 @@ func (a *NodeAssigner) pickLocked() (uint64, error) {
 	}
 	var best *candidate
 	for _, ep := range a.eps.List() {
-		if !a.usable(ep, hosts, now) {
+		if exclude[ep.VPSID] || !a.usable(ep, hosts, now) {
 			continue
 		}
 		c := candidate{id: ep.VPSID, load: load[ep.VPSID]}
@@ -269,6 +273,20 @@ func (a *NodeAssigner) pickLocked() (uint64, error) {
 		return 0, errNoAssignableNode
 	}
 	return best.id, nil
+}
+
+// pickLocked 在可用节点里挑账户最少的。
+func (a *NodeAssigner) pickLocked() (uint64, error) {
+	hosts, err := a.hosts()
+	if err != nil {
+		return 0, err
+	}
+	now := a.now()
+	load, err := a.loadLocked(now)
+	if err != nil {
+		return 0, err
+	}
+	return a.pickFrom(load, hosts, now, nil)
 }
 
 // Lookup 把下单请求里的节点（vps:<ID>、名称或域名）解析成可分配节点的 VPS ID。

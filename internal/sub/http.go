@@ -172,6 +172,9 @@ func isUserOpenAPI(method, path string) bool {
 	if strings.HasPrefix(path, "/api/v1/user/subscription") {
 		return true
 	}
+	if method == http.MethodPost && path == "/api/v1/user/node/" { // 只换调用者自己的节点
+		return true
+	}
 	if method == http.MethodGet && path == "/api/v1/auth/me/" {
 		return true
 	}
@@ -451,6 +454,7 @@ func (h *AeroHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/aero/tasks/clear-failed/", h.ClearFailed)
 
 	mux.HandleFunc("POST /api/v1/aero/install/", h.Install)
+	mux.HandleFunc("POST /api/v1/aero/upgrade-all/", h.UpgradeAll)
 	mux.HandleFunc("POST /api/v1/aero/uninstall/", h.Uninstall)
 
 	mux.HandleFunc("GET /api/v1/aero/vps/{id}/endpoint/", h.GetEndpoint)

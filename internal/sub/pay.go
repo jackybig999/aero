@@ -1225,6 +1225,42 @@ func (p *AeroPayDB) ListStaleReceivedEvents(before time.Time, limit int) ([]stal
 	return out, rows.Err()
 }
 
+// attentionEvent 是需要管理员看一眼的支付事件。
+type attentionEvent struct{ Channel, EventID, OrderNo, Status string }
+
+// ListEventsNeedingAttention 返回 reviewSince 之后登记的转人工事件，和 staleBefore 之前登记、至今没处理完
+// 的事件。两类分开限量（各 limit 条，新的在前），人工事件积多了不会挤掉滞留的付款。
+func (p *AeroPayDB) ListEventsNeedingAttention(reviewSince, staleBefore time.Time, limit int) ([]attentionEvent, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var out []attentionEvent
+	for _, q := range []struct {
+		where string
+		args  []any
+	}{
+		{`status = ? AND created_at >= ?`, []any{paymentEventManualReview, reviewSince.Format(time.RFC3339)}},
+		{`status = 'received' AND created_at < ?`, []any{staleBefore.Format(time.RFC3339)}},
+	} {
+		rows, err := p.db.Query(`SELECT channel, event_id, order_no, status FROM payment_events WHERE `+q.where+` ORDER BY id DESC LIMIT ?`,
+			append(q.args, limit)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var e attentionEvent
+			if err := rows.Scan(&e.Channel, &e.EventID, &e.OrderNo, &e.Status); err != nil {
+				_ = rows.Close() // 已经在返回扫描错误
+				return nil, err
+			}
+			out = append(out, e)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // SetIncomeSubID 记录该订单开通/续期的订阅，退款时据此只吊销对应订阅。
 func (p *AeroPayDB) SetIncomeSubID(orderNo, subID string) error {
 	p.mu.Lock()

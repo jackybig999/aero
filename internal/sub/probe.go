@@ -224,22 +224,29 @@ func (s *VPSService) CFReady() bool {
 
 // Probe 经 C13 状态接口采集节点指标并保存（中台不登录节点）。未安装 edge 的主机没有指标。
 func (s *VPSService) Probe(ctx context.Context, id uint64) (*HostMetrics, error) {
+	met, latency, err := s.probeStatus(ctx, id)
+	if err != nil {
+		_ = s.store.UpdateMetrics(id, nil, false, err.Error(), latency)
+		return nil, err
+	}
+	_ = s.store.UpdateMetrics(id, met, true, "", latency)
+	return met, nil
+}
+
+// probeStatus 只查询、不写状态；latency 是毫秒。
+func (s *VPSService) probeStatus(ctx context.Context, id uint64) (*HostMetrics, int64, error) {
 	ep, err := s.endpointFor(id)
 	if err != nil {
-		_ = s.store.UpdateMetrics(id, nil, false, err.Error(), 0)
-		return nil, err
+		return nil, 0, err
 	}
 	start := time.Now()
 	var st edgeRemoteStatus
 	err = s.eps.call(ctx, &ep, http.MethodGet, "/admin/v1/status", nil, &st)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		_ = s.store.UpdateMetrics(id, nil, false, err.Error(), latency)
-		return nil, err
+		return nil, latency, err
 	}
-	met := hostMetricsFromStatus(&st, latency)
-	_ = s.store.UpdateMetrics(id, met, true, "", latency)
-	return met, nil
+	return hostMetricsFromStatus(&st, latency), latency, nil
 }
 
 // hostMetricsFromStatus 把 C13 状态换算为中台指标（UptimeSec 为 edge 运行时长）。
