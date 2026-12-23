@@ -28,7 +28,7 @@ import (
 //go:embed all:web
 var embeddedWebFS embed.FS
 
-const Version = "2.2.5"
+const Version = "2.3.0"
 
 // backupDir 是备份定时器写入的目录（deploy/aero-midctl 的 BACKUPS）。
 func backupDir() string {
