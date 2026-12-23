@@ -9,6 +9,10 @@
   ],
   "additionalProperties": false,
   "properties": {
+    "failover": {
+      "type": "boolean",
+      "description": "true：servers 是主备关系（首个为主节点），其域名同时是主链接取不到时的备用订阅地址（C5 §1.1）。"
+    },
     "version": {
       "const": "aero/3.0"
     },

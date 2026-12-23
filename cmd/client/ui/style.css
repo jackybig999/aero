@@ -135,6 +135,7 @@ button.ghost.btn-load { color: var(--mint); margin-left: auto; }
 .tag-sm.tag-off { background: var(--card-hover); color: var(--muted); }
 .badge-btn.badge-btn-lg { cursor: pointer; padding: 4px 8px; font-size: 11px; font-weight: 600; }
 .metric-item.metric-wide { width: 100%; justify-content: space-between; }
+.metric-item[hidden] { display: none; }
 .sub-picker-row { margin-top: 8px; }
 .sub-picker-hd { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
 

@@ -243,6 +243,7 @@ async function refreshStatus() {
     if ($('stSNI')) $('stSNI').textContent = st.sni || '—'
     if ($('stListen')) $('stListen').textContent = st.listen || DEFAULT_LISTEN
     paintListen(st)
+    paintPlan(st)
     effectiveMode = productMode(st.mode || 'tun')
     paintDegraded(st)
     let rtt = st.rtt_ms
@@ -278,6 +279,19 @@ async function refreshStatus() {
   } catch {
     if (!busy) setState('off', t('ready'))
   }
+}
+
+// 到期日与流量来自订阅（流量上限为 0 表示不限）；订阅没给就不显示这一项
+function paintPlan(st) {
+  const item = $('planItem')
+  if (!item) return
+  item.hidden = !st.expire_at && !st.traffic_limit
+  if (item.hidden) return
+  const parts = []
+  if (st.expire_at) parts.push(t('planExpire', { date: new Date(st.expire_at * 1000).toLocaleDateString(lang) }))
+  const gb = (n) => ((n || 0) / 1073741824).toFixed(1)
+  parts.push(st.traffic_limit ? gb(st.traffic_used) + ' / ' + gb(st.traffic_limit) + ' GB' : t('planUnlimited'))
+  $('stPlan').textContent = parts.join(' · ')
 }
 
 // 本地常驻端口徽章：显示引擎真实监听的地址；没在监听（端口被占用/被系统禁止）时明确提示，而不是仍显示一个不可用的端口

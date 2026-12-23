@@ -180,19 +180,22 @@ type Optimization struct {
 
 // Subscription 瘦客户端专属订阅结构 (aero/3.0)
 type Subscription struct {
-	Version           string         `json:"version" yaml:"ver"`
-	UserID            string         `json:"userId,omitempty" yaml:"user_id"`
-	Slug              string         `json:"slug,omitempty" yaml:"slug"`
-	SubTicketSeed     string         `json:"subTicketSeed,omitempty" yaml:"sub_ticket_seed"`
-	ProtocolPriority  []string       `json:"protocolPriority,omitempty" yaml:"protocol_priority"`
-	ExpireAt          int64          `json:"expireAt,omitempty" yaml:"expire_at"`
-	TrafficLimitBytes int64          `json:"trafficLimitBytes,omitempty" yaml:"traffic_limit_bytes"`
-	TrafficUsedBytes  int64          `json:"trafficUsedBytes,omitempty" yaml:"traffic_used_bytes"`
-	SwitchStatus      string         `json:"switchStatus,omitempty" yaml:"switch_status"`
-	Signature         string         `json:"signature,omitempty" yaml:"sig"` // 已废弃（C5 §5）：读取但忽略
-	Servers           []ServerConfig `json:"servers" yaml:"nodes"`
-	CreatedAt         int64          `json:"createdAt,omitempty" yaml:"created_at"`
-	Opt               Optimization   `json:"optimization,omitempty" yaml:"optimization"`
+	Version           string   `json:"version" yaml:"ver"`
+	UserID            string   `json:"userId,omitempty" yaml:"user_id"`
+	Slug              string   `json:"slug,omitempty" yaml:"slug"`
+	SubTicketSeed     string   `json:"subTicketSeed,omitempty" yaml:"sub_ticket_seed"`
+	ProtocolPriority  []string `json:"protocolPriority,omitempty" yaml:"protocol_priority"`
+	ExpireAt          int64    `json:"expireAt,omitempty" yaml:"expire_at"`
+	TrafficLimitBytes int64    `json:"trafficLimitBytes,omitempty" yaml:"traffic_limit_bytes"`
+	TrafficUsedBytes  int64    `json:"trafficUsedBytes,omitempty" yaml:"traffic_used_bytes"`
+	SwitchStatus      string   `json:"switchStatus,omitempty" yaml:"switch_status"`
+	// Failover 为真表示 servers 是主备关系（首个为主节点，其余只在主节点不可用时用），
+	// 其域名同时是主链接取不到时的备用订阅地址（C5 §1.1，ADR-0035）。
+	Failover  bool           `json:"failover,omitempty" yaml:"failover"`
+	Signature string         `json:"signature,omitempty" yaml:"sig"` // 已废弃（C5 §5）：读取但忽略
+	Servers   []ServerConfig `json:"servers" yaml:"nodes"`
+	CreatedAt int64          `json:"createdAt,omitempty" yaml:"created_at"`
+	Opt       Optimization   `json:"optimization,omitempty" yaml:"optimization"`
 
 	// FromCache 为 true 表示本次拉取失败，结果取自本地缓存（上一次成功拉取的订阅）。
 	// 启动时可以用它连上节点；token 刷新与 401 刷新必须把它视为“拉取失败”（缓存里的 token 不是新签发的）。
@@ -408,6 +411,9 @@ type Applied struct {
 	IPs           map[string]string
 	AltPorts      map[string][]int
 	FromCache     bool // 订阅来自本地缓存而非本次成功拉取（见 Subscription.FromCache）
+	Failover      bool // 见 Subscription.Failover
+
+	ExpireAt, TrafficLimitBytes, TrafficUsedBytes int64 // 只用于显示
 }
 
 // ApplySubscription 将订阅转为拨号参数
@@ -425,6 +431,8 @@ func ApplySubscription(s *Subscription) (*Applied, error) {
 		IPs:        make(map[string]string),
 		AltPorts:   make(map[string][]int),
 		FromCache:  s.FromCache,
+		Failover:   s.Failover,
+		ExpireAt:   s.ExpireAt, TrafficLimitBytes: s.TrafficLimitBytes, TrafficUsedBytes: s.TrafficUsedBytes,
 	}
 	var addrs []string
 	var validServers []ServerConfig
@@ -736,93 +744,36 @@ func FetchSubscription(ctx context.Context, rawURL string, opt SubFetchOptions) 
 	isZeroPort := parseErr == nil && (u.Port() == "" || u.Port() == "443" || u.Port() == "80") && strings.HasPrefix(u.Path, "/sub/")
 
 	if isZeroPort {
-		hostOnly := u.Hostname()
-		scheme := u.Scheme
-		if scheme == "" {
-			scheme = "https"
-		}
-		t0 := time.Now()
-
-		// 1. 检查内存端口缓存：若之前已成功探测出非标工作端口，优先走缓存快照
-		if cachedPort, ok := GetCachedSubPort(hostOnly); ok && cachedPort > 0 && cachedPort != 443 && cachedPort != 80 {
-			cachedURL := fmt.Sprintf("%s://%s:%d%s", scheme, hostOnly, cachedPort, u.RequestURI())
-			cachedTimeout := 2500 * time.Millisecond
-			if opt.Timeout > 0 && opt.Timeout < cachedTimeout {
-				cachedTimeout = opt.Timeout
-			}
-			cachedCtx, cachedCancel := context.WithTimeout(ctx, cachedTimeout)
-			cSub, cBody, cErr := fetchSingleSubURL(cachedCtx, cachedURL, opt)
-			cachedCancel()
-			if cErr == nil && cSub != nil && len(cSub.Servers) > 0 {
-				SaveLastBody(rawURL, cBody)
-				log.Printf("[SUB] fetched via cached port %d in %v", cachedPort, time.Since(t0).Round(time.Millisecond))
-				return cSub, nil
-			}
-			log.Printf("[SUB] cached port %d failed after %v (%s), probing again", cachedPort, time.Since(t0).Round(time.Millisecond), subErrKind(cErr))
-			// 缓存端口失效（可能服务端换端口），剔除该缓存项并继续正常探测
-			SetCachedSubPort(hostOnly, 0)
-		}
-
-		// 2. 主通道 443 探针：紧缩超时为 2.5s（或 opt.Timeout 较小值），防止在防火墙黑洞下死等 15s
-		primaryTimeout := 2500 * time.Millisecond
-		if opt.Timeout > 0 && opt.Timeout < primaryTimeout {
-			primaryTimeout = opt.Timeout
-		}
-		primaryCtx, primaryCancel := context.WithTimeout(ctx, primaryTimeout)
-		tPrimary := time.Now()
-		sub, body, err := fetchSingleSubURL(primaryCtx, rawURL, opt)
-		primaryCancel()
-
-		if err == nil && sub != nil && len(sub.Servers) > 0 {
-			SetCachedSubPort(hostOnly, 443)
+		sub, body, err := fetchFromNode(ctx, u, rawURL, opt)
+		if err == nil {
 			SaveLastBody(rawURL, body)
-			log.Printf("[SUB] primary 443 ok in %v", time.Since(tPrimary).Round(time.Millisecond))
 			return sub, nil
 		}
-		// 主端口明确回 403：订阅已被吊销或超额（与显式端口分支一致）。清理缓存并直接返回，
-		// 不再跑端口阶梯，也不回落缓存。404 不在这里短路：443 可能被别的服务占用（端口阶梯正是为此而设，
-		// ADR-0005），其 404 不代表订阅被删；改在阶梯也失败之后判定（见下面第 4 步）。
-		if err != nil && strings.Contains(err.Error(), "HTTP 403") {
-			log.Printf("[SUB] primary 443 answered %s: subscription revoked or expired", subErrKind(err))
+		// 403（到期或超额）对账户的所有节点都成立，不试备用。
+		denied := strings.Contains(err.Error(), "HTTP 403")
+		if !denied {
+			backup, backupBody, unreachable, berr := fetchFromBackups(ctx, u, rawURL, opt)
+			switch {
+			case backup != nil:
+				SaveLastBody(rawURL, backupBody)
+				return backup, nil
+			case berr != nil:
+				err, denied = berr, true
+			default:
+				// 404：用户已删除，按吊销处理。但主节点可能只是换掉了，备用节点还连不上时不能下结论。
+				denied = strings.Contains(err.Error(), "HTTP 404") && !unreachable
+			}
+		}
+		if denied {
 			ClearLastBody(rawURL)
 			return nil, fmt.Errorf("subscription revoked or expired: %w", err)
 		}
-		log.Printf("[SUB] primary 443 failed after %v (%s), trying candidate ports", time.Since(tPrimary).Round(time.Millisecond), subErrKind(err))
-
-		// 3. 主端口 443 遇阻，启动 RFC 8305 阶梯并发探测 StandardCandidatePorts
-		tLadder := time.Now()
-		altSub, altBody, winPort, ladderErr := probeCandidatePortsLadder(ctx, scheme, hostOnly, u.RequestURI(), opt)
-		if ladderErr == nil && altSub != nil && len(altSub.Servers) > 0 {
-			SetCachedSubPort(hostOnly, winPort)
-			SaveLastBody(rawURL, altBody)
-			log.Printf("[SUB] candidate port %d ok in %v (total %v)", winPort, time.Since(tLadder).Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
-			return altSub, nil
-		}
-		log.Printf("[SUB] candidate ports failed after %v (%s), total %v", time.Since(tLadder).Round(time.Millisecond), subErrKind(ladderErr), time.Since(t0).Round(time.Millisecond))
-
-		// 4. 判定致命状态：403 明确拒绝（到期或超额）清理缓存；
-		// 443 回 404 且阶梯上也没有任何端口给出订阅：用户已被删除，同样按吊销处理，不得回落到缓存继续使用。
-		if err != nil && (strings.Contains(err.Error(), "HTTP 403") || strings.Contains(err.Error(), "HTTP 404")) {
-			ClearLastBody(rawURL)
-			return nil, fmt.Errorf("subscription revoked or expired: %w", err)
-		}
-		if ladderErr != nil && strings.Contains(ladderErr.Error(), "HTTP 403") {
-			ClearLastBody(rawURL)
-			return nil, fmt.Errorf("subscription revoked or expired: %w", ladderErr)
-		}
-
-		// 5. 尝试离线缓存兜底
 		if !opt.DisableCache {
-			if lastSub := cachedSubscription(rawURL, ladderErr); lastSub != nil {
-				log.Printf("[SUB] network fetch failed, using the offline cached subscription (total %v)", time.Since(t0).Round(time.Millisecond))
+			if lastSub := cachedSubscription(rawURL, err); lastSub != nil {
 				return lastSub, nil
 			}
 		}
-
-		if ladderErr != nil {
-			return nil, ladderErr
-		}
-		return nil, fmt.Errorf("fetch subscription failed on 443 and all candidate ports: %w", err)
+		return nil, err
 	}
 
 	// 显式非标端口订阅 URL：直接单目标请求，不触发阶梯并发探测
@@ -837,8 +788,7 @@ func FetchSubscription(ctx context.Context, rawURL string, opt SubFetchOptions) 
 		return nil, fmt.Errorf("subscription revoked or expired: %w", err)
 	}
 
-	// 不做“故障漂移”（用缓存订阅里其他节点地址重取订阅）：会把含订阅标识的路径发给别的主机；
-	// 多节点取订阅留待中台与节点数据对齐时再设计（2026-12-03 用户裁决，契约 C5 §1.1）。
+	// 带端口的地址不做备用节点重取（中台下发的链接不带端口，C5 §1.1）。
 	if !opt.DisableCache {
 		if lastSub := cachedSubscription(rawURL, err); lastSub != nil {
 			return lastSub, nil
@@ -846,6 +796,113 @@ func FetchSubscription(ctx context.Context, rawURL string, opt SubFetchOptions) 
 	}
 
 	return nil, fmt.Errorf("fetch subscription (all sources failed): %w", err)
+}
+
+// fetchFromNode 从一台节点取订阅：记住的端口 → 443 → 候选端口阶梯（ADR-0005）。u 是无端口的订阅地址。
+// 节点明确拒绝时，返回的错误带 "HTTP 403"（到期或超额）或 "HTTP 404"（没有这个订阅，只认 443 的回答：
+// 候选端口上的 404 可能来自别的服务）。其他失败的错误一律不带这两个字样。不读写订阅缓存。
+func fetchFromNode(ctx context.Context, u *url.URL, rawURL string, opt SubFetchOptions) (*Subscription, []byte, error) {
+	hostOnly := u.Hostname()
+	scheme := u.Scheme
+	t0 := time.Now()
+
+	// 1. 检查内存端口缓存：若之前已成功探测出非标工作端口，优先走缓存快照
+	if cachedPort, ok := GetCachedSubPort(hostOnly); ok && cachedPort > 0 && cachedPort != 443 && cachedPort != 80 {
+		cachedURL := fmt.Sprintf("%s://%s:%d%s", scheme, hostOnly, cachedPort, u.RequestURI())
+		cachedTimeout := 2500 * time.Millisecond
+		if opt.Timeout > 0 && opt.Timeout < cachedTimeout {
+			cachedTimeout = opt.Timeout
+		}
+		cachedCtx, cachedCancel := context.WithTimeout(ctx, cachedTimeout)
+		cSub, cBody, cErr := fetchSingleSubURL(cachedCtx, cachedURL, opt)
+		cachedCancel()
+		if cErr == nil && cSub != nil && len(cSub.Servers) > 0 {
+			log.Printf("[SUB] fetched via cached port %d in %v", cachedPort, time.Since(t0).Round(time.Millisecond))
+			return cSub, cBody, nil
+		}
+		log.Printf("[SUB] cached port %d failed after %v (%s), probing again", cachedPort, time.Since(t0).Round(time.Millisecond), subErrKind(cErr))
+		// 缓存端口失效（可能服务端换端口），剔除该缓存项并继续正常探测
+		SetCachedSubPort(hostOnly, 0)
+	}
+
+	// 2. 主通道 443 探针：紧缩超时为 2.5s（或 opt.Timeout 较小值），防止在防火墙黑洞下死等 15s
+	primaryTimeout := 2500 * time.Millisecond
+	if opt.Timeout > 0 && opt.Timeout < primaryTimeout {
+		primaryTimeout = opt.Timeout
+	}
+	primaryCtx, primaryCancel := context.WithTimeout(ctx, primaryTimeout)
+	tPrimary := time.Now()
+	sub, body, err := fetchSingleSubURL(primaryCtx, rawURL, opt)
+	primaryCancel()
+
+	if err == nil && sub != nil && len(sub.Servers) > 0 {
+		SetCachedSubPort(hostOnly, 443)
+		log.Printf("[SUB] primary 443 ok in %v", time.Since(tPrimary).Round(time.Millisecond))
+		return sub, body, nil
+	}
+	// 主端口明确回 403：订阅已被吊销或超额（与显式端口分支一致），不再跑端口阶梯。404 不在这里短路：
+	// 443 可能被别的服务占用（端口阶梯正是为此而设，ADR-0005），其 404 不代表订阅被删。
+	if err != nil && strings.Contains(err.Error(), "HTTP 403") {
+		log.Printf("[SUB] primary 443 answered %s: subscription revoked or expired", subErrKind(err))
+		return nil, nil, err
+	}
+	log.Printf("[SUB] primary 443 failed after %v (%s), trying candidate ports", time.Since(tPrimary).Round(time.Millisecond), subErrKind(err))
+
+	// 3. 主端口 443 遇阻，启动 RFC 8305 阶梯并发探测 StandardCandidatePorts
+	tLadder := time.Now()
+	altSub, altBody, winPort, ladderErr := probeCandidatePortsLadder(ctx, scheme, hostOnly, u.RequestURI(), opt)
+	if ladderErr == nil && altSub != nil && len(altSub.Servers) > 0 {
+		SetCachedSubPort(hostOnly, winPort)
+		log.Printf("[SUB] candidate port %d ok in %v (total %v)", winPort, time.Since(tLadder).Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
+		return altSub, altBody, nil
+	}
+	log.Printf("[SUB] candidate ports failed after %v (%s), total %v", time.Since(tLadder).Round(time.Millisecond), subErrKind(ladderErr), time.Since(t0).Round(time.Millisecond))
+
+	switch {
+	case ladderErr != nil && strings.Contains(ladderErr.Error(), "HTTP 403"):
+		return nil, nil, ladderErr
+	case err != nil && strings.Contains(err.Error(), "HTTP 404"):
+		return nil, nil, err
+	case ladderErr != nil && !strings.Contains(ladderErr.Error(), "HTTP 404"):
+		return nil, nil, ladderErr
+	case ladderErr != nil:
+		return nil, nil, errors.New("subscription not served on 443 or any candidate port")
+	}
+	return nil, nil, fmt.Errorf("fetch subscription failed on 443 and all candidate ports: %w", err)
+}
+
+// fetchFromBackups 在主链接取不到时，向上次订阅声明的备用节点取同一订阅（ADR-0035 备用规则 4、5）。
+// 只认缓存里 failover 订阅列出的域名，应答也必须是 failover 订阅；保存的订阅地址不变。
+// 返回的 denied 是备用节点的 403；unreachable 表示有备用节点没给出结论。
+func fetchFromBackups(ctx context.Context, u *url.URL, rawURL string, opt SubFetchOptions) (sub *Subscription, body []byte, unreachable bool, denied error) {
+	last, err := ParseSubscriptionBytes(LoadLastBody(rawURL))
+	if err != nil || !last.Failover {
+		return nil, nil, false, nil
+	}
+	tried := map[string]bool{strings.ToLower(u.Hostname()): true}
+	for _, srv := range last.Servers {
+		host := srv.Address
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(host)
+		if host == "" || tried[host] || net.ParseIP(host) != nil {
+			continue
+		}
+		tried[host] = true
+		backup := &url.URL{Scheme: "https", Host: host, Path: u.Path, RawPath: u.RawPath}
+		s, b, err := fetchFromNode(ctx, backup, backup.String(), opt)
+		switch {
+		case err == nil && s.Failover:
+			log.Printf("[SUB] the main link failed; refreshed from a backup node")
+			return s, b, false, nil
+		case err != nil && strings.Contains(err.Error(), "HTTP 403"):
+			return nil, nil, false, err
+		case err == nil || !strings.Contains(err.Error(), "HTTP 404"):
+			unreachable = true
+		}
+	}
+	return nil, nil, unreachable, nil
 }
 
 // cachedSubscription 拉取失败后的离线兜底：读取该订阅 URL 自己的缓存，成功时返回带 FromCache 标记的订阅。

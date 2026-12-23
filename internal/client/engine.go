@@ -94,7 +94,11 @@ type AppState struct {
 	ActualPort  int    `json:"actual_port,omitempty"`
 	SubURL      string `json:"sub_url,omitempty"`
 	NodesCount  int    `json:"nodes_count"`
-	Version     string `json:"version"`
+	// 订阅给出的到期时间与流量，只用于显示；流量上限 0 = 不限。
+	ExpireAt     int64  `json:"expire_at,omitempty"`
+	TrafficLimit int64  `json:"traffic_limit,omitempty"`
+	TrafficUsed  int64  `json:"traffic_used,omitempty"`
+	Version      string `json:"version"`
 
 	Node         string `json:"node,omitempty"`
 	SNI          string `json:"sni,omitempty"`
@@ -589,7 +593,8 @@ func (e *Engine) Apply(applied *Applied) error {
 	}
 
 	defer e.kickTokenRefresh()
-	if cur, ok := findActiveServer(applied, e.activeAddr); ok {
+	// 主备订阅在未连接时总是从主节点开始；已连接时留在当前节点，由哨兵连通主节点后切回。
+	if cur, ok := findActiveServer(applied, e.activeAddr); ok && (!applied.Failover || e.state.Load() != stateStopped) {
 		e.refreshActiveNodeLocked(applied, cur)
 		return nil
 	}
@@ -705,6 +710,17 @@ func (e *Engine) refreshActiveNodeLocked(applied *Applied, srv ServerConfig) {
 	}
 }
 
+// pickReachableNode：主备订阅下，启动时当前节点连不上就换到可达的节点。ctx 是本次启动的取消域。
+func (e *Engine) pickReachableNode(ctx context.Context) {
+	e.mu.RLock()
+	sentinel := e.sentinel
+	failover := e.appliedSub != nil && e.appliedSub.Failover && len(e.appliedSub.Servers) > 1
+	e.mu.RUnlock()
+	if failover && sentinel != nil && !sentinel.isCurrentNodeHealthy(ctx) {
+		sentinel.failover(ctx) // 全都连不上时保持原节点，由启动流程报错
+	}
+}
+
 // errRefreshSkipped：后台刷新没有落地（见 applyFetched）。合并进这次拉取的前台导入要自己重做一次。
 var errRefreshSkipped = errors.New("background subscription refresh not applied")
 
@@ -735,7 +751,11 @@ func (e *Engine) loadAndApplySubscription(src string, background bool) (*Applied
 		if ispRes != nil && ispRes.BestISP != "" {
 			bestISP = ispRes.BestISP
 		}
-		sortServersByISP(applied.Servers, bestISP)
+		if applied.Failover {
+			e.resolveNodeIPs(applied) // 主备顺序不按运营商重排
+		} else {
+			sortServersByISP(applied.Servers, bestISP)
+		}
 
 		if err := e.applyFetched(src, bestISP, applied, background); err != nil {
 			return nil, err
@@ -786,6 +806,9 @@ func (e *Engine) applyFetched(src, isp string, applied *Applied, background bool
 	if err := e.Apply(applied); err != nil {
 		return err
 	}
+	if applied.Failover {
+		go e.refreshTunRoutes() // 备用节点的直连路由要在主节点故障前就位
+	}
 	e.mu.Lock()
 	e.subAppliedAt = time.Now()
 	e.subAppliedFromCache = applied.FromCache
@@ -820,10 +843,40 @@ func (e *Engine) ReuseAppliedSubscription(src string, maxAge time.Duration) (nod
 	return len(applied.Servers), true
 }
 
-// SwitchActiveNode 切换激活节点
+// resolveNodeIPs 给没带 IPv4 的节点解析出地址：TUN 直连路由按 IP 建立，节点代发的订阅里别的节点只有域名。
+func (e *Engine) resolveNodeIPs(applied *Applied) {
+	resolve := e.resolveIPv4
+	if resolve == nil {
+		resolve = resolvePhysicalIPv4
+	}
+	for i := range applied.Servers {
+		srv := &applied.Servers[i]
+		if srv.IP != "" {
+			continue
+		}
+		host, _, err := net.SplitHostPort(srv.Address)
+		if err != nil {
+			continue
+		}
+		if ip, err := resolve(host); err == nil && ip != nil {
+			srv.IP = ip.String()
+			applied.IPs[srv.Address] = srv.IP
+		}
+	}
+}
+
+// errStandbyOnly：备用节点只在主节点不可用时自动使用，不能手动切换过去。
+var errStandbyOnly = errors.New("备用节点只在主节点不可用时自动使用")
+
+// SwitchActiveNode 是界面的手动切换节点。
 // 核心规则：仅比对 host:port（相同则短路返回，严禁 Reset()）
 func (e *Engine) SwitchActiveNode(addr string) error {
 	e.mu.Lock()
+	if sub := e.appliedSub; sub != nil && sub.Failover && echOverrideKey(addr) != echOverrideKey(sub.Servers[0].Address) &&
+		echOverrideKey(addr) != echOverrideKey(e.activeAddr) {
+		e.mu.Unlock()
+		return errStandbyOnly
+	}
 	return e.switchToNodeAndUnlock(addr)
 }
 
@@ -1178,6 +1231,7 @@ func (e *Engine) startLocked(ticket uint64) error {
 	e.degraded.Store(false)
 	e.degradedReason.Store(nil)
 
+	e.pickReachableNode(startCtx)
 	e.mu.RLock()
 	activeAddr := e.activeAddr
 	activeToken := e.activeToken
@@ -1774,8 +1828,10 @@ func (e *Engine) GetState() AppState {
 	defer e.mu.RUnlock()
 
 	nodesCount := 0
-	if e.appliedSub != nil {
-		nodesCount = len(e.appliedSub.Servers)
+	var expireAt, trafficLimit, trafficUsed int64
+	if a := e.appliedSub; a != nil {
+		nodesCount = len(a.Servers)
+		expireAt, trafficLimit, trafficUsed = a.ExpireAt, a.TrafficLimitBytes, a.TrafficUsedBytes
 	}
 
 	var rttMs int64
@@ -1839,6 +1895,9 @@ func (e *Engine) GetState() AppState {
 		ActualPort:   actualPort,
 		SubURL:       subURL,
 		NodesCount:   nodesCount,
+		ExpireAt:     expireAt,
+		TrafficLimit: trafficLimit,
+		TrafficUsed:  trafficUsed,
 		Version:      ClientVersion,
 		Node:         e.activeAddr,
 		SNI:          e.activeSNI,
@@ -2704,7 +2763,7 @@ func (e *Engine) GetNodes() []NodeInfo {
 		return nil
 	}
 	res := make([]NodeInfo, 0, len(e.appliedSub.Servers))
-	for _, s := range e.appliedSub.Servers {
+	for i, s := range e.appliedSub.Servers {
 		name := s.Address
 		if s.Name != "" {
 			name = s.Name
@@ -2717,6 +2776,9 @@ func (e *Engine) GetNodes() []NodeInfo {
 		}
 		warp := s.WarpActive || strings.Contains(strings.ToUpper(s.Name), "WARP") || strings.Contains(strings.ToLower(s.LineType), "warp")
 		badges := RenderNodeBadgesSlice(country, s.PurityScore, s.AIBlocked, warp)
+		if e.appliedSub.Failover && i > 0 {
+			badges = append(badges, "备用")
+		}
 
 		info := NodeInfo{
 			ID:          s.Address,

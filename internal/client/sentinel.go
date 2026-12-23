@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"sync"
@@ -43,6 +44,14 @@ type nodeSentinel struct {
 	// pingFn 在现有数据会话上做一次往返；suspectInterval 是探活失败后的复查间隔。
 	pingFn          func(ctx context.Context, addr string) (rtt time.Duration, known bool, err error)
 	suspectInterval time.Duration
+
+	// 切回主节点的状态（failoverMu 保护）。failbackEvery 是基础间隔；failbackWait 是当前间隔，
+	// 主节点拨不通或刚切回就又掉线时翻倍；primaryProbed 是上次拨主节点（或发现切到备用）的时间。
+	failbackEvery time.Duration
+	failbackWait  time.Duration
+	primaryProbed time.Time
+	switchedBack  time.Time
+	primaryOK     int
 }
 
 const (
@@ -71,6 +80,7 @@ func newNodeSentinel(e *Engine) *nodeSentinel {
 		dialFn:           Dial,
 		pingFn:           e.pingSession,
 		suspectInterval:  sentinelSuspectInterval,
+		failbackEvery:    time.Minute,
 	}
 }
 
@@ -160,6 +170,7 @@ func (s *nodeSentinel) check(ctx context.Context) bool {
 		s.backoffIdx = 0
 		s.mu.Unlock()
 		s.clearUnreachable()
+		s.failback(ctx)
 		return true
 	}
 
@@ -383,105 +394,172 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 		return false
 	}
 
-	dial := s.dialFn
-	if dial == nil {
-		dial = Dial
-	}
-
-	// 无锁探测各候选节点
+	// 无锁探测各候选节点（主备订阅按顺序，主节点优先）
 	for i, srv := range servers {
 		if srv.Address == "" || srv.Address == currentAddr || s.engine.nodeUnavailable(srv.Address) {
 			continue
 		}
-
 		if ctx.Err() != nil {
 			return false
 		}
-
-		candHost, candPortStr, err := net.SplitHostPort(srv.Address)
-		if err != nil {
-			candHost = srv.Address
-			candPortStr = "443"
-		}
-		candPort := 443
-		if p, perr := strconv.Atoi(candPortStr); perr == nil && p > 0 {
-			candPort = p
-		}
-
-		var candIP net.IP
-		if srv.IP != "" {
-			if parsed := net.ParseIP(srv.IP); parsed != nil {
-				candIP = parsed.To4()
-			}
-		}
-		if candIP == nil {
-			candIP, _ = resolvePhysicalIPv4(candHost)
-		}
-		if candIP == nil {
+		targetAddr, ok := s.probeServer(ctx, sub, srv, echs[i])
+		if !ok {
 			continue
 		}
-
-		cfg := DefaultTransportConfig(srv.Address, srv.SNI)
-		cfg.ECHConfigList = echs[i]
-		cfg.RemoteUDPAddr = &net.UDPAddr{IP: candIP, Port: candPort}
-		if len(srv.AltPorts) > 0 {
-			cfg.AltPorts = srv.AltPorts
+		// 首个可达节点：订阅和活动节点在探测期间没变过才切换
+		switchErr := s.engine.switchActiveNodeIfCurrent(targetAddr, sub, gen)
+		if errors.Is(switchErr, errNodeSwitchSuperseded) {
+			return true // 按新状态重新探活
 		}
-
-		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		client, err := dial(probeCtx, cfg)
-		cancel()
-
-		if err == nil && client != nil {
-			targetAddr := srv.Address
-			if actualPort := client.ActualPort(); actualPort > 0 && actualPort != candPort {
-				targetAddr = net.JoinHostPort(candHost, strconv.Itoa(actualPort))
-				s.engine.mu.Lock()
-				if s.engine.appliedSub != nil && s.engine.appliedSub == sub {
-					if s.engine.appliedSub.IPs != nil {
-						s.engine.appliedSub.IPs[targetAddr] = candIP.String()
-					}
-					if s.engine.appliedSub.Tokens != nil {
-						s.engine.appliedSub.Tokens[targetAddr] = srv.Token
-					}
-					if s.engine.appliedSub.SNIs != nil {
-						s.engine.appliedSub.SNIs[targetAddr] = srv.SNI
-					}
-					if s.engine.appliedSub.ECHConfigs != nil && len(echs[i]) > 0 {
-						s.engine.appliedSub.ECHConfigs[targetAddr] = echs[i] // 别处按完整地址查，漏写会退成明文 SNI
-					}
-					if s.engine.appliedSub.AltPorts != nil && len(srv.AltPorts) > 0 {
-						s.engine.appliedSub.AltPorts[targetAddr] = portsAfterHop(candPort, srv.AltPorts, actualPort)
-					}
-					for i := range s.engine.appliedSub.Servers {
-						if s.engine.appliedSub.Servers[i].Address == srv.Address {
-							s.engine.appliedSub.Servers[i].AltPorts = portsAfterHop(candPort, srv.AltPorts, actualPort)
-							s.engine.appliedSub.Servers[i].Address = targetAddr
-							break
-						}
-					}
-				}
-				s.engine.mu.Unlock()
-			}
-			_ = client.Close()
-			// 首个可达节点：订阅和活动节点在探测期间没变过才切换
-			switchErr := s.engine.switchActiveNodeIfCurrent(targetAddr, sub, gen)
-			if errors.Is(switchErr, errNodeSwitchSuperseded) {
-				return true // 按新状态重新探活
-			}
-			if switchErr == nil {
-				s.mu.Lock()
-				s.failureCount = 0
-				s.backoffIdx = 0
-				s.mu.Unlock()
-				log.Printf("[SENTINEL] failover: successfully switched from %s to %s", currentAddr, srv.Address)
-				return true
-			}
+		if switchErr == nil {
+			s.mu.Lock()
+			s.failureCount = 0
+			s.backoffIdx = 0
+			s.mu.Unlock()
+			log.Printf("[SENTINEL] failover: successfully switched from %s to %s", currentAddr, srv.Address)
+			return true
 		}
 	}
 
 	s.enterBackoff()
 	return false
+}
+
+// probeServer 拨一次候选节点。通了返回应使用的地址（端口跳变时记回订阅 sub）。
+func (s *nodeSentinel) probeServer(ctx context.Context, sub *Applied, srv ServerConfig, ech []byte) (string, bool) {
+	candHost, candPortStr, err := net.SplitHostPort(srv.Address)
+	if err != nil {
+		candHost = srv.Address
+		candPortStr = "443"
+	}
+	candPort := 443
+	if p, perr := strconv.Atoi(candPortStr); perr == nil && p > 0 {
+		candPort = p
+	}
+
+	var candIP net.IP
+	if srv.IP != "" {
+		if parsed := net.ParseIP(srv.IP); parsed != nil {
+			candIP = parsed.To4()
+		}
+	}
+	if candIP == nil {
+		candIP, _ = resolvePhysicalIPv4(candHost)
+	}
+	if candIP == nil {
+		return "", false
+	}
+
+	cfg := DefaultTransportConfig(srv.Address, srv.SNI)
+	cfg.ECHConfigList = ech
+	cfg.RemoteUDPAddr = &net.UDPAddr{IP: candIP, Port: candPort}
+	if len(srv.AltPorts) > 0 {
+		cfg.AltPorts = srv.AltPorts
+	}
+
+	dial := s.dialFn
+	if dial == nil {
+		dial = Dial
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	client, err := dial(probeCtx, cfg)
+	cancel()
+	if err != nil || client == nil {
+		return "", false
+	}
+	defer func() { _ = client.Close() }()
+
+	actualPort := client.ActualPort()
+	if actualPort <= 0 || actualPort == candPort {
+		return srv.Address, true
+	}
+	targetAddr := net.JoinHostPort(candHost, strconv.Itoa(actualPort))
+	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
+	if s.engine.appliedSub != nil && s.engine.appliedSub == sub {
+		if sub.IPs != nil {
+			sub.IPs[targetAddr] = candIP.String()
+		}
+		if sub.Tokens != nil {
+			sub.Tokens[targetAddr] = srv.Token
+		}
+		if sub.SNIs != nil {
+			sub.SNIs[targetAddr] = srv.SNI
+		}
+		if sub.ECHConfigs != nil && len(ech) > 0 {
+			sub.ECHConfigs[targetAddr] = ech // 别处按完整地址查，漏写会退成明文 SNI
+		}
+		if sub.AltPorts != nil && len(srv.AltPorts) > 0 {
+			sub.AltPorts[targetAddr] = portsAfterHop(candPort, srv.AltPorts, actualPort)
+		}
+		for i := range sub.Servers {
+			if sub.Servers[i].Address == srv.Address {
+				sub.Servers[i].AltPorts = portsAfterHop(candPort, srv.AltPorts, actualPort)
+				sub.Servers[i].Address = targetAddr
+				break
+			}
+		}
+	}
+	return targetAddr, true
+}
+
+// failbackMaxFactor 是拨主节点的间隔相对基础间隔的上限（默认 1 分钟 → 16 分钟）。
+const failbackMaxFactor = 16
+
+// failback：主备订阅下正用着备用节点时，定时拨主节点；连续两次连通后切回（旧会话随切换排空关闭）。
+// 主节点多半是被封了：间隔带抖动、逐次拉长，避免固定节律地拨它成为特征，也避免来回切。
+func (s *nodeSentinel) failback(ctx context.Context) {
+	s.failoverMu.Lock()
+	defer s.failoverMu.Unlock()
+
+	s.engine.mu.RLock()
+	sub, gen := s.engine.appliedSub, s.engine.nodeGen
+	var primary ServerConfig
+	var ech []byte
+	onStandby := false
+	if sub != nil && sub.Failover && len(sub.Servers) > 1 {
+		primary = sub.Servers[0]
+		ech = echForAddr(sub.ECHConfigs, primary.Address)
+		onStandby = echOverrideKey(s.engine.activeAddr) != echOverrideKey(primary.Address)
+	}
+	s.engine.mu.RUnlock()
+
+	maxWait := s.failbackEvery * failbackMaxFactor
+	if !onStandby || s.engine.nodeUnavailable(primary.Address) {
+		s.primaryOK, s.primaryProbed = 0, time.Time{}
+		if time.Since(s.switchedBack) > maxWait {
+			s.failbackWait = s.failbackEvery // 在主节点上稳定够久了
+		}
+		return
+	}
+	if s.primaryProbed.IsZero() {
+		s.primaryProbed = time.Now() // 刚切到备用：先等一个间隔
+		return
+	}
+	wait := max(s.failbackWait, s.failbackEvery)
+	if s.primaryOK > 0 {
+		wait = s.failbackEvery // 第一次已连通：确认用的第二次不必再等长间隔
+	}
+	if wait >= 4 {
+		wait += rand.N(wait / 4)
+	}
+	if time.Since(s.primaryProbed) < wait {
+		return
+	}
+	s.primaryProbed = time.Now()
+	longer := min(max(s.failbackWait, s.failbackEvery)*2, maxWait)
+	target, ok := s.probeServer(ctx, sub, primary, ech)
+	if !ok {
+		s.primaryOK, s.failbackWait = 0, longer
+		return
+	}
+	if s.primaryOK++; s.primaryOK < 2 {
+		return
+	}
+	if err := s.engine.switchActiveNodeIfCurrent(target, sub, gen); err == nil {
+		log.Printf("[SENTINEL] primary node is back; switched to %s", target)
+		s.primaryOK, s.failbackWait, s.switchedBack = 0, longer, time.Now()
+	}
 }
 
 func (s *nodeSentinel) enterBackoff() {
