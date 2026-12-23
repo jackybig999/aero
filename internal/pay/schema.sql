@@ -45,7 +45,7 @@ CREATE TABLE orders (                   -- 订单唯一一份；套餐条款按�
   plan_code TEXT NOT NULL REFERENCES plans(plan_code),
   months INTEGER NOT NULL, days INTEGER NOT NULL, traffic_limit INTEGER NOT NULL, max_devices INTEGER NOT NULL,
   amount_cents INTEGER NOT NULL CHECK (amount_cents>=0), currency TEXT NOT NULL,
-  refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents BETWEEN 0 AND amount_cents),
+  refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0),
   auto_renew INTEGER NOT NULL DEFAULT 0 CHECK (auto_renew IN (0,1)),
   agreement_id INTEGER REFERENCES agreements(id),
   renewal INTEGER NOT NULL DEFAULT 0 CHECK (renewal IN (0,1)),

@@ -1,0 +1,142 @@
+package pay
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+const (
+	// RenewGrace 是自动续费账号在到期后仍下发可用的时长，避免扣款回调晚到时断线。
+	RenewGrace = 72 * time.Hour
+	day        = 24 * time.Hour
+)
+
+// Entitlement 是账号当前权益。PaidUntil 给用户看；ServiceUntil 下发给节点（含自动续费宽限）。
+type Entitlement struct {
+	UID, Status, PlanCode   string
+	PaidUntil, ServiceUntil int64
+	PeriodStart             int64
+	TrafficLimit            int64
+	MaxDevices              int
+}
+
+// Entitlement 读出账号缓存的权益。
+func (s *Store) Entitlement(ctx context.Context, uid string) (Entitlement, error) {
+	e := Entitlement{UID: uid}
+	var plan sql.NullString
+	var live int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT status,plan_code,expire_at,period_start,traffic_limit,max_devices,
+		 (SELECT COUNT(*) FROM agreements a WHERE a.uid=users.uid AND a.status IN ('active','past_due'))
+		 FROM users WHERE uid=?`, uid).
+		Scan(&e.Status, &plan, &e.PaidUntil, &e.PeriodStart, &e.TrafficLimit, &e.MaxDevices, &live)
+	if errors.Is(err, sql.ErrNoRows) {
+		return e, ErrNotFound
+	} else if err != nil {
+		return e, fmt.Errorf("entitlement: %w", err)
+	}
+	e.PlanCode, e.ServiceUntil = plan.String, e.PaidUntil
+	if live > 0 && e.PaidUntil > 0 {
+		e.ServiceUntil += int64(RenewGrace / time.Second)
+	}
+	return e, nil
+}
+
+// addMonths 按日历月相加，目标月没有那一天时取该月最后一天。
+func addMonths(t time.Time, months int) time.Time {
+	out := t.AddDate(0, months, 0)
+	if out.Day() != t.Day() {
+		out = out.AddDate(0, 0, -out.Day())
+	}
+	return out
+}
+
+type segment struct {
+	start, end time.Time
+	code       string
+	terms      Terms
+}
+
+// segments 按付款时间依次推算每张已付订单覆盖的时段。
+func segments(ctx context.Context, tx *sql.Tx, uid string) (out []segment, err error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT plan_code,months,days,traffic_limit,max_devices,amount_cents,currency,refunded_cents,renewal,period_end,paid_at,
+		 COALESCE((SELECT l.amount_cents FROM ledger l WHERE l.order_no=orders.order_no AND l.kind='income'),0),
+		 COALESCE((SELECT l.currency FROM ledger l WHERE l.order_no=orders.order_no AND l.kind='income'),'')
+		 FROM orders WHERE uid=? AND status IN ('paid','partial_refund') ORDER BY paid_at, rowid`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	var end time.Time
+	for rows.Next() {
+		var g segment
+		var amount, refunded, periodEnd, paidAt, income int64
+		var currency, incomeCurrency string
+		var renewal bool
+		if err := rows.Scan(&g.code, &g.terms.Months, &g.terms.Days, &g.terms.TrafficLimit, &g.terms.MaxDevices,
+			&amount, &currency, &refunded, &renewal, &periodEnd, &paidAt, &income, &incomeCurrency); err != nil {
+			return nil, err
+		}
+		paid := time.Unix(paidAt, 0).UTC()
+		g.start = paid
+		// 未到期续费接在后面；续费单在宽限期内付清也从原到期日起算。
+		if paid.Before(end) || (renewal && !end.IsZero() && !paid.After(end.Add(RenewGrace))) {
+			g.start = end
+		}
+		g.end = addMonths(g.start, g.terms.Months).Add(time.Duration(g.terms.Days) * day)
+		switch {
+		case refunded > 0 && income > 0:
+			// 保留比例按实收算；多付的差额退掉不缩短。
+			base := income
+			if incomeCurrency == currency {
+				base = min(income, amount)
+			}
+			kept := min(1, float64(income-refunded)/float64(base))
+			g.end = g.start.Add(time.Duration(float64(g.end.Sub(g.start)) * kept)).Truncate(time.Second)
+		case periodEnd > g.end.Unix():
+			g.end = time.Unix(periodEnd, 0).UTC()
+		}
+		end = g.end
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// recompute 由订单重算账号行上缓存的权益。任何影响订单状态的事务都要调用它。
+func (s *Store) recompute(ctx context.Context, tx *sql.Tx, uid string) error {
+	list, err := segments(ctx, tx, uid)
+	if err != nil {
+		return fmt.Errorf("recompute: %w", err)
+	}
+	var plan sql.NullString
+	var expire, start, until int64
+	terms := Terms{TrafficLimit: Unlimited, MaxDevices: 1}
+	if n := len(list); n > 0 {
+		cur := n - 1
+		for i, g := range list {
+			if g.end.After(s.now()) {
+				cur = i
+				break
+			}
+		}
+		g := list[cur]
+		plan, terms = sql.NullString{String: g.code, Valid: true}, g.terms
+		expire, start = list[n-1].end.Unix(), g.start.Unix()
+		if cur < n-1 {
+			until = g.end.Unix()
+		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE users SET plan_code=?,expire_at=?,period_start=?,traffic_limit=?,max_devices=?,terms_until=? WHERE uid=?",
+		plan, expire, start, terms.TrafficLimit, terms.MaxDevices, until, uid); err != nil {
+		return fmt.Errorf("recompute: %w", err)
+	}
+	// 中台发起型在已付到期时扣下一期。扣款重试的时间由 chargeDue 另行推后。
+	_, err = tx.ExecContext(ctx,
+		"UPDATE agreements SET next_charge_at=? WHERE uid=? AND status='active'", expire, uid)
+	return err
+}

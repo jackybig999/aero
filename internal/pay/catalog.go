@@ -184,7 +184,10 @@ func (s *Store) CreateOrder(ctx context.Context, uid, planCode, channel string, 
 		} else if err != nil {
 			return err
 		}
-		if !autoRenew && p.PriceCents > 0 {
+		if p.PriceCents == 0 {
+			return fmt.Errorf("%w: free plans are granted, not sold", ErrInvalid)
+		}
+		if !autoRenew {
 			err := tx.QueryRowContext(ctx, "SELECT 1 FROM agreements WHERE uid=? AND status='active'", uid).Scan(&one)
 			if err == nil {
 				return fmt.Errorf("%w: cancel auto renewal first", ErrConflict)
