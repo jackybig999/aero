@@ -471,12 +471,12 @@
     let nodeOptionsHtml = '';
     const hasLiveNodes = cachedNodes && cachedNodes.length > 0;
     if (hasLiveNodes) {
-      nodeOptionsHtml = cachedNodes.map(n => {
+      nodeOptionsHtml = cachedNodes.filter(n => n.vps_id > 0).map(n => {
         const addr = n.address || n.ip || '';
         const regionTag = n.region ? `<span style="color:var(--blue);font-size:11px">· ${escapeHtml(n.region)}</span>` : '';
         return `
         <label style="display:inline-flex;align-items:center;gap:6px;padding:8px 14px;background:var(--bg);border:1px solid var(--line);border-radius:6px;font-size:12px;cursor:pointer">
-          <input type="checkbox" name="assignNode" value="${escapeHtml(n.name || addr)}" checked />
+          <input type="radio" name="assignNode" value="${escapeHtml(String(n.vps_id))}" />
           <b>${escapeHtml(n.name || addr)}</b> ${addr ? `<span style="color:var(--muted)">(${escapeHtml(addr)})</span>` : ''} ${regionTag}
         </label>
       `;
@@ -505,7 +505,7 @@
           <span class="tag tag-blue">${selectedPlan ? escapeHtml(selectedPlan.name) : '选择套餐'}</span>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:16px">
-          所选节点将自动从中台节点库授权生成专属 AERO 订阅凭证，开通后即刻生效。
+          每个账户接入一台节点，开通后即刻生效；订阅链接在续费和换节点后保持不变。
         </div>
 
         <div style="margin-bottom:16px">
@@ -513,15 +513,15 @@
           <div style="display:flex;gap:18px;margin-bottom:12px;flex-wrap:wrap">
             <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
               <input type="radio" name="nodeAllocMode" value="auto" checked onchange="document.getElementById('manualNodeWrap').style.display='none'" />
-              ⚡ 全能智能优选 (自动从中台节点库分配最佳低延迟纯净节点)
+              ⚡ 自动分配 (续费时保持当前节点)
             </label>
             <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
               <input type="radio" name="nodeAllocMode" value="manual" onchange="document.getElementById('manualNodeWrap').style.display='block'" />
-              🌐 自选边缘节点 (手动勾选中台已纳管节点)
+              🌐 自选一台节点
             </label>
           </div>
           <div id="manualNodeWrap" style="display:none;margin-top:10px;padding:12px;background:var(--bg);border-radius:6px;border:1px solid var(--line)">
-            <div style="font-size:11px;color:var(--muted);margin-bottom:8px">从中台全球节点库勾选接入节点:</div>
+            <div style="font-size:11px;color:var(--muted);margin-bottom:8px">选择一台接入节点:</div>
             <div style="display:flex;gap:10px;flex-wrap:wrap">
               ${nodeOptionsHtml}
             </div>
@@ -565,11 +565,15 @@
 
         const channel = document.querySelector('input[name="payChannel"]:checked')?.value || 'creem';
         const allocMode = document.querySelector('input[name="nodeAllocMode"]:checked')?.value || 'auto';
-        let assignedNodes = [];
+        let nodeId = 0;
         if (allocMode === 'manual') {
-          document.querySelectorAll('input[name="assignNode"]:checked').forEach(cb => {
-            assignedNodes.push(cb.value);
-          });
+          nodeId = parseInt(document.querySelector('input[name="assignNode"]:checked')?.value || '0', 10);
+          if (!nodeId) {
+            showToast('请选择一台节点，或改用自动分配', 'error');
+            btnCheckout.disabled = false;
+            btnCheckout.innerText = `立即开通并绑定节点 (实付: $ ${priceFormatted} USD)`;
+            return;
+          }
         }
 
         try {
@@ -578,7 +582,7 @@
             body: JSON.stringify({
               plan_id: selectedPlanId,
               channel: channel,
-              assigned_nodes: assignedNodes
+              node_id: nodeId
             })
           });
           const checkoutUrl = resp.data?.checkout_url;

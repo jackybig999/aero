@@ -365,7 +365,6 @@ function initEvents() {
     $('btnTabStaff').style.background = 'var(--card-active)';
     $('btnTabSub').style.background = 'transparent';
     $('btnOpenAddUser').textContent = '+ 新增管理员';
-    $('btnBroadcastSubs').style.display = 'none';
     renderUsers();
   });
   $('btnTabSub')?.addEventListener('click', () => {
@@ -373,7 +372,6 @@ function initEvents() {
     $('btnTabSub').style.background = 'var(--card-active)';
     $('btnTabStaff').style.background = 'transparent';
     $('btnOpenAddUser').textContent = '+ 新增订阅用户';
-    $('btnBroadcastSubs').style.display = 'inline-flex';
     renderUsers();
   });
 
@@ -384,7 +382,6 @@ function initEvents() {
   $('btnRefreshUsers')?.addEventListener('click', () => loadUsers());
 
   // Broadcast Subs
-  $('btnBroadcastSubs')?.addEventListener('click', broadcastAllSubs);
 
   // Renew Modal
   $('btnCancelRenew')?.addEventListener('click', () => $('renewModal').classList.remove('active'));
@@ -873,15 +870,6 @@ window.delUser = async (id) => {
     alert(`删除失败: ${e.message}`);
   }
 };
-
-async function broadcastAllSubs() {
-  try {
-    const res = await apiCall('/aero/subs/broadcast/', { method: 'POST', body: JSON.stringify({}) });
-    alert(res.message || '一键同步用户凭证至所有 Edge VPS 成功');
-  } catch (e) {
-    alert(`同步失败: ${e.message}`);
-  }
-}
 
 // ------------------------------------------------------------------------------
 // Pane 3: VPS (VPS 资产与域名绑定 - 紧凑网格与实时指标)

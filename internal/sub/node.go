@@ -1579,8 +1579,9 @@ type VPSService struct {
 	eps       *EndpointStore
 	nodeSvc   *NodeService
 	userStore UserStore
-	issuer    *TokenIssuer // 全新安装时把公钥写入节点 token_issuers（auth_signed_token 仍默认关闭）
-	feedURL   string       // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
+	issuer    *TokenIssuer  // 全新安装时把公钥写入节点 token_issuers（auth_signed_token 仍默认关闭）
+	assigner  *NodeAssigner // 节点分配（ADR-0034）；nil 时下单的节点不校验也不生效
+	feedURL   string        // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
 
 	revokeMu  sync.Mutex // 撤销队列（sub.go EnqueueRevoke）：单个 worker 串行处理，不为每次删除起一个 goroutine
 	revokeQ   []revokeJob

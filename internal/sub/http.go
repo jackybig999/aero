@@ -460,8 +460,6 @@ func (h *AeroHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/aero/vps/{id}/diagnose/", h.Diagnose)
 	mux.HandleFunc("POST /api/v1/aero/vps/{id}/cert/renew/", h.RenewCert)
 	mux.HandleFunc("POST /api/v1/aero/vps/{id}/restart/", h.RestartEdge)
-	mux.HandleFunc("POST /api/v1/aero/vps/{id}/subs/sync/", h.SyncSubs)
-	mux.HandleFunc("POST /api/v1/aero/subs/broadcast/", h.BroadcastSubs)
 	mux.HandleFunc("PUT /api/v1/aero/vps/{id}/warp/", h.SetWarp)
 	mux.HandleFunc("POST /api/v1/aero/vps/{id}/purity/check/", h.CheckPurity)
 	mux.HandleFunc("GET /api/v1/aero/vps/{id}/purity/", h.GetPurity)
@@ -758,32 +756,6 @@ func (h *AeroHandler) RestartEdge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"code": 0, "data": res})
-}
-
-func (h *AeroHandler) SyncSubs(w http.ResponseWriter, r *http.Request) {
-	id, err := parseVPSID(r)
-	if err != nil {
-		writeJSON(w, 422, errResp(1002, "invalid vps id"))
-		return
-	}
-	if h.svc == nil || h.svc.userStore == nil {
-		writeJSON(w, 500, errResp(1004, "user store unavailable"))
-		return
-	}
-	if err := h.svc.SyncAllUsersToVPS(id, h.svc.userStore); err != nil {
-		writeJSON(w, 502, map[string]any{"code": 1006, "message": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"code": 0, "message": "synced successfully"})
-}
-
-func (h *AeroHandler) BroadcastSubs(w http.ResponseWriter, r *http.Request) {
-	if h.svc == nil || h.svc.userStore == nil {
-		writeJSON(w, 500, errResp(1004, "user store unavailable"))
-		return
-	}
-	h.svc.BroadcastAllUsersToAllEdges(h.svc.userStore)
-	writeJSON(w, 200, map[string]any{"code": 0, "message": "broadcasted successfully"})
 }
 
 // SetWarp 切换节点的出站模式（off=VPS 直连、all=接管），经 C13；WARP 客户端由节点上的 aero warp install 安装。旧的 ai 档已取消。

@@ -202,6 +202,10 @@ func NewAeroDB(dbPath string, payDB *AeroPayDB) (*AeroDB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate order_record: %w", err)
 	}
+	if err := migrateUserAssignment(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate user assignment: %w", err)
+	}
 
 	a := &AeroDB{
 		db:    db,
@@ -423,10 +427,10 @@ func (a *AeroDB) CreateUser(u *User) (uint64, error) {
 	}
 
 	res, err := a.db.Exec(`INSERT INTO user 
-		(uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at, assign_mode, node_id)
+		VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.UUID, u.Username, u.PasswordHash, u.Email, u.Phone, statusInt, isStaffInt,
-		u.PlanName, u.PlanMonths, u.PriceCents, u.SubSlug, u.SubToken, u.SubTicketSeed, string(nodesJSON), expStr, nowStr, nowStr)
+		u.PlanName, u.PlanMonths, u.PriceCents, u.SubSlug, u.SubToken, u.SubTicketSeed, string(nodesJSON), expStr, nowStr, nowStr, u.AssignMode, u.NodeID)
 	if err != nil {
 		return 0, fmt.Errorf("create user: %w", err)
 	}
@@ -438,25 +442,25 @@ func (a *AeroDB) CreateUser(u *User) (uint64, error) {
 }
 
 func (a *AeroDB) GetUser(id uint64) (*User, error) {
-	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at 
+	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at, assign_mode, node_id 
 		FROM user WHERE id = ?`, id)
 	return a.scanUser(row)
 }
 
 func (a *AeroDB) GetUserByUsername(username string) (*User, error) {
-	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at 
+	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at, assign_mode, node_id 
 		FROM user WHERE LOWER(username) = LOWER(?)`, username)
 	return a.scanUser(row)
 }
 
 func (a *AeroDB) GetUserBySlug(slug string) (*User, error) {
-	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at 
+	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at, assign_mode, node_id 
 		FROM user WHERE sub_slug = ?`, slug)
 	return a.scanUser(row)
 }
 
 func (a *AeroDB) GetUserByEmail(email string) (*User, error) {
-	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at 
+	row := a.db.QueryRow(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at, assign_mode, node_id 
 		FROM user WHERE LOWER(email) = LOWER(?)`, strings.TrimSpace(email))
 	return a.scanUser(row)
 }
@@ -468,7 +472,7 @@ func (a *AeroDB) scanUser(row *sql.Row) (*User, error) {
 	var expStr, createdStr, updatedStr string
 	err := row.Scan(&u.ID, &u.UUID, &u.Username, &u.PasswordHash, &u.Email, &u.Phone, &u.Role,
 		&statusInt, &isStaffInt, &u.PlanName, &u.PlanMonths, &u.PriceCents, &u.SubSlug, &u.SubToken,
-		&u.SubTicketSeed, &nodesJSON, &expStr, &createdStr, &updatedStr)
+		&u.SubTicketSeed, &nodesJSON, &expStr, &createdStr, &updatedStr, &u.AssignMode, &u.NodeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUserNotFound
 	}
@@ -501,7 +505,7 @@ func (a *AeroDB) ListUsers(page, pageSize int) ([]User, int, error) {
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := a.db.Query(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at 
+	rows, err := a.db.Query(`SELECT id, uuid, username, password_hash, email, phone, role, status, is_staff, plan_name, plan_months, price_cents, sub_slug, sub_token, sub_ticket_seed, assigned_nodes_json, expire_at, created_at, updated_at, assign_mode, node_id 
 		FROM user ORDER BY id DESC LIMIT ? OFFSET ?`, pageSize, offset)
 	if err != nil {
 		return nil, 0, err
@@ -516,7 +520,7 @@ func (a *AeroDB) ListUsers(page, pageSize int) ([]User, int, error) {
 		var expStr, createdStr, updatedStr string
 		if scanErr := rows.Scan(&u.ID, &u.UUID, &u.Username, &u.PasswordHash, &u.Email, &u.Phone, &u.Role,
 			&statusInt, &isStaffInt, &u.PlanName, &u.PlanMonths, &u.PriceCents, &u.SubSlug, &u.SubToken,
-			&u.SubTicketSeed, &nodesJSON, &expStr, &createdStr, &updatedStr); scanErr == nil {
+			&u.SubTicketSeed, &nodesJSON, &expStr, &createdStr, &updatedStr, &u.AssignMode, &u.NodeID); scanErr == nil {
 			u.Status = statusInt == 1
 			u.IsStaff = isStaffInt == 1
 			_ = json.Unmarshal([]byte(nodesJSON), &u.AssignedNodes)
@@ -620,6 +624,12 @@ func (a *AeroDB) UpdateUser(id uint64, params UpdateUserParams) error {
 	}
 	nowStr := time.Now().Format(time.RFC3339)
 	expStr := u.ExpireAt.Format(time.RFC3339)
+
+	if params.AssignedNodes != nil { // 管理接口显式给名单：按名单执行（空 = 全部节点）。单独写，不覆盖并发的自动分配
+		if _, err := a.db.Exec(`UPDATE user SET assign_mode = ?, node_id = 0 WHERE id = ?`, listMode(*params.AssignedNodes), id); err != nil {
+			return err
+		}
+	}
 
 	_, err = a.db.Exec(`UPDATE user SET username = ?, password_hash = ?, sub_slug = ?, phone = ?, email = ?, status = ?, is_staff = ?, plan_name = ?, plan_months = ?, price_cents = ?, assigned_nodes_json = ?, expire_at = ?, updated_at = ? WHERE id = ?`,
 		u.Username, u.PasswordHash, u.SubSlug, u.Phone, u.Email, statusInt, isStaffInt, u.PlanName, u.PlanMonths, u.PriceCents, string(nodesJSON), expStr, nowStr, id)
@@ -741,6 +751,77 @@ func migrateFulfillmentKind(db *sql.DB) error {
 	return err
 }
 
+// migrateUserAssignment 给 user 表补节点分配列。列默认值是 legacy：升级前的行（以及旧版本回退后写入的行）
+// 因此能与本版本新建的行区分开，由 NodeAssigner.MigrateLegacy 归类；只加列，回退到旧版本不受影响。
+func migrateUserAssignment(db *sql.DB) error {
+	for _, col := range []struct{ name, def string }{
+		{"assign_mode", "TEXT NOT NULL DEFAULT 'legacy'"},
+		{"node_id", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('user') WHERE name = ?`, col.name).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE user ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *AeroDB) SetAssignment(id uint64, from, to Assignment) (bool, error) {
+	res, err := a.db.Exec(`UPDATE user SET assign_mode = ?, node_id = ?, updated_at = ? WHERE id = ? AND assign_mode = ? AND node_id = ?`,
+		to.Mode, to.NodeID, time.Now().Format(time.RFC3339), id, from.Mode, from.NodeID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ExtendExpiry 在一个事务里读当前到期再写（单连接：期间没有别的写入）。
+func (a *AeroDB) ExtendExpiry(id uint64, until time.Time) error {
+	tx, err := a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var cur string
+	if err := tx.QueryRow(`SELECT expire_at FROM user WHERE id = ?`, id).Scan(&cur); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUserNotFound
+		}
+		return err
+	}
+	if t, err := time.Parse(time.RFC3339, cur); err == nil && !until.After(t) {
+		return nil
+	}
+	if _, err := tx.Exec(`UPDATE user SET expire_at = ?, updated_at = ? WHERE id = ?`,
+		until.Format(time.RFC3339), time.Now().Format(time.RFC3339), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (a *AeroDB) SetCredentials(id uint64, slug, token, seed string) error {
+	_, err := a.db.Exec(`UPDATE user SET sub_slug = ?, sub_token = ?, sub_ticket_seed = ?, updated_at = ? WHERE id = ?`,
+		slug, token, seed, time.Now().Format(time.RFC3339), id)
+	return err
+}
+
+// laterOf 返回其中最晚的时刻。
+func laterOf(t time.Time, others ...time.Time) time.Time {
+	for _, o := range others {
+		if o.After(t) {
+			t = o
+		}
+	}
+	return t
+}
+
 // migrateOrderPlanSnapshot 给旧版 order_record 补套餐快照列（旧订单无快照：PlanMonths=0，履约时转人工）。
 func migrateOrderPlanSnapshot(db *sql.DB) error {
 	for _, col := range []struct{ name, def string }{
@@ -782,7 +863,7 @@ func (a *AeroDB) markedFulfillment(tx *sql.Tx, subID, kind string) (OrderFulfill
 
 // RenewSubscriptionForOrder 因订单 orderNo 续期订阅（规则同 RenewSubscription），并在同一事务写入该订单的 renew 标记。
 // 订单已有标记（上次履约中途失败，对账或重投再次进入）时不再续期，返回标记的订阅与种类，Applied=false。
-func (a *AeroDB) RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string) (OrderFulfillment, error) {
+func (a *AeroDB) RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string, notBefore time.Time) (OrderFulfillment, error) {
 	tx, err := a.db.Begin()
 	if err != nil {
 		return OrderFulfillment{}, err
@@ -807,10 +888,7 @@ func (a *AeroDB) RenewSubscriptionForOrder(orderNo, subID string, months int32, 
 		return OrderFulfillment{}, fmt.Errorf("parse subscription expiry: %w", err)
 	}
 	now := time.Now()
-	base := now
-	if exp.After(now) {
-		base = exp
-	}
+	base := laterOf(now, exp, notBefore)
 	nowStr := now.Format(time.RFC3339)
 	if _, err := tx.Exec(`UPDATE subscription SET expire_at = ?, plan_name = CASE WHEN ? != '' THEN ? ELSE plan_name END,
 		switch_status = 'on', status = 1, updated_at = ? WHERE sub_id = ?`,

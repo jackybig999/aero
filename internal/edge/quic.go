@@ -248,7 +248,7 @@ var connAlive = func(c *quic.Conn) bool {
 // connBinding 是连接绑定的 token 与（签名 token 的）uid；uid 用于本节点设备数计数（C3 §3 第 7 步）。
 type connBinding struct {
 	token, uid string
-	maxDevices int // 签名 token 的 max_devices，或本地用户的缺省上限；0 表示未限制（没有账户条目的不透明 token）
+	maxDevices int // 签名 token 的 max_devices，或账户条目的上限（缺省 3）；0 表示未限制（没有账户条目的不透明 token）
 	seq        uint64
 }
 
@@ -2437,9 +2437,6 @@ func (s *QUICServer) bwKey(token string, claims *TokenClaims) string {
 		return "" // 限速未启用：不必为每个请求计算键（TakeContext 对空键直接放行）
 	}
 	uid, _ := s.deviceIdentity(token, claims)
-	if uid == "" && claims == nil { // sub 签发的不透明 token：按账户共享，不限设备数（设备数由中台负责）
-		uid, _ = s.accounts.Load().UIDForToken(token)
-	}
 	switch {
 	case uid != "" && claims != nil && claims.Tier == adminTier:
 		return adminKeyPrefix + uid
@@ -2476,26 +2473,31 @@ func (s *QUICServer) classAllowed(token string, claims *TokenClaims, class strin
 // adminTier 是不受带宽限制的签名 token 档位（中台给员工签发的 tier，internal/sub token_issuer）。
 const adminTier = "admin"
 
-// defaultLocalMaxDevices 是独立模式（节点控制台创建的本地用户，不透明 token）的缺省设备数上限。
+// defaultLocalMaxDevices 是账户条目没给上限时（本地用户、中台不透明 token）的缺省设备数上限。
 // 与中台签发 token 的缺省值一致（internal/sub defaultMaxDevices）；用户要求每个用户最多 3 台设备。
 const defaultLocalMaxDevices = 3
 
 // deviceIdentity 返回连接绑定用的 uid 与设备数上限。
-// 签名 token 取载荷；控制台本地用户的不透明 token 取本地 uid 与缺省上限；
-// 其他不透明 token（没有账户条目）没有 uid，不做设备数限制（会话数仍受 connectIPMaxSessionsOpaque 约束）。
-// sub 签发的不透明 token（AccountTable.UIDForToken）不纳入：账户条目没有 max_devices，设备数由中台策略负责。
-// 同一 token 若同时出现在 sub 表与本地表，checkToken 按 sub 账户判定，这里仍按本地 uid 计数（实际几乎不会发生）。
+// 签名 token 取载荷；不透明 token 按与 checkToken 相同的顺序查账户：先中台（C4）账户，再控制台本地用户，
+// 条目没给上限时用 defaultLocalMaxDevices。两张表都没有的旧 token 没有 uid，不做设备数限制
+// （会话数仍受 connectIPMaxSessionsOpaque 约束）。
 func (s *QUICServer) deviceIdentity(token string, claims *TokenClaims) (uid string, maxDevices int) {
 	if claims != nil {
 		return claims.UID, claims.MaxDevices
 	}
-	if p, ok := s.accounts.Load().LocalProfileForToken(token); ok {
-		if p.maxDevices <= 0 {
-			p.maxDevices = defaultLocalMaxDevices
+	acct := s.accounts.Load()
+	uid, maxDevices, ok := acct.FeedDeviceLimit(token)
+	if !ok {
+		p, local := acct.LocalProfileForToken(token)
+		if !local {
+			return "", 0
 		}
-		return p.uid, p.maxDevices
+		uid, maxDevices = p.uid, p.maxDevices
 	}
-	return "", 0
+	if maxDevices <= 0 {
+		maxDevices = defaultLocalMaxDevices
+	}
+	return uid, maxDevices
 }
 
 // connectIPMaxSessionsOpaque 是不透明 token（没有 max_devices）与未设置设备数上限的签名 token 的

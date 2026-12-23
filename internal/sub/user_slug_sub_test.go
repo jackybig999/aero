@@ -32,6 +32,7 @@ func TestUserSlugSubscriptionAndMultiVPS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register jacky: %v", err)
 	}
+	useAllNodes(t, uDB, userJacky)
 	if !strings.HasPrefix(userJacky.SubSlug, "jacky") || len(userJacky.SubSlug) != len("jacky")+6 {
 		t.Fatalf("invalid jacky slug format: %s", userJacky.SubSlug)
 	}
@@ -47,6 +48,7 @@ func TestUserSlugSubscriptionAndMultiVPS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
+	useAllNodes(t, uDB, userAlice)
 	if !strings.HasPrefix(userAlice.SubSlug, "alice") || len(userAlice.SubSlug) != len("alice")+6 {
 		t.Fatalf("invalid alice slug format: %s", userAlice.SubSlug)
 	}

@@ -154,7 +154,7 @@ func TestSubscriptionDocSignedTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	sb := NewSubBuilder(NewMemoryUserStore(), epStore, nil, NewSNIMatrixManager(""))
-	user := &User{ID: 5, UUID: "u_123456", Username: "tom", SubSlug: "tom123456", SubToken: "opaque_tok", Status: true, ExpireAt: time.Now().Add(72 * time.Hour)}
+	user := &User{ID: 5, UUID: "u_123456", Username: "tom", SubSlug: "tom123456", SubToken: "opaque_tok", Status: true, AssignMode: AssignAll, ExpireAt: time.Now().Add(72 * time.Hour)}
 
 	tokens := func() []string {
 		doc, status, err := sb.BuildSubscriptionDoc(user, "", "", false)

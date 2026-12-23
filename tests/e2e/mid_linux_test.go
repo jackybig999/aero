@@ -9,8 +9,8 @@
 //
 //	[C 客户端 46.0.0.2] ── 46.0.0.1 [A 中台 47.0.0.3 / 节点1 47.0.0.1 / 节点2 47.0.0.2] 45.0.0.1 ── 45.0.0.2 [B “互联网”]
 //
-// 流程：注册用户 → 下单时选节点2 → 模拟支付 → 客户端用订单的订阅链接连接 → 停用账户后被切断。
-// 尚未实现的目标行为用 pending 记录；AERO_CONTRACT_TARGET=1 时按失败处理（复现现有缺陷）。
+// 流程：注册用户 → 下单时选节点2 → 模拟支付 → 客户端用订单的订阅链接连接 → 续费时换到节点1（客户端自动跟过去）
+// → 停用账户后被切断。
 // 节点的登记直接写进中台的数据文件（本测试没有 SSH 安装）。不 import 任何 internal 包。
 package e2e
 
@@ -44,11 +44,10 @@ import (
 )
 
 const (
-	midTargetEnv = "AERO_CONTRACT_TARGET"
-	midDomain    = "mid.example.test"
-	midIP        = "47.0.0.3"
-	midGateway   = "46.0.0.1"
-	midClientIP  = "46.0.0.2"
+	midDomain   = "mid.example.test"
+	midIP       = "47.0.0.3"
+	midGateway  = "46.0.0.1"
+	midClientIP = "46.0.0.2"
 )
 
 type midNode struct {
@@ -94,7 +93,7 @@ func TestMidE2E(t *testing.T) {
 			t.Fatalf("build %s: %v\n%s", c, err, out)
 		}
 	}
-	cmd := exec.Command("unshare", "-rnmpf", "--mount-proc", os.Args[0], "-test.run=^TestMidE2E$", "-test.v", "-test.count=1", "-test.timeout=5m")
+	cmd := exec.Command("unshare", "-rnmpf", "--mount-proc", os.Args[0], "-test.run=^TestMidE2E$", "-test.v", "-test.count=1", "-test.timeout=8m")
 	cmd.Env = append(os.Environ(), roleEnv+"=midroot", dirEnv+"="+dir)
 	out, err := cmd.CombinedOutput()
 	if err != nil && (bytes.Contains(out, []byte("Operation not permitted")) || bytes.Contains(out, []byte("unshare failed"))) {
@@ -104,22 +103,6 @@ func TestMidE2E(t *testing.T) {
 		t.Fatalf("mid end-to-end run failed: %v ## %s\n%s", err, failureDigest(out), out)
 	}
 	t.Logf("\n%s", out)
-}
-
-// pending 检查一个尚未实现的目标行为：默认只记录；打开开关时未达成即失败；
-// 默认模式下已经达成则要求转正（改成普通断言），避免之后倒退没人发现。
-func pending(t *testing.T, step, what string, achieved bool) {
-	t.Helper()
-	switch {
-	case os.Getenv(midTargetEnv) != "":
-		if !achieved {
-			t.Errorf("未达成（ADR-0034 %s）：%s", step, what)
-		}
-	case achieved:
-		t.Errorf("已经达成，请把这条 pending 改成普通断言（ADR-0034 %s）：%s", step, what)
-	default:
-		t.Logf("尚未实现（ADR-0034 %s）：%s", step, what)
-	}
 }
 
 // ---------------- 编排（命名空间 A：中台与两个节点） ----------------
@@ -256,7 +239,9 @@ func runMidRoot(t *testing.T) {
 	if !listed[nodes[1].domain] {
 		t.Fatalf("订阅里没有用户选的节点: %v", listed)
 	}
-	pending(t, "批次 1（下单选节点生效）", "订阅只列出下单时选的节点2", len(listed) == 1)
+	if len(listed) != 1 {
+		t.Errorf("订阅应只列出下单时选的节点2: %v", listed)
+	}
 
 	// 两个节点都应用到含这个 token 的账户状态之后才能探测（否则会读到旧状态，未知 token 还会被计入封禁）
 	for _, n := range nodes {
@@ -274,9 +259,9 @@ func runMidRoot(t *testing.T) {
 		t.Fatal("管理员没有订阅 token")
 	}
 	adminToken := adminSubs[0].Token
-	rejected := !accepts(nodes[0], token)
-	pending(t, "批次 1（feed 按分配下发）", "未分配给该账户的节点1 拒绝它的 token", rejected)
-	if rejected {
+	if accepts(nodes[0], token) {
+		t.Error("未分配给该账户的节点1 接受了它的 token")
+	} else {
 		// 拒绝必须是“已知 token”（停用且保留哈希）：反复访问不能触发封禁。清空哈希会变成未知 token，5 次即封。
 		for i := 0; i < 8; i++ {
 			accepts(nodes[0], token)
@@ -287,7 +272,9 @@ func runMidRoot(t *testing.T) {
 	}
 	// 中台的推送是异步的：等一会儿看节点上有没有它推送的本地副本
 	pushed := waitTrue(t, 8*time.Second, func() bool { return api.hasLocalUser(nodes[1], "alice") })
-	pending(t, "批次 1（停止推送）", "节点上没有中台推送的本地用户副本", !pushed)
+	if pushed {
+		t.Error("节点上出现了中台推送的本地用户副本")
+	}
 
 	// C：客户端用订单的订阅链接连接
 	client := startRole(t, "midclient", []string{"AERO_E2E_SUB=" + subURL, "AERO_E2E_CA=" + caFile})
@@ -300,7 +287,26 @@ func runMidRoot(t *testing.T) {
 			readFile(dir, "node-1.log"), readFile(dir, "node-2.log"))
 	}
 
-	// 停用账户：节点经 C4 切断（当前与目标行为都要求）
+	// 续费时换机器：链接与 token 不变，旧节点拒绝，客户端按新订阅自动切到节点1
+	api.call(http.MethodPost, "/api/v1/orders/checkout/", user, map[string]any{"plan_id": plans.Results[0].ID, "channel": "creem", "node_id": nodes[0].id}, &order)
+	api.call(http.MethodPost, "/api/v1/payments/mock/complete", admin,
+		map[string]any{"order_no": order.OrderNo, "provider": "creem", "amount_cents": plans.Results[0].Price, "action": "pay"}, nil)
+	var after []struct {
+		Slug string `json:"sub_slug"`
+	}
+	api.call(http.MethodGet, "/api/v1/user/subscriptions", user, nil, &after)
+	if len(after) != 1 || after[0].Slug != subs[0].Slug {
+		t.Fatalf("续费后订阅链接应不变: %+v", after)
+	}
+	if !waitTrue(t, 30*time.Second, func() bool { return accepts(nodes[0], token) && !accepts(nodes[1], token) }) {
+		t.Fatalf("换节点后节点没有跟上分配\n%s\n%s", readFile(dir, "node-1.log"), readFile(dir, "node-2.log"))
+	}
+	writeFile(t, filepath.Join(dir, "mid-moved"), nil)
+	if !waitTrue(t, 100*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-switched")); return err == nil }) {
+		t.Fatalf("客户端没有切到新节点\n%s", readFile(dir, "midclient-app.log"))
+	}
+
+	// 停用账户：节点经 C4 切断
 	var me struct {
 		ID int `json:"id"`
 	}
@@ -314,7 +320,9 @@ func runMidRoot(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		accepts(nodes[0], token)
 	}
-	pending(t, "批次 1（停用账户保留 token 哈希）", "停用账户的 token 反复访问不触发节点封禁", accepts(nodes[0], adminToken))
+	if !accepts(nodes[0], adminToken) {
+		t.Error("停用账户的 token 反复访问触发了节点封禁")
+	}
 	writeFile(t, filepath.Join(dir, "mid-disabled"), nil)
 	done := make(chan error, 1)
 	go func() { done <- client.Wait() }()
@@ -384,6 +392,18 @@ func roleMidClient(t *testing.T) {
 	}
 	t.Log("TCP through tunnel: ok")
 	writeFile(t, filepath.Join(dir, "mid-connected"), nil)
+	if !waitTrue(t, 90*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-moved")); return err == nil }) {
+		fail("orchestrator did not move the account")
+	}
+	// 旧节点此时已拒绝本账户：流量能通就说明客户端换到了新节点
+	if !waitTrue(t, 90*time.Second, func() bool {
+		body, err := socksHTTPGet(internetIP + ":80")
+		return err == nil && strings.Contains(body, "hello-e2e")
+	}) {
+		fail("traffic did not recover after the account moved to another node")
+	}
+	t.Log("client switched to the new node: ok")
+	writeFile(t, filepath.Join(dir, "mid-switched"), nil)
 	if !waitTrue(t, 60*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-disabled")); return err == nil }) {
 		fail("orchestrator did not disable the account")
 	}

@@ -83,6 +83,27 @@ aero-midctl update            # 取 GitHub 最新版；或 aero-midctl update 1.
 否则自动还原旧程序并重启旧版本。服务升级前没在运行的，只换文件、保持停止。
 **数据库迁移不回滚**：需要回到升级前的数据时用 `aero-midctl restore`。
 
+### 升级到“按账户分配节点”的版本（ADR-0034）
+
+这一版起中台不再向节点推送用户，节点只经账户状态拉取（`feed_url`/`feed_key`）得知账户。顺序：**客户端 → 节点 → 中台**。
+
+升级中台前确认：
+- 中台配了 `-feed-url`（`setup` 输出的 `FEED_URL`）；
+- 每台节点的 `/admin/v1/status` 里 `feed_enabled` 为 true、`feed_last_ok` 是最近几分钟。没配的节点**不会分到账户**，
+  上面已有的账户在升级后收不到续费、停用等变化。经中台“安装/升级”一次即可写好。
+
+升级后：
+- 原来可用全部节点的账户保持全部节点；新账户与续费时选过节点的账户只用一台。
+- 节点上以前推送过去的用户副本不会自动删除。先列清单，确认后再清理（节点自建用户不动）：
+
+```bash
+sudo aero-mid -data /var/lib/aero-mid -cleanup-pushed list    # 只列节点与用户名
+sudo aero-mid -data /var/lib/aero-mid -cleanup-pushed apply   # 先归档到数据目录（含凭据，0600），再删
+sudo aero-mid -data /var/lib/aero-mid -restore-pushed /var/lib/aero-mid/pushed-cleanup-<时间>.json   # 撤销清理
+```
+
+节点没在拉账户状态时，该节点会被跳过并以非 0 退出。确认一切正常后删除归档文件。
+
 ## 备份与恢复（涉及账务，请认真对待）
 
 - 每日自动备份到 `/var/backups/aero-mid/<UTC 时间戳>/`，保留 14 份；升级前强制再备份一次。

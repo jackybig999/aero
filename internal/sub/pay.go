@@ -2622,7 +2622,8 @@ func (h *PayInHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SubID         string   `json:"sub_id"`
 		PlanID        int32    `json:"plan_id"`
-		AssignedNodes []string `json:"assigned_nodes"`
+		AssignedNodes []string `json:"assigned_nodes"` // 至多一项：节点名称、域名或 vps:<ID>
+		NodeID        uint64   `json:"node_id"`        // 同上，按 VPS ID 给；两者二选一
 		Channel       string   `json:"channel"`
 	}
 	if err := decodeStrictJSON(r, &req); err != nil {
@@ -2693,7 +2694,15 @@ func (h *PayInHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		now.Format("20060102150405"),
 		now.UnixMicro()%1000000,
 		hex.EncodeToString(randBytes))
-	nodesToSet := req.AssignedNodes
+	nodesToSet, err := h.vpsSvc.orderNodes(u, req.NodeID, req.AssignedNodes)
+	if errors.Is(err, errNoAssignableNode) { // 收了钱给不出节点的订单不建
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": 1006, "message": "no node is available right now, please try again later"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"code": 1002, "message": err.Error()})
+		return
+	}
 
 	order := &Order{
 		OrderNo:       orderNo,

@@ -50,6 +50,8 @@ func main() {
 		fmt.Println(dest)
 		return
 	}
+	cleanupPushed := flag.String("cleanup-pushed", "", "list | apply: show or delete the node-side user copies that earlier versions pushed (apply archives them in -data first), then exit")
+	restorePushed := flag.String("restore-pushed", "", "push an archive written by -cleanup-pushed apply back to the nodes, then exit")
 	showVer := flag.Bool("version", false, "print version and exit")
 	hostFlag := flag.String("host", "0.0.0.0", "middle platform listen host")
 	portFlag := flag.String("port", "18080", "middle platform listen port")
@@ -92,6 +94,13 @@ func main() {
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		log.Fatalf("failed to init data dir: %v", err)
+	}
+
+	if *cleanupPushed != "" || *restorePushed != "" {
+		if err := sub.RunPushedCleanup(context.Background(), dataDir, *cleanupPushed, *restorePushed, os.Stdout); err != nil {
+			log.Fatalf("pushed-user cleanup: %v", err)
+		}
+		return
 	}
 
 	hmacSecret := os.Getenv("HMAC_SECRET")
@@ -208,8 +217,6 @@ func main() {
 	// 根上下文：退出排空后取消，后台循环停下，之后 defer 才关数据库
 	rootCtx, stopRoot := context.WithCancel(context.Background())
 	defer stopRoot()
-	go feedSvc.Run(rootCtx)
-	go usageCollector.Run(rootCtx)
 
 	// 6. VPS Asset Management & Probe Engine
 	box, err := sub.NewSecretBox(dataDir)
@@ -228,6 +235,15 @@ func main() {
 	if err := vpsSvc.SetFeedURL(*feedURLFlag); err != nil {
 		log.Fatalf("-feed-url: %v", err)
 	}
+	// 节点分配（ADR-0034）：先把升级前的账户归类，再让下单、开通、订阅与 C4 下发经它
+	assigner := sub.NewNodeAssigner(userDB, epStore, vpsDB)
+	if err := assigner.MigrateLegacy(); err != nil {
+		log.Fatalf("migrate node assignment: %v", err)
+	}
+	vpsSvc.SetAssigner(assigner)
+	feedSvc.SetAssigner(assigner) // 须在 Run 之前
+	go feedSvc.Run(rootCtx)
+	go usageCollector.Run(rootCtx)
 	log.Printf("[AUTH] C3 token issuer kid=%s (signed tokens in subscriptions: %v)", tokenIssuer.Kid(), *signedTokens)
 	vpsSvc.StartPurityTicker(rootCtx, 4*time.Hour)
 
@@ -236,6 +252,7 @@ func main() {
 	subBuilder := sub.NewSubBuilder(userDB, epStore, vpsDB, sniMgr)
 	subBuilder.SetTokenIssuer(tokenIssuer, *signedTokens)
 	subBuilder.SetTrafficLedger(usageCollector)
+	subBuilder.SetAssigner(assigner)
 
 	// 7. Auto-sync All VPS Assets & AERO Endpoints into Node Registry
 	existingHosts, _ := vpsDB.List()

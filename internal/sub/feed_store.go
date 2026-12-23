@@ -60,6 +60,26 @@ func (s *FeedNotifyStore) SetStaff(id uint64, isStaff bool) error {
 	return err
 }
 
+func (s *FeedNotifyStore) SetAssignment(id uint64, from, to Assignment) (bool, error) {
+	applied, err := s.UserStore.SetAssignment(id, from, to)
+	if applied || err != nil {
+		s.touch(id)
+	}
+	return applied, err
+}
+
+func (s *FeedNotifyStore) ExtendExpiry(id uint64, until time.Time) error {
+	err := s.UserStore.ExtendExpiry(id, until)
+	s.touch(id)
+	return err
+}
+
+func (s *FeedNotifyStore) SetCredentials(id uint64, slug, token, seed string) error {
+	err := s.UserStore.SetCredentials(id, slug, token, seed)
+	s.touch(id)
+	return err
+}
+
 func (s *FeedNotifyStore) Renew(id uint64, planName string, months int32, priceCents int64) (*User, error) {
 	u, err := s.UserStore.Renew(id, planName, months, priceCents)
 	s.touch(id)

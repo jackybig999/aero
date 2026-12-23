@@ -124,8 +124,8 @@ func TestEdgeAPI_AuthBreaker_Statuses(t *testing.T) {
 	}
 }
 
-// 同步用户走 edgeDo 直连，也必须受熔断约束（每次建用户都会触发，最容易把错误密钥打到 5 次）。
-func TestSyncUsersToEdge_AuthBreaker(t *testing.T) {
+// 撤销用户走 edgeDo 直连，也必须受熔断约束（删除、停用都会触发，容易把错误密钥打到 5 次）。
+func TestRemoveUserFromEdge_AuthBreaker(t *testing.T) {
 	resetEdgeAuthBreaker(t)
 	var hits atomic.Int32
 	ep := fakeEdge(t, func(w http.ResponseWriter, r *http.Request) {
@@ -136,14 +136,13 @@ func TestSyncUsersToEdge_AuthBreaker(t *testing.T) {
 	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
 	_ = eps.Upsert(ep)
 	svc := &VPSService{eps: eps}
-	users := []*User{{Username: "u", Status: true, SubSlug: "u000000", SubToken: "t"}}
 	for i := 0; i < 6; i++ {
-		_ = svc.SyncUsersToEdge(7, users)
+		_ = svc.removeUserFromEdge(ep, "u000000")
 	}
 	if got := hits.Load(); got != edgeAuthMaxFails {
 		t.Fatalf("node was hit %d times, want %d", got, edgeAuthMaxFails)
 	}
-	if err := svc.SyncUsersToEdge(7, users); !errors.Is(err, errEdgeAuthSuspended) {
+	if err := svc.removeUserFromEdge(ep, "u000000"); !errors.Is(err, errEdgeAuthSuspended) {
 		t.Fatalf("want suspended, got %v", err)
 	}
 }

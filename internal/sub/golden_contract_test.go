@@ -50,7 +50,7 @@ func checkGolden(t *testing.T, name string, got any) {
 // C5：中台订阅接口的实际线上输出（两个节点：一个在 443，一个在表内的 2083 且带 ECH）。
 func TestGoldenMidSubscription(t *testing.T) {
 	users := NewMemoryUserStore()
-	u := &User{Username: "alice", UUID: "u_alice", Status: true, SubSlug: "aliceabc123", SubToken: "aero_tok_alice",
+	u := &User{Username: "alice", UUID: "u_alice", Status: true, SubSlug: "aliceabc123", SubToken: "aero_tok_alice", AssignMode: AssignAll, // 样本要覆盖两种端口
 		ExpireAt: time.Unix(1893456000, 0)}
 	if _, err := users.CreateUser(u); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestGoldenMidSubscription(t *testing.T) {
 	checkGolden(t, "subscription-mid.json", doc)
 }
 
-// C4：中台 feed 接口的实际输出。三个账户：正常、停用（保留 token 哈希）、已到期。
+// C4：中台 feed 接口的实际输出。四个账户：正常、停用（保留 token 哈希）、已到期、有效但没分到请求节点。
 func TestGoldenMidFeed(t *testing.T) {
 	const at = 1800000000 // 固定的“现在”
 	fx := newFeedFixture(t)
@@ -102,9 +102,10 @@ func TestGoldenMidFeed(t *testing.T) {
 	fx.feed.now = func() time.Time { return time.Unix(at, 0) }
 
 	for _, u := range []*User{
-		{Username: "alice", UUID: "u_alice", Status: true, SubToken: "aero_tok_alice", ExpireAt: time.Unix(1893456000, 0)},
-		{Username: "bobby", UUID: "u_bobby", Status: false, SubToken: "aero_tok_bobby", ExpireAt: time.Unix(1893456000, 0)},
-		{Username: "carol", UUID: "u_carol", Status: true, SubToken: "aero_tok_carol", ExpireAt: time.Unix(at-3600, 0)},
+		{Username: "alice", UUID: "u_alice", Status: true, SubToken: "aero_tok_alice", ExpireAt: time.Unix(1893456000, 0), AssignMode: AssignAll},
+		{Username: "bobby", UUID: "u_bobby", Status: false, SubToken: "aero_tok_bobby", ExpireAt: time.Unix(1893456000, 0), AssignMode: AssignAll},
+		{Username: "carol", UUID: "u_carol", Status: true, SubToken: "aero_tok_carol", ExpireAt: time.Unix(at-3600, 0), AssignMode: AssignAll},
+		{Username: "david", UUID: "u_david", Status: true, SubToken: "aero_tok_david", ExpireAt: time.Unix(1893456000, 0), AssignMode: AssignManual, NodeID: 99},
 	} {
 		if _, err := fx.store.CreateUser(u); err != nil {
 			t.Fatal(err)

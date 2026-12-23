@@ -5,7 +5,7 @@
 // 1. Subscription format: /sub/{slug} (random per subscription; no fixed names)
 // 2. 403 Forbidden if user is expired or switch_status is off
 // 3. ServerName equals physical node domain, zero non-standard ports in subscription URLs
-// 4. OpenAPI sync with Edge nodes via POST /admin/subs
+// 4. Nodes pull account state through the C4 feed; the platform pushes nothing (ADR-0034)
 package sub
 
 import (
@@ -36,11 +36,33 @@ type SubBuilder struct {
 
 	issuer       *TokenIssuer    // C3 签发方
 	signedTokens bool            // 订阅下发签名 token（-signed-tokens，默认关闭）
+	assigner     *NodeAssigner   // 节点分配（ADR-0034）；nil 时只按账户现有分配过滤
 	traffic      *UsageCollector // 账户计量周期；本周期用尽时拒发订阅与签名 token（ADR-0022）
 }
 
 // SetTrafficLedger 接入账户计量周期（nil 时不检查流量）。
 func (sb *SubBuilder) SetTrafficLedger(c *UsageCollector) { sb.traffic = c }
+
+// SetAssigner 让订阅渲染先经分配器（开通后第一次取订阅即可拿到节点）。
+func (sb *SubBuilder) SetAssigner(a *NodeAssigner) { sb.assigner = a }
+
+// assigned 返回带上当前节点分配的账户副本。没有可分配的节点不是错误（订阅暂时没有节点）。
+func (sb *SubBuilder) assigned(user *User) (*User, error) {
+	if sb.assigner == nil || sb.users == nil || user.ID == 0 {
+		return user, nil
+	}
+	account, err := sb.users.GetUser(user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load user: %w", err)
+	}
+	account, err = sb.assigner.Ensure(account)
+	if err != nil && !errors.Is(err, errNoAssignableNode) {
+		return nil, err
+	}
+	cp := *user
+	cp.AssignMode, cp.NodeID, cp.AssignedNodes = account.AssignMode, account.NodeID, account.AssignedNodes
+	return &cp, nil
+}
 
 // errQuotaExceeded：本周期流量已用尽（续费或管理员重置流量后恢复）。
 var errQuotaExceeded = errors.New("traffic quota exceeded, please renew")
@@ -143,10 +165,6 @@ func (sb *SubBuilder) ServeSub(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, `{"code": 1003, "message": "subscription disabled"}`, http.StatusForbidden)
 				return
 			}
-			if !sub.ExpireAt.IsZero() && time.Now().After(sub.ExpireAt) {
-				http.Error(w, `{"code": 1003, "message": "subscription expired"}`, http.StatusForbidden)
-				return
-			}
 			u, err := sb.users.GetUser(sub.UserID)
 			if err != nil || u == nil {
 				http.Error(w, `{"code": 1004, "message": "user deleted or not found"}`, http.StatusNotFound)
@@ -156,23 +174,31 @@ func (sb *SubBuilder) ServeSub(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, `{"code": 1003, "message": "account disabled"}`, http.StatusForbidden)
 				return
 			}
-			uname := ""
+			// 一账户一链接：到期看账户（续费后旧链接继续可用）；账户没有到期时间时才看这条订阅
+			expire := u.ExpireAt
+			if expire.IsZero() {
+				expire = sub.ExpireAt
+			}
+			if !u.IsStaff && !expire.IsZero() && time.Now().After(expire) {
+				http.Error(w, `{"code": 1003, "message": "subscription expired"}`, http.StatusForbidden)
+				return
+			}
 			uuid := sub.UserUUID
-			if u != nil {
-				uname = u.Username
-				if uuid == "" {
-					uuid = u.UUID
-				}
+			if uuid == "" {
+				uuid = u.UUID
 			}
 			virtualUser := &User{
 				ID:            sub.UserID,
 				UUID:          uuid,
-				Username:      uname,
+				Username:      u.Username,
+				IsStaff:       u.IsStaff,
 				SubSlug:       sub.SubSlug,
 				SubToken:      sub.SubToken,
 				SubTicketSeed: sub.SubTicketSeed,
-				AssignedNodes: sub.AssignedNodes,
-				ExpireAt:      sub.ExpireAt,
+				AssignedNodes: u.AssignedNodes,
+				AssignMode:    u.AssignMode,
+				NodeID:        u.NodeID,
+				ExpireAt:      expire,
 				Status:        sub.Status,
 				CreatedAt:     sub.CreatedAt,
 			}
@@ -206,6 +232,10 @@ func (sb *SubBuilder) ServeSub(w http.ResponseWriter, r *http.Request) {
 func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allowDegrade bool) (map[string]any, int, error) {
 	if status, err := sb.checkQuota(user.ID); err != nil { // 超额：拒发订阅，签名模式同时拒签
 		return nil, status, err
+	}
+	user, err := sb.assigned(user)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 	// C3：同一订阅在所有节点使用同一个签名 token（edge 以 uid 计设备数）
 	signedToken := ""
@@ -253,18 +283,8 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 				name = fmt.Sprintf("VPS-%d", ep.VPSID)
 			}
 
-			// 如果用户配置了专属指定节点，且当前节点不在名单中，则跳过
-			if len(user.AssignedNodes) > 0 {
-				matched := false
-				for _, an := range user.AssignedNodes {
-					if strings.EqualFold(an, name) || strings.EqualFold(an, host) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
+			if !nodeAllowed(user, ep) {
+				continue
 			}
 
 			port := ep.Port
@@ -295,10 +315,11 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 			}
 
 			if sb.vps != nil {
-				if vps == nil || vps.Status != "online" {
+				// 只分到一台的账户：节点故障时也要列出（否则订阅为空），靠迁移解决
+				if (vps == nil || vps.Status != "online") && !pinnedToOneNode(user) {
 					continue
 				}
-				if vps.Metrics != nil && !vps.Metrics.ProbeOK {
+				if vps != nil && vps.Metrics != nil && !vps.Metrics.ProbeOK {
 					loadScore = 90.0 // 边缘服务在线但底层 SSH 探针遇阻（如 SSH 端口安全限制），降权保留，杜绝商用多节点暴毙
 				}
 			}
@@ -385,7 +406,8 @@ func (sb *SubBuilder) BuildSubscriptionDoc(user *User, isp, purpose string, allo
 		if len(tier1Servers) > 0 {
 			servers = tier1Servers
 		} else {
-			if !allowDegrade {
+			// 只分到一台的账户不能因为它不是一级节点就拿到空订阅
+			if !allowDegrade && !pinnedToOneNode(user) {
 				return nil, http.StatusServiceUnavailable, fmt.Errorf("TIER1_AI_NODES_EXHAUSTED")
 			}
 			servers = allServers
@@ -504,76 +526,8 @@ func (sb *SubBuilder) writeUserSubscription(w http.ResponseWriter, r *http.Reque
 }
 
 // ----------------------------------------------------------------------
-// Edge OpenAPI Synchronizer: Sync credentials to Edge via POST /admin/subs
+// Edge revocation: delete local copies that earlier versions pushed via /admin/subs
 // ----------------------------------------------------------------------
-
-type EdgeUserSubPayload struct {
-	Username string `json:"username"`
-	Slug     string `json:"slug"`
-	Token    string `json:"token"`
-	ExpireAt int64  `json:"expire_at"`
-}
-
-type EdgeUpsertSubsReq struct {
-	Subs []EdgeUserSubPayload `json:"subs"`
-}
-
-func (s *VPSService) SyncUsersToEdge(vpsID uint64, users []*User) error {
-	if s.eps == nil {
-		return fmt.Errorf("no endpoint store")
-	}
-	ep, ok := s.eps.Get(vpsID)
-	if !ok || !ep.Installed || ep.Host == "" {
-		return fmt.Errorf("vps %d not installed or has no host", vpsID)
-	}
-
-	port := ep.Port
-	if port <= 0 {
-		port = 443
-	}
-
-	var payloads []EdgeUserSubPayload
-	for _, u := range users {
-		if u == nil || !u.Status || u.SubSlug == "" {
-			continue
-		}
-		exp := int64(0)
-		if !u.ExpireAt.IsZero() {
-			exp = u.ExpireAt.Unix()
-		}
-		payloads = append(payloads, EdgeUserSubPayload{
-			Username: u.Username,
-			Slug:     u.SubSlug,
-			Token:    u.SubToken,
-			ExpireAt: exp,
-		})
-	}
-	if len(payloads) == 0 {
-		return nil
-	}
-
-	body, err := json.Marshal(EdgeUpsertSubsReq{Subs: payloads})
-	if err != nil {
-		return err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := edgeAuthAcquire(vpsID, port, ep.AdminKey); err != nil {
-		return fmt.Errorf("sync subs to vps %d: %w", vpsID, err)
-	}
-	resp, err := edgeDo(ctx, ep.Host, ep.IP, port, http.MethodPost, "/admin/subs", ep.AdminKey, body, 5*time.Second)
-	if err != nil {
-		edgeAuthRelease(vpsID, port, ep.AdminKey, edgeAuthNeutral)
-		return fmt.Errorf("sync subs to vps %d: %w", vpsID, err)
-	}
-	_ = resp.Body.Close()
-	edgeAuthRelease(vpsID, port, ep.AdminKey, edgeAuthClassify(resp, "/admin/subs"))
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("sync subs to vps %d: http %d", vpsID, resp.StatusCode)
-	}
-	return nil
-}
 
 // revokeRetryWait 是撤销的重试退避（第一次立即发送）；revokeRecheckDelay 是“复撤”的延迟；测试可缩短。
 var (
@@ -717,31 +671,6 @@ func forEachUserPage(store UserStore, pageSize int, fn func([]*User) error) erro
 		}
 		if len(users) < pageSize {
 			return nil
-		}
-	}
-}
-
-// userSyncPageSize 是经 /admin/subs 推送时每批的用户数（edge 按条 upsert，分批不改变语义）。
-const userSyncPageSize = 500
-
-func (s *VPSService) SyncAllUsersToVPS(vpsID uint64, userStore UserStore) error {
-	if userStore == nil {
-		return nil
-	}
-	return forEachUserPage(userStore, userSyncPageSize, func(users []*User) error {
-		return s.SyncUsersToEdge(vpsID, users)
-	})
-}
-
-func (s *VPSService) BroadcastAllUsersToAllEdges(userStore UserStore) {
-	if s.eps == nil || userStore == nil {
-		return
-	}
-	for _, ep := range s.eps.List() {
-		if ep.Installed && ep.Host != "" {
-			if err := s.SyncAllUsersToVPS(ep.VPSID, userStore); err != nil {
-				log.Printf("[SYNC] broadcast users to vps %d: %v", ep.VPSID, err)
-			}
 		}
 	}
 }

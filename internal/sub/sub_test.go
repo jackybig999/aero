@@ -39,6 +39,7 @@ func TestZeroPortSubscription_StrictMandate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register tom: %v", err)
 	}
+	useAllNodes(t, uDB, userTom)
 
 	// 2. Setup endpoints with non-standard ports (8443, 2083, 2087) and alternate ports
 	epFile := filepath.Join(tempDir, "endpoints_zero_port.json")

@@ -14,7 +14,7 @@ import (
 )
 
 // C4 黄金样本（api/testdata/feed-mid.json，中台的实际输出）：节点走真实的验签、应用、鉴权路径。
-// 重点是 ADR-0034 依赖的行为：停用（以后也用于“未分配到本节点”）且保留 token 哈希的账户回
+// 重点是 ADR-0034 依赖的行为：停用或没分到本节点、且保留 token 哈希的账户回
 // EDGE_AUTH_TOKEN_REVOKED（已知 token，不计封禁），而不是“未知 token”。
 func TestGoldenMidFeedApplies(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "api", "testdata", "feed-mid.json"))
@@ -57,22 +57,19 @@ func TestGoldenMidFeedApplies(t *testing.T) {
 		"aero_tok_alice":  nil,
 		"aero_tok_bobby":  ErrTokenRevoked,
 		"aero_tok_carol":  ErrTokenExpired,
+		"aero_tok_david":  ErrTokenRevoked, // 账户有效，但分到了别的节点
 		"aero_tok_nobody": ErrTokenInvalid,
 	} {
 		if _, err := srv.checkToken(token); !errors.Is(err, want) {
 			t.Errorf("%s: err = %v, want %v", token, err, want)
 		}
 	}
-}
-
-// C4 1.1.0 追加的 max_devices：节点在实现它之前必须照常解析带该字段的条目。
-func TestAccountEntryIgnoresMaxDevices(t *testing.T) {
-	var w feedPayloadWire
-	if err := json.Unmarshal([]byte(`{"v":1,"entries":[{"uid":"u_alice-1","rev":1,"state":"active","max_devices":3}]}`), &w); err != nil {
-		t.Fatal(err)
+	// 1.1.0 追加的 max_devices：节点按它限设备数
+	if uid, max := srv.deviceIdentity("aero_tok_alice", nil); uid != "u_alice-1" || max != 3 {
+		t.Errorf("device identity = %q %d, want u_alice-1 3", uid, max)
 	}
-	if len(w.Entries) != 1 || w.Entries[0].UID != "u_alice-1" || w.Entries[0].State != acctActive {
-		t.Fatalf("entries %+v", w.Entries)
+	if e := table.entries["u_alice-1"]; e == nil || e.MaxDevices != 3 {
+		t.Errorf("max_devices not read from the feed: %+v", e)
 	}
 }
 

@@ -286,11 +286,11 @@ func (f *failingStore) RenewSubscription(subID string, months int32, price int64
 }
 
 // 履约改走按订单幂等的续期后，续期失败同样在这里注入。
-func (f *failingStore) RenewSubscriptionForOrder(orderNo, subID string, months int32, price int64, name string) (OrderFulfillment, error) {
+func (f *failingStore) RenewSubscriptionForOrder(orderNo, subID string, months int32, price int64, name string, notBefore time.Time) (OrderFulfillment, error) {
 	if f.failRenew.Add(-1) >= 0 {
 		return OrderFulfillment{}, errors.New("injected renew failure")
 	}
-	return f.UserStore.RenewSubscriptionForOrder(orderNo, subID, months, price, name)
+	return f.UserStore.RenewSubscriptionForOrder(orderNo, subID, months, price, name, notBefore)
 }
 
 func (f *failingStore) GetOrderByOrderNo(no string) (*Order, error) {

@@ -580,7 +580,7 @@ func (h *PayWebhookHandler) ReconcilePendingRevocations() (int, error) {
 // orderCurrency 是本平台订单的唯一计价币种。
 const orderCurrency = "USD"
 
-// fulfillSubscription activates or renews the user's subscription and syncs to edge VPS.
+// fulfillSubscription activates or renews the user's subscription; nodes pick the change up through the C4 feed.
 // 成功后把订阅号记到 income.sub_id（退款只吊销该订阅），最后才把订单标为 completed。
 func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 	if h.userStore == nil {
@@ -598,6 +598,18 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 	u, err := h.userStore.GetUser(income.UserID)
 	if err != nil || u == nil {
 		return fmt.Errorf("load user %d: %v", income.UserID, err)
+	}
+
+	// 下单时选的节点：先固定到账户，再写到期与订阅，节点第一次拿到的就是对的。
+	// 自动续费（RenewalOf）不带选择：沿用首单的选择会把之后换过的节点改回去。
+	if income.RenewalOf == "" {
+		order, err := h.userStore.GetOrderByOrderNo(income.OrderNo)
+		if err != nil {
+			return fmt.Errorf("load order %s: %w", income.OrderNo, err)
+		}
+		if err := h.vpsSvc.applyOrderNode(income.UserID, order); err != nil {
+			return err
+		}
 	}
 
 	now := time.Now()
@@ -623,30 +635,20 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 		}
 		preferSub = base.SubID
 	}
-	var renewTarget *Subscription
-	for _, s := range subs {
-		if !s.Status || !s.ExpireAt.After(now) {
-			continue
-		}
-		if renewTarget == nil || s.SubID == preferSub {
-			renewTarget = s
-		}
-		if s.SubID == preferSub {
-			break
-		}
-	}
+	// 一账户一链接：有订阅记录就续那一条（过期的、退款停用的也续，旧链接继续可用）。
+	renewTarget := renewableSubscription(subs, preferSub, u.SubSlug, now)
 	// 续期与新开都按订单号幂等（M6）：同一订单已续期/开通过（例如上次履约在 SetIncomeSubID 前失败、
 	// 对账循环重试）时不再续一次，直接沿用当初那条订阅；res.Kind 记着当初是新开还是续期。
 	var res OrderFulfillment
 	if renewTarget != nil {
-		if res, err = h.userStore.RenewSubscriptionForOrder(income.OrderNo, renewTarget.SubID, durationMonths, income.AmountCents, planName); err != nil {
+		if res, err = h.userStore.RenewSubscriptionForOrder(income.OrderNo, renewTarget.SubID, durationMonths, income.AmountCents, planName, u.ExpireAt); err != nil {
 			return fmt.Errorf("renew subscription %s: %w", renewTarget.SubID, err)
 		}
 		targetSub = res.Sub
 	}
 
 	if targetSub == nil {
-		baseExp := now.AddDate(0, int(durationMonths), 0)
+		baseExp := laterOf(now, u.ExpireAt).AddDate(0, int(durationMonths), 0) // 账户还没用完的时间不能丢
 		var createErr error
 		// slug/sub_id 撞唯一约束时换 slug 重试，不再静默覆盖别人的订阅行
 		for attempt := 0; attempt < 5; attempt++ {
@@ -661,6 +663,10 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 			seed, err := GenerateTicketSeed()
 			if err != nil {
 				return err
+			}
+			// 首条订阅用账户自己的链接与凭据（账户链接和订阅链接是同一个）；撞库时换新的重试
+			if attempt == 0 && u.SubSlug != "" && u.SubToken != "" && u.SubTicketSeed != "" {
+				newSlug, subToken, seed = u.SubSlug, u.SubToken, u.SubTicketSeed
 			}
 			newSub := &Subscription{
 				SubID:         fmt.Sprintf("sub_%s", newSlug),
@@ -691,22 +697,22 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 	// 本订单新开的订阅（含上次新开后、用户侧赋值失败的重试，此时上面走的是“已有标记”分支）：
 	// 用户侧套餐、月数、价格、到期都是幂等赋值，每次都按这条订阅重做（R2）。
 	// 流量上限不在这里写：由上面按订单幂等的 ResetTrafficForOrder 负责（续期写入之前，重试不二次清零）。
+	// 续费起算点已含账户现有到期（notBefore），账户到期只延不缩
 	if res.Kind == FulfillCreate {
-		baseExp := targetSub.ExpireAt
 		if err := h.userStore.UpdateUser(u.ID, UpdateUserParams{
 			PlanName:   &planName,
 			PlanMonths: &durationMonths,
 			PriceCents: &income.AmountCents,
-			ExpireAt:   &baseExp,
 		}); err != nil {
 			return fmt.Errorf("update user plan: %w", err)
 		}
 	} else if targetSub.ExpireAt.After(u.ExpireAt) {
-		// 续期路径同样要把用户侧到期时间推后，ServePrivateSub/边缘同步才认
-		exp := targetSub.ExpireAt
-		if err := h.userStore.UpdateUser(u.ID, UpdateUserParams{PlanName: &planName, ExpireAt: &exp}); err != nil {
-			return fmt.Errorf("update user expiry: %w", err)
+		if err := h.userStore.UpdateUser(u.ID, UpdateUserParams{PlanName: &planName}); err != nil {
+			return fmt.Errorf("update user plan: %w", err)
 		}
+	}
+	if err := h.userStore.ExtendExpiry(u.ID, targetSub.ExpireAt); err != nil {
+		return fmt.Errorf("update user expiry: %w", err)
 	}
 
 	if err := h.payDB.SetIncomeSubID(income.OrderNo, targetSub.SubID); err != nil {
@@ -718,8 +724,31 @@ func (h *PayWebhookHandler) fulfillSubscription(income *IncomeRecord) error {
 		}
 	}
 
-	h.syncUserToEdges("webhook-vps-sync-fulfill", "VPS_SYNC_ALERT", targetSub.UserID, targetSub.AssignedNodes)
 	return nil
+}
+
+// renewableSubscription 挑续费要续的订阅：首单开通的那条、账户链接那条、其余里到期最晚的；生效中的优先于失效的。
+func renewableSubscription(subs []*Subscription, preferSub, accountSlug string, now time.Time) *Subscription {
+	rank := func(s *Subscription) int {
+		r := 0
+		if s.Status && s.ExpireAt.After(now) {
+			r += 4
+		}
+		if s.SubID == preferSub {
+			r += 2
+		}
+		if accountSlug != "" && s.SubSlug == accountSlug {
+			r++
+		}
+		return r
+	}
+	var best *Subscription
+	for _, s := range subs {
+		if best == nil || rank(s) > rank(best) || (rank(s) == rank(best) && s.ExpireAt.After(best.ExpireAt)) {
+			best = s
+		}
+	}
+	return best
 }
 
 // planFor 容忍 billing 未注入的场景。
@@ -728,49 +757,6 @@ func (h *PayWebhookHandler) planFor(planID uint64) (*BillingPlan, error) {
 		return nil, errPlanNotFound // 未注入 billing 视同套餐不存在，按默认时长处理
 	}
 	return h.billing.GetPlan(int32(planID))
-}
-
-// syncUserToEdges 异步把用户推送到匹配的边缘节点（assigned 为空表示全部已安装节点）。
-func (h *PayWebhookHandler) syncUserToEdges(name, alertTag string, userID uint64, assigned []string) {
-	if h.vpsSvc == nil || h.userStore == nil {
-		return
-	}
-	safeGo(name, func() {
-		usr, err := h.userStore.GetUser(userID)
-		if err != nil || usr == nil {
-			log.Printf("[%s] cannot load user %d: %v", alertTag, userID, err)
-			return
-		}
-		if h.vpsSvc.eps == nil {
-			return
-		}
-		for _, ep := range h.vpsSvc.eps.List() {
-			if !ep.Installed || ep.Host == "" {
-				continue
-			}
-			matched := len(assigned) == 0
-			for _, nodeName := range assigned {
-				if ep.Name == nodeName || ep.Host == nodeName {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-			var syncErr error
-			for attempt := 0; attempt < 3; attempt++ {
-				if syncErr = h.vpsSvc.SyncUsersToEdge(ep.VPSID, []*User{usr}); syncErr == nil {
-					break
-				}
-				time.Sleep(time.Duration(1<<attempt) * 200 * time.Millisecond)
-			}
-			if syncErr != nil {
-				log.Printf("[%s] Failed to sync user %s to edge VPS %s (%s) after 3 attempts: %v",
-					alertTag, usr.Username, ep.Name, ep.Host, syncErr)
-			}
-		}
-	})
 }
 
 // revokeSubscription 退款后只回收本订单对应的订阅（按套餐时长扣减到期时间，扣到过期即停用），
@@ -856,7 +842,6 @@ func (h *PayWebhookHandler) revokeSubscription(income *IncomeRecord) error {
 		}
 	}
 
-	h.syncUserToEdges("webhook-vps-sync-revoke", "VPS_REVOKE_ALERT", income.UserID, nil)
 	return nil
 }
 

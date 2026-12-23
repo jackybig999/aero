@@ -42,23 +42,23 @@ func TestPayFix4_FulfillmentMarkIdempotent(t *testing.T) {
 				t.Fatal(err)
 			}
 			// 已因开通打过标记的订单不再续期，且报告当初是新开（重试据此重做新开后的赋值）
-			if r, err := store.RenewSubscriptionForOrder("ORD-A", "sub_a", 1, 999, "月度套餐"); err != nil || r.Applied ||
+			if r, err := store.RenewSubscriptionForOrder("ORD-A", "sub_a", 1, 999, "月度套餐", time.Time{}); err != nil || r.Applied ||
 				!r.Sub.ExpireAt.Equal(stored.ExpireAt) || r.Kind != FulfillCreate {
 				t.Fatalf("renew for an already fulfilled order must be a no-op: %v %+v", err, r)
 			}
-			r1, err := store.RenewSubscriptionForOrder("ORD-B", "sub_a", 1, 999, "月度套餐")
+			r1, err := store.RenewSubscriptionForOrder("ORD-B", "sub_a", 1, 999, "月度套餐", time.Time{})
 			if err != nil || !r1.Applied || r1.Kind != FulfillRenew {
 				t.Fatalf("renew for a new order: %v %+v", err, r1)
 			}
-			r2, err := store.RenewSubscriptionForOrder("ORD-B", "sub_a", 1, 999, "月度套餐")
+			r2, err := store.RenewSubscriptionForOrder("ORD-B", "sub_a", 1, 999, "月度套餐", time.Time{})
 			if err != nil || r2.Applied || !r2.Sub.ExpireAt.Equal(r1.Sub.ExpireAt) || r2.Kind != FulfillRenew {
 				t.Fatalf("second renew for the same order must not extend: %v %+v", err, r2)
 			}
 			// 续期失败不留标记：订阅不存在时报错，之后同一订单仍可续期
-			if _, err := store.RenewSubscriptionForOrder("ORD-C", "sub_missing", 1, 999, "月度套餐"); err == nil {
+			if _, err := store.RenewSubscriptionForOrder("ORD-C", "sub_missing", 1, 999, "月度套餐", time.Time{}); err == nil {
 				t.Fatal("renew of a missing subscription must fail")
 			}
-			if r, err := store.RenewSubscriptionForOrder("ORD-C", "sub_a", 1, 999, "月度套餐"); err != nil || !r.Applied {
+			if r, err := store.RenewSubscriptionForOrder("ORD-C", "sub_a", 1, 999, "月度套餐", time.Time{}); err != nil || !r.Applied {
 				t.Fatalf("failed renew must not leave a mark: %v %+v", err, r)
 			}
 		})

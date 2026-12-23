@@ -1,6 +1,6 @@
 {
   "description": "C4 黄金样本：sub 的实际 feed 输出；edge 用 public_key 与 feed_key 校验 envelope 并应用。payload 是 envelope 内容的可读副本。不要手改。",
-  "envelope": "{\"kid\":\"sub-golden\",\"payload\":\"eyJ2IjoxLCJraWQiOiJzdWItZ29sZGVuIiwibm9kZV9pZCI6ImZrLTI3MWE0MTNiZDMzOWM1NzAiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsInNpbmNlIjowLCJuZXh0IjozLCJoYXNfbW9yZSI6ZmFsc2UsImZ1bGwiOnRydWUsImVudHJpZXMiOlt7InVpZCI6InVfYWxpY2UtMSIsInJldiI6MSwic3RhdGUiOiJhY3RpdmUiLCJleHBpcmVfYXQiOjE4OTM0NTYwMDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiYzI1NTczODExMmQ5OGRjOTllYmNmZDNhNWRjZWVjNmZmODMwZDY3YjI5NWNiNDQwMzAxZjAzN2Q4NjEyOTQ0ZSJdfSx7InVpZCI6InVfYm9iYnktMiIsInJldiI6Miwic3RhdGUiOiJkaXNhYmxlZCIsImV4cGlyZV9hdCI6MTg5MzQ1NjAwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNDAwLCJ1c2VkX2Vsc2V3aGVyZV9ieXRlcyI6MH0sInRva2VuX3NoYTI1NiI6WyI4YmY4MDdkOWM5NmYyZTA4ZDNmZTgzM2VkNzJmMTcxMjhhOGY2NDY3ZTAyZTljZTFmMDQ4NmUzMWQxZTE1MWFhIl19LHsidWlkIjoidV9jYXJvbC0zIiwicmV2IjozLCJzdGF0ZSI6ImV4cGlyZWQiLCJleHBpcmVfYXQiOjE3OTk5OTY0MDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiNTliNzMzMDMwOGUxMGJkZjQ0ZDkwM2NhZTUwN2IxNWFmNGM0OWJjM2JlOWE3MTkxYzAxMDg5ZTNlNDdiZjk4MiJdfV0sImp0aV9yZXZva2VkIjpbXX0\",\"sig\":\"2mhJvMR-nubTl1ob36ieU4RRJC3cqwSvnD5p4nI-woLyOE5r2wzRMm41GiELsEZsqOmwdbVF6VCYtxL_jXB7Cw\"}",
+  "envelope": "{\"kid\":\"sub-golden\",\"payload\":\"eyJ2IjoxLCJraWQiOiJzdWItZ29sZGVuIiwibm9kZV9pZCI6ImZrLTI3MWE0MTNiZDMzOWM1NzAiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsInNpbmNlIjowLCJuZXh0Ijo0LCJoYXNfbW9yZSI6ZmFsc2UsImZ1bGwiOnRydWUsImVudHJpZXMiOlt7InVpZCI6InVfYWxpY2UtMSIsInJldiI6MSwic3RhdGUiOiJhY3RpdmUiLCJleHBpcmVfYXQiOjE4OTM0NTYwMDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiYzI1NTczODExMmQ5OGRjOTllYmNmZDNhNWRjZWVjNmZmODMwZDY3YjI5NWNiNDQwMzAxZjAzN2Q4NjEyOTQ0ZSJdLCJtYXhfZGV2aWNlcyI6M30seyJ1aWQiOiJ1X2JvYmJ5LTIiLCJyZXYiOjIsInN0YXRlIjoiZGlzYWJsZWQiLCJleHBpcmVfYXQiOjE4OTM0NTYwMDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiOGJmODA3ZDljOTZmMmUwOGQzZmU4MzNlZDcyZjE3MTI4YThmNjQ2N2UwMmU5Y2UxZjA0ODZlMzFkMWUxNTFhYSJdLCJtYXhfZGV2aWNlcyI6M30seyJ1aWQiOiJ1X2Nhcm9sLTMiLCJyZXYiOjMsInN0YXRlIjoiZXhwaXJlZCIsImV4cGlyZV9hdCI6MTc5OTk5NjQwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNDAwLCJ1c2VkX2Vsc2V3aGVyZV9ieXRlcyI6MH0sInRva2VuX3NoYTI1NiI6WyI1OWI3MzMwMzA4ZTEwYmRmNDRkOTAzY2FlNTA3YjE1YWY0YzQ5YmMzYmU5YTcxOTFjMDEwODllM2U0N2JmOTgyIl0sIm1heF9kZXZpY2VzIjozfSx7InVpZCI6InVfZGF2aWQtNCIsInJldiI6NCwic3RhdGUiOiJkaXNhYmxlZCIsImV4cGlyZV9hdCI6MTg5MzQ1NjAwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNDAwLCJ1c2VkX2Vsc2V3aGVyZV9ieXRlcyI6MH0sInRva2VuX3NoYTI1NiI6WyI0YmNhZjZjZWFiOWY0Mzg2NWQyODM0NDg0Y2YxMGQwMzlkZjNiYzUwNDFlYTgwZWNhY2U2NzVkZjdlMDg0ZjViIl0sIm1heF9kZXZpY2VzIjozfV0sImp0aV9yZXZva2VkIjpbXX0\",\"sig\":\"aFlltOOF3ZYBx4zVEl07-zACY8-rPHJzBr7lqmPh--0S07D9koasmKMLtQfUqfRmzvbha-ZfYgadPHkEoC-iAw\"}",
   "feed_key": "abababababababababababababababababababababababababababababababab",
   "kid": "sub-golden",
   "payload": {
@@ -9,7 +9,7 @@
     "node_id": "fk-271a413bd339c570",
     "issued_at_ms": 1800000000000,
     "since": 0,
-    "next": 3,
+    "next": 4,
     "has_more": false,
     "full": true,
     "entries": [
@@ -25,7 +25,8 @@
         },
         "token_sha256": [
           "c255738112d98dc99ebcfd3a5dceec6ff830d67b295cb440301f037d8612944e"
-        ]
+        ],
+        "max_devices": 3
       },
       {
         "uid": "u_bobby-2",
@@ -39,7 +40,8 @@
         },
         "token_sha256": [
           "8bf807d9c96f2e08d3fe833ed72f17128a8f6467e02e9ce1f0486e31d1e151aa"
-        ]
+        ],
+        "max_devices": 3
       },
       {
         "uid": "u_carol-3",
@@ -53,7 +55,23 @@
         },
         "token_sha256": [
           "59b7330308e10bdf44d903cae507b15af4c49bc3be9a7191c01089e3e47bf982"
-        ]
+        ],
+        "max_devices": 3
+      },
+      {
+        "uid": "u_david-4",
+        "rev": 4,
+        "state": "disabled",
+        "expire_at": 1893456000,
+        "quota": {
+          "window_start": 1799913600,
+          "limit_bytes": 107374182400,
+          "used_elsewhere_bytes": 0
+        },
+        "token_sha256": [
+          "4bcaf6ceab9f43865d2834484cf10d039df3bc5041ea80ecace675df7e084f5b"
+        ],
+        "max_devices": 3
       }
     ],
     "jti_revoked": []

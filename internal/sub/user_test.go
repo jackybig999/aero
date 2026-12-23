@@ -80,6 +80,7 @@ func TestSubscriptionDocECHAndAltPorts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register failed: %v", err)
 	}
+	useAllNodes(t, uDB, user)
 
 	epFile := filepath.Join(tempDir, "aero_endpoints.json")
 	epStore, err := NewEndpointStore(epFile)
@@ -263,6 +264,7 @@ func TestWireContract_NodeAndEndpointECH(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
+	useAllNodes(t, uDB, user)
 
 	tempDir, err := os.MkdirTemp("", "mid_wire_ech_*")
 	if err != nil {

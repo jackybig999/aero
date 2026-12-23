@@ -17,6 +17,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +64,7 @@ type FeedService struct {
 	issuer *TokenIssuer
 	eps    *EndpointStore
 	now    func() time.Time
+	assign *NodeAssigner // 节点分配（ADR-0034）；nil 时只按账户现有分配渲染
 
 	kick     chan struct{}
 	stop     chan struct{} // 关闭后唤醒挂起的长轮询（服务退出排空时用）
@@ -70,10 +72,11 @@ type FeedService struct {
 
 	mu         sync.Mutex
 	dirty      map[uint64]struct{}
-	changed    chan struct{} // rev 前进时关闭并换新（广播给挂起的长轮询）
-	waiting    int           // 挂起的长轮询请求数
-	lastIssued int64         // 已签发的最大 issued_at_ms（保证单调）
-	issuedHW   int64         // 已持久化的 issued_at 高水位（重启后从它继续，时钟回拨也不回退）
+	changed    chan struct{}        // rev 前进时关闭并换新（广播给挂起的长轮询）
+	waiting    int                  // 挂起的长轮询请求数
+	lastIssued int64                // 已签发的最大 issued_at_ms（保证单调）
+	issuedHW   int64                // 已持久化的 issued_at 高水位（重启后从它继续，时钟回拨也不回退）
+	pulled     map[uint64]time.Time // vps_id → 最近一次通过鉴权的拉取（只在内存）
 }
 
 // feedIssuedReserve 是 issued_at 高水位每次预留的长度：每 10 分钟最多写一次库。
@@ -85,13 +88,25 @@ func NewFeedService(usage *UsageCollector, users UserStore, issuer *TokenIssuer,
 		return nil, fmt.Errorf("migrate feed tables: %w", err)
 	}
 	f := &FeedService{db: usage.db, users: users, usage: usage, issuer: issuer, eps: eps, now: time.Now,
-		kick: make(chan struct{}, 1), stop: make(chan struct{}), dirty: make(map[uint64]struct{}), changed: make(chan struct{})}
+		kick: make(chan struct{}, 1), stop: make(chan struct{}), dirty: make(map[uint64]struct{}), changed: make(chan struct{}), pulled: make(map[uint64]time.Time)}
 	hw, err := f.meta("issued_hw")
 	if err != nil {
 		return nil, fmt.Errorf("load feed issued_at: %w", err)
 	}
 	f.lastIssued, f.issuedHW = hw, hw // 重启/时钟回拨后不低于上次进程签发过的值（节点拒收更早的响应）
 	return f, nil
+}
+
+// SetAssigner 让对账先经分配器：开通路径的写入与 60 秒全量对账都走这里，补上还没有节点的账户。须在 Run 之前调用。
+func (f *FeedService) SetAssigner(a *NodeAssigner) {
+	f.assign = a
+	a.pulledAt = f.pulledAt
+}
+
+func (f *FeedService) pulledAt(vpsID uint64) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pulled[vpsID]
 }
 
 // Stop 唤醒所有挂起的长轮询并让它们立即返回当前状态：服务退出排空时调用，
@@ -154,7 +169,8 @@ func (f *FeedService) ProcessDirty() error {
 	f.mu.Unlock()
 	var errs []error
 	for _, id := range ids {
-		if err := f.reconcile(id); err != nil {
+		// 没有可分配的节点不重排队（会空转）：全量对账会再试并告警
+		if err := f.reconcile(id); err != nil && !errors.Is(err, errNoAssignableNode) {
 			errs = append(errs, fmt.Errorf("user %d: %w", id, err))
 			f.mu.Lock()
 			f.dirty[id] = struct{}{}
@@ -168,6 +184,12 @@ func (f *FeedService) ProcessDirty() error {
 func (f *FeedService) FullScan() error {
 	seen := make(map[uint64]bool)
 	var errs []error
+	unassigned := 0
+	defer func() {
+		if unassigned > 0 {
+			log.Printf("[ASSIGN] ALERT %d paid accounts have no assignable node (node offline, or installed without feed_url/feed_key)", unassigned)
+		}
+	}()
 	for page := 1; ; page++ {
 		users, _, err := f.users.ListUsers(page, feedScanPageSize)
 		if err != nil {
@@ -175,7 +197,10 @@ func (f *FeedService) FullScan() error {
 		}
 		for i := range users {
 			seen[users[i].ID] = true
-			if err := f.reconcileUser(&users[i]); err != nil {
+			err := f.reconcileUser(&users[i])
+			if errors.Is(err, errNoAssignableNode) {
+				unassigned++
+			} else if err != nil {
 				errs = append(errs, fmt.Errorf("user %d: %w", users[i].ID, err))
 			}
 		}
@@ -192,7 +217,7 @@ func (f *FeedService) FullScan() error {
 	}
 	for _, id := range ids {
 		if !seen[id] {
-			if err := f.reconcile(id); err != nil {
+			if err := f.reconcile(id); err != nil && !errors.Is(err, errNoAssignableNode) {
 				errs = append(errs, err)
 			}
 		}
@@ -240,6 +265,20 @@ type feedFingerprint struct {
 	Exceeded bool     `json:"x"`
 	Bucket   int64    `json:"b"`
 	Seed     string   `json:"sd,omitempty"` // 只有种子没有 token 的账户：种子摘要（种子变则各节点派生 token 变）
+	// 节点分配与设备数决定各节点拿到的内容：只改分配也要前进 rev
+	Mode       string   `json:"am,omitempty"`
+	Node       uint64   `json:"an,omitempty"`
+	Nodes      []string `json:"al,omitempty"`
+	MaxDevices int      `json:"md"`
+	AllOff     bool     `json:"off,omitempty"` // 链接全部关闭：token 不变、状态变
+}
+
+// accountMaxDevices 是账户在节点上的并发设备数上限（与签名 token 载荷一致）。
+func accountMaxDevices(u *User) int {
+	if u.IsStaff {
+		return staffMaxDevices
+	}
+	return defaultMaxDevices
 }
 
 // usedBucket 把已用量分档：变化跨过 max(限额 1%, 64 MiB) 才前进 rev（多节点时下发新的 used_elsewhere）。
@@ -255,7 +294,7 @@ func (f *FeedService) fingerprint(u *User) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tokens, err := f.tokenHashes(u, "")
+	tokens, allOff, err := f.tokenHashes(u, "")
 	if err != nil {
 		return "", err
 	}
@@ -264,7 +303,8 @@ func (f *FeedService) fingerprint(u *User) (string, error) {
 		seed = sha256Hex(u.SubTicketSeed)
 	}
 	b, err := json.Marshal(feedFingerprint{Status: u.Status, Staff: u.IsStaff, Expire: accountExpireUnix(u), Tokens: tokens,
-		Start: p.PeriodStart.Unix(), Limit: p.LimitBytes, Exceeded: p.Exceeded(), Bucket: usedBucket(p), Seed: seed})
+		Start: p.PeriodStart.Unix(), Limit: p.LimitBytes, Exceeded: p.Exceeded(), Bucket: usedBucket(p), Seed: seed,
+		Mode: u.AssignMode, Node: u.NodeID, Nodes: u.AssignedNodes, MaxDevices: accountMaxDevices(u), AllOff: allOff})
 	if err != nil {
 		return "", err
 	}
@@ -272,28 +312,46 @@ func (f *FeedService) fingerprint(u *User) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// tokenHashes 返回账户全部不透明 token 的 SHA-256（账户 token + 启用中的订阅 token），排序去重，至多 64 个
-// （超出时保留最新创建的订阅并告警）。
-// nodeHost 非空时，只有种子没有 token 的账户再加上该节点的派生 token（与订阅下发的 DeriveNodeToken 一致），
-// 这类账户在节点上同样受到期、停用与配额约束并计量。
-func (f *FeedService) tokenHashes(u *User, nodeHost string) ([]string, error) {
+// tokenHashes 返回要下发的 token 哈希。账户有效时只含启用中的链接（被单独关闭的订阅连账户 token 一起去掉）；
+// 账户停用、到期，或链接全部关闭时保留全部：节点才能按“已知 token”回应，而不是当未知 token 计入封禁。
+// allOff = 账户有效但链接全部关闭，下发状态须为 disabled。
+func (f *FeedService) tokenHashes(u *User, nodeHost string) (hashes []string, allOff bool, err error) {
 	subs, err := f.users.ListSubscriptions(u.ID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	sort.SliceStable(subs, func(i, j int) bool { return subs[i].CreatedAt.After(subs[j].CreatedAt) })
+	if !u.Status || (!u.IsStaff && !u.ExpireAt.After(f.now())) {
+		return collectTokenHashes(u, subs, nodeHost, true), false, nil
+	}
+	if live := collectTokenHashes(u, subs, nodeHost, false); len(live) > 0 {
+		return live, false, nil
+	}
+	all := collectTokenHashes(u, subs, nodeHost, true)
+	return all, len(all) > 0, nil
+}
+
+// collectTokenHashes 收集账户 token 与订阅 token 的 SHA-256，排序去重，至多 64 个（超出时保留最新创建的订阅并告警）。
+// includeOff 为假时跳过关闭的订阅（与账户 token 同值时连账户 token 一起跳过）。
+// nodeHost 非空时，只有种子没有 token 的账户再加上该节点的派生 token。
+func collectTokenHashes(u *User, subs []*Subscription, nodeHost string, includeOff bool) []string {
 	set := make(map[string]bool)
 	add := func(tok string) {
 		if tok != "" && len(set) < feedTokensMax {
 			set[sha256Hex(tok)] = true
 		}
 	}
-	add(u.SubToken)
+	switchedOff := !includeOff && slices.ContainsFunc(subs, func(s *Subscription) bool {
+		return s.SubToken == u.SubToken && s.SwitchStatus == "off"
+	})
+	if !switchedOff {
+		add(u.SubToken)
+	}
 	if u.SubToken == "" && u.SubTicketSeed != "" && nodeHost != "" {
 		add(DeriveNodeToken(u.SubTicketSeed, nodeHost))
 	}
 	for _, s := range subs {
-		if s.Status && s.SwitchStatus != "off" {
+		if includeOff || (s.Status && s.SwitchStatus != "off") {
 			if len(set) >= feedTokensMax {
 				log.Printf("[FEED] ALERT user %d has more than %d tokens; oldest omitted", u.ID, feedTokensMax)
 				break
@@ -306,7 +364,7 @@ func (f *FeedService) tokenHashes(u *User, nodeHost string) ([]string, error) {
 		out = append(out, h)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out
 }
 
 func sha256Hex(s string) string {
@@ -314,12 +372,20 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// reconcileUser 补节点分配后更新指纹。没有可分配节点时照常更新（账户状态不能因此滞后），并返回 errNoAssignableNode。
 func (f *FeedService) reconcileUser(u *User) error {
+	u, assignErr := f.assign.Ensure(u)
+	if assignErr != nil && !errors.Is(assignErr, errNoAssignableNode) {
+		return assignErr
+	}
 	h, err := f.fingerprint(u)
 	if err != nil {
 		return err
 	}
-	return f.writeState(u.ID, tokenUID(u), h, false)
+	if err := f.writeState(u.ID, tokenUID(u), h, false); err != nil {
+		return err
+	}
+	return assignErr
 }
 
 func (f *FeedService) tombstone(id uint64) error {
@@ -425,6 +491,7 @@ type feedEntry struct {
 	ExpireAt    int64     `json:"expire_at"`
 	Quota       feedQuota `json:"quota"`
 	TokenSHA256 []string  `json:"token_sha256"`
+	MaxDevices  int       `json:"max_devices,omitempty"`
 }
 
 type feedJTI struct {
@@ -510,13 +577,17 @@ func (f *FeedService) render(r feedRow, node feedNode, now time.Time) (feedEntry
 			return feedEntry{}, err
 		}
 	}
-	tokens, err := f.tokenHashes(u, node.host)
+	tokens, allOff, err := f.tokenHashes(u, node.host)
 	if err != nil {
 		return feedEntry{}, err
 	}
-	return feedEntry{UID: tokenUID(u), Rev: r.rev, State: accountState(u, p, now), ExpireAt: accountExpireUnix(u),
+	state := accountState(u, p, now)
+	if allOff || !nodeAllowed(u, node.ep) { // 链接全关或没分到这个节点：disabled 但保留 token 哈希（C4：节点按已知 token 拒绝，不计封禁）
+		state = accountDisabled
+	}
+	return feedEntry{UID: tokenUID(u), Rev: r.rev, State: state, ExpireAt: accountExpireUnix(u),
 		Quota:       feedQuota{WindowStart: p.PeriodStart.Unix(), LimitBytes: p.LimitBytes, UsedElsewhereBytes: elsewhere},
-		TokenSHA256: tokens}, nil
+		TokenSHA256: tokens, MaxDevices: accountMaxDevices(u)}, nil
 }
 
 // build 生成一页载荷（未签名）。snapshot 表示全量快照的后续页：不按压缩点判全量
@@ -580,9 +651,10 @@ func (f *FeedService) sign(p *feedPayload) ([]byte, error) {
 	return json.Marshal(feedEnvelope{Kid: p.Kid, Payload: enc, Sig: base64.RawURLEncoding.EncodeToString(sig)})
 }
 
-// feedNode 是请求节点：C4 node_id、C6 计量 node_id、订阅下发用的主机名（派生 token 用）。
+// feedNode 是请求节点：C4 node_id、C6 计量 node_id、订阅下发用的主机名（派生 token 用）、登记信息（判分配用）。
 type feedNode struct {
 	id, usageID, host string
+	ep                EndpointInfo
 }
 
 // feedNodeHost 与订阅生成（SubBuilder）取主机名的规则一致：去端口；IP 形式不下发订阅，也不派生 token。
@@ -675,10 +747,11 @@ func (f *FeedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID := feedNodeID(ep.FeedKeyHash)
 	f.mu.Lock()
+	f.pulled[ep.VPSID] = f.now()
 	changed := f.changed // 先取通知通道再读库：读库之后的变化一定会唤醒
 	f.mu.Unlock()
 	snapshot := q.Get("snapshot") == "1"
-	node := feedNode{id: nodeID, usageID: usageID, host: feedNodeHost(ep.Host)}
+	node := feedNode{id: nodeID, usageID: usageID, host: feedNodeHost(ep.Host), ep: ep}
 	p, err := f.build(since, limit, snapshot, node)
 	if err != nil {
 		f.fail(w, err)

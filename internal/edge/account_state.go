@@ -54,11 +54,12 @@ type accountEntry struct {
 		UsedElsewhereBytes int64 `json:"used_elsewhere_bytes"`
 	} `json:"quota"`
 	TokenSHA256 []string `json:"token_sha256"`
+	// MaxDevices 是设备数上限：C4 条目可选字段 max_devices（1.1.0），本地用户取用户行；0 = 节点缺省 defaultLocalMaxDevices
+	MaxDevices int `json:"max_devices,omitempty"`
 
-	iss        string   // 计量签发方：C4 条目为 sub，本地用户为 edge（不持久化）
-	maxDevices int      // 仅本地用户：设备数上限，0 = 节点缺省 defaultLocalMaxDevices（不持久化）
-	classes    []string // 仅本地用户：授权的场景类别（与签名 token 的 classes 同一语义）；空 = 不限制（与旧版本一致）
-	tier       string   // 仅本地用户：档位（与签名 token 的 tier 同一语义：admin 不受带宽公平分配约束）
+	iss     string   // 计量签发方：C4 条目为 sub，本地用户为 edge（不持久化）
+	classes []string // 仅本地用户：授权的场景类别（与签名 token 的 classes 同一语义）；空 = 不限制（与旧版本一致）
+	tier    string   // 仅本地用户：档位（与签名 token 的 tier 同一语义：admin 不受带宽公平分配约束）
 }
 
 func (e *accountEntry) valid() bool {
@@ -66,7 +67,7 @@ func (e *accountEntry) valid() bool {
 	if strings.HasPrefix(e.UID, localUIDPrefix) {
 		return false
 	}
-	if !uidPattern.MatchString(e.UID) || e.Rev <= 0 || len(e.TokenSHA256) > acctTokensMax || e.Quota.LimitBytes < -1 || e.Quota.UsedElsewhereBytes < 0 {
+	if !uidPattern.MatchString(e.UID) || e.Rev <= 0 || len(e.TokenSHA256) > acctTokensMax || e.Quota.LimitBytes < -1 || e.Quota.UsedElsewhereBytes < 0 || e.MaxDevices < 0 {
 		return false
 	}
 	switch e.State {
@@ -368,6 +369,24 @@ func (t *AccountTable) UIDForToken(token string) (string, bool) {
 	return uid, ok
 }
 
+// FeedDeviceLimit 返回中台（C4）不透明 token 所属账户与其设备数上限（0 = 条目没给，用节点缺省）。
+func (t *AccountTable) FeedDeviceLimit(token string) (uid string, maxDevices int, ok bool) {
+	if t == nil || token == "" {
+		return "", 0, false
+	}
+	sum := sha256.Sum256([]byte(token))
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	uid, ok = t.byToken[hex.EncodeToString(sum[:])]
+	if !ok {
+		return "", 0, false
+	}
+	if e := t.entries[uid]; e != nil {
+		maxDevices = e.MaxDevices
+	}
+	return uid, maxDevices, true
+}
+
 // localProfile 是本地用户在数据面执行时用到的参数（本地用户的 token 不是签名 token，没有载荷，参数来自用户行；语义与签名 token 载荷一致）。
 type localProfile struct {
 	uid        string
@@ -425,7 +444,7 @@ func (t *AccountTable) LocalProfileForToken(token string) (localProfile, bool) {
 	}
 	p := localProfile{uid: uid}
 	if e := t.local[uid]; e != nil {
-		p.maxDevices, p.classes, p.tier = e.maxDevices, e.classes, e.tier
+		p.maxDevices, p.classes, p.tier = e.MaxDevices, e.classes, e.tier
 	}
 	return p, true
 }
@@ -575,7 +594,7 @@ func localAccountEntries(subs []UserSub) []*accountEntry {
 		if u.Slug == "" || u.Token == "" {
 			continue
 		}
-		e := &accountEntry{UID: u.uid(), State: acctActive, ExpireAt: u.ExpireAt, maxDevices: u.MaxDevices, classes: append([]string(nil), u.Classes...), tier: u.Tier}
+		e := &accountEntry{UID: u.uid(), State: acctActive, ExpireAt: u.ExpireAt, MaxDevices: u.MaxDevices, classes: append([]string(nil), u.Classes...), tier: u.Tier}
 		if u.Disabled {
 			e.State = acctDisabled
 		}

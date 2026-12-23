@@ -52,7 +52,7 @@ func newFeedFixture(t *testing.T) *feedFixture {
 
 func (fx *feedFixture) user(name string, mutate func(*User)) *User {
 	fx.t.Helper()
-	u := &User{Username: name, UUID: "u_" + name, Status: true, SubToken: "aero_tok_" + name, ExpireAt: time.Now().Add(24 * time.Hour)}
+	u := &User{Username: name, UUID: "u_" + name, Status: true, SubToken: "aero_tok_" + name, ExpireAt: time.Now().Add(24 * time.Hour), AssignMode: AssignAll}
 	if mutate != nil {
 		mutate(u)
 	}
@@ -494,7 +494,7 @@ func TestFeedUsedElsewherePerNode(t *testing.T) {
 	}
 }
 
-// 改前：SyncAllUsersToVPS/BroadcastAllUsersToAllEdges 只取 ListUsers(1, 1000)，第 1001 个起静默丢失。
+// 全量遍历用户不能只取前 1000 个（分配计数与迁移依赖它）。
 func TestForEachUserPageCoversAll(t *testing.T) {
 	for name, store := range adminSeedStores(t) {
 		t.Run(name, func(t *testing.T) {
@@ -504,8 +504,8 @@ func TestForEachUserPageCoversAll(t *testing.T) {
 				}
 			}
 			seen := map[uint64]bool{}
-			if err := forEachUserPage(store, userSyncPageSize, func(us []*User) error {
-				if len(us) > userSyncPageSize {
+			if err := forEachUserPage(store, feedScanPageSize, func(us []*User) error {
+				if len(us) > feedScanPageSize {
 					t.Fatalf("page of %d", len(us))
 				}
 				for _, u := range us {

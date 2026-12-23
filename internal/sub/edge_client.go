@@ -349,7 +349,11 @@ func edgeAPI(ctx context.Context, ep EndpointInfo, method, path string, in, out 
 	if !strings.HasPrefix(ct, "application/json") {
 		return fmt.Errorf("%s %s: unexpected content type %q", method, path, ct)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
+	limit := int64(1 << 20)
+	if path == "/admin/subs" { // 全量用户记录（清理推送副本用），比状态类响应大得多
+		limit = 32 << 20
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(out)
 }
 
 // endpointFor 返回已安装节点的登记信息。

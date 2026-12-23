@@ -1468,14 +1468,6 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 	}
 	svc.markNodeOnline(vpsID, &VPSHost{ID: vpsID, Name: cred.Name, IP: cred.IP, Domain: domain}, ep.Port)
 
-	// 过渡期：用户凭证仍经 /admin/subs 同步；C3 签名 token 上线后删除（ADR-0010/0011）。
-	if svc.userStore != nil {
-		if err := svc.SyncAllUsersToVPS(vpsID, svc.userStore); err == nil {
-			globalTaskManager.AppendLog(taskID, "[凭证同步] 已同步活跃用户凭证至节点。")
-		} else {
-			globalTaskManager.AppendLog(taskID, "[凭证同步 警告] "+err.Error())
-		}
-	}
 	InvalidateDiagCache(vpsID)
 	globalTaskManager.AppendLog(taskID, "===> AERO Edge 部署完成 <===")
 	globalTaskManager.SetStep(taskID, "verify_health", "success", "服务运行正常", 100, "安装完成")

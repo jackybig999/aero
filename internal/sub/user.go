@@ -50,7 +50,9 @@ type User struct {
 	SubSlug       string          `json:"sub_slug,omitempty"`
 	SubToken      string          `json:"sub_token,omitempty"`
 	SubTicketSeed string          `json:"sub_ticket_seed,omitempty"`
-	AssignedNodes []string        `json:"assigned_nodes,omitempty"`
+	AssignedNodes []string        `json:"assigned_nodes,omitempty"` // 旧名单（节点名或域名）；只有 AssignMode=legacy 时生效
+	AssignMode    string          `json:"assign_mode,omitempty"`    // 节点分配方式，见 assign.go
+	NodeID        uint64          `json:"node_id,omitempty"`        // auto/manual 时分到的节点（VPS ID）
 	Subscriptions []*Subscription `json:"subscriptions,omitempty"`
 	ExpireAt      time.Time       `json:"expire_at,omitempty"`
 	CreatedAt     time.Time       `json:"created_at"`
@@ -250,6 +252,12 @@ type UserStore interface {
 	SetStaff(id uint64, isStaff bool) error
 	SetPassword(id uint64, hash string) error
 	UpdateSubSlug(id uint64, slug string) error
+	// SetAssignment 条件更新节点分配：当前值仍是 from 才写入 to（并发下不覆盖别人刚写的值）。
+	SetAssignment(id uint64, from, to Assignment) (bool, error)
+	// ExtendExpiry 把账户到期推到 until；只延不缩，读和写不可被并发插入。
+	ExtendExpiry(id uint64, until time.Time) error
+	// SetCredentials 更换账户的订阅链接与凭据（旧链接、旧 token 随之失效）。
+	SetCredentials(id uint64, slug, token, seed string) error
 	Renew(id uint64, planName string, months int32, priceCents int64) (*User, error)
 	CreateOrder(order *Order) error
 	GetOrderByOrderNo(orderNo string) (*Order, error)
@@ -266,9 +274,9 @@ type UserStore interface {
 	// RevokeSubscriptionForOrder 因订单退款把该订阅到期回退 months 个月（回退到 now 之前则停用），
 	// 并在同一事务记下“该订单已扣”：同一订单重复调用返回 applied=false 且不再扣减。不重写整行。
 	RevokeSubscriptionForOrder(orderNo, subID string, months int32, now time.Time) (applied bool, err error)
-	// RenewSubscriptionForOrder 因订单 orderNo 续期订阅（同 RenewSubscription），并在同一事务记下 renew 标记：
+	// RenewSubscriptionForOrder 因订单 orderNo 续期订阅（同 RenewSubscription，但起算点不早于 notBefore——账户现有的到期），并在同一事务记下 renew 标记：
 	// 同一订单再次调用不再续期，返回当初续期或开通的订阅、标记种类与 Applied=false。
-	RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string) (OrderFulfillment, error)
+	RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string, notBefore time.Time) (OrderFulfillment, error)
 	// CreateSubscriptionForOrder 为订单 orderNo 新开订阅并在同一事务记下 create 标记；订单已有标记时不新开，
 	// 返回当初续期或开通的订阅、标记种类与 Applied=false。
 	CreateSubscriptionForOrder(orderNo string, sub *Subscription) (OrderFulfillment, error)
@@ -419,8 +427,9 @@ func (m *MemoryUserStore) UpdateUser(id uint64, params UpdateUserParams) error {
 	if params.PriceCents != nil {
 		u.PriceCents = *params.PriceCents
 	}
-	if params.AssignedNodes != nil {
+	if params.AssignedNodes != nil { // 管理接口显式给名单：按名单执行（空 = 全部节点）
 		u.AssignedNodes = *params.AssignedNodes
+		u.AssignMode, u.NodeID = listMode(*params.AssignedNodes), 0
 	}
 	if params.ExpireAt != nil {
 		u.ExpireAt = *params.ExpireAt
@@ -463,6 +472,44 @@ func (m *MemoryUserStore) UpdateSubSlug(id uint64, slug string) error {
 		u.SubSlug = slug
 		u.UpdatedAt = time.Now()
 	}
+	return nil
+}
+
+func (m *MemoryUserStore) SetAssignment(id uint64, from, to Assignment) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[id]
+	if !ok {
+		return false, ErrUserNotFound
+	}
+	if u.AssignMode != from.Mode || u.NodeID != from.NodeID {
+		return false, nil
+	}
+	u.AssignMode, u.NodeID, u.UpdatedAt = to.Mode, to.NodeID, time.Now()
+	return true, nil
+}
+
+func (m *MemoryUserStore) ExtendExpiry(id uint64, until time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[id]
+	if !ok {
+		return ErrUserNotFound
+	}
+	if until.After(u.ExpireAt) {
+		u.ExpireAt, u.UpdatedAt = until, time.Now()
+	}
+	return nil
+}
+
+func (m *MemoryUserStore) SetCredentials(id uint64, slug, token, seed string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[id]
+	if !ok {
+		return ErrUserNotFound
+	}
+	u.SubSlug, u.SubToken, u.SubTicketSeed, u.UpdatedAt = slug, token, seed, time.Now()
 	return nil
 }
 
@@ -680,7 +727,7 @@ type OrderFulfillment struct {
 // fulfillMark 是 MemoryUserStore 里的订单标记。
 type fulfillMark struct{ subID, kind string }
 
-func (m *MemoryUserStore) RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string) (OrderFulfillment, error) {
+func (m *MemoryUserStore) RenewSubscriptionForOrder(orderNo, subID string, months int32, priceCents int64, planName string, notBefore time.Time) (OrderFulfillment, error) {
 	m.mu.Lock()
 	if mark, ok := m.fulfilled[orderNo]; ok {
 		m.mu.Unlock()
@@ -690,9 +737,13 @@ func (m *MemoryUserStore) RenewSubscriptionForOrder(orderNo, subID string, month
 		}
 		return OrderFulfillment{Sub: sub, Kind: mark.kind}, nil
 	}
-	if _, ok := m.subscriptions[subID]; !ok {
+	target, ok := m.subscriptions[subID]
+	if !ok {
 		m.mu.Unlock()
 		return OrderFulfillment{}, errors.New("subscription not found")
+	}
+	if notBefore.After(target.ExpireAt) {
+		target.ExpireAt = notBefore
 	}
 	m.fulfilled[orderNo] = fulfillMark{subID: subID, kind: FulfillRenew}
 	m.mu.Unlock()
@@ -948,10 +999,74 @@ func (s *UserService) ResetSlug(id uint64) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	subs, err := s.store.ListSubscriptions(id)
+	if err != nil {
+		return "", err
+	}
+	// 账户链接同时是某条订阅的链接时一起换，否则旧链接仍然可用
+	for _, sub := range subs {
+		if u.SubSlug != "" && sub.SubSlug == u.SubSlug {
+			if err := s.store.UpdateSubscriptionSlug(sub.SubID, newSlug); err != nil {
+				return "", err
+			}
+		}
+	}
 	if err := s.store.UpdateSubSlug(id, newSlug); err != nil {
 		return "", err
 	}
 	return newSlug, nil
+}
+
+// renewSubscription 是管理员的手工续期：从账户到期与订阅到期里较晚的起算（节点按账户执行到期）。
+// 复用按订单续期的事务，订单号用一次性的 admin: 键。
+func (s *UserService) renewSubscription(subID string, months int32) (*Subscription, error) {
+	sub, err := s.store.GetSubscription(subID)
+	if err != nil {
+		return nil, err
+	}
+	u, err := s.store.GetUser(sub.UserID)
+	if err != nil {
+		return nil, err
+	}
+	key, err := randomHex(8)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.store.RenewSubscriptionForOrder("admin:"+key, subID, months, 0, "", u.ExpireAt)
+	if err != nil {
+		return nil, err
+	}
+	return res.Sub, nil
+}
+
+// DeleteSubscription 删除订阅记录。它的凭据同时是账户凭据时（账户链接那条），先给账户换一套：
+// 否则旧 token 仍在账户上，节点照常放行。账户的套餐到期不变。先换后删：删失败时重试即可。
+func (s *UserService) DeleteSubscription(subID string) error {
+	sub, err := s.store.GetSubscription(subID)
+	if err == nil && sub != nil {
+		u, err := s.store.GetUser(sub.UserID)
+		if err != nil && !errors.Is(err, ErrUserNotFound) {
+			return err
+		}
+		if err == nil && u.SubToken != "" && u.SubToken == sub.SubToken {
+			slug, err := GenerateUserSlug(u.Username)
+			if err != nil {
+				return err
+			}
+			token, err := GenerateUserToken()
+			if err != nil {
+				return err
+			}
+			seed, err := GenerateTicketSeed()
+			if err != nil {
+				return err
+			}
+			if err := s.store.SetCredentials(u.ID, slug, token, seed); err != nil {
+				return fmt.Errorf("rotate account credentials: %w", err)
+			}
+		}
+	}
+	return s.store.DeleteSubscription(subID)
 }
 
 func (s *UserService) GetUser(id uint64) (*User, error) {
@@ -1629,6 +1744,10 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
+	if len(req.AssignedNodes) > 0 { // 节点按账户分配（ADR-0034），订阅上的名单不再生效，不能静默忽略
+		writeJSON(w, http.StatusBadRequest, errResp(1002, "assigned_nodes is not supported: nodes are assigned per account (PATCH the user)"))
+		return
+	}
 	if req.PlanName == "" {
 		req.PlanName = "独立自定义订阅"
 	}
@@ -1648,7 +1767,7 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 	}
 
 	now := time.Now()
-	exp := now.AddDate(0, int(req.DurationMonth), 0)
+	exp := laterOf(now, u.ExpireAt).AddDate(0, int(req.DurationMonth), 0) // 账户还没用完的时间不能丢
 	slug, err := GenerateUserSlug(u.Username)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
@@ -1674,7 +1793,6 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 		SubToken:      subToken,
 		SubTicketSeed: seed,
 		PlanName:      req.PlanName,
-		AssignedNodes: req.AssignedNodes,
 		LimitBytes:    req.LimitBytes,
 		UsedBytes:     0,
 		ExpireAt:      exp,
@@ -1685,6 +1803,10 @@ func (h *UserHandler) CreateUserSubscription(w http.ResponseWriter, r *http.Requ
 	}
 
 	if err := h.svc.store.CreateSubscription(sub); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+		return
+	}
+	if err := h.svc.store.ExtendExpiry(u.ID, sub.ExpireAt); err != nil {
 		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
 		return
 	}
@@ -1719,7 +1841,7 @@ func (h *UserHandler) DeleteSubscription(w http.ResponseWriter, r *http.Request)
 	if sb, err := h.svc.store.GetSubscription(subID); err == nil && sb != nil {
 		subSlug, ownerID = sb.SubSlug, sb.UserID
 	}
-	if err := h.svc.store.DeleteSubscription(subID); err != nil {
+	if err := h.svc.DeleteSubscription(subID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
 		return
 	}
@@ -1743,8 +1865,12 @@ func (h *UserHandler) RenewSubscription(w http.ResponseWriter, r *http.Request) 
 	if req.PlanMonths <= 0 {
 		req.PlanMonths = 1
 	}
-	sub, err := h.svc.store.RenewSubscription(subID, req.PlanMonths, 0, "")
+	sub, err := h.svc.renewSubscription(subID, req.PlanMonths)
 	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
+		return
+	}
+	if err := h.svc.store.ExtendExpiry(sub.UserID, sub.ExpireAt); err != nil {
 		writeJSON(w, http.StatusInternalServerError, errResp(1006, err.Error()))
 		return
 	}
