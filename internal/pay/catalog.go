@@ -49,7 +49,14 @@ type Order struct {
 	AmountCents int64
 	Currency    string
 	Channel     string
+	AutoRenew   bool
+	Renewal     bool
+	AgreementID int64
+	Refunded    int64
 	CheckoutRef string
+	CheckoutURL string // 付款链接或说明
+	ExpiresAt   int64  // 结账单过期时间（UTC 秒），0 = 不过期
+	PaymentRef  string
 	Status      string
 	CreatedAt   time.Time
 }
@@ -136,22 +143,24 @@ func (s *Store) Plans(ctx context.Context, onSaleOnly bool) (plans []Plan, err e
 	return plans, rows.Err()
 }
 
-const orderColumns = "order_no,uid,plan_code,months,days,traffic_limit,max_devices,amount_cents,currency,channel,checkout_ref,status,created_at"
+const orderColumns = "order_no,uid,plan_code,months,days,traffic_limit,max_devices,amount_cents,currency,channel,auto_renew,renewal,agreement_id,refunded_cents,checkout_ref,checkout_info,checkout_expires_at,payment_ref,status,created_at"
 
 func scanOrder(row interface{ Scan(...any) error }) (Order, error) {
 	var o Order
-	var ref sql.NullString
+	var ref, info, payRef sql.NullString
+	var agreement sql.NullInt64
 	var created int64
 	err := row.Scan(&o.No, &o.UID, &o.PlanCode, &o.Months, &o.Days, &o.TrafficLimit, &o.MaxDevices,
-		&o.AmountCents, &o.Currency, &o.Channel, &ref, &o.Status, &created)
-	o.CheckoutRef = ref.String
+		&o.AmountCents, &o.Currency, &o.Channel, &o.AutoRenew,
+		&o.Renewal, &agreement, &o.Refunded, &ref, &info, &o.ExpiresAt, &payRef, &o.Status, &created)
+	o.CheckoutRef, o.CheckoutURL, o.PaymentRef, o.AgreementID = ref.String, info.String, payRef.String, agreement.Int64
 	o.CreatedAt = time.Unix(created, 0).UTC()
 	return o, err
 }
 
 // CreateOrder 为在用账号下一张待付订单。同一账号对同一套餐、渠道、条款与价格的待付订单只有一张：
-// 重复点击返回原单，待付订单数因此有界。channel 是否启用由调用方（渠道注册表）判断。
-func (s *Store) CreateOrder(ctx context.Context, uid, planCode, channel string) (Order, error) {
+// 重复点击返回原单，待付订单数因此有界。channel 是否启用、是否支持 autoRenew 由调用方（渠道注册表）判断。
+func (s *Store) CreateOrder(ctx context.Context, uid, planCode, channel string, autoRenew bool) (Order, error) {
 	if channel == "" {
 		return Order{}, fmt.Errorf("%w: channel", ErrInvalid)
 	}
@@ -175,23 +184,32 @@ func (s *Store) CreateOrder(ctx context.Context, uid, planCode, channel string) 
 		} else if err != nil {
 			return err
 		}
+		if !autoRenew && p.PriceCents > 0 {
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM agreements WHERE uid=? AND status='active'", uid).Scan(&one)
+			if err == nil {
+				return fmt.Errorf("%w: cancel auto renewal first", ErrConflict)
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		o, err = scanOrder(tx.QueryRowContext(ctx,
 			"SELECT "+orderColumns+` FROM orders WHERE uid=? AND status=? AND plan_code=? AND channel=? AND months=?
-			 AND days=? AND traffic_limit=? AND max_devices=? AND amount_cents=? AND currency=?`,
-			uid, OrderPending, p.Code, channel, p.Months, p.Days, p.TrafficLimit, p.MaxDevices, p.PriceCents, p.Currency))
+			 AND days=? AND traffic_limit=? AND max_devices=? AND amount_cents=? AND currency=? AND auto_renew=?
+			 AND renewal=0 AND (checkout_expires_at=0 OR checkout_expires_at>?)`,
+			uid, OrderPending, p.Code, channel, p.Months, p.Days, p.TrafficLimit, p.MaxDevices, p.PriceCents, p.Currency, autoRenew, s.now().Unix()))
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err // 找到原单（nil）或查询出错
 		}
 		o = Order{
 			No: fmt.Sprintf("A%X", raw), UID: uid, PlanCode: p.Code, Terms: p.Terms,
 			AmountCents: p.PriceCents, Currency: p.Currency, Channel: channel,
-			Status: OrderPending, CreatedAt: time.Unix(s.now().Unix(), 0).UTC(),
+			AutoRenew: autoRenew, Status: OrderPending, CreatedAt: time.Unix(s.now().Unix(), 0).UTC(),
 		}
 		_, err = tx.ExecContext(ctx,
-			`INSERT INTO orders(order_no,uid,plan_code,months,days,traffic_limit,max_devices,amount_cents,currency,channel,status,created_at)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO orders(order_no,uid,plan_code,months,days,traffic_limit,max_devices,amount_cents,currency,channel,auto_renew,status,created_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			o.No, o.UID, o.PlanCode, o.Months, o.Days, o.TrafficLimit, o.MaxDevices,
-			o.AmountCents, o.Currency, o.Channel, o.Status, o.CreatedAt.Unix())
+			o.AmountCents, o.Currency, o.Channel, o.AutoRenew, o.Status, o.CreatedAt.Unix())
 		return err
 	})
 	if err != nil {

@@ -13,6 +13,7 @@ CREATE TABLE users (                   -- 账号 + 当前权益，一户一行
   plan_code TEXT, expire_at INTEGER NOT NULL DEFAULT 0, period_start INTEGER NOT NULL DEFAULT 0,
   traffic_limit INTEGER NOT NULL DEFAULT -1 CHECK (traffic_limit=-1 OR traffic_limit>0),
   max_devices INTEGER NOT NULL DEFAULT 3 CHECK (max_devices>0),
+  terms_until INTEGER NOT NULL DEFAULT 0,  -- 下次需要重算缓存权益的时间；0 = 不需要
   created_at INTEGER NOT NULL,
   CHECK (status='closed' OR (username IS NOT NULL AND password_hash IS NOT NULL))
 ) STRICT;
@@ -25,19 +26,43 @@ CREATE TABLE plans (                    -- 后台可改；已售订单有快照�
   on_sale INTEGER NOT NULL CHECK (on_sale IN (0,1)), sort INTEGER NOT NULL DEFAULT 0,
   CHECK (months+days>0)
 ) STRICT;
+CREATE TABLE agreements (              -- 自动扣款授权；条款与价格按首次下单快照
+  id INTEGER PRIMARY KEY, uid TEXT NOT NULL REFERENCES users(uid),
+  channel TEXT NOT NULL, agreement_ref TEXT NOT NULL,
+  plan_code TEXT NOT NULL REFERENCES plans(plan_code),
+  months INTEGER NOT NULL, days INTEGER NOT NULL, traffic_limit INTEGER NOT NULL, max_devices INTEGER NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents>0), currency TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','past_due','cancel_pending','canceled')),
+  next_charge_at INTEGER NOT NULL DEFAULT 0,  -- 仅中台发起型使用
+  failures INTEGER NOT NULL DEFAULT 0,
+  canceled_at INTEGER NOT NULL DEFAULT 0,      -- 决定取消的时间；晚于它的扣款不开通
+  created_at INTEGER NOT NULL,
+  UNIQUE (channel, agreement_ref)
+) STRICT;
+CREATE UNIQUE INDEX one_live_agreement ON agreements(uid) WHERE status IN ('active','past_due');
 CREATE TABLE orders (                   -- 订单唯一一份；套餐条款按下单时快照
   order_no TEXT PRIMARY KEY, uid TEXT NOT NULL REFERENCES users(uid),
   plan_code TEXT NOT NULL REFERENCES plans(plan_code),
   months INTEGER NOT NULL, days INTEGER NOT NULL, traffic_limit INTEGER NOT NULL, max_devices INTEGER NOT NULL,
   amount_cents INTEGER NOT NULL CHECK (amount_cents>=0), currency TEXT NOT NULL,
+  refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents BETWEEN 0 AND amount_cents),
+  auto_renew INTEGER NOT NULL DEFAULT 0 CHECK (auto_renew IN (0,1)),
+  agreement_id INTEGER REFERENCES agreements(id),
+  renewal INTEGER NOT NULL DEFAULT 0 CHECK (renewal IN (0,1)),
+  charge_attempt INTEGER NOT NULL DEFAULT 0,      -- 中台发起型：扣款幂等键 = order_no + 次数
+  checkout_info TEXT,                             -- 付款链接或说明
+  checkout_expires_at INTEGER NOT NULL DEFAULT 0, -- 0 = 不过期
+  period_end INTEGER NOT NULL DEFAULT 0,  -- 渠道给出的本期截止，0 = 无
   channel TEXT NOT NULL, checkout_ref TEXT, payment_ref TEXT,  -- 渠道的结账单号、付款号
   status TEXT NOT NULL CHECK (status IN ('pending','paid','refunded','partial_refund','disputed','failed','review')),
   created_at INTEGER NOT NULL, paid_at INTEGER,
   UNIQUE (channel, checkout_ref), UNIQUE (channel, payment_ref)
 ) STRICT;
+-- 每个授权最多一张未结续费单：崩溃重来不会再建一张、再扣一次。
+CREATE UNIQUE INDEX one_open_renewal ON orders(agreement_id) WHERE renewal=1 AND status IN ('pending','failed');
 CREATE TABLE payment_events (           -- 网关回调原文；同一事件只处理一次
   channel TEXT NOT NULL, event_id TEXT NOT NULL, order_no TEXT,
-  payload_enc BLOB,                     -- 回调原文可能含买家邮箱地址：加密存，到期或注销时置 NULL
+  payload_enc BLOB,                     -- 归一化事件+原文（可能含买家邮箱地址）：加密存，到期或注销时置 NULL
   status TEXT NOT NULL CHECK (status IN ('received','done','review')), received_at INTEGER NOT NULL,
   PRIMARY KEY (channel, event_id)
 ) STRICT;
@@ -45,6 +70,7 @@ CREATE TABLE ledger (                   -- 唯一账本，只追加；ref 是渠
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('income','refund','chargeback','chargeback_reversal','fee','payout','expense','adjust')),
   amount_cents INTEGER NOT NULL, currency TEXT NOT NULL, order_no TEXT REFERENCES orders(order_no),
   channel TEXT NOT NULL, ref TEXT NOT NULL, operator TEXT NOT NULL, at INTEGER NOT NULL,
+  tax_cents INTEGER NOT NULL DEFAULT 0, paid_amount TEXT, paid_currency TEXT,  -- 实收（可能是 USDT 等，非两位小数）
   UNIQUE (channel, kind, ref)
 ) STRICT;
 CREATE TRIGGER ledger_no_update BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT,'ledger is append-only'); END;

@@ -57,11 +57,11 @@ func TestOrderKeepsSnapshot(t *testing.T) {
 	if err := s.SavePlan(ctx, "admin", p); err != nil {
 		t.Fatal(err)
 	}
-	first, err := s.CreateOrder(ctx, uid, "month", "mock")
+	first, err := s.CreateOrder(ctx, uid, "month", "mock", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := s.CreateOrder(ctx, uid, "month", "mock")
+	again, err := s.CreateOrder(ctx, uid, "month", "mock", false)
 	if err != nil || again != first {
 		t.Fatalf("重复下单应返回原单: %+v %v", again, err)
 	}
@@ -70,12 +70,12 @@ func TestOrderKeepsSnapshot(t *testing.T) {
 	if err := s.SavePlan(ctx, "admin", p); err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.CreateOrder(ctx, uid, "month", "mock")
+	second, err := s.CreateOrder(ctx, uid, "month", "mock", false)
 	if err != nil || second.No == first.No || second.AmountCents != 1999 || second.MaxDevices != 5 {
 		t.Fatalf("second=%+v err=%v", second, err)
 	}
 	// 换渠道是另一张单。
-	other, err := s.CreateOrder(ctx, uid, "month", "manual")
+	other, err := s.CreateOrder(ctx, uid, "month", "manual", false)
 	if err != nil || other.No == second.No {
 		t.Fatalf("other=%+v err=%v", other, err)
 	}
@@ -89,17 +89,17 @@ func TestOrderKeepsSnapshot(t *testing.T) {
 		}
 	}
 
-	if _, err := s.CreateOrder(ctx, "nobody", "month", "mock"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.CreateOrder(ctx, "nobody", "month", "mock", false); !errors.Is(err, ErrNotFound) {
 		t.Errorf("未知账号: %v", err)
 	}
-	if _, err := s.CreateOrder(ctx, uid, "none", "mock"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.CreateOrder(ctx, uid, "none", "mock", false); !errors.Is(err, ErrNotFound) {
 		t.Errorf("未知套餐: %v", err)
 	}
 	p.OnSale = false
 	if err := s.SavePlan(ctx, "admin", p); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateOrder(ctx, uid, "month", "mock"); !errors.Is(err, ErrNotFound) {
+	if _, err := s.CreateOrder(ctx, uid, "month", "mock", false); !errors.Is(err, ErrNotFound) {
 		t.Errorf("下架套餐: %v", err)
 	}
 }
