@@ -5,6 +5,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net"
 	"strconv"
@@ -25,6 +26,7 @@ type nodeSentinel struct {
 	engine           *Engine
 	wakeupCh         chan struct{}
 	failureCount     int
+	failureHost      string // failureCount 是对哪个节点计的（受 mu 保护）
 	backoffIdx       int
 	mu               sync.Mutex
 	dialFn           func(ctx context.Context, cfg *TransportConfig) (*Client, error)
@@ -151,6 +153,7 @@ func (s *nodeSentinel) nextInterval(base time.Duration) time.Duration {
 // check 执行一轮健康检查。返回 false 仅表示 ctx 已取消（哨兵应退出）；
 // 全部候选节点不可用时不停止引擎：数据面与 TUN 保持，记录可见错误并按 backoffDurations 退避后重试。
 func (s *nodeSentinel) check(ctx context.Context) bool {
+	probed := s.activeHost()
 	if s.isCurrentNodeHealthy(ctx) {
 		s.mu.Lock()
 		s.failureCount = 0
@@ -161,6 +164,11 @@ func (s *nodeSentinel) check(ctx context.Context) bool {
 	}
 
 	s.mu.Lock()
+	if s.failureHost != probed { // 节点换过了（订阅刷新、手动切换）：上一个节点的失败不算到它头上
+		s.failureHost = probed
+		s.failureCount = 0
+		s.backoffIdx = 0
+	}
 	s.failureCount++
 	count := s.failureCount
 	s.mu.Unlock()
@@ -168,6 +176,16 @@ func (s *nodeSentinel) check(ctx context.Context) bool {
 	log.Printf("[SENTINEL] Current node health check failed (%d/3)", count)
 
 	if count >= 3 {
+		// 账户可能已被换到别的节点：先刷新订阅，换过去了就不再在候选里找（否则会从新节点上切走）
+		s.engine.refreshForUnreachableNode()
+		if s.activeHost() != probed { // 本次刷新或别处已经换了节点
+			s.mu.Lock()
+			s.failureCount = 0
+			s.backoffIdx = 0
+			s.mu.Unlock()
+			s.clearUnreachable()
+			return ctx.Err() == nil
+		}
 		if s.failover(ctx) {
 			s.clearUnreachable()
 		} else {
@@ -179,6 +197,13 @@ func (s *nodeSentinel) check(ctx context.Context) bool {
 		}
 	}
 	return ctx.Err() == nil
+}
+
+// activeHost 返回活动节点的主机名（按主机名比：同一节点换端口不算换节点）。
+func (s *nodeSentinel) activeHost() string {
+	s.engine.mu.RLock()
+	defer s.engine.mu.RUnlock()
+	return echOverrideKey(s.engine.activeAddr)
 }
 
 // reportUnreachable 把“无可用节点”写入引擎状态（UI 可见）；引擎未运行或已停止时不写，避免覆盖 Stop 清空的状态。
@@ -254,9 +279,11 @@ func (s *nodeSentinel) isCurrentNodeHealthy(ctx context.Context) bool {
 	pool := s.engine.sessionPool
 	var ech []byte
 	var ip net.IP
+	var altPorts []int
 	if sub := s.engine.appliedSub; sub != nil {
 		ech = echForAddr(sub.ECHConfigs, addr)
 		ip = lookupAppliedIPLocked(sub, addr)
+		altPorts = sub.AltPorts[addr]
 	}
 	s.engine.mu.RUnlock()
 
@@ -289,6 +316,8 @@ func (s *nodeSentinel) isCurrentNodeHealthy(ctx context.Context) bool {
 	}
 	cfg := DefaultTransportConfig(addr, sni)
 	cfg.ECHConfigList = ech // 探活也要带 ECH，否则节点名会明文出现在 SNI 里
+	// 带上备用端口：订阅刷新会把地址写回缺省端口，只能走备用端口的健康节点不能因此被判故障
+	cfg.AltPorts = altPorts
 	if ip != nil {
 		port := 443
 		if _, portStr, err := net.SplitHostPort(addr); err == nil {
@@ -334,6 +363,7 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 	currentAddr := s.engine.activeAddr
 	var servers []ServerConfig
 	var echs [][]byte // 与 servers 一一对应
+	sub, gen := s.engine.appliedSub, s.engine.nodeGen
 	if s.engine.appliedSub != nil {
 		servers = append(servers, s.engine.appliedSub.Servers...)
 		for _, srv := range servers {
@@ -407,7 +437,7 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 			if actualPort := client.ActualPort(); actualPort > 0 && actualPort != candPort {
 				targetAddr = net.JoinHostPort(candHost, strconv.Itoa(actualPort))
 				s.engine.mu.Lock()
-				if s.engine.appliedSub != nil {
+				if s.engine.appliedSub != nil && s.engine.appliedSub == sub {
 					if s.engine.appliedSub.IPs != nil {
 						s.engine.appliedSub.IPs[targetAddr] = candIP.String()
 					}
@@ -434,8 +464,12 @@ func (s *nodeSentinel) failover(ctx context.Context) bool {
 				s.engine.mu.Unlock()
 			}
 			_ = client.Close()
-			// 首个可达节点调用 e.SwitchActiveNode(targetAddr)
-			if switchErr := s.engine.SwitchActiveNode(targetAddr); switchErr == nil {
+			// 首个可达节点：订阅和活动节点在探测期间没变过才切换
+			switchErr := s.engine.switchActiveNodeIfCurrent(targetAddr, sub, gen)
+			if errors.Is(switchErr, errNodeSwitchSuperseded) {
+				return true // 按新状态重新探活
+			}
+			if switchErr == nil {
 				s.mu.Lock()
 				s.failureCount = 0
 				s.backoffIdx = 0

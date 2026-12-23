@@ -10,7 +10,7 @@
 //	[C 客户端 46.0.0.2] ── 46.0.0.1 [A 中台 47.0.0.3 / 节点1 47.0.0.1 / 节点2 47.0.0.2] 45.0.0.1 ── 45.0.0.2 [B “互联网”]
 //
 // 流程：注册用户 → 下单时选节点2 → 模拟支付 → 客户端用订单的订阅链接连接 → 续费时换到节点1（客户端自动跟过去）
-// → 停用账户后被切断。
+// → 停掉节点1、用户换回节点2（客户端连不上后刷新订阅跟过去）→ 停用账户后被切断。
 // 节点的登记直接写进中台的数据文件（本测试没有 SSH 安装）。不 import 任何 internal 包。
 package e2e
 
@@ -177,6 +177,23 @@ func runMidRoot(t *testing.T) {
 
 	// 两个节点：经 C4 拉取中台的账户状态；connect_ip 关闭（本测试只走代理路径，不碰 TUN 与 iptables）
 	baseline := map[string]string{}
+	edges := map[int]*exec.Cmd{}
+	startNode := func(n *midNode) {
+		edges[n.id] = startProc(t, dir, n.name, []string{"SSL_CERT_FILE=" + caFile}, filepath.Join(dir, "edge"), "-config", filepath.Join(dir, n.name+".json"))
+		if !waitTrue(t, 30*time.Second, func() bool {
+			code, _ := api.raw(http.MethodGet, n.url("/"), "", nil)
+			return code != 0
+		}) {
+			t.Fatalf("%s did not start\n%s", n.name, readFile(dir, n.name+".log"))
+		}
+	}
+	defer func() {
+		for _, n := range nodes {
+			if cmd := edges[n.id]; cmd != nil {
+				stopProc(t, cmd, n.name)
+			}
+		}
+	}()
 	for _, n := range nodes {
 		data := filepath.Join(dir, n.name)
 		if out, err := exec.Command(filepath.Join(dir, "edge"), "admin", "init", "-data-dir", data).CombinedOutput(); err != nil {
@@ -186,14 +203,7 @@ func runMidRoot(t *testing.T) {
 		writeJSONFile(t, cfg, map[string]any{"domain": n.domain, "advertise_host": n.domain, "listen": fmt.Sprintf("%s:%d", n.ip, n.port),
 			"cert_file": certFile, "key_file": keyFile, "data_dir": data, "admin_key": n.adminKey, "connect_ip": false,
 			"feed_url": "https://" + midDomain + "/v1/edge/feed", "feed_key": n.feedKey, "token_issuers": issuer.Issuers})
-		edge := startProc(t, dir, n.name, []string{"SSL_CERT_FILE=" + caFile}, filepath.Join(dir, "edge"), "-config", cfg)
-		defer stopProc(t, edge, n.name)
-		if !waitTrue(t, 30*time.Second, func() bool {
-			code, _ := api.raw(http.MethodGet, n.url("/"), "", nil)
-			return code != 0
-		}) {
-			t.Fatalf("%s did not start\n%s", n.name, readFile(dir, n.name+".log"))
-		}
+		startNode(n)
 		baseline[n.domain] = api.probeNode(n, "") // 不带凭据的应答（伪装站）
 	}
 
@@ -316,6 +326,21 @@ func runMidRoot(t *testing.T) {
 		t.Fatalf("客户端没有切到新节点\n%s", readFile(dir, "midclient-app.log"))
 	}
 
+	// 节点故障后用户自助换节点：节点1 停掉，客户端连不上、刷新订阅，跟到节点2（不等每小时的定时刷新）
+	// 直接杀掉（不等停机排空）：换节点要赶在客户端第一次因连不上而刷新订阅之前，否则要再等一分钟
+	_ = edges[nodes[0].id].Process.Kill()
+	_ = edges[nodes[0].id].Wait()
+	delete(edges, nodes[0].id)
+	api.call(http.MethodPost, "/api/v1/user/node/", user, map[string]any{"node_id": nodes[1].id}, nil)
+	if !waitTrue(t, 30*time.Second, func() bool { return accepts(nodes[1], token) }) {
+		t.Fatalf("换节点后节点2 没有跟上分配\n%s", readFile(dir, "node-2.log"))
+	}
+	writeFile(t, filepath.Join(dir, "mid-killed"), nil)
+	if !waitTrue(t, 110*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-followed")); return err == nil }) {
+		t.Fatalf("节点故障、用户换节点后客户端没有跟过去\n%s", readFile(dir, "midclient-app.log"))
+	}
+	startNode(nodes[0]) // 后面的停用检查还要用到它
+
 	// 停用账户：节点经 C4 切断
 	var me struct {
 		ID int `json:"id"`
@@ -418,6 +443,18 @@ func roleMidClient(t *testing.T) {
 	}
 	t.Log("client switched to the new node: ok")
 	writeFile(t, filepath.Join(dir, "mid-switched"), nil)
+	if !waitTrue(t, 60*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-killed")); return err == nil }) {
+		fail("orchestrator did not stop the node")
+	}
+	// 此时节点1 已停：流量能通就说明客户端刷新了订阅、换到了节点2
+	if !waitTrue(t, 100*time.Second, func() bool {
+		body, err := socksHTTPGet(internetIP + ":80")
+		return err == nil && strings.Contains(body, "hello-e2e")
+	}) {
+		fail("traffic did not recover after the node went down and the user switched")
+	}
+	t.Log("client followed the user's node switch after the node went down: ok")
+	writeFile(t, filepath.Join(dir, "mid-followed"), nil)
 	if !waitTrue(t, 60*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-disabled")); return err == nil }) {
 		fail("orchestrator did not disable the account")
 	}

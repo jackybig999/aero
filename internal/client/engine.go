@@ -203,7 +203,11 @@ type Engine struct {
 	unavailableNodes  map[string]time.Time // 返回“节点不可用”（503）的节点 → 截止时间；换节点时跳过
 	authRefreshMu     sync.Mutex
 	lastAuthRefresh   time.Time // 上次因 401 强制刷新订阅的时间（至多每分钟一次）
+	lastDownRefresh   time.Time // 上次因节点连不上刷新订阅的时间（至多每分钟一次，authRefreshMu 保护）
 	tokenRefreshOnce  sync.Once // 首次应用订阅时才启动刷新协程
+	// subApplyMu 串行化订阅的落地（记录地址 + Apply）：后台刷新据此确认用户没有在它拉取期间导入别的订阅。
+	// 锁顺序：lifecycleMu → subApplyMu → e.mu。
+	subApplyMu sync.Mutex
 
 	chainMu sync.Mutex
 	chain   *chainDialer
@@ -701,16 +705,20 @@ func (e *Engine) refreshActiveNodeLocked(applied *Applied, srv ServerConfig) {
 	}
 }
 
+// errRefreshSkipped：后台刷新没有落地（见 applyFetched）。合并进这次拉取的前台导入要自己重做一次。
+var errRefreshSkipped = errors.New("background subscription refresh not applied")
+
 // LoadAndApplySubscription 从远程 URL 加载并应用订阅，挂载 singleflight 阻断重入
 func (e *Engine) LoadAndApplySubscription(src string) (*Applied, error) {
-	applied, _, err := e.loadAndApplySubscription(src)
+	applied, _, err := e.loadAndApplySubscription(src, false)
 	return applied, err
 }
 
 // loadAndApplySubscription 同 LoadAndApplySubscription，另返回本次调用是否合并进了别人在途的导入（shared）。
-func (e *Engine) loadAndApplySubscription(src string) (*Applied, bool, error) {
+// background 表示后台刷新：只在结果是新拉到的、且 src 仍是当前订阅时落地。
+func (e *Engine) loadAndApplySubscription(src string, background bool) (*Applied, bool, error) {
 	tCall := time.Now()
-	v, err, shared := subSingleFlight.Do(src, func() (any, error) {
+	load := func() (any, error) {
 		ctx, cancel := context.WithTimeout(e.getContext(), 30*time.Second)
 		defer cancel()
 		sub, err := FetchSubscription(ctx, src, SubFetchOptions{})
@@ -729,24 +737,15 @@ func (e *Engine) loadAndApplySubscription(src string) (*Applied, bool, error) {
 		}
 		sortServersByISP(applied.Servers, bestISP)
 
-		e.mu.Lock()
-		e.currentISP = bestISP
-		e.savedSubURL = src
-		// savedSubURL 先于 Apply 写入，而 Apply 会先替换节点列表、切换节点还可能失败：
-		// 在应用成功之前清零，ReuseAppliedSubscription 不会把“新地址 + 旧节点”或“应用失败的订阅”当作可复用。
-		e.subAppliedAt = time.Time{}
-		e.subAppliedFromCache = false
-		e.mu.Unlock()
-
-		if err := e.Apply(applied); err != nil {
+		if err := e.applyFetched(src, bestISP, applied, background); err != nil {
 			return nil, err
 		}
-		e.mu.Lock()
-		e.subAppliedAt = time.Now()
-		e.subAppliedFromCache = applied.FromCache
-		e.mu.Unlock()
 		return applied, nil
-	})
+	}
+	v, err, shared := subSingleFlight.Do(src, load)
+	if !background && shared && errors.Is(err, errRefreshSkipped) {
+		v, err, shared = subSingleFlight.Do(src, load)
+	}
 	if err != nil {
 		log.Printf("[SUB] load failed after %v (%s)", time.Since(tCall).Round(time.Millisecond), subErrKind(err))
 		return nil, shared, err
@@ -755,6 +754,43 @@ func (e *Engine) loadAndApplySubscription(src string) (*Applied, bool, error) {
 	// shared 为真表示与另一个同 URL 的导入合并（等待它完成）；日志里的耗时是本次调用的总等待
 	log.Printf("[SUB] load+apply ok in %v (nodes=%d, fromCache=%v, joinedInflight=%v)", time.Since(tCall).Round(time.Millisecond), len(applied.Servers), applied.FromCache, shared)
 	return applied, shared, nil
+}
+
+// applyFetched 把拉到的订阅落地到引擎。后台刷新另外持 lifecycleMu：启动过程会先快照活动节点再拨号，
+// 期间换节点会让会话建在旧节点上。
+func (e *Engine) applyFetched(src, isp string, applied *Applied, background bool) error {
+	if background {
+		if applied.FromCache {
+			// 缓存就是上一次成功拉到的内容：再应用一遍没有新信息，还会让点“连接”不再复用
+			return fmt.Errorf("%w: subscription service unreachable, only the cached copy is available", errRefreshSkipped)
+		}
+		e.lifecycleMu.Lock()
+		defer e.lifecycleMu.Unlock()
+	}
+	e.subApplyMu.Lock()
+	defer e.subApplyMu.Unlock()
+
+	e.mu.Lock()
+	if background && e.savedSubURL != src {
+		e.mu.Unlock()
+		return fmt.Errorf("%w: another subscription was imported meanwhile", errRefreshSkipped)
+	}
+	e.currentISP = isp
+	e.savedSubURL = src
+	// savedSubURL 先于 Apply 写入，而 Apply 会先替换节点列表、切换节点还可能失败：
+	// 在应用成功之前清零，ReuseAppliedSubscription 不会把“新地址 + 旧节点”或“应用失败的订阅”当作可复用。
+	e.subAppliedAt = time.Time{}
+	e.subAppliedFromCache = false
+	e.mu.Unlock()
+
+	if err := e.Apply(applied); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.subAppliedAt = time.Now()
+	e.subAppliedFromCache = applied.FromCache
+	e.mu.Unlock()
+	return nil
 }
 
 // ReuseAppliedSubscription 在 src 就是当前已应用的订阅、且近期（maxAge 内）成功拉取过时返回节点数与 true，
@@ -788,7 +824,22 @@ func (e *Engine) ReuseAppliedSubscription(src string, maxAge time.Duration) (nod
 // 核心规则：仅比对 host:port（相同则短路返回，严禁 Reset()）
 func (e *Engine) SwitchActiveNode(addr string) error {
 	e.mu.Lock()
+	return e.switchToNodeAndUnlock(addr)
+}
 
+// switchActiveNodeIfCurrent 只在订阅和活动节点都还是调用方看到的那份时切换：哨兵在锁外探测候选，期间订阅
+// 可能已被刷新（账户换了节点），按旧列表切过去会选中订阅里已没有的节点。否则返回 errNodeSwitchSuperseded。
+func (e *Engine) switchActiveNodeIfCurrent(addr string, sub *Applied, gen uint64) error {
+	e.mu.Lock()
+	if e.appliedSub != sub || e.nodeGen != gen {
+		e.mu.Unlock()
+		return errNodeSwitchSuperseded
+	}
+	return e.switchToNodeAndUnlock(addr)
+}
+
+// switchToNodeAndUnlock 是 SwitchActiveNode 的主体；调用方持 e.mu 写锁，返回时已解锁。
+func (e *Engine) switchToNodeAndUnlock(addr string) error {
 	if e.activeAddr == addr {
 		e.mu.Unlock()
 		return nil
@@ -1195,6 +1246,9 @@ func (e *Engine) startLocked(ticket uint64) error {
 		var rerr error
 		nodeIP, rerr = resolvePhysicalIPv4(host)
 		if rerr != nil {
+			if startCtx.Err() == nil {
+				e.refreshAfterConnectFailure()
+			}
 			return failStart(fmt.Errorf("resolve active node %s: %w", host, rerr))
 		}
 	}
@@ -1265,6 +1319,9 @@ func (e *Engine) startLocked(ticket uint64) error {
 		// 被同账号较新设备顶替（熔断）：不是网络问题，不做网络诊断，也不能被归类成 UDP 不可用（见 classifyStartError）
 		if errors.Is(err, ErrDeviceKicked) {
 			return failStart(fmt.Errorf("connect to %s failed: %w", activeAddr, err))
+		}
+		if startCtx.Err() == nil { // 用户取消的启动不算连不上
+			e.refreshAfterConnectFailure()
 		}
 		// 判断失败发生在哪一层（只写日志与错误文本，不改连接行为、不改 lastErrCode）；
 		// 此时隧道路由尚未安装，TCP 连通探测走物理网卡。
@@ -1414,6 +1471,10 @@ func (e *Engine) startLocked(ticket uint64) error {
 		}
 		if e.rootCancel != nil {
 			e.rootCancel()
+		}
+		// QUIC 通但建不起 CONNECT-IP 也是连不上；被别的设备顶替不算
+		if startCtx.Err() == nil && !errors.Is(err, ErrDeviceKicked) {
+			e.refreshAfterConnectFailure()
 		}
 		return failStart(err)
 	}
