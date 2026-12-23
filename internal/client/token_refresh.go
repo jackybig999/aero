@@ -117,15 +117,20 @@ func (e *Engine) runSubscriptionRefresher() {
 			continue
 		}
 		if _, _, err := e.loadAndApplySubscription(src, true); err != nil {
-			reason := subErrKind(err) // 其他错误的原文带订阅地址，不进日志
-			if errors.Is(err, errRefreshSkipped) {
-				reason = err.Error()
-			}
-			log.Printf("[SUB] periodic refresh failed: %s; next attempt in %v", reason, interval)
+			log.Printf("[SUB] periodic refresh failed: %s; next attempt in %v", refreshErrReason(err), interval)
 			continue
 		}
 		e.rotateRejectedSession()
 	}
+}
+
+// refreshErrReason 是刷新失败写进日志的原因：拉取错误的原文带订阅地址（路径里含订阅标识），只给类别；
+// “没有落地”的原文是本包自己写的，照实记。
+func refreshErrReason(err error) string {
+	if errors.Is(err, errRefreshSkipped) {
+		return err.Error()
+	}
+	return subErrKind(err)
 }
 
 // sessionToken 返回决定换会话时刻、判断“token 换了没有”的那个 token：当前会话实际在用的；没有会话时是活动节点的。
@@ -210,7 +215,7 @@ func (e *Engine) runTokenRefresher() {
 		var failure string
 		switch {
 		case err != nil:
-			failure = err.Error()
+			failure = refreshErrReason(err)
 		case applied != nil && applied.FromCache:
 			failure = "subscription service unreachable, only the cached copy is available" // 缓存里的 token 不是新签发的
 		case newTok == tok:
@@ -268,11 +273,7 @@ func (e *Engine) refreshForUnreachableNode() {
 		return
 	}
 	if _, _, err := e.loadAndApplySubscription(src, true); err != nil {
-		reason := subErrKind(err)
-		if errors.Is(err, errRefreshSkipped) {
-			reason = err.Error()
-		}
-		log.Printf("[SUB] refresh for the unreachable node failed: %s", reason)
+		log.Printf("[SUB] refresh for the unreachable node failed: %s", refreshErrReason(err))
 	}
 }
 
@@ -302,7 +303,7 @@ func (e *Engine) refreshAfterAuthFailure() {
 		oldTok := e.sessionToken() // 被拒的是会话在用的 token，定时刷新可能已经把活动 token 换掉了
 		applied, _, err := e.loadAndApplySubscription(src, true)
 		if err != nil {
-			log.Printf("[TOKEN] refresh after authentication failure failed: %v", err)
+			log.Printf("[TOKEN] refresh after authentication failure failed: %s", refreshErrReason(err))
 			e.rotateRejectedSession() // 定时刷新可能早已拿到新 token
 			return
 		}

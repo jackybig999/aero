@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -302,4 +303,37 @@ func TestRejectedSessionRotatesToNewerToken(t *testing.T) {
 	sess.authRejected.Store(&EdgeRejectError{Status: http.StatusUnauthorized})
 	eng.refreshAfterAuthFailure()
 	waitFor(t, "the rejected session to be reset", func() bool { return eng.sessionMgr.liveSession() == nil })
+}
+
+// 订阅地址的路径里有订阅标识：token 到期刷新、401 刷新拉取失败时，日志里不能出现订阅地址。
+func TestRefreshFailureLogsOmitSubscriptionURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		want    string
+		trigger func(e *Engine)
+	}{
+		{"token-expiry", "[TOKEN] refresh failed: ", func(e *Engine) {
+			now := time.Now()
+			due := fakeSignedToken(now.Add(-90*time.Minute), now.Add(30*time.Minute), "due") // 已过 75%
+			e.sessionMgr.SetSession(&Session{token: due, addr: testNode1})
+			e.kickTokenRefresh()
+		}},
+		{"auth-failure", "[TOKEN] refresh after authentication failure failed: ", (*Engine).refreshAfterAuthFailure},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, _ := newRefreshEngine(t, "t1")
+			// 没有缓存可回落、拨号失败：错误来自 net/http，文本里带完整 URL
+			ClearLastBody(testSubA)
+			SetPhysicalDialerHook(func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("dial refused by test")
+			})
+			logs := captureLog(t)
+			tc.trigger(eng)
+			waitFor(t, "the refresh failure to be logged", func() bool { return strings.Contains(logs.String(), tc.want) })
+			if out := logs.String(); strings.Contains(out, "/sub/") {
+				t.Errorf("日志带了订阅地址:\n%s", out)
+			}
+		})
+	}
 }
