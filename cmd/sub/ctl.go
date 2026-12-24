@@ -416,7 +416,7 @@ func (m *midctl) install(setupArgs []string) error {
 	upgrade := m.exists(midBin) && m.exists(midEnv)
 	if !upgrade {
 		if old, _ := filepath.Glob(m.path(legacyDir) + "/*.db"); len(old) > 0 {
-			return fmt.Errorf("发现旧版数据 %s：直接安装会在空目录里新建数据库。先按 docs/deploy-mid.md 迁移", legacyDir)
+			return fmt.Errorf("发现旧版数据 %s：直接安装会在空目录里新建数据库。先把旧数据搬到 /var/lib/aero-mid 或改名旧目录", legacyDir)
 		}
 	}
 	active := m.state() == "active"

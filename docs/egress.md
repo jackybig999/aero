@@ -14,7 +14,7 @@
 
 - 节点日志出现 `[EGRESS] degraded: …`（状态变化各一行；降级期间每 5 分钟再提醒一次 `still degraded`，恢复时 `recovered`）；
 - 控制台出站卡片显示红色“已降级”，总览出现“需要注意”告警；
-- `aero warp status` 与 `aero-edge check` 显示 WARN；中台“出站模式”旁显示红色提示；
+- `aero egress show` 与 `aero check` 显示 WARN；中台“出站模式”旁显示红色提示；
 - C13 `GET /admin/v1/egress`、`status.egress` 里 `healthy=false`、`active=direct`、`last_error` 是错误类别。
 
 **代价要清楚**：降级期间新连接会用这台 VPS 的 IP 出去，目标站点能看到数据中心 IP（这是用户 2026-12-21 的明确取舍：网络畅通优先）。进行中的连接不受影响。
