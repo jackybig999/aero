@@ -13,7 +13,7 @@
 
 ### 模块
 - 一个中台程序，三个组件：`internal/pay`（账号、套餐、订单、账本、渠道、自动扣款）、`internal/sub`（凭据与下发）、
-  `internal/ops`（装机、升级、状态、告警）。各自一个库文件，不读别人的库。
+  `internal/ops`（装机、升级、状态、告警）。各自保存自己的数据（pay、sub 各一个库；ops 沿用现有 JSON 文件），不读别人的。
 - 组件互不 import；只有 `cmd/sub` 把它们接起来（函数接口）。`tools/check-imports.sh` 据此放开
   `cmd/sub -> internal/{sub,pay,ops}`，其余隔离规则不变。
 - pay → sub：权益变化提交后调用 `Publish(uid)`，另有定时全量核对补漏。不建消息队列。

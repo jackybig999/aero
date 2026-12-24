@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
-package sub
+package ops
 
 // 管理员告警（ADR-0034 批次 4）：每轮健康探测后收集现有问题，新出现的合成一条发到 Telegram，
 // 持续存在的每天提醒一次，消失的报一次恢复。消息里只放节点名与订单号，不放地址和错误原文。

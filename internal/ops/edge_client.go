@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
-package sub
+package ops
 
 import (
 	"bytes"
@@ -213,7 +213,7 @@ func edgeAuthRelease(vpsID uint64, port int, key string, out edgeAuthOutcome) {
 	}
 }
 
-// edgeRejectedKey 判断响应是否表示节点拒绝了管理密钥：401/403；或在 status/subs 路径上收到伪装站。
+// edgeRejectedKey 判断响应是否表示节点拒绝了管理密钥：401/403；或在 status 路径上收到伪装站。
 // 其他 /admin/v1/* 路径收到伪装站有两种可能：密钥错误（节点对所有 /admin/v1/* 都先鉴权，错误密钥计入封禁），
 // 或密钥正确但旧版节点没有这个接口。单看响应分不出来，调用方要用 status 预检再判定（见 edgeAPI）。
 func edgeRejectedKey(resp *http.Response, path string) bool {
@@ -221,7 +221,7 @@ func edgeRejectedKey(resp *http.Response, path string) bool {
 		return true
 	}
 	return strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") &&
-		(path == "/admin/v1/status" || path == "/admin/subs")
+		path == "/admin/v1/status"
 }
 
 // edgeAuthClassify 把响应归为接受/拒绝/无法判断。
@@ -348,11 +348,7 @@ func edgeAPI(ctx context.Context, ep EndpointInfo, method, path string, in, out 
 	if !strings.HasPrefix(ct, "application/json") {
 		return fmt.Errorf("%s %s: unexpected content type %q", method, path, ct)
 	}
-	limit := int64(1 << 20)
-	if path == "/admin/subs" { // 全量用户记录（清理推送副本用），比状态类响应大得多
-		limit = 32 << 20
-	}
-	return json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(out)
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
 }
 
 // endpointFor 返回已安装节点的登记信息。

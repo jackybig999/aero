@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
-package sub
+package ops
 
 import (
 	"bytes"
@@ -1400,7 +1400,7 @@ AERO_VERSION=%s bash "$T/edge-install.sh"
 
 // configureEdge 经 aero-edge config 设置域名、管理密钥（标准输入）、签发公钥与可选主端口。
 // C4 拉取地址与密钥另由 rotateNodeFeed 在检查通过后写入。
-func configureEdge(client *ssh.Client, domain, adminKey string, customPort int, issuer *TokenIssuer) error {
+func configureEdge(client *ssh.Client, domain, adminKey string, customPort int, issuer TokenIssuer) error {
 	if err := setEdgeConfig(client, "domain", domain); err != nil {
 		return err
 	}

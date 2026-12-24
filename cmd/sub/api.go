@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aero-protocol/aero/internal/ops"
 	"github.com/aero-protocol/aero/internal/pay"
 	"github.com/aero-protocol/aero/internal/sub"
 )
@@ -98,7 +99,7 @@ func (s *accountAPI) public(h handler) http.HandlerFunc {
 }
 
 func (s *accountAPI) session(r *http.Request) (pay.Account, error) {
-	token := sub.ExtractToken(r)
+	token := ops.ExtractToken(r)
 	if token == "" {
 		return pay.Account{}, pay.ErrAuth
 	}
@@ -119,7 +120,7 @@ func (s *accountAPI) signedIn(h handler) http.HandlerFunc {
 func respond(w http.ResponseWriter, r *http.Request, data any, err error) {
 	w.Header().Set("Cache-Control", "no-store")
 	if err == nil {
-		sub.WriteJSON(w, http.StatusOK, map[string]any{"code": 0, "data": data})
+		ops.WriteJSON(w, http.StatusOK, map[string]any{"code": 0, "data": data})
 		return
 	}
 	status, code, msg := http.StatusInternalServerError, 1006, "internal error"
@@ -142,7 +143,7 @@ func respond(w http.ResponseWriter, r *http.Request, data any, err error) {
 	default:
 		log.Printf("[API] %s %s: %v", r.Method, r.Pattern, err)
 	}
-	sub.WriteJSON(w, status, map[string]any{"code": code, "message": msg})
+	ops.WriteJSON(w, status, map[string]any{"code": code, "message": msg})
 }
 
 // decode 读一个限长、不含未知字段的 JSON 对象。

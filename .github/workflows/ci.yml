@@ -82,9 +82,9 @@ jobs:
         env:
           AERO_REQUIRE_NETNS: "1"   # 命名空间或 TUN 不可用时失败而不是跳过
         run: |
-          go vet ./internal/edge ./cmd/edge ./internal/sub ./cmd/sub ./internal/client ./cmd/client ./internal/desk ./cmd/desk ./tools/... ./tests/...
+          go vet ./internal/edge ./cmd/edge ./internal/sub ./internal/pay ./internal/ops ./cmd/sub ./internal/client ./cmd/client ./internal/desk ./cmd/desk ./tools/... ./tests/...
           set +e
-          go test -json -race -shuffle=on -cover ./internal/edge ./cmd/edge ./internal/sub ./cmd/sub ./internal/client ./cmd/client ./cmd/desk ./tools/... ./tests/... > test.json 2>&1
+          go test -json -race -shuffle=on -cover ./internal/edge ./cmd/edge ./internal/sub ./internal/pay ./internal/ops ./cmd/sub ./internal/client ./cmd/client ./cmd/desk ./tools/... ./tests/... > test.json 2>&1
           rc=$?
           # 输出完整文本日志；仅失败测试自身的输出写成 ::error:: 注解（公开可读）
           python3 tools/ci-test-report.py test.json

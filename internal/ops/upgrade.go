@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
-package sub
+package ops
 
 // 一键逐台升级（ADR-0034 批次 4）：把版本与中台不同的节点依次装成中台版本，任一台失败就停，
 // 免得一个坏版本把所有节点都换掉。

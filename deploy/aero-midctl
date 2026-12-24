@@ -23,7 +23,7 @@ confirm() { [[ "${AERO_YES:-}" == 1 ]] && return 0; local a; read -r -p "$1 [y/N
 
 env_get() { [[ -f "$ENVF" ]] && sed -n "s/^$1=//p" "$ENVF" | tail -1; }
 # env_set KEY VALUE：只改这一行，其余（含注释、SSH_CRED_KEY）保持原样。
-# 写失败（磁盘满等）绝不能把截断的文件换上去：SSH_CRED_KEY 丢了，已加密的结算账户与 SSH 凭据就解不开。
+# 写失败（磁盘满等）绝不能把截断的文件换上去：SSH_CRED_KEY 丢了，已加密的 SSH 凭据就解不开。
 env_set() {
   local k="$1" v="$2" tmp before after
   tmp=$(mktemp "$ETC/.mid.env.XXXXXX") || return 1
@@ -168,7 +168,7 @@ cmd_setup() {
       ok "中台已运行，HTTPS 自检通过（证书链与域名均校验）"
       echo "  FEED_URL（节点拉取账户状态用）: $feed"
       echo "  管理员用户名 admin；初始密码: aero-midctl admin-password"
-      [[ "$port" == 443 ]] || warn "非 443 端口：收付款网关的 webhook 是否接受该端口请先确认。"
+      [[ "$port" == 443 ]] || warn "非 443 端口：收款渠道的回调是否接受该端口请先确认。"
       return 0
     fi
   done
@@ -237,9 +237,12 @@ cmd_restore() {
   [[ -n "$src" ]] || { err "用法: aero-midctl restore <备份时间戳|备份目录>（aero-midctl backups 查看）"; return 1; }
   [[ -d "$src" ]] || src="$BACKUPS/$src"
   compgen -G "$src/*.db" >/dev/null || { err "$src 里没有 *.db"; return 1; }
-  # 恢复前先确认备份可用：每个文件都过 SQLite 完整性检查，通不过就一个文件都不动
-  "$BIN" verify "$src"/*.db >/dev/null || { err "备份文件完整性检查未通过，已放弃（当前数据未改动）"; return 1; }
-  warn "将用 $src 覆盖当前数据库；当前数据库会先移到 $DATA/pre-restore-<时间>/（不删除）。"
+  # 节点清单以现场为准，只补缺失的：用旧清单覆盖会让之后装过、升级过的节点对不上 feed_key
+  local json=() j
+  for j in vps.json aero_endpoints.json ssh_known_hosts.json; do [[ -f "$src/$j" && ! -e "$DATA/$j" ]] && json+=("$j"); done
+  # 恢复前先确认备份可用：库过 SQLite 完整性检查、JSON 能解析，通不过就一个文件都不动
+  "$BIN" verify "$src"/*.db "${json[@]/#/$src/}" >/dev/null || { err "备份文件完整性检查未通过，已放弃（当前数据未改动）"; return 1; }
+  warn "将用 $src 覆盖当前数据库；当前数据库会先移到 $DATA/pre-restore-<时间>/（不删除）。现有的 VPS 与节点清单保持不动。"
   confirm "继续?" || return 0
   local stamp keep f was=0 moved=()
   stamp=$(date -u +%Y%m%dT%H%M%SZ); keep="$DATA/pre-restore-$stamp"
@@ -260,12 +263,13 @@ cmd_restore() {
     mv -f "$f" "$keep/" || { rollback; return 1; }
     moved+=("$(basename "$f")")
   done
-  for f in "$src"/*.db; do
+  for f in "$src"/*.db "${json[@]/#/$src/}"; do
     install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$f" "$DATA/$(basename "$f")" || {
-      for m in "$src"/*.db; do rm -f "$DATA/$(basename "$m")"; done
+      for m in "$src"/*.db "${json[@]/#/$src/}"; do rm -f "$DATA/$(basename "$m")"; done
       rollback; return 1; }
   done
   ok "已恢复；旧数据保留在 $keep"
+  [[ ${#json[@]} -eq 0 ]] || warn "已从备份补回 ${json[*]}：备份之后装过或升级过的节点须逐台重新安装，之后新加的 VPS 须重新添加。"
   if [[ $was -eq 1 ]]; then systemctl start aero-mid && ok "服务已重新启动" || { err "服务启动失败: journalctl -u aero-mid -n 40"; return 1; }; fi
 }
 
@@ -275,10 +279,10 @@ cmd_keys() {
   [[ -n "$out" ]] || { err "用法: aero-midctl keys <输出文件>（请保存到离线介质，勿与数据库备份放一起）"; return 1; }
   [[ ! -e "$out" ]] || { err "$out 已存在，不覆盖"; return 1; }
   local files=() f
-  for f in hmac.key admin.key cred.key pay.key; do [[ -f "$DATA/$f" ]] && files+=("$f"); done
+  for f in cred.key pay.key token-signing.key; do [[ -f "$DATA/$f" ]] && files+=("$f"); done
   [[ ${#files[@]} -gt 0 ]] || { err "数据目录里没有密钥文件（可能用 SSH_CRED_KEY 环境变量，请自行保管）"; return 1; }
   ( umask 077; tar czf "$out" -C "$DATA" "${files[@]}" ) || return 1
-  ok "已导出 ${files[*]} 到 $out（权限 0600）。丢失 cred.key 将无法解开已保存的结算账户与 SSH 凭据；丢失 pay.key 将无法解开账号邮箱、电话与渠道密钥。"
+  ok "已导出 ${files[*]} 到 $out（权限 0600）。丢失 cred.key 将无法解开已保存的 SSH 凭据；丢失 pay.key 将无法解开账号邮箱、电话与渠道密钥；丢失 token-signing.key 须重新安装全部节点。"
 }
 
 cmd_cert_sync() {
@@ -350,14 +354,14 @@ aero-midctl — AERO 中台运维
   setup --domain <域名> [--email <邮箱>] [--port N] [--cert F --key F]
                          写配置、同步证书、启动并做 HTTPS 自检；找不到证书时加 --email 由 acme.sh 签发。
                          --email 会记下来，中台安装节点时用它给节点签发证书。
-                         可重复执行：换域名就用新域名再跑一次（别忘了改收付款网关的 webhook 与各节点的 feed_url）
+                         可重复执行：换域名就用新域名再跑一次（别忘了改收款渠道的回调地址与各节点的 feed_url）
   status                 服务、备份、证书、监听
   start | stop | restart | logs [行数]
   update [版本]          从 GitHub Release 下载、校验并升级（升级前自动备份，失败还原）
-  backup                 立即备份数据库（每日定时器也会做）；可选异地推送，见 mid.env
+  backup                 立即备份数据库与 VPS/节点清单（每日定时器也会做）；可选异地推送，见 mid.env
   backups                列出备份
   restore <时间戳|目录>  用备份恢复（当前数据先移到 pre-restore-*，不删除）
-  keys <输出文件>        导出密钥（hmac/admin/cred），请离线保存，勿与数据库备份放一起
+  keys <输出文件>        导出密钥（cred/pay/token-signing），请离线保存，勿与数据库备份放一起
   telegram [off]         配置管理员告警（节点故障、付款未开通、备份过期、证书将到期）；off 关闭
   cert-sync              把 acme.sh 的新证书复制给中台（每日定时器也会做）
   admin-password         显示管理员初始密码

@@ -16,8 +16,8 @@ info:
 
     鉴权：`Authorization: Bearer <feed_key>`。feed_key 每节点独立、只读，与管理密钥、计量只读密钥、
     用户 token 互不复用（ADR-0002 凭证分离）。中台纳管节点时生成并经 `aero-edge config set feed_key -`
-    写入；手工安装的节点由运维执行 `aero-edge config set feed_url <url>` 与 `aero-edge config set feed_key -`（标准输入）。中台按节点保存（SecretBox
-    加密），常量时间比较。密钥缺失或错误：返回 404（与未知路径不可区分），并计入中台登录失败限速。
+    写入；手工安装的节点由运维执行 `aero-edge config set feed_url <url>` 与 `aero-edge config set feed_key -`（标准输入）。中台按节点只保存其
+    SHA-256，常量时间比较。密钥缺失或错误：返回 404（与未知路径不可区分），并计入中台登录失败限速。
 
     响应真实性：响应体是签名信封 `FeedEnvelope`。签名为 Ed25519（RFC 8032），签名输入是
     **ASCII 前缀 `aero-feed1.` 加上 `payload` 字段的 base64url 字符串**（与 C3 token 的 `aero1.` 区分，
@@ -77,6 +77,8 @@ info:
     `state=disabled`、`expire_at=1`、保留 `token_sha256` 且不带 slug/token/hosts 的条目，长期留在快照里
     （覆盖上文“删除”一段），不做压缩。从未开通的账户不下发。换节点时，旧节点的条目保持有效，直到新主节点
     确认（其后续请求的 `since` 不小于含该账户的 rev）或旧节点超过 5 分钟没有拉取。
+    重置订阅链接后，旧 token 的哈希移到一条单独的占位条目上（`uid` 由账户 uid 派生的 32 位十六进制，
+    `state=disabled`，每账户最多留 16 个哈希），使还拿旧链接的设备按“已吊销”被拒而不计失败封禁。
 servers:
   - url: https://{mid}
     variables:

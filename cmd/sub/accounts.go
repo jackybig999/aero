@@ -8,6 +8,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/aero-protocol/aero/internal/ops"
 	"github.com/aero-protocol/aero/internal/pay"
 	"github.com/aero-protocol/aero/internal/sub"
 )
@@ -88,5 +89,16 @@ func dispatchAccount(store *pay.Store) func(context.Context, string) (sub.Dispat
 		}
 		return sub.DispatchAccount{Username: e.Username, Disabled: e.Status != "active", Closed: e.Status == "closed",
 			ExpireAt: e.ServiceUntil, PaidUntil: e.PaidUntil, PeriodStart: e.PeriodStart, TrafficLimit: e.TrafficLimit, MaxDevices: e.MaxDevices}, nil
+	}
+}
+
+// dispatchNodes 把运维的节点登记换成下发的节点清单。
+func dispatchNodes(eps *ops.EndpointStore) func() []sub.DispatchNode {
+	return func() []sub.DispatchNode {
+		var out []sub.DispatchNode
+		for _, n := range eps.FeedNodes() {
+			out = append(out, sub.DispatchNode(n))
+		}
+		return out
 	}
 }

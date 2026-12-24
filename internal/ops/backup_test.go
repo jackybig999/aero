@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
-package sub
+package ops
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -151,5 +152,42 @@ func TestVerifyDatabases(t *testing.T) {
 	}
 	if err := VerifyDatabases([]string{filepath.Join(dir, "missing.db")}); err == nil {
 		t.Error("文件不存在应报错")
+	}
+}
+
+// TestBackupJSONFiles：存在的运维数据文件进备份且可校验；损坏的源文件让整次备份失败，不留半成品。
+func TestBackupJSONFiles(t *testing.T) {
+	data, out := t.TempDir(), t.TempDir()
+	makeTestDB(t, filepath.Join(data, "pay.db"), 1)
+	if err := os.WriteFile(filepath.Join(data, "vps.json"), []byte(`{"next":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	dest, err := BackupDatabases(data, out, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := filepath.Join(dest, "vps.json")
+	if b, err := os.ReadFile(copied); err != nil || string(b) != `{"next":1}` {
+		t.Fatalf("vps.json in backup = %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "aero_endpoints.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent source must be skipped, got %v", err)
+	}
+	if err := VerifyDatabases([]string{filepath.Join(dest, "pay.db"), copied}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(data, "aero_endpoints.json"), []byte(`{broken`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BackupDatabases(data, out, 0, now.Add(time.Second)); err == nil {
+		t.Fatal("corrupt JSON must fail the backup")
+	}
+	if left, err := os.ReadDir(out); err != nil || len(left) != 1 {
+		t.Fatalf("half-made backup left behind: %v, %v", left, err)
+	}
+	if err := VerifyDatabases([]string{filepath.Join(data, "aero_endpoints.json")}); err == nil {
+		t.Fatal("verify must reject corrupt JSON")
 	}
 }

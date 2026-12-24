@@ -2,7 +2,7 @@
 // Copyright 2026 Aero AI System
 // 第三轮收尾（中台）回归测试：退款吊销可重试、部分退款累计全额、会话权限以库为准、币种、账本错误、
 // 随机数错误、RefreshEndpoint 错误挑选、安装端口校验、诊断字段改名。
-package sub
+package ops
 
 import (
 	"context"

@@ -9,8 +9,10 @@
 | 安装 | `mid-install.sh --domain ...` | `aero mid install`（复用节点域名与证书） |
 | 域名 | 专用域名，如 `mid.example.com` | 同左（建议同样用专用子域） |
 
-同机的限制：节点占着 443，中台只能用 8443；收付款网关的 webhook 是否接受非 443 端口须先在网关后台确认；
+同机的限制：节点占着 443，中台只能用 8443；收款渠道的回调是否接受非 443 端口须先在渠道后台确认；
 节点 IP 被封时中台一并失联。正式环境请分离。
+
+**中台须直连**，不要放在反向代理或 CDN 后面：登录与回调按来源 IP 限速，代理后面所有人会共用一个限额。
 
 ## 安装
 
@@ -44,7 +46,7 @@ aero mid status           # 之后 aero mid <子命令> 都转交给 aero-midctl
 ```
 
 默认版本是本节点的版本；也可 `aero mid install 1.0.2`。节点不依赖中台（ADR-0016）：`aero mid` 只是下载并运行中台自己的安装脚本。
-同机时节点占着 443，中台只能用 8443；收付款网关的 webhook 是否接受非 443 端口须先在网关后台确认。**测试期请用网关沙盒，不要把正式 webhook 指向测试中台。**
+同机时节点占着 443，中台只能用 8443。**不要把正式收款渠道的回调指向测试中台。**
 
 ### 证书
 
@@ -63,11 +65,12 @@ aero-midctl admin-password                   # 管理员 admin 的初始密码�
 
 ### 以后换域名（测试域名 → 正式域名）
 
-域名没有写进数据库：订单、账本、用户都与域名无关（支付回跳地址按请求的 Origin/Host 临时生成）。换域名要改的只有：
+账号、订单、账本都与中台域名无关。换域名要改的只有：
 
 1. 新域名的 DNS 与证书；在中台上 `aero-midctl setup --domain 新域名 [--email 邮箱]`（可重复执行，会重写配置并重启）；
-2. **收付款网关后台的 webhook 地址**（Creem、Lemon Squeezy）——必须手工改，改后用沙盒付一笔验证；
-3. 各节点的 `feed_url`：中台“安装/升级”重新写入，或节点上 `aero-edge config set feed_url https://新域名/v1/edge/feed`。
+2. 正式收款渠道后台的回调地址 `https://新域名/api/v1/webhooks/<渠道名>`（目前只有人工确认渠道，没有回调）；
+3. 各节点的 `feed_url`：中台“安装/升级”重新写入，或节点上 `aero-edge config set feed_url https://新域名/v1/edge/feed`；
+4. 客户端“账号登录”里填的中台地址。已导入的订阅链接指向节点域名，不受影响。
 
 切换期间节点拉不到中台时沿用最后一次的账户状态，不会断开用户（ADR-0022）。
 正式上线时建议中台从空库开始、装在独立机器；要带着数据迁移用下面的“迁移”流程。
@@ -84,18 +87,24 @@ aero-midctl admin-password                   # 管理员 admin 的初始密码�
 3. 安装服务端、写入域名与密钥。
 4. 节点没有覆盖该域名的证书时，中台以 `AERO_YES=1` 运行节点的 `aero cert`：按需安装官方 acme.sh
    （含它自己的续期 cron）并用 80 端口签发。不想让中台代签就不要配证书邮箱，自己在节点上签好再点“重试”。
-5. `aero-edge check` 全部通过才启动；随后开启计量，并等节点从中台成功拉到一次账户数据（最多 90 秒）。
+5. `aero-edge check` 全部通过才启动，并等节点从中台成功拉到一次账户数据（最多 90 秒）。
 
 证书邮箱：`aero-midctl setup --email <邮箱>`（给中台自己签发时用过 `--email` 就已经记下了）。
 
 已经手工装好的节点添加进中台时同样会走一遍安装：程序换成中台的版本，管理密钥改为中台生成的新值。
 
-## 节点故障、批量升级与告警
+## 账号、套餐与收款
 
-- 中台每 60 秒探测已安装节点；连续 3 次失败记故障（不再分新账户），连续 2 次成功恢复。
-- 故障超过 10 分钟，自动分配的账户迁到其他节点；手选节点的账户不动，用户可在用户页“换节点”（10 分钟限一次）。
-  超过一半节点同时故障时不迁移（多半是中台自己的网络）。
-  客户端要到下次刷新订阅才会用上新节点。
+全部在管理页操作：“套餐”增改与上下架，“账本”看订单、流水与收款渠道，“用户”里赠送套餐、停用、注销、改密码、
+重置订阅链接、换节点。目前只有人工确认渠道（用户按付款说明转账，管理员确认到账），正式渠道尚未接入。
+管理员账号 `admin` 由中台首次启动时创建；要给管理员自己开订阅，赠送一个下架的长期不限量套餐。
+
+## 节点分配、故障、批量升级与告警
+
+- 每个账户分一台主节点、一台备用节点。主节点故障时客户端改用备用；中台**不自动迁移账户**，需要时管理员在
+  “用户”页换节点（换节点后该账号在新节点上的已用流量从 0 计量）。节点从清单移除时备用自动顶上。
+- 流量由各节点分别执行限额，中台不汇总用量，网页不显示已用流量（客户端显示）。
+- 中台每 60 秒探测已安装节点；连续 3 次失败记故障，连续 2 次成功恢复。
 - “VPS”页的“一键逐台升级节点”把版本与中台不同的节点依次装成中台版本，任一台失败即停。先升级中台。
 - 告警发 Telegram：向 @BotFather 申请机器人，给机器人发一条消息，取得自己的 chat id，然后在中台执行
   `aero-midctl telegram`（按提示输入，会先发测试消息）；`aero-midctl telegram off` 关闭。
@@ -111,40 +120,35 @@ aero-midctl update            # 取 GitHub 最新版；或 aero-midctl update 1.
 否则自动还原旧程序并重启旧版本。服务升级前没在运行的，只换文件、保持停止。
 **数据库迁移不回滚**：需要回到升级前的数据时用 `aero-midctl restore`。
 
-### 升级到“按账户分配节点”的版本（ADR-0034）
+### 从 2.3.0 及更早版本升级（中台重写，ADR-0035）
 
-这一版起中台不再向节点推送用户，节点只经账户状态拉取（`feed_url`/`feed_key`）得知账户。顺序：**客户端 → 节点 → 中台**。
+**账号、套餐、订单不迁移**：新中台使用新的库（`pay.db`、`sub.db`），旧的账号与订单库不再读取。VPS 清单、节点登记与
+签名密钥沿用。客户端的“账号登录”新旧两端不能交叉，客户端与中台要一起升级。
 
-升级中台前确认：
-- 中台配了 `-feed-url`（`setup` 输出的 `FEED_URL`）；
-- 每台节点的 `/admin/v1/status` 里 `feed_enabled` 为 true、`feed_last_ok` 是最近几分钟。没配的节点**不会分到账户**，
-  上面已有的账户在升级后收不到续费、停用等变化。经中台“安装/升级”一次即可写好。
-- 每台节点的主端口在 443 或 2083、2087、8443、2053、2096、10443、24443、34443、44443 之内（节点上
-  `aero-edge config get listen`）。订阅不再带端口，客户端只在这些端口上找节点；表外端口的节点升级后连不上。
+顺序：**客户端 → 节点 → 中台**。升级中台前确认中台配了 `-feed-url`，且每台节点的 `/admin/v1/status` 里
+`feed_enabled` 为 true、`feed_last_ok` 是最近几分钟；没配的节点不会分到账户，经中台“安装/升级”一次即可写好。
+节点的主端口须在 443、2083、2087、8443、2053、2096、10443、24443、34443、44443 之内（订阅不带端口）。
 
 升级后：
-- 原来可用全部节点的账户保持全部节点；新账户与续费时选过节点的账户只用一台。
-- 节点上以前推送过去的用户副本不会自动删除。先列清单，确认后再清理（节点自建用户不动）：
-
-```bash
-sudo aero-mid -data /var/lib/aero-mid -cleanup-pushed list    # 只列节点与用户名
-sudo aero-mid -data /var/lib/aero-mid -cleanup-pushed apply   # 先归档到数据目录（含凭据，0600），再删
-sudo aero-mid -data /var/lib/aero-mid -restore-pushed /var/lib/aero-mid/pushed-cleanup-<时间>.json   # 撤销清理
-```
-
-节点没在拉账户状态时，该节点会被跳过并以非 0 退出。确认一切正常后删除归档文件。
+- 重新执行 `aero-midctl keys` 保存密钥（新增 `pay.key`，`token-signing.key` 也改为一并导出）。
+- 切换后节点可能有最多 10 分钟拒收账户数据（旧数据的签发时间偏前），之后自动恢复。
+- 旧中台装过的节点 `usage_api` 仍开着，不再有人读取。可在节点上 `aero-edge config set usage_api false` 关闭。
+- 旧中台推送到节点的用户副本不会删除，**旧订阅链接仍能连这些节点**。到节点控制台删掉这些用户。
 
 ## 备份与恢复（涉及账务，请认真对待）
 
 - 每日自动备份到 `/var/backups/aero-mid/<UTC 时间戳>/`，保留 14 份；升级前强制再备份一次。
-- 备份只含数据库（`*.db`），**不含密钥**：备份泄漏不会连带结算账户与 SSH 凭据。
+- 备份含数据库（`*.db`）与 `vps.json`、`aero_endpoints.json`、`ssh_known_hosts.json`，**不含密钥文件**。
+  但 `aero_endpoints.json` 里的节点管理密钥是明文，备份（含异地那份）要按凭据保管。
 - 本机备份挡不住整机损坏：在 `/etc/aero-mid/mid.env` 设置 `MID_BACKUP_REMOTE=user@host:/path`（需要 rsync，
   可选 `MID_BACKUP_KEY=<私钥路径>`），每次备份后自动推送到另一台机器。
 - 密钥单独备份：`aero-midctl keys /安全位置/mid-keys.tgz`，存离线介质，**不要和数据库备份放一起**。
-  丢失 `cred.key`（或 `SSH_CRED_KEY`）将无法解开已保存的结算账户与 SSH 凭据。
-  正式环境建议在 `mid.env` 设置 `SSH_CRED_KEY`（32 位以上随机串）并独立保管。
+  丢失 `cred.key`（或 `SSH_CRED_KEY`）解不开 SSH 凭据；丢失 `pay.key` 打不开账务库；丢失 `token-signing.key`
+  须重新安装全部节点。正式环境建议在 `mid.env` 设置 `SSH_CRED_KEY`（32 位以上随机串）并独立保管。
 - 恢复：`aero-midctl backups` 查看，`aero-midctl restore <时间戳>`。当前数据库先移到
-  `/var/lib/aero-mid/pre-restore-<时间>/`，不删除。**请定期做一次恢复演练**，没演练过的备份不算备份。
+  `/var/lib/aero-mid/pre-restore-<时间>/`，不删除。三个 JSON 清单只在缺失时从备份补回，现有的不覆盖（要退回某个旧清单，停服务后删掉现有文件再恢复）。
+  补回旧清单后，备份之后装过或升级过的节点须在中台逐台重新安装（“一键逐台升级”不会选中版本相同的节点），
+  之后新加的 VPS 须重新添加。**请定期做一次恢复演练**，没演练过的备份不算备份。
 
 ## 运行用户与隔离
 
@@ -160,8 +164,9 @@ SQLite 单文件、单实例，**不能多机并行写**。目前没有压测数
 
 1. 新机器按上面安装；`aero-midctl stop`（旧机）；
 2. 旧机 `aero-midctl backup` 与 `aero-midctl keys`，把最新备份目录和密钥包搬到新机；
-3. 新机 `aero-midctl restore <备份目录>`，并把密钥文件放回 `/var/lib/aero-mid/`，然后
-   `chown aero-mid:aero-mid /var/lib/aero-mid/*.key && chmod 0600 /var/lib/aero-mid/*.key`（或在 `mid.env` 设置同一个 `SSH_CRED_KEY`）；
+3. 新机 `aero-midctl stop`，把密钥文件放进 `/var/lib/aero-mid/` 并执行
+   `chown aero-mid:aero-mid /var/lib/aero-mid/*.key && chmod 0600 /var/lib/aero-mid/*.key`（`SSH_CRED_KEY` 写进新机 `mid.env`），
+   再 `aero-midctl restore <备份目录>`；
 4. 改 DNS 指向新机，`aero-midctl setup --domain ...`（443）；
 5. 各节点的 `feed_url` 由 `…:8443/…` 改为不带端口的新地址（中台“安装/升级”重新写入，或节点上 `aero-edge config set feed_url`）。
 
@@ -174,8 +179,9 @@ SQLite 单文件、单实例，**不能多机并行写**。目前没有压测数
 2. 为了让安装脚本继续，临时让它认不出旧布局：`mv /etc/systemd/system/aero-mid.service /root/aero-mid.service.legacy`，
    并把 `/opt/aero/data` 改名（例如 `mv /opt/aero/data /opt/aero/data.legacy`）；
 3. 按上面“安装”装好新版；
-4. 把旧的 `*.db` 与 `hmac.key`、`admin.key`、`cred.key` 复制到 `/var/lib/aero-mid/`，`chown aero-mid:aero-mid`，`*.key` 设 `0600`；
-5. `aero-midctl setup --domain <域名>`，确认可以登录、订单与账本数据都在，再删除旧备份之外的旧目录。
+4. `aero-midctl stop`，把旧的 `cred.key`、`vps.json`、`aero_endpoints.json`、`ssh_known_hosts.json`、`token-signing.key`
+   （有哪个复制哪个）放进 `/var/lib/aero-mid/`，`chown aero-mid:aero-mid` 并 `chmod 0600`（旧版的账号与订单不迁移）；
+5. `aero-midctl setup --domain <域名>`，确认可以登录、VPS 清单在，再清理旧目录。
 
 ## 卸载
 

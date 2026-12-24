@@ -1,4 +1,4 @@
-package sub
+package ops
 
 import (
 	"crypto/rand"

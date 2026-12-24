@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 // AERO Node Topology, VPS Machine Assets & Registry Subsystem
-package sub
+package ops
 
 import (
 	"context"
@@ -1068,15 +1068,15 @@ type VPSService struct {
 	store       VPSStore
 	box         *SecretBox
 	eps         *EndpointStore
-	issuer      *TokenIssuer // 全新安装时把公钥写入节点 token_issuers，节点用它验下发签名
-	feedURL     string       // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
-	version     string       // 中台自身版本；节点安装同一版本
-	acmeEmail   string       // 节点签发证书用的 Let's Encrypt 账户邮箱；空表示中台没配
-	autoInstall bool         // 添加 VPS 后自动安装
+	issuer      TokenIssuer // 全新安装时把公钥写入节点 token_issuers，节点用它验下发签名
+	feedURL     string      // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
+	version     string      // 中台自身版本；节点安装同一版本
+	acmeEmail   string      // 节点签发证书用的 Let's Encrypt 账户邮箱；空表示中台没配
+	autoInstall bool        // 添加 VPS 后自动安装
 }
 
 // SetTokenIssuer 设置中台签名密钥，供安装流程写入节点配置的公钥。
-func (s *VPSService) SetTokenIssuer(ti *TokenIssuer) {
+func (s *VPSService) SetTokenIssuer(ti TokenIssuer) {
 	s.issuer = ti
 }
 
@@ -1483,7 +1483,7 @@ func (h *VPSHandler) VerifyDomain(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"code": 0, "data": res})
 }
 
-// ForgetHostKey 重置该主机记录的 SSH 指纹（目标主机重装系统后指纹会变；仅管理员，Gate 对非 user-open 接口要求 staff）。
+// ForgetHostKey 重置该主机记录的 SSH 指纹（目标主机重装系统后指纹会变；仅管理员）。
 func (h *VPSHandler) ForgetHostKey(w http.ResponseWriter, r *http.Request) {
 	id, err := parseVPSID(r)
 	if err != nil {

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
-package sub
+package ops
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -20,10 +21,14 @@ import (
 // backupStampLayout 是备份目录名的时间格式；字典序等于时间序，轮转按它排序。
 const backupStampLayout = "20060102T150405Z"
 
+// backupJSONFiles 是库之外必须一起备份的运维数据：VPS 资产、节点登记（含节点管理密钥）、SSH 主机指纹。
+var backupJSONFiles = []string{"vps.json", "aero_endpoints.json", "ssh_known_hosts.json"}
+
 // BackupDatabases 对 dataDir 下的每个 *.db 做在线一致性备份（VACUUM INTO），写到 outDir/<UTC 时间戳>/，
 // 复制后立刻对副本做 integrity_check，任何一个库失败整个备份目录都会删除并返回错误。
 // keep>0 时只保留最新的 keep 份。服务运行中可调用：WAL 模式下读连接不阻塞写入。
-// 只备份数据库：hmac.key、admin.key、cred.key 等密钥文件不进备份（备份泄漏不能连带密钥）。
+// 另复制 backupJSONFiles 里存在的文件。密钥文件（*.key）不进备份；但 aero_endpoints.json 里的节点管理密钥是明文，
+// 备份须按凭据保管。
 func BackupDatabases(dataDir, outDir string, keep int, now time.Time) (string, error) {
 	dbs, err := filepath.Glob(filepath.Join(dataDir, "*.db"))
 	if err != nil {
@@ -51,6 +56,11 @@ func BackupDatabases(dataDir, outDir string, keep int, now time.Time) (string, e
 			return "", err
 		}
 	}
+	for _, name := range backupJSONFiles {
+		if err := copyJSON(filepath.Join(dataDir, name), filepath.Join(dest, name)); err != nil {
+			return "", err
+		}
+	}
 	ok = true
 	if keep > 0 {
 		// 备份已经成功：轮转失败只告警，不能让调用方误以为备份失败。
@@ -61,12 +71,40 @@ func BackupDatabases(dataDir, outDir string, keep int, now time.Time) (string, e
 	return dest, nil
 }
 
-// VerifyDatabases 对每个文件做 SQLite 完整性检查（只读打开），供恢复前确认备份可用。
+// copyJSON 复制一个 JSON 数据文件（各存储都以改名方式整体替换，读到的是完整版本）；源文件不存在时跳过。
+func copyJSON(src, dst string) error {
+	b, err := os.ReadFile(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("backup: read %s: %w", src, err)
+	}
+	if !json.Valid(b) {
+		return fmt.Errorf("backup: %s is not valid JSON", src)
+	}
+	if err := os.WriteFile(dst, b, 0o600); err != nil {
+		return fmt.Errorf("backup: write %s: %w", dst, err)
+	}
+	return nil
+}
+
+// VerifyDatabases 检查备份文件：*.json 须能解析，其余按 SQLite 库做完整性检查（只读打开），供恢复前确认备份可用。
 func VerifyDatabases(paths []string) error {
 	if len(paths) == 0 {
 		return errors.New("verify: no files given")
 	}
 	for _, p := range paths {
+		if strings.HasSuffix(p, ".json") {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return fmt.Errorf("verify: %w", err)
+			}
+			if !json.Valid(b) {
+				return fmt.Errorf("verify: %s is not valid JSON", p)
+			}
+			continue
+		}
 		db, err := sql.Open("sqlite", "file:"+url.PathEscape(p)+"?mode=ro")
 		if err != nil {
 			return fmt.Errorf("verify: open %s: %w", p, err)

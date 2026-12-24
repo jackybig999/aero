@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aero-protocol/aero/internal/ops"
 	"github.com/aero-protocol/aero/internal/sub"
 )
 
@@ -37,7 +38,7 @@ func backupDir() string {
 }
 
 func sendTestAlert() error {
-	tg, err := sub.NewTelegram(os.Getenv("AERO_TG_BOT_TOKEN"), os.Getenv("AERO_TG_CHAT_ID"))
+	tg, err := ops.NewTelegram(os.Getenv("AERO_TG_BOT_TOKEN"), os.Getenv("AERO_TG_CHAT_ID"))
 	if err != nil {
 		return err
 	}
@@ -51,9 +52,9 @@ func sendTestAlert() error {
 
 func main() {
 
-	// 子命令 verify：对给定的 SQLite 文件做完整性检查（恢复前确认备份可用）。
+	// 子命令 verify：检查给定的备份文件（SQLite 库与 JSON 清单）（恢复前确认备份可用）。
 	if len(os.Args) > 1 && os.Args[1] == "verify" {
-		if err := sub.VerifyDatabases(os.Args[2:]); err != nil {
+		if err := ops.VerifyDatabases(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -62,7 +63,7 @@ func main() {
 	}
 	// 子命令 backup：在线一致性备份数据库，供 systemd 定时器与升级脚本调用，不启动服务。
 	if len(os.Args) > 1 && os.Args[1] == "backup" {
-		dest, err := sub.RunBackupCommand(os.Args[2:], time.Now())
+		dest, err := ops.RunBackupCommand(os.Args[2:], time.Now())
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -124,16 +125,16 @@ func main() {
 	}
 
 	// Telegram 告警的 token 只从环境读，不走命令行参数（会被 ps 看到）
-	telegram, err := sub.NewTelegram(os.Getenv("AERO_TG_BOT_TOKEN"), os.Getenv("AERO_TG_CHAT_ID"))
+	telegram, err := ops.NewTelegram(os.Getenv("AERO_TG_BOT_TOKEN"), os.Getenv("AERO_TG_CHAT_ID"))
 	if err != nil { // 告警配置错了不能让中台（含收款）起不来
 		log.Printf("[ALERT] %v; alerts are disabled", err)
 	}
 
 	// SSH 主机指纹库：首次连接记录、之后严格校验；文件损坏时启动失败，不静默放行
-	if err := sub.OpenSSHHostKeyStore(filepath.Join(dataDir, "ssh_known_hosts.json")); err != nil {
+	if err := ops.OpenSSHHostKeyStore(filepath.Join(dataDir, "ssh_known_hosts.json")); err != nil {
 		log.Fatalf("ssh host key store: %v", err)
 	}
-	epStore, err := sub.NewEndpointStore(filepath.Join(dataDir, "aero_endpoints.json"))
+	epStore, err := ops.NewEndpointStore(filepath.Join(dataDir, "aero_endpoints.json"))
 	if err != nil {
 		log.Fatalf("endpoint store failed: %v", err)
 	}
@@ -146,7 +147,8 @@ func main() {
 	defer stopRoot()
 
 	// 账务与按节点下发（ADR-0035）
-	acc, err := startAccounts(rootCtx, dataDir, tokenIssuer, epStore.DispatchNodes)
+	nodes := dispatchNodes(epStore)
+	acc, err := startAccounts(rootCtx, dataDir, tokenIssuer, nodes)
 	if err != nil {
 		log.Fatalf("accounts and dispatch: %v", err)
 	}
@@ -156,15 +158,15 @@ func main() {
 	}
 
 	// VPS 资产与节点运维
-	box, err := sub.NewSecretBox(dataDir)
+	box, err := ops.NewSecretBox(dataDir)
 	if err != nil {
 		log.Fatalf("secret box init failed: %v", err)
 	}
-	vpsDB, err := sub.NewFileVPSStore(filepath.Join(dataDir, "vps.json"), box)
+	vpsDB, err := ops.NewFileVPSStore(filepath.Join(dataDir, "vps.json"), box)
 	if err != nil {
 		log.Fatalf("vps file store failed: %v", err)
 	}
-	vpsSvc := sub.NewVPSService(vpsDB, box, epStore)
+	vpsSvc := ops.NewVPSService(vpsDB, box, epStore)
 	vpsSvc.SetTokenIssuer(tokenIssuer)
 	vpsSvc.SetVersion(Version)
 	vpsSvc.SetAutoInstall(true) // 添加 VPS 后自动安装（ADR-0034 步骤 3.4）
@@ -186,7 +188,7 @@ func main() {
 		log.Fatalf("list vps: %v", err)
 	}
 	for _, ep := range epStore.List() {
-		if !slices.ContainsFunc(hosts, func(h *sub.VPSHost) bool { return h.ID == ep.VPSID }) {
+		if !slices.ContainsFunc(hosts, func(h *ops.VPSHost) bool { return h.ID == ep.VPSID }) {
 			if err := epStore.Delete(ep.VPSID); err != nil {
 				log.Printf("[DEPLOY] drop endpoint of removed vps %d: %v", ep.VPSID, err)
 			}
@@ -194,8 +196,8 @@ func main() {
 	}
 
 	// ADR-0034：每分钟探测节点，问题发给管理员
-	health := sub.NewHealthMonitor(vpsSvc, acc.dispatch.PulledAt)
-	watcher := &sub.Watcher{Health: health, VPS: vpsDB, Sender: telegram, BackupDir: backupDir(), CertFile: *tlsCertFlag,
+	health := ops.NewHealthMonitor(vpsSvc, acc.dispatch.PulledAt)
+	watcher := &ops.Watcher{Health: health, VPS: vpsDB, Sender: telegram, BackupDir: backupDir(), CertFile: *tlsCertFlag,
 		Review: func(ctx context.Context) ([]string, error) {
 			orders, err := acc.service.AllOrders(ctx, "review", 0, 0)
 			if err != nil {
@@ -213,25 +215,25 @@ func main() {
 	api := http.NewServeMux()
 	healthHandler := func(w http.ResponseWriter, _ *http.Request) {
 		// 匿名可达：只回状态，不给版本、目录与规模
-		sub.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		ops.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}
 	api.HandleFunc("GET /health", healthHandler)
 	api.HandleFunc("GET /healthz", healthHandler)
 	api.Handle("GET /v1/edge/feed", acc.dispatch)
-	accountRoutes := newAccountAPI(acc.service, acc.dispatch, epStore.DispatchNodes)
+	accountRoutes := newAccountAPI(acc.service, acc.dispatch, nodes)
 	accountRoutes.register(api)
-	ops := http.NewServeMux()
-	sub.NewVPSHandler(vpsSvc).RegisterRoutes(ops)
-	sub.NewAeroHandler(vpsSvc).RegisterRoutes(ops)
-	api.Handle("/api/v1/vps/", accountRoutes.adminOnly(ops))
-	api.Handle("/api/v1/aero/", accountRoutes.adminOnly(ops))
+	adminMux := http.NewServeMux()
+	ops.NewVPSHandler(vpsSvc).RegisterRoutes(adminMux)
+	ops.NewAeroHandler(vpsSvc).RegisterRoutes(adminMux)
+	api.Handle("/api/v1/vps/", accountRoutes.adminOnly(adminMux))
+	api.Handle("/api/v1/aero/", accountRoutes.adminOnly(adminMux))
 
 	// Static Web SPA Handlers with Embedded FS & Disk Fallback
-	webDist := sub.FindWebDist()
-	webHandler := sub.NewFSWebHandler(embeddedWebFS, webDist, api)
+	webDist := ops.FindWebDist()
+	webHandler := ops.NewFSWebHandler(embeddedWebFS, webDist, api)
 
 	// CORS 放开：客户端的本地界面跨域调登录与订阅接口；鉴权只认 Authorization 头，没有 Cookie
-	chain := sub.CORSPermissive(sub.Recover(webHandler))
+	chain := ops.CORSPermissive(ops.Recover(webHandler))
 
 	fmt.Printf("\n=======================================================\n")
 	fmt.Printf("  AERO VPS Middle Platform v%s -> :%s\n", Version, port)
@@ -245,7 +247,7 @@ func main() {
 		Handler:      chain,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
-		ErrorLog:     sub.NewPeerScrubLogger(), // net/http 的 "TLS handshake error from <ip>:<port>" 等会带扫描器/用户的源地址
+		ErrorLog:     ops.NewPeerScrubLogger(), // net/http 的 "TLS handshake error from <ip>:<port>" 等会带扫描器/用户的源地址
 	}
 	server.RegisterOnShutdown(acc.dispatch.Stop) // 挂起的 C4 长轮询（最长 25 秒）立即返回，免得排空超时
 	if (*tlsCertFlag == "") != (*tlsKeyFlag == "") {
@@ -253,7 +255,7 @@ func main() {
 	}
 	useTLS := *tlsCertFlag != ""
 	if useTLS {
-		reloader, err := sub.NewCertReloader(*tlsCertFlag, *tlsKeyFlag)
+		reloader, err := ops.NewCertReloader(*tlsCertFlag, *tlsKeyFlag)
 		if err != nil {
 			log.Fatalf("tls: %v", err)
 		}

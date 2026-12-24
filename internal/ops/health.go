@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Aero AI System
 
-package sub
+package ops
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// 节点健康探测（ADR-0034 批次 4）。单次失败不改状态：连续 healthFailAfter 次记故障（不再分新账户），
+// 节点健康探测（ADR-0034 批次 4）。单次失败不改状态：连续 healthFailAfter 次记故障（只影响界面状态与告警，不改账户分配），
 // 连续 healthOKAfter 次恢复。阈值都是估算值，未实测。
 const (
 	healthEvery     = time.Minute

@@ -5,6 +5,8 @@
 # internal/egress（M5 新建）建包后再加入。
 internal/edge 79.1
 internal/client 78.6
-# 中台：改动多且涉及分配与计费（ADR-0034）。覆盖率未到 70%，暂只防下降；达到后去掉 ratchet 并列入核心业务包。
-internal/sub 62.9 ratchet
+# 中台下发与签名（ADR-0035）。
+internal/sub 84.2
+# 中台运维（由 internal/sub 拆出，搬移前合计 62.9）：覆盖率未到 70%，暂只防下降；达到后去掉 ratchet 并列入核心业务包。
+internal/ops 59.3 ratchet
 internal/pay 82.8

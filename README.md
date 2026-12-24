@@ -6,7 +6,7 @@
 |---|---|
 | `cmd/edge`、`internal/edge` | 服务端 |
 | `cmd/client`、`internal/client` | 客户端 |
-| `cmd/sub`、`internal/sub` | 订阅与计费中台 |
+| `cmd/sub`、`internal/{sub,pay,ops}` | 中台：账号与订单（pay）、凭据下发（sub）、节点运维（ops） |
 | `cmd/desk`、`internal/desk` | 桌面工作台 |
 | `api/` | 组件之间的契约（组件互不 import，CI 强制） |
 | `docs/adr/` | 架构决策记录 |

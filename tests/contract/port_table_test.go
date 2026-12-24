@@ -63,7 +63,7 @@ func TestPortTablesAgree(t *testing.T) {
 	}{
 		{"internal/client/ports.go", "StandardCandidatePorts", alt},
 		{"internal/edge/ports.go", "StandardCandidatePorts", alt},
-		{"internal/sub/edge_client.go", "edgeCandidatePorts", append([]int{443}, alt...)},
+		{"internal/ops/edge_client.go", "edgeCandidatePorts", append([]int{443}, alt...)},
 	} {
 		if got := intSlice(t, filepath.Join("..", "..", filepath.FromSlash(c.path)), c.name); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s %s = %v, want %v", c.path, c.name, got, c.want)

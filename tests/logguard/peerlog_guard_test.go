@@ -18,7 +18,7 @@ import (
 )
 
 // 扫描范围：会处理客户端连接并写日志的组件（相对仓库根目录）。
-var scanDirs = []string{"internal/edge", "internal/sub", "cmd/sub", "cmd/edge", "cmd/client"}
+var scanDirs = []string{"internal/edge", "internal/sub", "internal/pay", "internal/ops", "cmd/sub", "cmd/edge", "cmd/client"}
 
 // 这些调用的参数会进日志或错误文本。
 var logCalls = map[string]bool{

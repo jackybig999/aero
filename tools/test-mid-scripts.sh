@@ -211,21 +211,34 @@ check "telegram 不回显 token" bash -c "! grep -q abcdefghij '$T/tg.log'"
 $CTL telegram off > /dev/null 2>&1
 check "telegram off 清空配置" grep -q '^AERO_TG_BOT_TOKEN=$' "$R/etc/mid.env"
 cp "$T/aero-mid.real" "$R/bin/aero-mid"
-make_db "$R/var"; echo hmackey > "$R/var/hmac.key"
+make_db "$R/var"; echo credkey > "$R/var/cred.key"; echo paykey > "$R/var/pay.key"; echo signkey > "$R/var/token-signing.key"
+echo '{"v":"seed"}' > "$R/var/vps.json"; echo '{"v":"seed"}' > "$R/var/aero_endpoints.json"
 $CTL backup > "$T/bk.log" 2>&1
 check "手动备份成功" bash -c "ls '$R'/bk/*/aero.db"
-check "备份不含密钥" bash -c "! ls '$R'/bk/*/hmac.key"
-echo 'mutated' > "$R/var/aero.db"
+check "备份不含密钥" bash -c "! ls '$R'/bk/*/*.key"
+check "备份含 VPS 与节点清单（权限 600）" bash -c "test \"\$(stat -c %a '$R'/bk/*/vps.json)\" = 600 && test -f '$R'/bk/*/aero_endpoints.json"
+echo 'mutated' > "$R/var/aero.db"; echo '{"v":"current"}' > "$R/var/vps.json"; rm "$R/var/aero_endpoints.json"
 STAMP=$(ls -1 "$R/bk" | head -1)
 AERO_YES=1 $CTL restore "$STAMP" > "$T/restore.log" 2>&1
 check "恢复后数据库是有效 SQLite" bash -c "head -c 15 '$R/var/aero.db' | grep -q 'SQLite format 3'"
 check "恢复后内容是备份时的数据（seed）" bash -c "python3 -I -c \"import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('select v from t').fetchone()[0])\" '$R/var/aero.db' | grep -qx seed"
+check "现有清单不被覆盖、缺失的清单从备份补回" bash -c "grep -q current '$R/var/vps.json' && grep -q seed '$R/var/aero_endpoints.json'"
+check "补回清单时提示重装节点" grep -q '逐台重新安装' "$T/restore.log"
 check "恢复前的数据被保留" bash -c "grep -rq mutated '$R'/var/pre-restore-*/"
 # 备份文件损坏：必须在动任何东西之前拒绝，当前数据原样保留
 mkdir -p "$R/bk/20990101T000000Z"; echo "garbage garbage garbage garbage" > "$R/bk/20990101T000000Z/aero.db"
 cp "$R/var/aero.db" "$T/before.db"
 AERO_YES=1 $CTL restore 20990101T000000Z > /dev/null 2>&1
 check "损坏的备份被拒绝且当前数据不变" cmp -s "$T/before.db" "$R/var/aero.db"
+# 要补回的 JSON 损坏：同样整体拒绝
+mkdir -p "$R/bk/20990102T000000Z"; cp "$R"/bk/"$STAMP"/aero.db "$R/bk/20990102T000000Z/"; echo '{broken' > "$R/bk/20990102T000000Z/vps.json"
+rm "$R/var/vps.json"; cp "$R/var/aero.db" "$T/before.db"
+AERO_YES=1 $CTL restore 20990102T000000Z > /dev/null 2>&1
+check "损坏的 JSON 被拒绝且什么都不动" bash -c "test ! -e '$R/var/vps.json' && cmp -s '$T/before.db' '$R/var/aero.db'"
+# 旧备份没有 JSON：只恢复库
+mkdir -p "$R/bk/20990103T000000Z"; cp "$R"/bk/"$STAMP"/aero.db "$R/bk/20990103T000000Z/"
+AERO_YES=1 $CTL restore 20990103T000000Z > "$T/restore-old.log" 2>&1
+check "只有数据库的旧备份可恢复" bash -c "grep -q '已恢复' '$T/restore-old.log' && grep -q seed '$R/var/aero_endpoints.json'"
 # 崩溃循环（is-active 报 activating）时也必须先 stop，恢复后要重新拉起
 rm -f "$T/active" "$T/sysctl.log"
 STAMP2=$(ls -1 "$R/bk" | grep -E '^2026' | head -1)
@@ -235,7 +248,7 @@ check "崩溃循环的服务恢复后被拉起" test -f "$T/active"
 $CTL restore /nonexistent > /dev/null 2>&1
 check "恢复不存在的备份被拒绝" test $? -ne 0
 $CTL keys "$T/keys.tgz" > /dev/null 2>&1
-check "keys 导出成功且权限 600" bash -c "test \"\$(stat -c %a '$T/keys.tgz')\" = 600 && tar tzf '$T/keys.tgz' | grep -q hmac.key"
+check "keys 导出成功且权限 600" bash -c "test \"\$(stat -c %a '$T/keys.tgz')\" = 600 && tar tzf '$T/keys.tgz' | grep -cE '^(cred|pay|token-signing)\\.key$' | grep -qx 3"
 $CTL keys "$T/keys.tgz" > /dev/null 2>&1
 check "keys 不覆盖已有文件" test $? -ne 0
 

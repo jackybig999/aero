@@ -131,7 +131,8 @@ if [[ $UPGRADE -eq 0 ]] && { compgen -G "$LEGACY_DATA/*.db" >/dev/null || [[ $le
   请先手工迁移，不要直接安装：
     1) systemctl stop aero-mid
     2) 备份旧数据：cp -a $LEGACY_DATA /root/aero-mid-legacy-backup-\$(date +%Y%m%d)
-    3) 本脚本安装后，把 *.db 与 hmac.key、admin.key、cred.key 复制到 $DATA，chown $SVC_USER:$SVC_USER，*.key 改 0600
+    3) 本脚本安装后，把 cred.key、vps.json、aero_endpoints.json、ssh_known_hosts.json、token-signing.key（有哪个复制哪个）
+       放进 $DATA，chown $SVC_USER:$SVC_USER 并改 0600（旧版的账号与订单不迁移）
     4) aero-midctl setup --domain <域名>
   详见 docs/deploy-mid.md「从旧版部署迁移」。"
 fi
@@ -295,7 +296,7 @@ else
 MID_HOST=0.0.0.0
 MID_PORT=443
 MID_ARGS=
-# 取消注释并填入 32 位以上随机串，可固定结算账户/SSH 凭据的主密钥（不写则自动生成 ${DATA}/cred.key）。
+# 取消注释并填入 32 位以上随机串，可固定SSH 凭据的主密钥（不写则自动生成 ${DATA}/cred.key）。
 # 正式环境建议设置，并把它和数据库备份分开保管：备份泄漏不应连带密钥。
 #SSH_CRED_KEY=
 ENV

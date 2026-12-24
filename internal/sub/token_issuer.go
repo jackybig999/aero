@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -79,6 +80,15 @@ func (ti *TokenIssuer) Kid() string { return ti.kid }
 
 func (ti *TokenIssuer) PublicKeyBase64() string {
 	return base64.StdEncoding.EncodeToString(ti.priv.Public().(ed25519.PublicKey))
+}
+
+// randomHex 返回 n 个随机字节的十六进制。
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("crypto/rand: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // writeFileAtomic0600 以同目录临时文件原子写入（L0 §8.8）。

@@ -31,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 const dispatchSchemaVersion = 1
@@ -683,17 +685,6 @@ func (d *Dispatcher) ensureNode(ctx context.Context, tx *sql.Tx, id uint64) erro
 	return err
 }
 
-// DispatchNodes 返回可下发的节点：已安装、用域名访问、已配置 C4。
-func (s *EndpointStore) DispatchNodes() []DispatchNode {
-	var out []DispatchNode
-	for _, ep := range s.List() {
-		if assignableNode(ep) {
-			out = append(out, DispatchNode{ID: ep.VPSID, Domain: feedNodeHost(ep.Host), FeedKeyHash: ep.FeedKeyHash})
-		}
-	}
-	return out
-}
-
 // PulledAt 返回节点最近一次通过鉴权拉取的时刻（健康探测用）。
 func (d *Dispatcher) PulledAt(id uint64) time.Time { return d.seenAt(id) }
 
@@ -944,18 +935,6 @@ func encodeFeed(issuer *TokenIssuer, p *feedPayload) ([]byte, error) {
 	return json.Marshal(feedEnvelope{Kid: p.Kid, Payload: enc, Sig: base64.RawURLEncoding.EncodeToString(sig)})
 }
 
-// feedNodeHost 取节点的主机名：去端口；IP 形式返回空串（账户只分给用域名访问的节点）。
-func feedNodeHost(h string) string {
-	h = strings.TrimSpace(h)
-	if hh, _, err := net.SplitHostPort(h); err == nil {
-		h = hh
-	}
-	if net.ParseIP(h) != nil {
-		return ""
-	}
-	return h
-}
-
 // feedNodeID 是 'fk-' + SHA-256(feed_key) 小写 hex 的前 16 个字符（契约 FeedPayload.node_id）。
 func feedNodeID(keyHashHex string) string { return "fk-" + keyHashHex[:16] }
 
@@ -982,9 +961,4 @@ func feedLimitKey(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	return host + "|feed"
-}
-
-// assignableNode：能把账户分给它的节点——已安装、用域名访问、已配置 C4（中台不推送，没配 C4 的节点收不到账户）。
-func assignableNode(ep EndpointInfo) bool {
-	return ep.Installed && feedNodeHost(ep.Host) != "" && ep.FeedKeyHash != ""
 }
