@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -390,4 +391,34 @@ func TestLimiterBoundsAndWindow(t *testing.T) {
 			t.Errorf("clientKey(%s) = %s, want %s", addr, got, want)
 		}
 	}
+}
+
+// 运维接口只放行管理员会话。
+func TestAdminOnlyGuardsOps(t *testing.T) {
+	f := newAPIFixture(t)
+	ops := f.api.adminOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	f.mux.Handle("/api/v1/vps/", ops)
+	var session sessionView
+	f.call("POST", "/api/v1/auth/register", "", `{"username":"carol","email":"carol@example.com","password":"passw0rdx"}`, 200, &session)
+	f.call("GET", "/api/v1/vps/", "", "", 401, nil)
+	f.call("GET", "/api/v1/vps/", "forged", "", 401, nil)
+	f.call("GET", "/api/v1/vps/", session.Token, "", 403, nil)
+	f.call("POST", "/api/v1/vps/1/probe/", session.Token, "", 403, nil)
+	f.call("GET", "/api/v1/vps/", f.login("admin", "admin-secret-1"), "", 200, nil)
+}
+
+// 注册按来源限速，管理员代建账号不受限。
+func TestRegisterLimitSkipsAdmin(t *testing.T) {
+	f := newAPIFixture(t)
+	admin := f.login("admin", "admin-secret-1")
+	body := func(i int) string {
+		n := "user" + strconv.Itoa(i)
+		return `{"username":"` + n + `","email":"` + n + `@example.com","password":"passw0rdx"}`
+	}
+	for i := range registerPerHour {
+		f.call("POST", "/api/v1/auth/register", "", body(i), 200, nil)
+	}
+	f.call("POST", "/api/v1/auth/register", "", body(registerPerHour), 429, nil)
+	f.call("POST", "/api/v1/auth/register", "forged", body(registerPerHour), 429, nil)
+	f.call("POST", "/api/v1/auth/register", admin, body(registerPerHour), 200, nil)
 }

@@ -76,7 +76,7 @@ func TestReportDeduplicates(t *testing.T) {
 	w := &Watcher{Sender: tg, now: func() time.Time { return now }}
 	ctx := context.Background()
 	down := alert{Key: "node-down:1", Text: "down", Recovered: "back"}
-	once := alert{Key: "payment-event:x", Text: "pay", Once: true}
+	once := alert{Key: "review-order:x", Text: "pay", Once: true}
 	expect := func(n int, last string) {
 		t.Helper()
 		if len(f.texts) != n || (n > 0 && !strings.HasSuffix(f.texts[n-1], last)) {
@@ -104,7 +104,6 @@ func TestReportDeduplicates(t *testing.T) {
 }
 
 func TestWatcherCollects(t *testing.T) {
-	a, _, _, _ := moveFixture(t)
 	store := NewMemoryVPSStore()
 	h, err := store.Create(CreateVPSParams{Name: "tokyo", Domain: "example.com", IP: "192.0.2.1"})
 	if err != nil {
@@ -118,22 +117,10 @@ func TestWatcherCollects(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(backups, old.UTC().Format(backupStampLayout)), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	payDB, err := NewAeroPayDB(filepath.Join(t.TempDir(), "pay.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = payDB.Close() })
-	if _, err := payDB.RecordPaymentEvent(&WebhookEvent{Provider: "creem", EventID: "e1", OrderNo: "ORD-2"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := payDB.MarkPaymentEventStatus("creem", "e1", paymentEventManualReview); err != nil {
-		t.Fatal(err)
-	}
-	pay := &PayWebhookHandler{}
-	pay.noteUnfulfilled("ORD-1", false)
-	w := &Watcher{Assigner: a, VPS: store, Pay: pay, PayDB: payDB, BackupDir: backups}
+	w := &Watcher{VPS: store, BackupDir: backups,
+		Review: func(context.Context) ([]string, error) { return []string{"ORD-1"}, nil }}
 
-	got := w.collect([]DownNode{{VPSID: h.ID, Since: time.Now()}}, 1, 2)
+	got := w.collect(context.Background(), []DownNode{{VPSID: h.ID, Since: time.Now()}}, 1)
 	var keys []string
 	for _, al := range got {
 		keys = append(keys, al.Key)
@@ -141,13 +128,9 @@ func TestWatcherCollects(t *testing.T) {
 			t.Errorf("alert leaks the node address: %q", al.Text)
 		}
 	}
-	want := "node-cert:1 node-down:1 most-down stranded unfulfilled:ORD-1 payment-event:creem/e1 backup"
+	want := "node-cert:1 node-down:1 most-down review-order:ORD-1 backup"
 	if strings.Join(keys, " ") != want {
 		t.Fatalf("keys = %v, want %s", keys, want)
-	}
-	pay.clearUnfulfilled("ORD-1")
-	if len(pay.Unfulfilled()) != 0 {
-		t.Fatal("healed order still listed")
 	}
 }
 
@@ -161,9 +144,9 @@ func TestLatestBackupIgnoresMissingDir(t *testing.T) {
 func TestReportKeepsSentWhenSourceUnknown(t *testing.T) {
 	f, tg := newFakeTelegram(t)
 	w := &Watcher{Sender: tg}
-	once := alert{Key: "payment-event:x", Text: "pay", Once: true}
+	once := alert{Key: "review-order:x", Text: "pay", Once: true}
 	w.report(context.Background(), []alert{once})
-	w.unknown = []string{"payment-event:"}
+	w.unknown = []string{"review-order:"}
 	w.report(context.Background(), nil)
 	w.unknown = nil
 	w.report(context.Background(), []alert{once})

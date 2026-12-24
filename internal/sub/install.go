@@ -5,6 +5,8 @@ package sub
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -319,4 +321,12 @@ func (s *VPSService) refreshAfterStart(ctx context.Context, vpsID uint64) (*Endp
 		case <-time.After(accountsPoll):
 		}
 	}
+}
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("crypto/rand: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }

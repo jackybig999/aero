@@ -154,6 +154,8 @@ func ValidateEmail(email string) error {
 	return nil
 }
 
+const adminUsername = "admin"
+
 func ValidatePassword(p string) error {
 	p = strings.TrimSpace(p)
 	if len(p) < 8 {

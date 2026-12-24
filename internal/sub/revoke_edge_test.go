@@ -378,15 +378,3 @@ func TestRevokeStaleOnlyOldSlugs(t *testing.T) {
 }
 
 func itoa(n uint64) string { return strconv.FormatUint(n, 10) }
-
-// 接线守卫：cmd/sub 必须把撤销回调接到 VPSService.EnqueueRevoke（忘了接线则中台删除用户后节点上的副本仍可用）。
-func TestMainWiresRevokeHook(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "cmd", "sub", "main.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := string(raw)
-	if !strings.Contains(src, "userHandler.SetRevokeHook(vpsSvc.EnqueueRevoke)") {
-		t.Fatal("cmd/sub/main.go must wire userHandler.SetRevokeHook(vpsSvc.EnqueueRevoke)")
-	}
-}

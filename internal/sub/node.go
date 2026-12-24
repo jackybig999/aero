@@ -1863,7 +1863,6 @@ func (h *VPSHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/vps/{id}/probe/", h.Probe)
 	mux.HandleFunc("POST /api/v1/vps/{id}/verify-domain/", h.VerifyDomain)
 	mux.HandleFunc("GET /api/v1/vps/cf-dns/status/", h.CFStatus)
-	mux.HandleFunc("POST /api/v1/vps/cf-dns/sync/", h.SyncCFDNS)
 	mux.HandleFunc("GET /api/v1/vps/{id}/diagnose/", h.Diagnose)
 	mux.HandleFunc("POST /api/v1/vps/{id}/cert/renew/", h.RenewCert)
 	mux.HandleFunc("POST /api/v1/vps/{id}/install-aero/", h.InstallAero)
@@ -2073,10 +2072,6 @@ func (h *VPSHandler) ForgetHostKey(w http.ResponseWriter, r *http.Request) {
 
 func (h *VPSHandler) CFStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"configured": h.svc.CFReady()}})
-}
-
-func (h *VPSHandler) SyncCFDNS(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"code": 0, "message": "synced"})
 }
 
 func (h *VPSHandler) Diagnose(w http.ResponseWriter, r *http.Request) {

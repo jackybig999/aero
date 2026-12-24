@@ -25,15 +25,11 @@ import (
 )
 
 const (
-	alertRepeat     = 24 * time.Hour
-	alertTimeout    = 10 * time.Second
-	alertMaxRunes   = 3500             // Telegram 单条上限 4096
-	certAlertDays   = 14               // acme.sh 在剩 30 天时续期，剩 14 天还没续上就是出问题了
-	backupStale     = 36 * time.Hour   // 备份定时器每天一次
-	paymentAlertAge = 15 * time.Minute // 支付事件这么久还没处理完
-	paymentAlertMax = 20
-	// reviewAlertWindow：转人工的事件只报这么久以内的（没有清除入口，老的不能每次重启都重发）
-	reviewAlertWindow = 7 * 24 * time.Hour
+	alertRepeat   = 24 * time.Hour
+	alertTimeout  = 10 * time.Second
+	alertMaxRunes = 3500           // Telegram 单条上限 4096
+	certAlertDays = 14             // acme.sh 在剩 30 天时续期，剩 14 天还没续上就是出问题了
+	backupStale   = 36 * time.Hour // 备份定时器每天一次
 )
 
 // Telegram 经 Bot API 发消息。
@@ -103,14 +99,14 @@ type sentAlert struct {
 	recovered string
 }
 
-// Watcher 在每轮健康探测后迁移故障节点上的账户，并发出告警。只在探测协程里运行。
+// Watcher 在每轮健康探测后收集问题并发出告警。只在探测协程里运行。
+// 节点故障不自动迁移账户（ADR-0035）：客户端走备用节点，管理员手动换主节点。
 type Watcher struct {
-	Health   *HealthMonitor
-	Assigner *NodeAssigner
-	VPS      VPSStore
-	Pay      *PayWebhookHandler // 可为 nil
-	PayDB    *AeroPayDB         // 可为 nil
-	Sender   *Telegram          // nil 时只迁移不告警
+	Health *HealthMonitor
+	VPS    VPSStore
+	// Review 返回已收款、需要人工处理的订单号；可为 nil。
+	Review func(ctx context.Context) ([]string, error)
+	Sender *Telegram // nil 时不告警
 
 	BackupDir string // 空或不存在时不检查备份
 	CertFile  string // 中台自己的证书；空时不检查
@@ -128,31 +124,19 @@ func (w *Watcher) clock() time.Time {
 	return time.Now()
 }
 
-// Tick 是一轮：迁移、收集、发送。
+// Tick 是一轮：收集、发送。
 func (w *Watcher) Tick(ctx context.Context) {
 	if w.started.IsZero() {
 		w.started = w.clock()
 	}
-	down, total := w.Health.Down()
-	_, stranded, err := w.Assigner.MigrateDown(down, total)
-	if err != nil {
-		log.Printf("[ASSIGN] migrate accounts off failed nodes: %v", err)
-	}
-	migrateFailed := err != nil
-	if stranded > 0 {
-		log.Printf("[ASSIGN] %d accounts are on a failed node and no other node can take them", stranded)
-	}
 	if w.Sender == nil {
 		return
 	}
-	current := w.collect(down, total, stranded)
-	if migrateFailed { // collect 会清空 unknown，之后再补
-		w.unknown = append(w.unknown, "stranded")
-	}
-	w.report(ctx, current)
+	down, total := w.Health.Down()
+	w.report(ctx, w.collect(ctx, down, total))
 }
 
-func (w *Watcher) collect(down []DownNode, total, stranded int) []alert {
+func (w *Watcher) collect(ctx context.Context, down []DownNode, total int) []alert {
 	now := w.clock()
 	var out []alert
 	w.unknown = nil
@@ -179,35 +163,23 @@ func (w *Watcher) collect(down []DownNode, total, stranded int) []alert {
 		})
 	}
 	if len(down)*2 > total {
-		out = append(out, alert{Key: "most-down", Text: fmt.Sprintf("%d/%d 节点故障，已暂停自动迁移；请先检查中台自己的网络", len(down), total)})
+		out = append(out, alert{Key: "most-down", Text: fmt.Sprintf("%d/%d 节点故障；请先检查中台自己的网络", len(down), total)})
 	}
-	if stranded > 0 {
-		out = append(out, alert{Key: "stranded", Text: fmt.Sprintf("%d 个账户在故障节点上，没有可迁入的节点", stranded)})
-	}
-	return append(append(out, w.paymentAlerts(now)...), w.localAlerts(now)...)
+	return append(append(out, w.reviewAlerts(ctx)...), w.localAlerts(now)...)
 }
 
-func (w *Watcher) paymentAlerts(now time.Time) []alert {
-	var out []alert
-	if w.Pay != nil {
-		for _, o := range w.Pay.Unfulfilled() {
-			if o.Manual {
-				out = append(out, alert{Key: "manual-order:" + o.OrderNo, Once: true, Text: "订单 " + o.OrderNo + " 已收款但无法自动开通，需要人工处理"})
-				continue
-			}
-			out = append(out, alert{Key: "unfulfilled:" + o.OrderNo, Text: "订单 " + o.OrderNo + " 已收款但开通失败（会继续自动重试）"})
-		}
+func (w *Watcher) reviewAlerts(ctx context.Context) []alert {
+	if w.Review == nil {
+		return nil
 	}
-	if w.PayDB != nil {
-		events, err := w.PayDB.ListEventsNeedingAttention(now.Add(-reviewAlertWindow), now.Add(-paymentAlertAge), paymentAlertMax)
-		if err != nil {
-			log.Printf("[ALERT] list payment events: %v", err)
-			w.unknown = append(w.unknown, "payment-event:")
-		}
-		for _, e := range events {
-			out = append(out, alert{Key: "payment-event:" + e.Channel + "/" + e.EventID, Once: true,
-				Text: fmt.Sprintf("支付事件需要人工核对：%s 订单 %q（%s）", e.Channel, e.OrderNo, e.Status)})
-		}
+	orders, err := w.Review(ctx)
+	if err != nil {
+		log.Printf("[ALERT] list orders needing review: %v", err)
+		w.unknown = append(w.unknown, "review-order:")
+	}
+	var out []alert
+	for _, no := range orders {
+		out = append(out, alert{Key: "review-order:" + no, Once: true, Text: "订单 " + no + " 已收款但无法自动开通，需要人工处理"})
 	}
 	return out
 }

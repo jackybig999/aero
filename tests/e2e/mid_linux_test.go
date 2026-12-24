@@ -9,8 +9,8 @@
 //
 //	[C 客户端 46.0.0.2] ── 46.0.0.1 [A 中台 47.0.0.3 / 节点1 47.0.0.1 / 节点2 47.0.0.2] 45.0.0.1 ── 45.0.0.2 [B “互联网”]
 //
-// 流程：注册用户 → 下单时选节点2 → 模拟支付 → 客户端用订单的订阅链接连接 → 续费时换到节点1（客户端自动跟过去）
-// → 停掉节点1、用户换回节点2（客户端连不上后刷新订阅跟过去）→ 停用账户后被切断。
+// 流程：建套餐与人工收款 → 注册、下单、管理员确认收款 → 节点回订阅（主备两台）→ 客户端连接
+// → 停掉主节点（客户端切到备用）→ 停用账户后被切断。
 // 节点的登记直接写进中台的数据文件（本测试没有 SSH 安装）。不 import 任何 internal 包。
 package e2e
 
@@ -36,7 +36,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -116,7 +115,7 @@ func TestMidE2E(t *testing.T) {
 func runMidRoot(t *testing.T) {
 	dir := os.Getenv(dirEnv)
 	nodes := []*midNode{
-		{id: 1, name: "node-1", domain: "node1.example.test", ip: "47.0.0.1", port: 2083}, // 非 443：续费换到它
+		{id: 1, name: "node-1", domain: "node1.example.test", ip: "47.0.0.1", port: 2083}, // 非 443：备用，主节点停掉后切到它
 		{id: 2, name: "node-2", domain: "node2.example.test", ip: "47.0.0.2", port: 443},
 	}
 	must(t, "ip", "link", "set", "lo", "up")
@@ -158,7 +157,7 @@ func runMidRoot(t *testing.T) {
 	writeJSONFile(t, filepath.Join(midData, "aero_endpoints.json"), map[string]any{"items": endpoints})
 
 	adminPass := "Adm1n" + hex.EncodeToString(randBytes(12))
-	mid := startProc(t, dir, "mid", []string{"SSL_CERT_FILE=" + caFile, "AERO_PAY_MOCK=1", "ADMIN_INIT_PASSWORD=" + adminPass},
+	mid := startProc(t, dir, "mid", []string{"SSL_CERT_FILE=" + caFile, "ADMIN_INIT_PASSWORD=" + adminPass},
 		filepath.Join(dir, "sub"), "-host", midIP, "-port", "443", "-data", midData, "-tls-cert", certFile, "-tls-key", keyFile,
 		"-feed-url", "https://"+midDomain+"/v1/edge/feed")
 	defer stopProc(t, mid, "mid")
@@ -207,93 +206,73 @@ func runMidRoot(t *testing.T) {
 		baseline[n.domain] = api.probeNode(n, "") // 不带凭据的应答（伪装站）
 	}
 
-	// 用户注册、下单（选节点2）、模拟支付
+	// 套餐与付款方式
+	api.call(http.MethodPut, "/api/v1/admin/plans/month", admin, map[string]any{"name": "月付", "months": 1, "traffic_limit": -1,
+		"max_devices": 3, "price_cents": 999, "currency": "USD", "on_sale": true}, nil)
+	api.call(http.MethodPut, "/api/v1/admin/channels/manual", admin,
+		map[string]any{"enabled": true, "config": map[string]any{"instructions": "e2e"}}, nil)
+
+	// 用户注册、下单，管理员确认收款
+	var session struct {
+		Token   string `json:"token"`
+		Account struct {
+			UID string `json:"uid"`
+		} `json:"account"`
+	}
 	userPass := "Us3r" + hex.EncodeToString(randBytes(12))
-	api.call(http.MethodPost, "/api/v1/users/", "", map[string]any{"username": "alice", "password": userPass, "email": "alice@example.test"}, nil)
-	user := api.login("alice", userPass)
-	api.call(http.MethodPost, "/api/v1/payment/accounts", admin, map[string]any{"channel": "creem", "display_name": "test", "enabled": true, "is_test": true}, nil)
-	var plans struct {
-		Results []struct {
-			ID    int32 `json:"id"`
-			Price int64 `json:"price_cents"`
-		} `json:"results"`
-	}
-	api.call(http.MethodGet, "/api/v1/plans/", "", nil, &plans)
-	if len(plans.Results) == 0 {
-		t.Fatal("no plans")
-	}
+	api.call(http.MethodPost, "/api/v1/auth/register", "", map[string]any{"username": "alice", "password": userPass, "email": "alice@example.com"}, &session)
+	user, uid := session.Token, session.Account.UID
 	var order struct {
 		OrderNo string `json:"order_no"`
 	}
-	api.call(http.MethodPost, "/api/v1/orders/checkout/", user, map[string]any{"plan_id": plans.Results[0].ID, "channel": "creem", "assigned_nodes": []string{"node-2"}}, &order)
-	api.call(http.MethodPost, "/api/v1/payments/mock/complete", admin,
-		map[string]any{"order_no": order.OrderNo, "provider": "creem", "amount_cents": plans.Results[0].Price, "action": "pay"}, nil)
+	api.call(http.MethodPost, "/api/v1/user/orders", user, map[string]any{"plan_code": "month", "channel": "manual"}, &order)
+	api.call(http.MethodPost, "/api/v1/admin/orders/"+order.OrderNo+"/confirm", admin,
+		map[string]any{"external_ref": "e2e-1", "amount_cents": 999, "currency": "USD"}, nil)
+	// 节点2 为主、节点1 备用
+	api.call(http.MethodPut, "/api/v1/admin/accounts/"+uid+"/nodes", admin, map[string]any{"primary": nodes[1].id, "standby": []int{nodes[0].id}}, nil)
 
-	var subs []struct {
-		Slug string `json:"sub_slug"`
+	subURL := api.subscriptionURL(user)
+	if !strings.HasPrefix(subURL, "https://"+nodes[1].domain+"/sub/alice") {
+		t.Fatalf("订阅链接应指向主节点: %s", subURL)
 	}
-	api.call(http.MethodGet, "/api/v1/user/subscriptions", user, nil, &subs)
-	if len(subs) != 1 || subs[0].Slug == "" {
-		t.Fatalf("after payment: subscriptions = %+v\n%s", subs, readFile(dir, "mid.log"))
-	}
-	subURL := "https://" + midDomain + "/sub/" + subs[0].Slug
-	code, body := api.raw(http.MethodGet, subURL, "", nil)
+	// 订阅由节点回答：两个节点都应用到含该账户的状态之后再取（过早访问会读到旧状态，未知链接还会计入封禁）
+	token := api.waitFeedApplied(nodes[1], slugOf(subURL))
+	api.waitFeedApplied(nodes[0], slugOf(subURL))
+	code, body := api.raw(http.MethodGet, nodes[1].url("/sub/"+slugOf(subURL)), "", nil)
 	var doc struct {
-		Servers []struct {
+		Failover bool `json:"failover"`
+		Servers  []struct {
 			Host    string `json:"host"`
 			Address string `json:"address"`
 			Token   string `json:"token"`
 		} `json:"servers"`
 	}
-	if code != 200 || json.Unmarshal(body, &doc) != nil || len(doc.Servers) == 0 || doc.Servers[0].Token == "" {
+	if code != 200 || json.Unmarshal(body, &doc) != nil || len(doc.Servers) != 2 || doc.Servers[0].Token != token {
 		t.Fatalf("subscription: %d %s", code, body)
 	}
-	token := doc.Servers[0].Token
-	listed := map[string]bool{}
+	if !doc.Failover || doc.Servers[0].Host != nodes[1].domain || doc.Servers[1].Host != nodes[0].domain {
+		t.Errorf("订阅应声明主备并把主节点排在前: %s", body)
+	}
 	for _, s := range doc.Servers {
-		listed[s.Host] = true
 		if s.Address != s.Host || bytes.Contains(body, []byte("alt_ports")) {
 			t.Errorf("订阅不应带端口: %s", body)
 		}
 	}
-	if !listed[nodes[1].domain] {
-		t.Fatalf("订阅里没有用户选的节点: %v", listed)
-	}
-	if len(listed) != 1 {
-		t.Errorf("订阅应只列出下单时选的节点2: %v", listed)
-	}
 
-	// 两个节点都应用到含这个 token 的账户状态之后才能探测（否则会读到旧状态，未知 token 还会被计入封禁）
-	for _, n := range nodes {
-		api.waitFeedApplied(n, token)
+	var me struct {
+		UID string `json:"uid"`
 	}
+	api.call(http.MethodGet, "/api/v1/auth/me", admin, nil, &me)
+	api.call(http.MethodPut, "/api/v1/admin/accounts/"+me.UID+"/nodes", admin, map[string]any{"primary": nodes[0].id, "standby": []int{nodes[1].id}}, nil)
+	adminSlug := slugOf(api.subscriptionURL(admin))
+	adminToken := api.waitFeedApplied(nodes[0], adminSlug)
+	api.waitFeedApplied(nodes[1], adminSlug)
+
 	accepts := func(n *midNode, tok string) bool { return api.probeNode(n, tok) != baseline[n.domain] }
-	if !accepts(nodes[1], token) {
-		t.Fatalf("节点2 不认已付款用户的 token\n%s", readFile(dir, nodes[1].name+".log"))
-	}
-	var adminSubs []struct {
-		Token string `json:"sub_token"`
-	}
-	api.call(http.MethodGet, "/api/v1/user/subscriptions", admin, nil, &adminSubs)
-	if len(adminSubs) == 0 || adminSubs[0].Token == "" {
-		t.Fatal("管理员没有订阅 token")
-	}
-	adminToken := adminSubs[0].Token
-	if accepts(nodes[0], token) {
-		t.Error("未分配给该账户的节点1 接受了它的 token")
-	} else {
-		// 拒绝必须是“已知 token”（停用且保留哈希）：反复访问不能触发封禁。清空哈希会变成未知 token，5 次即封。
-		for i := 0; i < 8; i++ {
-			accepts(nodes[0], token)
+	for _, n := range nodes {
+		if !accepts(n, token) {
+			t.Fatalf("%s 不认已付款用户的 token\n%s", n.name, readFile(dir, n.name+".log"))
 		}
-		if !accepts(nodes[0], adminToken) {
-			t.Error("节点1 把未分配账户的 token 当成未知 token 计入了封禁")
-		}
-	}
-	// 中台的推送是异步的：等一会儿看节点上有没有它推送的本地副本
-	pushed := waitTrue(t, 8*time.Second, func() bool { return api.hasLocalUser(nodes[1], "alice") })
-	if pushed {
-		t.Error("节点上出现了中台推送的本地用户副本")
 	}
 
 	// C：客户端用订单的订阅链接连接
@@ -307,51 +286,23 @@ func runMidRoot(t *testing.T) {
 			readFile(dir, "node-1.log"), readFile(dir, "node-2.log"))
 	}
 
-	// 续费时换机器：链接与 token 不变，旧节点拒绝，客户端按新订阅自动切到节点1
-	api.call(http.MethodPost, "/api/v1/orders/checkout/", user, map[string]any{"plan_id": plans.Results[0].ID, "channel": "creem", "node_id": nodes[0].id}, &order)
-	api.call(http.MethodPost, "/api/v1/payments/mock/complete", admin,
-		map[string]any{"order_no": order.OrderNo, "provider": "creem", "amount_cents": plans.Results[0].Price, "action": "pay"}, nil)
-	var after []struct {
-		Slug string `json:"sub_slug"`
-	}
-	api.call(http.MethodGet, "/api/v1/user/subscriptions", user, nil, &after)
-	if len(after) != 1 || after[0].Slug != subs[0].Slug {
-		t.Fatalf("续费后订阅链接应不变: %+v", after)
-	}
-	if !waitTrue(t, 30*time.Second, func() bool { return accepts(nodes[0], token) && !accepts(nodes[1], token) }) {
-		t.Fatalf("换节点后节点没有跟上分配\n%s\n%s", readFile(dir, "node-1.log"), readFile(dir, "node-2.log"))
-	}
-	writeFile(t, filepath.Join(dir, "mid-moved"), nil)
-	if !waitTrue(t, 100*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-switched")); return err == nil }) {
-		t.Fatalf("客户端没有切到新节点\n%s", readFile(dir, "midclient-app.log"))
-	}
-
-	// 节点故障后用户自助换节点：节点1 停掉，客户端连不上、刷新订阅，跟到节点2（不等每小时的定时刷新）
-	// 直接杀掉（不等停机排空）：换节点要赶在客户端第一次因连不上而刷新订阅之前，否则要再等一分钟
-	_ = edges[nodes[0].id].Process.Kill()
-	_ = edges[nodes[0].id].Wait()
-	delete(edges, nodes[0].id)
-	api.call(http.MethodPost, "/api/v1/user/node/", user, map[string]any{"node_id": nodes[1].id}, nil)
-	if !waitTrue(t, 30*time.Second, func() bool { return accepts(nodes[1], token) }) {
-		t.Fatalf("换节点后节点2 没有跟上分配\n%s", readFile(dir, "node-2.log"))
-	}
+	// 主节点停掉：客户端探活失败后切到订阅里的备用节点
+	_ = edges[nodes[1].id].Process.Kill()
+	_ = edges[nodes[1].id].Wait()
+	delete(edges, nodes[1].id)
 	writeFile(t, filepath.Join(dir, "mid-killed"), nil)
 	if !waitTrue(t, 110*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-followed")); return err == nil }) {
-		t.Fatalf("节点故障、用户换节点后客户端没有跟过去\n%s", readFile(dir, "midclient-app.log"))
+		t.Fatalf("主节点故障后客户端没有切到备用节点\n%s", readFile(dir, "midclient-app.log"))
 	}
-	startNode(nodes[0]) // 后面的停用检查还要用到它
+	startNode(nodes[1]) // 后面的停用检查还要用到它
+	api.waitFeedApplied(nodes[1], adminSlug)
 
 	// 停用账户：节点经 C4 切断
-	var me struct {
-		ID int `json:"id"`
-	}
-	api.call(http.MethodGet, "/api/v1/auth/me/", user, nil, &me)
-	api.call(http.MethodPatch, fmt.Sprintf("/api/v1/users/%d/", me.ID), admin, map[string]any{"status": false}, nil)
+	api.call(http.MethodPost, "/api/v1/admin/accounts/"+uid+"/disabled", admin, map[string]any{"disabled": true}, nil)
 	if !waitTrue(t, 15*time.Second, func() bool { return !accepts(nodes[0], token) && !accepts(nodes[1], token) }) {
 		t.Errorf("停用账户后节点仍接受它的 token")
 	}
-	// 停用账户的 token 应仍是“已知 token”，反复访问不得触发封禁。现状：停用账户时订阅记录一起停用，feed 丢掉
-	// 订阅 token 的哈希，节点当成未知 token 计数。（这一步可能让节点1 封掉本机，之后不再用节点1。）
+	// 停用账户的 token 仍是“已知 token”，反复访问不得触发封禁
 	for i := 0; i < 8; i++ {
 		accepts(nodes[0], token)
 	}
@@ -431,29 +382,17 @@ func roleMidClient(t *testing.T) {
 	}
 	t.Log("TCP through tunnel: ok")
 	writeFile(t, filepath.Join(dir, "mid-connected"), nil)
-	if !waitTrue(t, 90*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-moved")); return err == nil }) {
-		fail("orchestrator did not move the account")
-	}
-	// 旧节点此时已拒绝本账户：流量能通就说明客户端换到了新节点
-	if !waitTrue(t, 90*time.Second, func() bool {
-		body, err := socksHTTPGet(internetIP + ":80")
-		return err == nil && strings.Contains(body, "hello-e2e")
-	}) {
-		fail("traffic did not recover after the account moved to another node")
-	}
-	t.Log("client switched to the new node: ok")
-	writeFile(t, filepath.Join(dir, "mid-switched"), nil)
 	if !waitTrue(t, 60*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-killed")); return err == nil }) {
-		fail("orchestrator did not stop the node")
+		fail("orchestrator did not stop the primary node")
 	}
-	// 此时节点1 已停：流量能通就说明客户端刷新了订阅、换到了节点2
+	// 此时主节点已停：流量能通就说明客户端切到了备用节点
 	if !waitTrue(t, 100*time.Second, func() bool {
 		body, err := socksHTTPGet(internetIP + ":80")
 		return err == nil && strings.Contains(body, "hello-e2e")
 	}) {
-		fail("traffic did not recover after the node went down and the user switched")
+		fail("traffic did not recover after the primary node went down")
 	}
-	t.Log("client followed the user's node switch after the node went down: ok")
+	t.Log("client failed over to the standby node: ok")
 	writeFile(t, filepath.Join(dir, "mid-followed"), nil)
 	if !waitTrue(t, 60*time.Second, func() bool { _, err := os.Stat(filepath.Join(dir, "mid-disabled")); return err == nil }) {
 		fail("orchestrator did not disable the account")
@@ -539,12 +478,26 @@ func (a *midAPI) login(user, pass string) string {
 	var d struct {
 		Token string `json:"token"`
 	}
-	a.call(http.MethodPost, "/api/v1/auth/login/", "", map[string]any{"username": user, "password": pass}, &d)
+	a.call(http.MethodPost, "/api/v1/auth/login", "", map[string]any{"username": user, "password": pass}, &d)
 	if d.Token == "" {
 		a.t.Fatalf("login %s: empty token", user)
 	}
 	return d.Token
 }
+
+func (a *midAPI) subscriptionURL(session string) string {
+	a.t.Helper()
+	var d struct {
+		URL string `json:"url"`
+	}
+	a.call(http.MethodGet, "/api/v1/user/subscription", session, nil, &d)
+	if d.URL == "" {
+		a.t.Fatalf("账户没有订阅链接\n%s", readFile(a.dir, "mid.log"))
+	}
+	return d.URL
+}
+
+func slugOf(subURL string) string { return subURL[strings.LastIndex(subURL, "/")+1:] }
 
 // probeNode 取节点的直连名单：只有节点认可的 token 能取到，否则与匿名访问一样返回伪装站。
 func (a *midAPI) probeNode(n *midNode, token string) string {
@@ -557,30 +510,8 @@ func (a *midAPI) probeNode(n *midNode, token string) string {
 	return fmt.Sprintf("%d %x", code, sum[:8])
 }
 
-func (a *midAPI) nodeUsers(n *midNode, owner string) []string {
-	a.t.Helper()
-	code, body := a.raw(http.MethodGet, n.url("/admin/v1/users?owner="+owner), n.adminKey, nil)
-	var list struct {
-		Items []struct {
-			Owner    string `json:"owner"`
-			Username string `json:"username"`
-			Status   string `json:"status"`
-		} `json:"items"`
-	}
-	if code != 200 || json.Unmarshal(body, &list) != nil { // 读不到不能当成“没有用户”
-		a.t.Fatalf("%s users: %d %s", n.name, code, body)
-	}
-	out := []string{}
-	for _, u := range list.Items {
-		if u.Owner == owner {
-			out = append(out, u.Username)
-		}
-	}
-	return out
-}
-
-// midFeedRev 以该节点的 feed_key 读中台 feed，返回含 token 哈希的条目的 rev；还没有返回 0。
-func (a *midAPI) midFeedRev(n *midNode, token string) int64 {
+// feedEntry 以该节点的 feed_key 读中台下发，返回订阅码对应条目的 rev 与连接 token；还没有返回 0。
+func (a *midAPI) feedEntry(n *midNode, slug string) (int64, string) {
 	a.t.Helper()
 	code, body := a.raw(http.MethodGet, "https://"+midDomain+"/v1/edge/feed?since=0", n.feedKey, nil)
 	var env struct {
@@ -595,34 +526,35 @@ func (a *midAPI) midFeedRev(n *midNode, token string) int64 {
 	}
 	var p struct {
 		Entries []struct {
-			Rev    int64    `json:"rev"`
-			Tokens []string `json:"token_sha256"`
+			Rev   int64  `json:"rev"`
+			Slug  string `json:"slug"`
+			Token string `json:"token"`
 		} `json:"entries"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		a.t.Fatal(err)
 	}
-	sum := sha256.Sum256([]byte(token))
 	for _, e := range p.Entries {
-		if slices.Contains(e.Tokens, hex.EncodeToString(sum[:])) {
-			return e.Rev
+		if e.Slug == slug {
+			return e.Rev, e.Token
 		}
 	}
-	return 0
+	return 0, ""
 }
 
-// waitFeedApplied 等节点应用到含 token 的账户状态：先等中台该条目的 rev 稳定 1 秒，再等节点游标追上。
-func (a *midAPI) waitFeedApplied(n *midNode, token string) {
+// waitFeedApplied 等节点应用到含该账户的状态：先等中台该条目的 rev 稳定 1 秒，再等节点游标追上；返回连接 token。
+func (a *midAPI) waitFeedApplied(n *midNode, slug string) (token string) {
 	a.t.Helper()
 	var rev int64
 	var since time.Time
 	if !waitTrue(a.t, 30*time.Second, func() bool {
-		if r := a.midFeedRev(n, token); r != rev {
-			rev, since = r, time.Now()
+		r, tok := a.feedEntry(n, slug)
+		if r != rev {
+			rev, token, since = r, tok, time.Now()
 		}
 		return rev > 0 && time.Since(since) >= time.Second
 	}) {
-		a.t.Fatalf("中台 feed 里没有这个 token\n%s", readFile(a.dir, "mid.log"))
+		a.t.Fatalf("中台下发里没有这个账户\n%s", readFile(a.dir, "mid.log"))
 	}
 	if !waitTrue(a.t, 30*time.Second, func() bool {
 		code, body := a.raw(http.MethodGet, n.url("/admin/v1/status"), n.adminKey, nil)
@@ -633,15 +565,7 @@ func (a *midAPI) waitFeedApplied(n *midNode, token string) {
 	}) {
 		a.t.Fatalf("%s 没有应用到 rev %d\n%s", n.name, rev, readFile(a.dir, n.name+".log"))
 	}
-}
-
-func (a *midAPI) hasLocalUser(n *midNode, name string) bool {
-	for _, u := range a.nodeUsers(n, "local") {
-		if strings.HasPrefix(u, name) {
-			return true
-		}
-	}
-	return false
+	return token
 }
 
 func startProc(t *testing.T, dir, name string, env []string, bin string, args ...string) *exec.Cmd {

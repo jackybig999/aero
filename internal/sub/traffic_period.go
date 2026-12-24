@@ -440,10 +440,8 @@ func (h *PayWebhookHandler) markOrderNeedsReview(income *IncomeRecord, err error
 
 // 账户状态（C4 AccountEntry.state）。
 const (
-	accountActive        = "active"
 	accountExpired       = "expired"
 	accountQuotaExceeded = "quota_exceeded"
-	accountDisabled      = "disabled"
 )
 
 // accountState 是账户状态的唯一计算处：停用 → disabled；非 staff 且到期（或从未开通）→ expired；

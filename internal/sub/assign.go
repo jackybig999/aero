@@ -90,11 +90,6 @@ func nodeAllowed(u *User, ep EndpointInfo) bool {
 	return false
 }
 
-// assignableNode：能把账户分给它的节点——已安装、用域名访问、已配置 C4（中台不推送，没配 C4 的节点收不到账户）。
-func assignableNode(ep EndpointInfo) bool {
-	return ep.Installed && feedNodeHost(ep.Host) != "" && ep.FeedKeyHash != ""
-}
-
 // entitled：账户当前有生效中的套餐。
 func entitled(u *User, now time.Time) bool { return u.Status && u.ExpireAt.After(now) }
 
@@ -112,9 +107,6 @@ type NodeAssigner struct {
 	// pulledAt 返回节点最近一次拉取 C4 的时刻（FeedService.SetAssigner 接入）；nil 时不检查
 	pulledAt func(vpsID uint64) time.Time
 }
-
-// feedFresh：节点在这段时间内拉取过账户状态才参与自动分配（长轮询每次最长 25 秒）。
-const feedFresh = 5 * time.Minute
 
 // NewNodeAssigner 创建分配器；users 应是会通知 C4 重算的 FeedNotifyStore。
 func NewNodeAssigner(users UserStore, eps *EndpointStore, vps VPSStore) *NodeAssigner {

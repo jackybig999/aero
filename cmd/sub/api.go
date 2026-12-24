@@ -21,6 +21,7 @@ import (
 
 const (
 	maxBody         = 64 << 10
+	maxOpsBody      = 1 << 20
 	maxLogin        = 254 // 邮箱上限；超长的登录名不进限速表
 	loginPerMinute  = 30  // 单个来源的登录尝试
 	loginFailures   = 8   // 单个来源对单个账号
@@ -68,6 +69,22 @@ func (s *accountAPI) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/user/autorenew/cancel", s.signedIn(s.cancelOwnRenew))
 
 	s.registerAdmin(mux)
+}
+
+// adminOnly 用同一套会话保护运维接口（VPS 与节点部署），并限制请求体。
+func (s *accountAPI) adminOnly(next http.Handler) http.Handler {
+	next = http.MaxBytesHandler(next, maxOpsBody)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		who, err := s.session(r)
+		switch {
+		case err != nil:
+			respond(w, r, nil, err)
+		case !who.Admin:
+			respondForbidden(w)
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
 }
 
 // handler 返回要放进 data 的值或一个错误；who 在公开接口里是零值。
@@ -174,7 +191,8 @@ func (s *accountAPI) signUp(w http.ResponseWriter, r *http.Request, _ pay.Accoun
 	if err := decode(w, r, &in); err != nil {
 		return nil, err
 	}
-	if !s.registers.add(clientKey(r), s.now()) {
+	// 管理员在后台代建账号不受注册限速
+	if who, err := s.session(r); (err != nil || !who.Admin) && !s.registers.add(clientKey(r), s.now()) {
 		return nil, errTooMany
 	}
 	uid, err := s.pay.Register(r.Context(), pay.NewAccount{Username: in.Username, Email: in.Email, Phone: in.Phone, Password: in.Password})

@@ -146,14 +146,11 @@ function isHttpsServer(server) {
   return /^https:\/\/[^/\s]+/i.test(server || '')
 }
 
-// 登录响应里只保留界面要显示的字段（用户名、套餐名、订阅列表）；会话 token、sub_token 等凭据一律不落 localStorage。
+// 登录响应里只保留界面要显示的字段（用户名、套餐名、订阅链接）；会话 token 等凭据一律不落 localStorage。
 function sanitizeLoginUser(u) {
   const o = u || {}
-  const out = { username: o.username, is_staff: !!o.is_staff, plan_name: o.plan_name, sub_slug: o.sub_slug }
-  out.subscriptions = (Array.isArray(o.subscriptions) ? o.subscriptions : [])
-    .filter((x) => x && x.sub_slug)
-    .map((x) => ({ sub_slug: x.sub_slug, plan_name: x.plan_name }))
-  return out
+  const url = typeof o.sub_url === 'string' && o.sub_url.startsWith('https://') ? o.sub_url : ''
+  return { username: o.username, is_staff: !!o.is_staff, plan_name: o.plan_name, sub_url: url }
 }
 
 // migrateSavedLogin 读取保存的登录信息并就地净化：旧版把整个登录响应（含 token）存进了 localStorage，
@@ -910,10 +907,18 @@ function onAlbumFile(file) {
   img.src = url
 }
 
+// midRequest 调中台接口，返回应答里的 data。
+async function midRequest(url, options) {
+  const res = await fetch(url, options)
+  const reply = await res.json().catch(() => ({}))
+  if (!res.ok || reply.code !== 0) throw new Error(reply.message || t('loginAuthFailed'))
+  return reply.data
+}
+
 async function doClientLogin() {
   const server = ($('loginServer').value || '').trim().replace(/\/+$/, '')
   const username = ($('loginUsername').value || '').trim()
-  const password = ($('loginPassword').value || '').trim()
+  const password = $('loginPassword').value || ''
   if (!server) {
     msg(t('loginMissingServer'), 'err')
     return
@@ -929,21 +934,26 @@ async function doClientLogin() {
   msg(t('loginLoggingIn'), 'wait')
   try {
     try { localStorage.setItem('aero_mid_server', server) } catch {}
-    const res = await fetch(`${server}/api/v1/auth/login/`, {
+    const session = await midRequest(`${server}/api/v1/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password, portal: 'client' })
+      body: JSON.stringify({ username, password })
     })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok || data.code !== 0) {
-      throw new Error(data.message || t('loginAuthFailed'))
-    }
-    const u = sanitizeLoginUser(data.data || data)
+    const subscription = await midRequest(`${server}/api/v1/user/subscription`, {
+      headers: { Authorization: `Bearer ${session.token}` }
+    })
+    const u = sanitizeLoginUser({
+      username: session.account.username,
+      is_staff: session.account.admin,
+      plan_name: subscription.plan_name,
+      sub_url: subscription.url
+    })
     try {
       localStorage.setItem('aero_client_user', JSON.stringify({ server, username, user: u }))
     } catch {}
-    renderLoggedInUser(server, u)
-    msg(t('loginOk'), 'ok')
+    renderLoggedInUser(server, u, true)
+    // 还没开通套餐时拿不到链接，会话也不保存：开通后要重新登录
+    msg(t(u.sub_url ? 'loginOk' : 'loginNoSub'), 'ok')
     updateOnboard(null)
     switchTab('home')
   } catch (e) {
@@ -951,7 +961,8 @@ async function doClientLogin() {
   }
 }
 
-function renderLoggedInUser(server, user) {
+// fresh 为真表示刚登录：导入中台给的链接。启动时恢复登录只显示账号，不能拿旧链接盖掉用户后来导入的新链接。
+function renderLoggedInUser(server, user, fresh) {
   if ($('loginFormWrap')) $('loginFormWrap').style.display = 'none'
   if ($('loggedInWrap')) $('loggedInWrap').style.display = 'block'
   if ($('userDisplayName')) $('userDisplayName').textContent = user.username || t('userDefault')
@@ -963,29 +974,19 @@ function renderLoggedInUser(server, user) {
   if (!sel) return
   sel.innerHTML = ''
 
-  const subs = user.subscriptions || []
-  if (subs.length === 0) {
-    // 没有订阅列表时只用中台返回的 sub_slug；没有就不给选项（不再回落到固定的默认订阅名）
-    if (user.sub_slug) {
-      const opt = document.createElement('option')
-      opt.value = `${server}/sub/${user.sub_slug}`
-      opt.textContent = `${t('defaultSub')} (${user.sub_slug})`
-      sel.appendChild(opt)
-    }
-  } else {
-    subs.forEach((s) => {
-      const opt = document.createElement('option')
-      opt.value = `${server}/sub/${s.sub_slug}`
-      opt.textContent = `${s.plan_name || t('userPlan')} (${s.sub_slug})`
-      sel.appendChild(opt)
-    })
+  // 订阅链接由中台给出（指向节点）；没有可用套餐时为空
+  if (user.sub_url) {
+    const opt = document.createElement('option')
+    opt.value = user.sub_url
+    opt.textContent = user.plan_name || t('defaultSub')
+    sel.appendChild(opt)
   }
 
   if ($('subCountBadge')) {
     $('subCountBadge').textContent = t('subsAvailable', { count: sel.options.length })
   }
 
-  if (sel.options.length > 0) {
+  if (fresh && sel.options.length > 0) {
     $('subUrl').value = sel.value
     try {
       localStorage.setItem(SUB_KEY, sel.value)

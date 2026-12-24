@@ -85,6 +85,10 @@ func TestUILoginHelpers(t *testing.T) {
 	if !strings.Contains(s, "if (!isHttpsServer(server))") {
 		t.Error("doClientLogin does not require https")
 	}
+	// 启动时恢复登录不得导入旧链接（会盖掉用户后来导入的新链接）
+	if !strings.Contains(s, "renderLoggedInUser(saved.server, saved.user)\n") || !strings.Contains(s, "if (fresh && sel.options.length > 0)") {
+		t.Error("restoring the saved login must not import its subscription link")
+	}
 	if !strings.Contains(s, "migrateSavedLogin(localStorage)") {
 		t.Error("restoring the saved login does not rewrite it through migrateSavedLogin")
 	}
@@ -101,20 +105,21 @@ const assert = require('assert')
 assert.ok(isHttpsServer('https://portal.example.com'))
 for (const bad of ['http://portal.example.com', 'portal.example.com', 'ftp://x', '', 'https://', null]) assert.ok(!isHttpsServer(bad), String(bad))
 const u = sanitizeLoginUser({ username: 'a', token: 'SESSION', sub_token: 'SUBTOK', is_staff: 1, plan_name: 'p', access: 'x',
-  subscriptions: [{ sub_slug: 's1', plan_name: 'P1', sub_token: 'T1', secret: 'z' }, { plan_name: 'no slug' }] })
+  sub_url: 'https://n1.example.com/sub/a1' })
 const text = JSON.stringify(u)
-assert.ok(!/SESSION|SUBTOK|T1|secret|access/.test(text), text)
-assert.deepStrictEqual(u.subscriptions, [{ sub_slug: 's1', plan_name: 'P1' }])
+assert.ok(!/SESSION|SUBTOK|access/.test(text), text)
+assert.strictEqual(u.sub_url, 'https://n1.example.com/sub/a1')
 assert.strictEqual(u.username, 'a')
-assert.deepStrictEqual(sanitizeLoginUser(null).subscriptions, [])
+assert.strictEqual(sanitizeLoginUser(null).sub_url, '')
+assert.strictEqual(sanitizeLoginUser({ sub_url: 'http://n1.example.com/sub/a1' }).sub_url, '')
 // 旧版存下的整个登录响应：恢复时就地重写为净化后的字段，token 等不再留在 localStorage
 const mem = () => { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v) }, removeItem: (k) => { delete m[k] } } }
 const st = mem()
 st.setItem('aero_client_user', JSON.stringify({ server: 'https://portal.example.com', username: 'a', token: 'TOPTOK',
-  user: { username: 'a', token: 'SESSION', sub_token: 'SUBTOK', subscriptions: [{ sub_slug: 's1', plan_name: 'P1', sub_token: 'T1' }] } }))
+  user: { username: 'a', token: 'SESSION', sub_token: 'SUBTOK', sub_url: 'https://n1.example.com/sub/a1', subscriptions: [{ sub_token: 'T1' }] } }))
 const restored = migrateSavedLogin(st)
 assert.strictEqual(restored.server, 'https://portal.example.com')
-assert.deepStrictEqual(restored.user.subscriptions, [{ sub_slug: 's1', plan_name: 'P1' }])
+assert.strictEqual(restored.user.sub_url, 'https://n1.example.com/sub/a1')
 const kept = st.getItem('aero_client_user')
 assert.ok(kept && !/TOPTOK|SESSION|SUBTOK|T1/.test(kept), String(kept))
 assert.strictEqual(JSON.parse(kept).username, 'a')

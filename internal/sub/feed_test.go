@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -561,4 +562,15 @@ func TestFeedStopWakesLongPoll(t *testing.T) {
 	}
 	var nilFeed *FeedService
 	nilFeed.Stop() // nil 安全
+}
+
+// 两种存储都要验证：MemoryUserStore 与真实 SQLite（AeroDB）。
+func adminSeedStores(t *testing.T) map[string]UserStore {
+	t.Helper()
+	db, err := NewAeroDB(filepath.Join(t.TempDir(), "aero.db"), nil)
+	if err != nil {
+		t.Fatalf("NewAeroDB: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return map[string]UserStore{"memory": NewMemoryUserStore(), "sqlite": db}
 }

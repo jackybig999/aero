@@ -5,17 +5,14 @@ package sub
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"slices"
 	"sort"
@@ -33,10 +30,6 @@ import (
 // 响应内容在请求时按最新数据渲染，因此 edge 拿到的总是不旧于该 rev 的内容。
 
 const (
-	feedSignPrefix       = "aero-feed1."
-	feedPageDefault      = 500
-	feedPageMax          = 1000
-	feedWaitMax          = 25 * time.Second
 	feedTokensMax        = 64
 	feedFullScanInterval = 60 * time.Second
 	feedTombstoneKeep    = 30 * 24 * time.Hour // 删除标记保留期；更早的被压缩，落后的 edge 改拿全量快照
@@ -367,11 +360,6 @@ func collectTokenHashes(u *User, subs []*Subscription, nodeHost string, includeO
 	return out
 }
 
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
-
 // reconcileUser 补节点分配后更新指纹。没有可分配节点时照常更新（账户状态不能因此滞后），并返回 errNoAssignableNode。
 func (f *FeedService) reconcileUser(u *User) error {
 	u, assignErr := f.assign.Ensure(u)
@@ -477,52 +465,6 @@ func (f *FeedService) meta(k string) (int64, error) {
 }
 
 // ---- 响应 ----
-
-type feedQuota struct {
-	WindowStart        int64 `json:"window_start"`
-	LimitBytes         int64 `json:"limit_bytes"`
-	UsedElsewhereBytes int64 `json:"used_elsewhere_bytes"`
-}
-
-type feedEntry struct {
-	UID         string    `json:"uid"`
-	Rev         int64     `json:"rev"`
-	State       string    `json:"state"`
-	ExpireAt    int64     `json:"expire_at"`
-	Quota       feedQuota `json:"quota"`
-	TokenSHA256 []string  `json:"token_sha256"`
-	MaxDevices  int       `json:"max_devices,omitempty"`
-	// 节点代中台回订阅用（C4 1.2.0）；只有按节点下发（dispatch.go）填。
-	Slug  string   `json:"slug,omitempty"`
-	Token string   `json:"token,omitempty"`
-	Hosts []string `json:"hosts,omitempty"`
-	// PaidUntil 是给用户看的已付到期日；ExpireAt 在自动续费时另含宽限。
-	PaidUntil int64 `json:"paid_until,omitempty"`
-}
-
-type feedJTI struct {
-	JTI string `json:"jti"`
-	Exp int64  `json:"exp"`
-}
-
-type feedPayload struct {
-	V          int         `json:"v"`
-	Kid        string      `json:"kid"`
-	NodeID     string      `json:"node_id"`
-	IssuedAtMs int64       `json:"issued_at_ms"`
-	Since      int64       `json:"since"`
-	Next       int64       `json:"next"`
-	HasMore    bool        `json:"has_more"`
-	Full       bool        `json:"full"`
-	Entries    []feedEntry `json:"entries"`
-	JTIRevoked []feedJTI   `json:"jti_revoked"`
-}
-
-type feedEnvelope struct {
-	Kid     string `json:"kid"`
-	Payload string `json:"payload"`
-	Sig     string `json:"sig"`
-}
 
 type feedRow struct {
 	userID  uint64
@@ -651,38 +593,11 @@ func (f *FeedService) sign(p *feedPayload) ([]byte, error) {
 	return encodeFeed(f.issuer, p)
 }
 
-// encodeFeed 把载荷编码成签名信封（两套下发共用）。
-func encodeFeed(issuer *TokenIssuer, p *feedPayload) ([]byte, error) {
-	p.Kid = issuer.Kid()
-	raw, err := json.Marshal(p)
-	if err != nil {
-		return nil, err
-	}
-	enc := base64.RawURLEncoding.EncodeToString(raw)
-	sig := ed25519.Sign(issuer.priv, []byte(feedSignPrefix+enc))
-	return json.Marshal(feedEnvelope{Kid: p.Kid, Payload: enc, Sig: base64.RawURLEncoding.EncodeToString(sig)})
-}
-
 // feedNode 是请求节点：C4 node_id、C6 计量 node_id、订阅下发用的主机名（派生 token 用）、登记信息（判分配用）。
 type feedNode struct {
 	id, usageID, host string
 	ep                EndpointInfo
 }
-
-// feedNodeHost 与订阅生成（SubBuilder）取主机名的规则一致：去端口；IP 形式不下发订阅，也不派生 token。
-func feedNodeHost(h string) string {
-	h = strings.TrimSpace(h)
-	if hh, _, err := net.SplitHostPort(h); err == nil {
-		h = hh
-	}
-	if net.ParseIP(h) != nil {
-		return ""
-	}
-	return h
-}
-
-// feedNodeID 是 'fk-' + SHA-256(feed_key) 小写 hex 的前 16 个字符（契约 FeedPayload.node_id）。
-func feedNodeID(keyHashHex string) string { return "fk-" + keyHashHex[:16] }
 
 // authenticate 按 feed_key 的哈希找节点（常量时间比较）。
 func (f *FeedService) authenticate(r *http.Request) (EndpointInfo, bool) {
@@ -804,26 +719,6 @@ func (f *FeedService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *FeedService) fail(w http.ResponseWriter, err error) {
 	log.Printf("[FEED] %v", err)
 	w.WriteHeader(http.StatusInternalServerError)
-}
-
-// rejectFeed 回应密钥缺失或错误：404（与未知路径不可区分），按来源限速。
-func rejectFeed(w http.ResponseWriter, r *http.Request) {
-	limitKey := feedLimitKey(r)
-	if retry := loginLimiter.blocked(limitKey, time.Now()); retry > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
-	loginLimiter.fail(limitKey, time.Now())
-	http.NotFound(w, r)
-}
-
-func feedLimitKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	return host + "|feed"
 }
 
 // SetFeedKeyHash 登记节点 feed_key 的 SHA-256（中台只存哈希：安装时生成并写入节点，之后只需校验）。

@@ -50,16 +50,12 @@ type HealthMonitor struct {
 	total int
 }
 
-// NewHealthMonitor 创建探测器；feed 为 nil 时只看管理接口。
-func NewHealthMonitor(svc *VPSService, feed *FeedService) *HealthMonitor {
-	h := &HealthMonitor{svc: svc, now: time.Now, nodes: map[uint64]*nodeHealth{}}
-	if feed != nil {
-		h.pulledAt = feed.pulledAt
-	}
-	return h
+// NewHealthMonitor 创建探测器；pulledAt 为 nil 时只看管理接口。
+func NewHealthMonitor(svc *VPSService, pulledAt func(vpsID uint64) time.Time) *HealthMonitor {
+	return &HealthMonitor{svc: svc, pulledAt: pulledAt, now: time.Now, nodes: map[uint64]*nodeHealth{}}
 }
 
-// Run 每分钟探测一轮，ctx 结束即退出；after 在每轮之后调用（迁移、告警）。
+// Run 每分钟探测一轮，ctx 结束即退出；after 在每轮之后调用（告警）。
 func (h *HealthMonitor) Run(ctx context.Context, after ...func(context.Context)) {
 	t := time.NewTicker(healthEvery)
 	defer t.Stop()

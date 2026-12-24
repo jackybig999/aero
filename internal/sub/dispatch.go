@@ -6,17 +6,22 @@ package sub
 // 按节点下发（ADR-0035）。账户事实由装配方经函数给出；凭据、节点分配与“各节点应有什么”存在 sub.db。
 // 线上格式沿用 C4（api/sub-revocation.yaml）：rev 按节点计，节点只收到分给它的账户；停用与移除是一条
 // disabled 条目（保留 token 哈希），不清理，因此没有压缩点。
-// 步骤 5 删旧代码时它接管 /v1/edge/feed：在那之前不挂路由（节点只有一个游标，两套 rev 不能混用）。
+// 它应答 GET /v1/edge/feed。
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -57,6 +62,16 @@ const (
 	rolePrimary  = "primary"
 	roleStandby  = "standby"
 	roleRetiring = "retiring"
+
+	accountActive   = "active"
+	accountDisabled = "disabled"
+
+	feedSignPrefix  = "aero-feed1."
+	feedPageDefault = 500
+	feedPageMax     = 1000
+	feedWaitMax     = 25 * time.Second
+	// feedFresh：节点在这段时间内拉取过账户状态才参与自动分配（长轮询每次最长 25 秒）。
+	feedFresh = 5 * time.Minute
 
 	dispatchHostsMax = 8 // 契约 AccountEntry.hosts maxItems
 	publishTimeout   = 10 * time.Second
@@ -679,6 +694,9 @@ func (s *EndpointStore) DispatchNodes() []DispatchNode {
 	return out
 }
 
+// PulledAt 返回节点最近一次通过鉴权拉取的时刻（健康探测用）。
+func (d *Dispatcher) PulledAt(id uint64) time.Time { return d.seenAt(id) }
+
 // ---- 节点拉取 ----
 
 func (d *Dispatcher) authenticate(r *http.Request) (DispatchNode, bool) {
@@ -864,4 +882,109 @@ func (d *Dispatcher) answer(r *http.Request, node DispatchNode) ([]byte, int, er
 	}
 	body, err := encodeFeed(d.issuer, p)
 	return body, http.StatusOK, err
+}
+
+// ---- 线上格式与辅助 ----
+
+type feedQuota struct {
+	WindowStart        int64 `json:"window_start"`
+	LimitBytes         int64 `json:"limit_bytes"`
+	UsedElsewhereBytes int64 `json:"used_elsewhere_bytes"`
+}
+
+type feedEntry struct {
+	UID         string    `json:"uid"`
+	Rev         int64     `json:"rev"`
+	State       string    `json:"state"`
+	ExpireAt    int64     `json:"expire_at"`
+	Quota       feedQuota `json:"quota"`
+	TokenSHA256 []string  `json:"token_sha256"`
+	MaxDevices  int       `json:"max_devices,omitempty"`
+	// 节点代中台回订阅用（C4 1.2.0）；只有按节点下发（dispatch.go）填。
+	Slug  string   `json:"slug,omitempty"`
+	Token string   `json:"token,omitempty"`
+	Hosts []string `json:"hosts,omitempty"`
+	// PaidUntil 是给用户看的已付到期日；ExpireAt 在自动续费时另含宽限。
+	PaidUntil int64 `json:"paid_until,omitempty"`
+}
+
+type feedJTI struct {
+	JTI string `json:"jti"`
+	Exp int64  `json:"exp"`
+}
+
+type feedPayload struct {
+	V          int         `json:"v"`
+	Kid        string      `json:"kid"`
+	NodeID     string      `json:"node_id"`
+	IssuedAtMs int64       `json:"issued_at_ms"`
+	Since      int64       `json:"since"`
+	Next       int64       `json:"next"`
+	HasMore    bool        `json:"has_more"`
+	Full       bool        `json:"full"`
+	Entries    []feedEntry `json:"entries"`
+	JTIRevoked []feedJTI   `json:"jti_revoked"`
+}
+
+type feedEnvelope struct {
+	Kid     string `json:"kid"`
+	Payload string `json:"payload"`
+	Sig     string `json:"sig"`
+}
+
+// encodeFeed 把载荷编码成签名信封（两套下发共用）。
+func encodeFeed(issuer *TokenIssuer, p *feedPayload) ([]byte, error) {
+	p.Kid = issuer.Kid()
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	enc := base64.RawURLEncoding.EncodeToString(raw)
+	sig := ed25519.Sign(issuer.priv, []byte(feedSignPrefix+enc))
+	return json.Marshal(feedEnvelope{Kid: p.Kid, Payload: enc, Sig: base64.RawURLEncoding.EncodeToString(sig)})
+}
+
+// feedNodeHost 与订阅生成（SubBuilder）取主机名的规则一致：去端口；IP 形式不下发订阅，也不派生 token。
+func feedNodeHost(h string) string {
+	h = strings.TrimSpace(h)
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	if net.ParseIP(h) != nil {
+		return ""
+	}
+	return h
+}
+
+// feedNodeID 是 'fk-' + SHA-256(feed_key) 小写 hex 的前 16 个字符（契约 FeedPayload.node_id）。
+func feedNodeID(keyHashHex string) string { return "fk-" + keyHashHex[:16] }
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// rejectFeed 回应密钥缺失或错误：404（与未知路径不可区分），按来源限速。
+func rejectFeed(w http.ResponseWriter, r *http.Request) {
+	limitKey := feedLimitKey(r)
+	if retry := loginLimiter.blocked(limitKey, time.Now()); retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	loginLimiter.fail(limitKey, time.Now())
+	http.NotFound(w, r)
+}
+
+func feedLimitKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return host + "|feed"
+}
+
+// assignableNode：能把账户分给它的节点——已安装、用域名访问、已配置 C4（中台不推送，没配 C4 的节点收不到账户）。
+func assignableNode(ep EndpointInfo) bool {
+	return ep.Installed && feedNodeHost(ep.Host) != "" && ep.FeedKeyHash != ""
 }

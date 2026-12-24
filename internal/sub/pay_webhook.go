@@ -40,6 +40,12 @@ type PayWebhookHandler struct {
 }
 
 // NewPayWebhookHandler constructs a new PayWebhookHandler.
+const (
+	paymentAlertMax = 20
+	// reviewAlertWindow：转人工的事件只报这么久以内的。
+	reviewAlertWindow = 7 * 24 * time.Hour
+)
+
 func NewPayWebhookHandler(registry *GatewayRegistry, payDB *AeroPayDB, userStore UserStore, billing *BillingService, usersSvc *UserService, vpsSvc *VPSService, box *SecretBox) *PayWebhookHandler {
 	return &PayWebhookHandler{
 		registry:  registry,

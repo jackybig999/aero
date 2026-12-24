@@ -79,10 +79,6 @@
           <span>🚀</span>
           <span>我的专属订阅</span>
         </button>
-        <button class="menu-item" data-tab="nodes">
-          <span>🌐</span>
-          <span>全球边缘节点</span>
-        </button>
         <button class="menu-item" data-tab="plans">
           <span>💳</span>
           <span>套餐与订购</span>
@@ -90,6 +86,10 @@
         <button class="menu-item" data-tab="orders">
           <span>📋</span>
           <span>账单记录</span>
+        </button>
+        <button class="menu-item" data-tab="account">
+          <span>🔑</span>
+          <span>账号安全</span>
         </button>
       </nav>
       <div class="sidebar-collapse-wrap" style="padding:10px 0;border-top:1px solid var(--line);display:flex;justify-content:center">
@@ -121,26 +121,14 @@
           <div id="subList"></div>
         </div>
 
-        <!-- Tab: Nodes -->
-        <div class="tab-content" id="tab-nodes" style="display:none">
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>节点名称</th>
-                  <th>接入地域</th>
-                  <th>实时延迟</th>
-                  <th>接入带宽</th>
-                  <th>传输协议</th>
-                </tr>
-              </thead>
-              <tbody id="nodesTbody"></tbody>
-            </table>
-          </div>
-        </div>
-
         <!-- Tab: Plans -->
         <div class="tab-content" id="tab-plans" style="display:none">
+          <div class="card" style="margin-bottom:12px;display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+            <label style="font-size:12px;color:var(--muted)">付款方式
+              <select id="payChannel" class="input-text" style="width:auto;margin-left:6px"></select>
+            </label>
+            <label style="font-size:12px;display:none" id="autoRenewWrap"><input type="checkbox" id="autoRenew" /> 到期自动续费（可随时取消）</label>
+          </div>
           <div class="grid-cards" id="plansList"></div>
         </div>
 
@@ -149,17 +137,23 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr>
-                  <th>订单编号</th>
-                  <th>订购套餐</th>
-                  <th>实付金额</th>
-                  <th>订单状态</th>
-                  <th>创建时间</th>
-                </tr>
+                <tr><th>订单编号</th><th>套餐</th><th>金额</th><th>状态</th><th>创建时间</th><th>付款</th></tr>
               </thead>
               <tbody id="ordersTbody"></tbody>
             </table>
           </div>
+        </div>
+
+        <!-- Tab: Account -->
+        <div class="tab-content" id="tab-account" style="display:none">
+          <form id="passwordForm" class="card" style="max-width:420px;display:flex;flex-direction:column;gap:12px">
+            <h3 style="font-size:14px;font-weight:700">修改密码</h3>
+            <label style="font-size:11px;color:var(--muted)">当前密码<input type="password" id="oldPass" class="input-text" style="width:100%" required autocomplete="current-password" /></label>
+            <label style="font-size:11px;color:var(--muted)">新密码（至少 8 位，含字母和数字）<input type="password" id="newPass" class="input-text" style="width:100%" required minlength="8" autocomplete="new-password" /></label>
+            <label style="font-size:11px;color:var(--muted)">确认新密码<input type="password" id="newPassConfirm" class="input-text" style="width:100%" required minlength="8" autocomplete="new-password" /></label>
+            <button type="submit" class="btn btn-primary" style="justify-content:center">修改密码</button>
+            <p style="font-size:11px;color:var(--muted)">修改后其他设备上的登录会失效。</p>
+          </form>
         </div>
       </main>
     </div>
