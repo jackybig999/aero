@@ -1130,16 +1130,16 @@ func (s *Server) adminAuth(r *http.Request, key string) bool {
 	if jail != nil && jail.IsBanned(ip) {
 		return false
 	}
-	presented := false
+	presented := ""
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		presented = true
 		got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		presented = got
 		if subtle.ConstantTimeCompare([]byte(got), []byte(key)) == 1 {
 			return true
 		}
 	}
-	if presented && jail != nil {
-		jail.RecordFailure(ip)
+	if presented != "" && jail != nil {
+		jail.RecordBearer(ip, presented)
 	}
 	return false
 }

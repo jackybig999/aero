@@ -86,7 +86,7 @@ func (a *remoteAdmin) authenticate(w http.ResponseWriter, r *http.Request) (auth
 	} else if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && !a.s.isIPBanned(r) {
 		// 管理密钥入口关闭时没有 adminAuth 可调用：错误的 Bearer（含伪造的会话 token）仍要计入封禁表，与 /console/api 一致
 		if jail := a.s.quicServer.AuthJail(); jail != nil {
-			jail.RecordFailure(remoteIP(r))
+			jail.RecordBearer(remoteIP(r), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		}
 	}
 	a.s.serveCover(w, r)

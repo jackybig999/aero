@@ -27,8 +27,9 @@ func main() {
 		if code, handled := manageCommand(newManager(), os.Args[1:]); handled {
 			os.Exit(code)
 		}
-	} else if filepath.Base(os.Args[0]) == "aero" { // 直接敲 aero 看帮助，不能启动服务
-		os.Exit(cmdHelp())
+	} else if m := newManager(); filepath.Base(os.Args[0]) == "aero" || m.tty { // 手工直接敲：进菜单，不能启动服务
+		code, _ := manageCommand(m, []string{"menu"})
+		os.Exit(code)
 	}
 	if len(os.Args) > 1 && os.Args[1] == "cleanup-host" {
 		os.Exit(cleanupHostCmd(os.Args[2:]))
@@ -81,6 +82,10 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if flag.NArg() > 0 { // 认不出的命令绝不能按默认配置另起一个服务
+		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n%s", flag.Arg(0), helpText)
+		os.Exit(2)
+	}
 
 	if *showVer {
 		fmt.Printf("aero-edge %s (protocol=%s, api_level=%d)\n", edge.Version, edge.Protocol, edge.APILevel)

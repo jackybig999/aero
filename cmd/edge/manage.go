@@ -59,13 +59,20 @@ WantedBy=multi-user.target
 `
 
 const helpText = `AERO 节点命令（aero 与 aero-edge 是同一个程序）
+  aero                    功能菜单
   aero setup              配置向导：域名、证书、管理密钥、控制台账号，检查通过后启动
   aero status             服务状态、检查结果、控制台地址
   aero start|stop|restart|logs
   aero update [版本]      升级（或退回指定版本）
   aero uninstall [--purge]
   aero cert               证书：没有时可安装官方 acme.sh 并签发
+  aero domain|port [值]   改域名或主端口
+  aero key                换管理密钥
+  aero tunnel on|off      全局隧道（CONNECT-IP）
+  aero cc lossy|cubic     拥塞控制
+  aero bw [measure|off|N] 节点出口带宽
   aero warp on|off        出站是否全部走本机 WARP
+  aero info | net         节点地址与控制台链接 | TUN 与转发规则
   aero config get|set …   其他配置项
   aero admin init|passwd|show
   aero check
@@ -92,6 +99,18 @@ type manager struct {
 	pause     time.Duration
 	self      string
 	port80    func() bool // 80 端口是否空闲
+	// writeConfig 在进程内写一项配置，用于不能出现在命令行里的值
+	writeConfig func(key, value string) error
+}
+
+// isTerminal 报告 f 是不是有人在用的终端。/dev/null 也是字符设备（远程安装用 </dev/null 调用），须排除。
+func isTerminal(f *os.File) bool {
+	st, err := f.Stat()
+	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, err := os.Stat(os.DevNull)
+	return err != nil || !os.SameFile(st, null)
 }
 
 func newManager() *manager {
@@ -99,8 +118,7 @@ func newManager() *manager {
 	if err != nil {
 		self = os.Args[0]
 	}
-	st, err := os.Stdin.Stat()
-	return &manager{
+	m := &manager{
 		run: func(env []string, name string, args ...string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
@@ -117,7 +135,7 @@ func newManager() *manager {
 		},
 		in:        bufio.NewReader(os.Stdin),
 		out:       os.Stdout,
-		tty:       err == nil && st.Mode()&os.ModeCharDevice != 0,
+		tty:       isTerminal(os.Stdin),
 		getenv:    os.Getenv,
 		releases:  "https://github.com/jackybig999/aero/releases",
 		latestAPI: "https://api.github.com/repos/jackybig999/aero/releases/latest",
@@ -132,11 +150,11 @@ func newManager() *manager {
 			return l.Close() == nil
 		},
 	}
-}
-
-func cmdHelp() int {
-	fmt.Print(helpText)
-	return 0
+	m.writeConfig = func(key, value string) error {
+		_, err := edge.ConfigSet(m.path(configPath), key, value)
+		return err
+	}
+	return m
 }
 
 // manageCommand 处理运维子命令；不认识的返回 handled=false（交给其他子命令或服务启动）。
@@ -163,6 +181,27 @@ func manageCommand(m *manager, args []string) (code int, handled bool) {
 		fn = m.uninstall
 	case "warp":
 		fn = m.warp
+	case "menu":
+		fn = func([]string) error { return m.menu() }
+	case "domain":
+		fn = m.domain
+	case "port":
+		fn = m.listenPort
+	case "tunnel":
+		fn = m.tunnel
+	case "cc":
+		fn = m.congestion
+	case "bw":
+		if len(args) > 2 { // 带参数的 bw measure 交给 bwCmd
+			return 0, false
+		}
+		fn = m.bandwidth
+	case "key":
+		fn = func([]string) error { return m.newKey() }
+	case "info":
+		fn = func([]string) error { return m.info() }
+	case "net":
+		fn = func([]string) error { return m.net() }
 	case "help", "-h", "--help":
 		fn = func([]string) error { _, err := io.WriteString(m.out, helpText); return err }
 	default:

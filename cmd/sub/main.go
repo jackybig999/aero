@@ -26,7 +26,7 @@ import (
 //go:embed all:web
 var embeddedWebFS embed.FS
 
-const Version = "3.1.0"
+const Version = "3.1.1"
 
 // backupDir 是备份定时器写入的目录。
 func backupDir() string {
@@ -42,7 +42,7 @@ func main() {
 		if code, handled := ctlCommand(newMidctl(), os.Args[1:]); handled {
 			os.Exit(code)
 		}
-	} else if filepath.Base(os.Args[0]) == "aero-midctl" {
+	} else if filepath.Base(os.Args[0]) == "aero-midctl" || newMidctl().tty { // 手工直接敲：显示帮助，不能启动服务
 		fmt.Print(midHelp)
 		return
 	}
@@ -75,6 +75,10 @@ func main() {
 	feedURLFlag := flag.String("feed-url", "", "public https URL of this platform's C4 account feed, e.g. https://mid.example.com/v1/edge/feed (needs a domain and a valid certificate; written to nodes at install)")
 	acmeEmailFlag := flag.String("acme-email", "", "Let's Encrypt account email used to issue certificates on nodes during install (or env AERO_ACME_EMAIL)")
 	flag.Parse()
+	if flag.NArg() > 0 { // 认不出的命令绝不能按默认配置另起一个服务
+		fmt.Fprintf(os.Stderr, "未知命令: %s\n\n%s", flag.Arg(0), midHelp)
+		os.Exit(2)
+	}
 
 	if *showVer {
 		fmt.Printf("aero-mid %s\n", Version)

@@ -65,12 +65,13 @@ function openForm(title, fields, note = '') {
     formResolve = (ok) => {
       formResolve = null;
       $('formModal').classList.remove('active');
-      if (!ok) return resolve(null);
+      if (!ok) { $('formModalFields').innerHTML = ''; return resolve(null); }
       const values = {};
       for (const f of fields) {
         const el = $(`ff_${f.name}`);
         values[f.name] = f.type === 'checkbox' ? el.checked : f.type === 'password' ? el.value : el.value.trim();
       }
+      $('formModalFields').innerHTML = ''; // 弹窗里可能有密码，取完即清
       resolve(values);
     };
   });
@@ -84,6 +85,32 @@ async function act(fn) {
     await loadCurrentTab();
   } catch (e) {
     await modalAlert(e.message);
+  }
+}
+
+// 修改自己的登录密码：要求当前密码，新密码输两次。改完全部登录失效，回到登录页。
+async function changeMyPassword() {
+  let note = '新密码至少 8 位，含字母和数字。改完需要用新密码重新登录。';
+  for (;;) {
+    const v = await openForm('修改密码', [
+      { name: 'old', label: '当前密码', type: 'password' },
+      { name: 'next', label: '新密码', type: 'password' },
+      { name: 'again', label: '再输入一次新密码', type: 'password' },
+    ], note);
+    if (!v) return;
+    if (v.next !== v.again) { note = '两次输入的新密码不一致。'; continue; }
+    try {
+      await post('/auth/password', { old_password: v.old, new_password: v.next });
+    } catch (e) {
+      if (!localStorage.getItem(TOKEN_KEY)) return; // 会话已失效，界面已回到登录页
+      if (/old password/.test(e.message)) note = '当前密码不对。';
+      else if (/password/.test(e.message)) note = '新密码不符合要求：至少 8 位，含字母和数字。';
+      else note = e.message;
+      continue;
+    }
+    await modalAlert('密码已修改，请用新密码重新登录。');
+    $('btnLogout').click();
+    return;
   }
 }
 
@@ -386,6 +413,7 @@ window.addEventListener('DOMContentLoaded', () => {
   delegate('channelsTableBody', orderActions);
   delegate('plansTableBody', planActions);
 
+  $('btnMyPassword').addEventListener('click', changeMyPassword);
   $('userSearch').addEventListener('input', renderUsers);
   $('btnAddUser').addEventListener('click', addUser);
   $('btnRefreshUsers').addEventListener('click', loadUsers);

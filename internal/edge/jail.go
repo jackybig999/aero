@@ -4,6 +4,9 @@
 package edge
 
 import (
+	"crypto/sha256"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -13,6 +16,13 @@ type jailEntry struct {
 	firstFail  time.Time
 	banUntil   time.Time
 	lastActive time.Time
+	seen       [][32]byte // 本窗口内已计过的错误凭据摘要（到 5 个即封禁，不会更多）
+}
+
+func (e *jailEntry) remember(cred *[32]byte) {
+	if cred != nil {
+		e.seen = append(e.seen, *cred)
+	}
 }
 
 // AuthFailureJail tracks failed authentications and bans abusing IPs.
@@ -37,7 +47,20 @@ const maxJailEntries = 10000
 // RecordFailure records an authentication failure for ip.
 // If an IP fails 5 times within 1 minute, it is banned for 15 minutes.
 // Returns true if the IP is currently banned.
-func (j *AuthFailureJail) RecordFailure(ip string) bool {
+func (j *AuthFailureJail) RecordFailure(ip string) bool { return j.record(ip, nil) }
+
+// RecordBearer 记录一次错误的管理面 Bearer。控制台会话 token（v1.载荷.签名）在窗口内同一个值只计一次：
+// 重装节点后浏览器里留着的旧登录态会被页面的几个请求同时重发，逐次计数会把管理员整个 IP 封掉。
+// 其余凭据（管理密钥等）照旧每次都计；换着值猜同样封禁。
+func (j *AuthFailureJail) RecordBearer(ip, token string) bool {
+	if !strings.HasPrefix(token, "v1.") || strings.Count(token, ".") != 2 {
+		return j.record(ip, nil)
+	}
+	sum := sha256.Sum256([]byte(token))
+	return j.record(ip, &sum)
+}
+
+func (j *AuthFailureJail) record(ip string, cred *[32]byte) bool {
 	if ip == "" {
 		return false
 	}
@@ -72,6 +95,7 @@ func (j *AuthFailureJail) RecordFailure(ip string) bool {
 			firstFail:  now,
 			lastActive: now,
 		}
+		j.records[ip].remember(cred)
 		return false
 	}
 
@@ -86,9 +110,15 @@ func (j *AuthFailureJail) RecordFailure(ip string) bool {
 	if now.Sub(entry.firstFail) > time.Minute {
 		entry.failures = 1
 		entry.firstFail = now
+		entry.seen = nil
+		entry.remember(cred)
 		return false
 	}
 
+	if cred != nil && slices.Contains(entry.seen, *cred) {
+		return false
+	}
+	entry.remember(cred)
 	entry.failures++
 	if entry.failures >= 5 {
 		entry.banUntil = now.Add(15 * time.Minute)

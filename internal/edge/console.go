@@ -340,7 +340,11 @@ func (h *ConsoleHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 		// 带了 Bearer 却校验失败的计入封禁表（伪造或无效 token；封禁中的 IP 不再计数）。
 		// 会话签名器未初始化（console_session.key 损坏等自身故障）时无从判断 token 真伪，不计封禁。
 		if st == sessionInvalid && h.sessions != nil && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && (h.server == nil || !h.server.isIPBanned(r)) {
-			h.recordAuthFailure(r)
+			if h.server != nil && h.server.quicServer != nil {
+				if jail := h.server.quicServer.AuthJail(); jail != nil {
+					jail.RecordBearer(remoteIP(r), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+				}
+			}
 		}
 		// 唯一例外：持有本节点签名的过期/失效 token（曾经登录过，改了密码或超过有效期），
 		// 对 /console/api/* 返回 401 JSON，让前端回到登录页；伪造者拿不到这个响应。

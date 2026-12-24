@@ -7,10 +7,12 @@
 域名先解析到服务器（Cloudflare 灰云），root 执行一行：
 
 ```bash
-cd "$(mktemp -d)" && curl -fLo aero "https://github.com/jackybig999/aero/releases/latest/download/edge_linux_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" && chmod +x aero && ./aero install
+(cd "$(mktemp -d)" && curl -fLo aero "https://github.com/jackybig999/aero/releases/latest/download/edge_linux_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" && chmod +x aero && ./aero install)
 ```
 
 按提示填域名（没有证书时会询问邮箱并签发，需要 80 端口空闲并装好 `socat`）。装到一半失败了，处理后重跑同一行即可。之后：
+
+装好后输入 `aero` 打开功能菜单。常用命令：
 
 | 命令 | 作用 |
 |---|---|
@@ -22,10 +24,10 @@ cd "$(mktemp -d)" && curl -fLo aero "https://github.com/jackybig999/aero/release
 ## 安装中台（可选）
 
 ```bash
-cd "$(mktemp -d)" && curl -fLo aero-mid "https://github.com/jackybig999/aero/releases/latest/download/mid_linux_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" && chmod +x aero-mid && ./aero-mid install --domain mid.example.com --email you@example.com
+(cd "$(mktemp -d)" && curl -fLo aero-mid "https://github.com/jackybig999/aero/releases/latest/download/mid_linux_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')" && chmod +x aero-mid && ./aero-mid install)
 ```
 
-中台签发证书同样需要 80 端口与 `socat`。已装过旧版的机器执行同一行命令即可升级（去掉 `--domain` 与 `--email`）。之后升级 `aero-mid update`，卸载 `aero-mid uninstall`。备份、恢复、密钥见 [docs/deploy-mid.md](docs/deploy-mid.md)。
+全新安装会询问域名和邮箱；签发证书同样需要 80 端口与 `socat`。已装过旧版的机器执行同一行命令即可升级，配置不变。之后升级 `aero-mid update`，卸载 `aero-mid uninstall`。备份、恢复、密钥见 [docs/deploy-mid.md](docs/deploy-mid.md)。
 
 ## 客户端
 

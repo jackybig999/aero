@@ -137,12 +137,21 @@ type midctl struct {
 	healthy   func(domain string, port int) error // 本机 HTTPS /health 自检
 }
 
+// isTerminal 报告 f 是不是有人在用的终端。/dev/null 也是字符设备（远程安装用 </dev/null 调用），须排除。
+func isTerminal(f *os.File) bool {
+	st, err := f.Stat()
+	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, err := os.Stat(os.DevNull)
+	return err != nil || !os.SameFile(st, null)
+}
+
 func newMidctl() *midctl {
 	self, err := os.Executable()
 	if err != nil {
 		self = os.Args[0]
 	}
-	st, err := os.Stdin.Stat()
 	return &midctl{
 		run: func(env []string, name string, args ...string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -176,7 +185,7 @@ func newMidctl() *midctl {
 		},
 		in:        bufio.NewReader(os.Stdin),
 		out:       os.Stdout,
-		tty:       err == nil && st.Mode()&os.ModeCharDevice != 0,
+		tty:       isTerminal(os.Stdin),
 		getenv:    os.Getenv,
 		releases:  "https://github.com/jackybig999/aero/releases",
 		latestAPI: "https://api.github.com/repos/jackybig999/aero/releases/latest",
@@ -428,6 +437,15 @@ func (m *midctl) install(setupArgs []string) error {
 		}
 	}
 	active := m.state() == "active"
+	// 还没配置过（全新安装，或上次首装在配置这步失败后重跑）且有人在场：问域名与邮箱。
+	if len(setupArgs) == 0 && m.tty && !active && m.env("MID_DOMAIN") == "" {
+		if domain := m.ask("中台域名（已解析到本机，回车跳过）: "); domain != "" {
+			setupArgs = []string{"--domain", domain}
+			if email := m.ask("Let's Encrypt 账户邮箱（已有证书可回车跳过）: "); email != "" {
+				setupArgs = append(setupArgs, "--email", email)
+			}
+		}
+	}
 	if _, err := m.run(nil, "id", midUser); err != nil {
 		if out, err := m.run(nil, "useradd", "--system", "--home-dir", midData, "--no-create-home", "--shell", "/usr/sbin/nologin", midUser); err != nil {
 			return fmt.Errorf("创建用户 %s: %s", midUser, out)
@@ -570,7 +588,9 @@ func (m *midctl) install(setupArgs []string) error {
 	done = true
 	m.say("已升级到 v%s 并稳定运行。", Version)
 	if len(setupArgs) > 0 {
-		return m.setup(setupArgs)
+		if err := m.setup(setupArgs); err != nil {
+			return fmt.Errorf("程序升级已完成，只有重新配置这一步没成功: %w", err)
+		}
 	}
 	return nil
 }
@@ -1027,7 +1047,7 @@ func (m *midctl) adminPassword() error {
 	if err != nil {
 		return err
 	}
-	m.say("管理员 %s 的初始密码: %s（登录后修改，并删除 %s/%s）", adminUsername, strings.TrimSpace(string(data)), midData, adminPasswordFile)
+	m.say("管理员 %s 的初始密码: %s（改过密码后这个值即作废，可删除 %s/%s）", adminUsername, strings.TrimSpace(string(data)), midData, adminPasswordFile)
 	return nil
 }
 

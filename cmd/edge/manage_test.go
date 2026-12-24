@@ -94,6 +94,7 @@ func testManager(t *testing.T) (*manager, *fakeHost, *bytes.Buffer) {
 		},
 		getenv: func(string) string { return "" },
 		client: http.DefaultClient, self: self, port80: func() bool { return true },
+		writeConfig: func(key, value string) error { f.cfg[key] = value; return nil },
 	}, f, out
 }
 
