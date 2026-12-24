@@ -258,13 +258,13 @@ func TestNewEndpointStore_CorruptFileFailsStartup(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"items": [{"vps_id": 1, "admin_ke`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewEndpointStore(path); err == nil {
+	if _, err := NewEndpointStore(path, testBox(t)); err == nil {
 		t.Fatal("corrupt endpoint file must fail startup")
 	}
 	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "admin_ke") {
 		t.Fatal("corrupt file must not be overwritten")
 	}
-	if _, err := NewEndpointStore(filepath.Join(t.TempDir(), "absent.json")); err != nil {
+	if _, err := NewEndpointStore(filepath.Join(t.TempDir(), "absent.json"), testBox(t)); err != nil {
 		t.Fatalf("missing file is a fresh store: %v", err)
 	}
 }

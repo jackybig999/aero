@@ -101,7 +101,7 @@ func TestEdgeAPIOutcomes(t *testing.T) {
 			_, _ = w.Write([]byte("<html></html>"))
 		}
 	})
-	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"), testBox(t))
 	_ = eps.Upsert(ep)
 	svc := &VPSService{eps: eps}
 	ctx := context.Background()
@@ -150,7 +150,7 @@ func TestDiagnoseProbeAndPurityViaC13(t *testing.T) {
 	store := NewMemoryVPSStore()
 	h, _ := store.Create(CreateVPSParams{Name: "n1", IP: "198.51.100.7", Domain: "example.com"})
 	ep.VPSID = h.ID
-	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"), testBox(t))
 	_ = eps.Upsert(ep)
 	svc := NewVPSService(store, nil, eps)
 	ctx := context.Background()

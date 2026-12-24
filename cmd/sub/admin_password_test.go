@@ -37,4 +37,8 @@ func TestInitialAdminPassword(t *testing.T) {
 	if b, err := os.ReadFile(path); err != nil || strings.TrimSpace(string(b)) != pwd || len(pwd) < 20 {
 		t.Fatalf("password file content does not match: %v", err)
 	}
+	// 文件已在（升级上来的数据目录）：沿用，不覆盖
+	if again, err := initialAdminPassword(dir); err != nil || again != pwd {
+		t.Fatalf("existing password file must be reused: %v", err)
+	}
 }

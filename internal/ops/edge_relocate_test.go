@@ -54,7 +54,7 @@ func listenOnTablePort(t *testing.T, open string) *dialLog {
 func relocateFixture(t *testing.T, h http.HandlerFunc) (*EndpointStore, EndpointInfo) {
 	t.Helper()
 	reg := fakeEdge(t, h)
-	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"), testBox(t))
 	if err != nil {
 		t.Fatal(err)
 	}

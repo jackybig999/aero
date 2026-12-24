@@ -27,8 +27,7 @@ var backupJSONFiles = []string{"vps.json", "aero_endpoints.json", "ssh_known_hos
 // BackupDatabases 对 dataDir 下的每个 *.db 做在线一致性备份（VACUUM INTO），写到 outDir/<UTC 时间戳>/，
 // 复制后立刻对副本做 integrity_check，任何一个库失败整个备份目录都会删除并返回错误。
 // keep>0 时只保留最新的 keep 份。服务运行中可调用：WAL 模式下读连接不阻塞写入。
-// 另复制 backupJSONFiles 里存在的文件。密钥文件（*.key）不进备份；但 aero_endpoints.json 里的节点管理密钥是明文，
-// 备份须按凭据保管。
+// 另复制 backupJSONFiles 里存在的文件。密钥文件（*.key）不进备份：备份泄漏不能连带密钥。
 func BackupDatabases(dataDir, outDir string, keep int, now time.Time) (string, error) {
 	dbs, err := filepath.Glob(filepath.Join(dataDir, "*.db"))
 	if err != nil {

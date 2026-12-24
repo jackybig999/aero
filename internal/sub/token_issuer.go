@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"time"
 )
 
 // 中台签名密钥：C4 下发信封用它签名，节点以配置 token_issuers 中的公钥验签（ADR-0022）。私钥只在中台
@@ -30,7 +29,6 @@ var issuerKidPattern = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 type TokenIssuer struct {
 	kid  string
 	priv ed25519.PrivateKey
-	now  func() time.Time
 }
 
 type tokenSigningKeyFileFormat struct {
@@ -51,7 +49,7 @@ func LoadOrCreateTokenIssuer(dataDir string) (*TokenIssuer, error) {
 		if err != nil || len(seed) != ed25519.SeedSize || !issuerKidPattern.MatchString(f.Kid) {
 			return nil, fmt.Errorf("invalid token signing key in %s", path)
 		}
-		return &TokenIssuer{kid: f.Kid, priv: ed25519.NewKeyFromSeed(seed), now: time.Now}, nil
+		return &TokenIssuer{kid: f.Kid, priv: ed25519.NewKeyFromSeed(seed)}, nil
 	}
 	if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read %s: %w", path, err)
@@ -72,7 +70,7 @@ func LoadOrCreateTokenIssuer(dataDir string) (*TokenIssuer, error) {
 	if err := writeFileAtomic0600(path, out); err != nil {
 		return nil, err
 	}
-	return &TokenIssuer{kid: f.Kid, priv: ed25519.NewKeyFromSeed(seed), now: time.Now}, nil
+	return &TokenIssuer{kid: f.Kid, priv: ed25519.NewKeyFromSeed(seed)}, nil
 }
 
 // Kid 返回签发密钥标识；PublicKeyBase64 返回 edge 配置 token_issuers 所需的公钥（base64）。

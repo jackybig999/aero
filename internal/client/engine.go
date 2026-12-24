@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	ClientVersion = "2.3.0"
+	ClientVersion = "3.0.0"
 	Protocol      = "aero/3.0"
 )
 
@@ -601,7 +601,8 @@ func (e *Engine) Apply(applied *Applied) error {
 
 	target := applied.Servers[0]
 	for _, srv := range applied.Servers {
-		if srv.Address != "" && !e.nodeUnavailable(srv.Address) {
+		// 主备订阅跳过域名解析不出的节点（主节点域名被封时直接用备用，之后由哨兵切回）
+		if srv.Address != "" && !e.nodeUnavailable(srv.Address) && (!applied.Failover || srv.IP != "") {
 			target = srv
 			break
 		}
@@ -710,13 +711,14 @@ func (e *Engine) refreshActiveNodeLocked(applied *Applied, srv ServerConfig) {
 	}
 }
 
-// pickReachableNode：主备订阅下，启动时当前节点连不上就换到可达的节点。ctx 是本次启动的取消域。
+// pickReachableNode：主备订阅下启动时，停在备用上而主节点连得通就回主节点；当前节点连不上就换到可达的节点。
+// ctx 是本次启动的取消域。
 func (e *Engine) pickReachableNode(ctx context.Context) {
 	e.mu.RLock()
 	sentinel := e.sentinel
 	failover := e.appliedSub != nil && e.appliedSub.Failover && len(e.appliedSub.Servers) > 1
 	e.mu.RUnlock()
-	if failover && sentinel != nil && !sentinel.isCurrentNodeHealthy(ctx) {
+	if failover && sentinel != nil && !sentinel.returnToPrimary(ctx) && !sentinel.isCurrentNodeHealthy(ctx) {
 		sentinel.failover(ctx) // 全都连不上时保持原节点，由启动流程报错
 	}
 }

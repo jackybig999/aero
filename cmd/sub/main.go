@@ -27,7 +27,7 @@ import (
 //go:embed all:web
 var embeddedWebFS embed.FS
 
-const Version = "2.3.0"
+const Version = "3.0.0"
 
 // backupDir 是备份定时器写入的目录（deploy/aero-midctl 的 BACKUPS）。
 func backupDir() string {
@@ -134,7 +134,11 @@ func main() {
 	if err := ops.OpenSSHHostKeyStore(filepath.Join(dataDir, "ssh_known_hosts.json")); err != nil {
 		log.Fatalf("ssh host key store: %v", err)
 	}
-	epStore, err := ops.NewEndpointStore(filepath.Join(dataDir, "aero_endpoints.json"))
+	box, err := ops.NewSecretBox(dataDir)
+	if err != nil {
+		log.Fatalf("secret box init failed: %v", err)
+	}
+	epStore, err := ops.NewEndpointStore(filepath.Join(dataDir, "aero_endpoints.json"), box)
 	if err != nil {
 		log.Fatalf("endpoint store failed: %v", err)
 	}
@@ -158,10 +162,6 @@ func main() {
 	}
 
 	// VPS 资产与节点运维
-	box, err := ops.NewSecretBox(dataDir)
-	if err != nil {
-		log.Fatalf("secret box init failed: %v", err)
-	}
 	vpsDB, err := ops.NewFileVPSStore(filepath.Join(dataDir, "vps.json"), box)
 	if err != nil {
 		log.Fatalf("vps file store failed: %v", err)

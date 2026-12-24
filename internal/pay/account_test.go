@@ -210,3 +210,9 @@ func TestUIDsAndEntitlementUsername(t *testing.T) {
 		t.Fatal("库已关时应报错")
 	}
 }
+
+// Authenticate 只校验密码返回账号号（线上走 Login，另签会话）。
+func (s *Store) Authenticate(ctx context.Context, login, password string) (string, error) {
+	uid, _, err := s.authenticate(ctx, login, password)
+	return uid, err
+}

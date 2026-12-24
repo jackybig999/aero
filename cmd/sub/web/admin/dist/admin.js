@@ -90,17 +90,6 @@ function fmtNum(n, d = 0) {
   return Number(n).toFixed(d);
 }
 
-function fmtDate(t) {
-  if (!t) return '—';
-  try {
-    const d = new Date(t);
-    if (isNaN(d.getTime())) return String(t);
-    return d.toLocaleString('zh-CN', { hour12: false });
-  } catch {
-    return String(t);
-  }
-}
-
 function fmtUptime(sec) {
   const s = Number(sec) || 0;
   if (s <= 0) return '—';
@@ -108,11 +97,6 @@ function fmtUptime(sec) {
   if (s < 3600) return Math.floor(s / 60) + '分';
   if (s < 86400) return Math.floor(s / 3600) + '时' + Math.floor((s % 3600) / 60) + '分';
   return Math.floor(s / 86400) + '天' + Math.floor((s % 86400) / 3600) + '时';
-}
-
-function clampPct(n) {
-  const x = Number(n) || 0;
-  return Math.max(0, Math.min(100, Math.round(x)));
 }
 
 // ------------------------------------------------------------------------------
@@ -139,8 +123,9 @@ async function apiCall(endpoint, options = {}) {
   }
 
   const data = await res.json().catch(() => ({}));
-  if (data && typeof data === 'object' && 'code' in data && data.code !== 0) {
-    throw new Error(data.message || `API 错误 (code ${data.code})`);
+  // 非 2xx 或 code 非 0 都算失败：错误应答可能不是 JSON
+  if (!res.ok || (data && typeof data === 'object' && 'code' in data && data.code !== 0)) {
+    throw new Error(data?.message || `请求失败 (HTTP ${res.status})`);
   }
   return data.data !== undefined ? data.data : data;
 }
@@ -1243,7 +1228,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
     const isOk = diag && diag.ok;
     const installedVer = (diag && (diag.version || (diag.service && diag.service.version))) || '';
     const src = latestAeroSourceStatus;
-    const releaseTag = (src && src.release_tag) || 'v2.3.0';
+    const releaseTag = (src && src.release_tag) || 'v3.0.0';
 
     if (isInstalled && isOk) {
       // 场景 1：目标主机已安装且正常在线（防重复安装拦截）

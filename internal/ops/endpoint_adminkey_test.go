@@ -6,6 +6,7 @@ package ops
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ func TestEndpointResponsesNeverContainAdminKey(t *testing.T) {
 		_, _ = w.Write([]byte(`{"version":"2.1.4"}`))
 	})
 	ep.AdminKey, ep.HasAdmin, ep.FeedKeyHash = secret, true, "fk-SECRET"
-	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"), testBox(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,5 +64,51 @@ func TestEndpointResponsesNeverContainAdminKey(t *testing.T) {
 	// 后端仍持有密钥（刷新不得把库里的密钥清掉）
 	if stored, _ := eps.Get(7); stored.AdminKey != secret {
 		t.Fatalf("存储里的管理密钥被改动: %q", stored.AdminKey)
+	}
+}
+
+// testBox 给节点登记测试用的主密钥。
+func testBox(t *testing.T) *SecretBox {
+	t.Helper()
+	box, err := NewSecretBox(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return box
+}
+
+// TestEndpointStoreEncryptsAdminKey：旧明文文件启动即改写为密文，重启能解回；主密钥不对时启动失败且文件不被改动。
+func TestEndpointStoreEncryptsAdminKey(t *testing.T) {
+	const key = "plaintext-admin-key-0123456789abcdef"
+	path := filepath.Join(t.TempDir(), "eps.json")
+	if err := os.WriteFile(path, []byte(`{"items":[{"vps_id":1,"admin_key":"`+key+`","has_admin":true}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	box := testBox(t)
+	for _, step := range []string{"migrate", "reload"} {
+		eps, err := NewEndpointStore(path, box)
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if ep, ok := eps.Get(1); !ok || ep.AdminKey != key || ep.AdminKeyEnc != "" {
+			t.Fatalf("%s: in-memory key wrong: %v", step, ok)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), key) || !strings.Contains(string(raw), "admin_key_enc") {
+			t.Fatalf("%s: key must be stored encrypted: %s", step, raw)
+		}
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEndpointStore(path, testBox(t)); err == nil {
+		t.Fatal("wrong master key must fail to load")
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+		t.Fatalf("file changed after failed load: %v", err)
 	}
 }

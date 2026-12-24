@@ -13,7 +13,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 // 跨组件黄金样本（api/testdata）：文件内容必须等于中台的实际输出；节点的测试读同一份文件。
@@ -51,7 +50,7 @@ func goldenIssuer() *TokenIssuer {
 	for i := range seed {
 		seed[i] = byte(i + 1)
 	}
-	return &TokenIssuer{kid: "sub-golden", priv: ed25519.NewKeyFromSeed(seed), now: time.Now}
+	return &TokenIssuer{kid: "sub-golden", priv: ed25519.NewKeyFromSeed(seed)}
 }
 
 // C4 签名编码的黄金向量（节点侧验签用同一文件）。

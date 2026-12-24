@@ -99,12 +99,6 @@ func (s *Store) Register(ctx context.Context, a NewAccount) (string, error) {
 	return uid, nil
 }
 
-// Authenticate 用用户名或邮箱加密码登录。账号不存在、已停用、密码错误一律返回 ErrAuth。
-func (s *Store) Authenticate(ctx context.Context, login, password string) (string, error) {
-	uid, _, err := s.authenticate(ctx, login, password)
-	return uid, err
-}
-
 // authenticate 另返回通过校验的那份密码哈希：会话须用它签名，期间密码被重置时令牌即失效。
 func (s *Store) authenticate(ctx context.Context, login, password string) (string, string, error) {
 	login = strings.ToLower(strings.TrimSpace(login))

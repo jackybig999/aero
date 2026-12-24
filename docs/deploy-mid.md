@@ -97,7 +97,7 @@ aero-midctl admin-password                   # 管理员 admin 的初始密码�
 
 全部在管理页操作：“套餐”增改与上下架，“账本”看订单、流水与收款渠道，“用户”里赠送套餐、停用、注销、改密码、
 重置订阅链接、换节点。目前只有人工确认渠道（用户按付款说明转账，管理员确认到账），正式渠道尚未接入。
-管理员账号 `admin` 由中台首次启动时创建；要给管理员自己开订阅，赠送一个下架的长期不限量套餐。
+管理员账号 `admin` 由中台首次启动时创建，并自动带一个下架的长期不限量套餐“管理员”，用它登录用户中心即可取订阅链接。
 
 ## 节点分配、故障、批量升级与告警
 
@@ -130,6 +130,8 @@ aero-midctl update            # 取 GitHub 最新版；或 aero-midctl update 1.
 节点的主端口须在 443、2083、2087、8443、2053、2096、10443、24443、34443、44443 之内（订阅不带端口）。
 
 升级后：
+- 管理员账号 `admin` 按新库重建：密码是 `initial_admin_password` 文件里的那个（已删除则新生成，`aero-midctl admin-password`
+  查看），之前改过的密码不再有效，登录后重新修改。
 - 重新执行 `aero-midctl keys` 保存密钥（新增 `pay.key`，`token-signing.key` 也改为一并导出）。
 - 切换后节点可能有最多 10 分钟拒收账户数据（旧数据的签发时间偏前），之后自动恢复。
 - 旧中台装过的节点 `usage_api` 仍开着，不再有人读取。可在节点上 `aero-edge config set usage_api false` 关闭。
@@ -139,12 +141,14 @@ aero-midctl update            # 取 GitHub 最新版；或 aero-midctl update 1.
 
 - 每日自动备份到 `/var/backups/aero-mid/<UTC 时间戳>/`，保留 14 份；升级前强制再备份一次。
 - 备份含数据库（`*.db`）与 `vps.json`、`aero_endpoints.json`、`ssh_known_hosts.json`，**不含密钥文件**。
-  但 `aero_endpoints.json` 里的节点管理密钥是明文，备份（含异地那份）要按凭据保管。
+  `aero_endpoints.json` 里的节点管理密钥用 `cred.key`（或 `SSH_CRED_KEY`）加密，没有它解不开，中台拒绝启动。
+  例外：从 2.3.0 及更早版本升级时自动做的那份备份里是旧的明文文件，按凭据保管。
 - 本机备份挡不住整机损坏：在 `/etc/aero-mid/mid.env` 设置 `MID_BACKUP_REMOTE=user@host:/path`（需要 rsync，
   可选 `MID_BACKUP_KEY=<私钥路径>`），每次备份后自动推送到另一台机器。
 - 密钥单独备份：`aero-midctl keys /安全位置/mid-keys.tgz`，存离线介质，**不要和数据库备份放一起**。
-  丢失 `cred.key`（或 `SSH_CRED_KEY`）解不开 SSH 凭据；丢失 `pay.key` 打不开账务库；丢失 `token-signing.key`
-  须重新安装全部节点。正式环境建议在 `mid.env` 设置 `SSH_CRED_KEY`（32 位以上随机串）并独立保管。
+  丢失 `cred.key`（或 `SSH_CRED_KEY`）解不开 SSH 凭据与节点管理密钥；丢失 `pay.key` 打不开账务库；丢失 `token-signing.key`
+  须重新安装全部节点。也可以在**首次启动前**在 `mid.env` 设置 `SSH_CRED_KEY`（32 位以上随机串）代替 `cred.key`
+  并独立保管；已经登记过节点后不能新增或更换它（原有密文解不开，中台拒绝启动）。
 - 恢复：`aero-midctl backups` 查看，`aero-midctl restore <时间戳>`。当前数据库先移到
   `/var/lib/aero-mid/pre-restore-<时间>/`，不删除。三个 JSON 清单只在缺失时从备份补回，现有的不覆盖（要退回某个旧清单，停服务后删掉现有文件再恢复）。
   补回旧清单后，备份之后装过或升级过的节点须在中台逐台重新安装（“一键逐台升级”不会选中版本相同的节点），

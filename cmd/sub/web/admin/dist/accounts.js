@@ -175,7 +175,8 @@ async function showAccount(uid) {
 
 const accountActions = {
   async grant(uid) {
-    const plans = await apiCall('/admin/plans');
+    // 内置的管理员套餐（10 年不限量、0 元，送出去收不回）不在可赠送之列
+    const plans = (await apiCall('/admin/plans')).filter((p) => p.code !== 'admin');
     if (!plans.length) return modalAlert('还没有套餐');
     const v = await openForm('赠送套餐', [{ name: 'plan', label: '套餐', type: 'select', options: plans.map((p) => [p.code, p.name]) }]);
     if (v) await act(() => post(`/admin/accounts/${uid}/grant`, { plan_code: v.plan }));
@@ -298,7 +299,8 @@ const orderActions = {
     const o = orderRows.find((x) => x.order_no === no);
     const v = await openForm('登记退款', [
       { name: 'ref', label: '外部流水号（不可重复）' },
-      { name: 'amount', label: `已退金额（${o.currency}）`, type: 'number', value: ((o.amount_cents - o.refunded_cents) / 100).toFixed(2) },
+      // 待处理单的实收可能不等于标价：不预填，按实际退款额填（账本只追加，填错改不回）
+      { name: 'amount', label: `已退金额（${o.currency}）`, type: 'number', value: o.status === 'review' ? '' : ((o.amount_cents - o.refunded_cents) / 100).toFixed(2) },
     ], '只记账并按比例缩短套餐，不会转钱：请先在渠道或银行完成退款。');
     if (v) await act(() => post(`/admin/orders/${no}/record-refund`, { external_ref: v.ref, amount_cents: toCents(v.amount) }));
   },

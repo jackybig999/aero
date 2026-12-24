@@ -50,7 +50,9 @@ case "\$1" in
   is-active) if [[ -n "\${FAKE_UNSTABLE:-}" && -f $T/restarted ]]; then echo failed; exit 3; fi
              if [[ -f $T/active ]]; then echo active; exit 0; fi
              echo \${FAKE_STATE:-inactive}; exit 3 ;;
-  start|restart) touch $T/restarted $T/active ;;
+  start|restart) touch $T/restarted $T/active
+    # 模拟新版本启动时改写节点清单
+    if [[ -n "\${FAKE_UNSTABLE:-}" && -f $R/var/aero_endpoints.json ]] && ! grep -q OLDBIN $R/bin/aero-mid; then echo '{"v":"new"}' > $R/var/aero_endpoints.json; fi ;;
   stop) rm -f $T/active ;;
   *) exit 0 ;;
 esac
@@ -152,6 +154,7 @@ echo "== 场景 5：升级后新版本不稳定 → 还原旧程序"
 new_root; run_install >/dev/null
 make_db "$R/var"; touch "$T/active"; rm -f "$T/restarted"
 echo OLDBIN > "$R/bin/aero-mid"; chmod +x "$R/bin/aero-mid"; echo OLDUNIT > "$R/unit/aero-mid.service"
+echo '{"v":"old"}' > "$R/var/aero_endpoints.json"
 export FAKE_UNSTABLE=1
 rc=$(run_install)
 unset FAKE_UNSTABLE
@@ -159,6 +162,7 @@ check "退出码非 0" test "$rc" != 0
 check "旧程序已还原" grep -q OLDBIN "$R/bin/aero-mid"
 check "旧服务单元已还原" grep -q OLDUNIT "$R/unit/aero-mid.service"
 check "升级前的备份仍在" bash -c "ls '$R'/bk/*/aero.db"
+check "节点清单放回升级前的版本" grep -q old "$R/var/aero_endpoints.json"
 
 echo "== 场景 5b：新版本 active 但 HTTPS 自检不过 → 还原"
 new_root; run_install >/dev/null

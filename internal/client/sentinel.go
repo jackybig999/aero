@@ -52,6 +52,7 @@ type nodeSentinel struct {
 	primaryProbed time.Time
 	switchedBack  time.Time
 	primaryOK     int
+	primaryHost   string // primaryOK 数的是哪个主节点
 }
 
 const (
@@ -503,6 +504,30 @@ func (s *nodeSentinel) probeServer(ctx context.Context, sub *Applied, srv Server
 	return targetAddr, true
 }
 
+// returnToPrimary 用在启动时（还没有流量可断）：停在备用节点上且主节点拨得通就直接回主节点。
+func (s *nodeSentinel) returnToPrimary(ctx context.Context) bool {
+	s.failoverMu.Lock()
+	defer s.failoverMu.Unlock()
+
+	s.engine.mu.RLock()
+	sub, gen := s.engine.appliedSub, s.engine.nodeGen
+	var primary ServerConfig
+	var ech []byte
+	onStandby := false
+	if sub != nil && sub.Failover && len(sub.Servers) > 1 {
+		primary = sub.Servers[0]
+		ech = echForAddr(sub.ECHConfigs, primary.Address)
+		onStandby = echOverrideKey(s.engine.activeAddr) != echOverrideKey(primary.Address)
+	}
+	s.engine.mu.RUnlock()
+
+	if !onStandby || s.engine.nodeUnavailable(primary.Address) {
+		return false
+	}
+	target, ok := s.probeServer(ctx, sub, primary, ech)
+	return ok && s.engine.switchActiveNodeIfCurrent(target, sub, gen) == nil
+}
+
 // failbackMaxFactor 是拨主节点的间隔相对基础间隔的上限（默认 1 分钟 → 16 分钟）。
 const failbackMaxFactor = 16
 
@@ -524,6 +549,10 @@ func (s *nodeSentinel) failback(ctx context.Context) {
 	}
 	s.engine.mu.RUnlock()
 
+	if host := echOverrideKey(primary.Address); host != s.primaryHost { // 订阅换了主节点：连通次数与间隔重新数
+		s.primaryHost, s.primaryOK, s.primaryProbed = host, 0, time.Time{}
+		s.failbackWait = s.failbackEvery
+	}
 	maxWait := s.failbackEvery * failbackMaxFactor
 	if !onStandby || s.engine.nodeUnavailable(primary.Address) {
 		s.primaryOK, s.primaryProbed = 0, time.Time{}

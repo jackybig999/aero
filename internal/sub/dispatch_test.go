@@ -45,7 +45,7 @@ func newDFX(t *testing.T, ids ...uint64) *dfx {
 	for _, id := range ids {
 		f.addNode(id)
 	}
-	issuer := &TokenIssuer{kid: "sub-test", priv: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), now: time.Now}
+	issuer := &TokenIssuer{kid: "sub-test", priv: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))}
 	f.dir = t.TempDir()
 	f.src = DispatchSource{
 		Account: func(_ context.Context, uid string) (DispatchAccount, error) { return f.accts[uid], nil },

@@ -25,7 +25,7 @@ func vpsStatus(t *testing.T, m *HealthMonitor, id uint64) string {
 
 func assignEndpoints(t *testing.T, ids ...uint64) *EndpointStore {
 	t.Helper()
-	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"), testBox(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -183,7 +183,7 @@ func newInstallHarness(t *testing.T, run func(cmd, stdin string) (string, int)) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	eps, err := NewEndpointStore(filepath.Join(dir, "eps.json"))
+	eps, err := NewEndpointStore(filepath.Join(dir, "eps.json"), testBox(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -68,7 +68,7 @@ func TestR3_RefreshEndpoint_KeepsResponseErrorOverUnreachable(t *testing.T) {
 		return inner(ctx, network, addr, timeout)
 	}
 	ep.VPSID = 31
-	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"), testBox(t))
 	_ = eps.Upsert(ep)
 	_, err := (&VPSService{eps: eps}).RefreshEndpoint(context.Background(), ep.VPSID)
 	if err == nil || !strings.Contains(err.Error(), "http 500") {
@@ -108,7 +108,7 @@ func TestR3_Install_RejectsOutOfRangePort(t *testing.T) {
 func TestR3_Diagnose_ReportsAdminKeyRegistration(t *testing.T) {
 	store := NewMemoryVPSStore()
 	h, _ := store.Create(CreateVPSParams{Name: "r3n", IP: "198.51.100.8", Domain: "example.com"})
-	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"), testBox(t))
 	svc := NewVPSService(store, nil, eps)
 	InvalidateDiagCache(h.ID)
 	d, err := svc.Diagnose(context.Background(), h.ID)

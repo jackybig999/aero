@@ -176,3 +176,11 @@ func TestRollbackFailedModeSwitch(t *testing.T) {
 		}
 	}
 }
+
+// TestWithoutURLs：导入失败的错误文本回给界面前不带订阅地址。
+func TestWithoutURLs(t *testing.T) {
+	got := withoutURLs(`Get "https://n1.example.com:2083/sub/alice123456": dial tcp: timeout`)
+	if want := `Get "<订阅地址>": dial tcp: timeout`; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

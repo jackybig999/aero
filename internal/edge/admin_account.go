@@ -126,7 +126,7 @@ func randomFromAlphabet(alphabet string, length int) (string, error) {
 
 func hashEdgePassword(password string) string {
 	salt := make([]byte, 16)
-	_, _ = rand.Read(salt) // Go 1.24 起 crypto/rand.Read 不会返回错误（失败时进程终止），与 internal/sub/password.go 一致
+	_, _ = rand.Read(salt) // Go 1.24 起 crypto/rand.Read 不会返回错误（失败时进程终止），与 internal/pay 的账号口令同参数
 	key := argon2.IDKey([]byte(password), salt, 2, edgeArgonMemKiB, 1, 32)
 	enc := base64.RawStdEncoding
 	return "argon2id$" + edgeArgonParams + "$" + enc.EncodeToString(salt) + "$" + enc.EncodeToString(key)

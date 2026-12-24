@@ -319,6 +319,41 @@ func TestStartPicksReachableNode(t *testing.T) {
 	}
 }
 
+// 停在备用上重新启动：主节点已恢复就直接回主节点，不等哨兵。
+func TestStartReturnsToPrimary(t *testing.T) {
+	eng, sentinel, down := foEngine(t)
+	down[foIP1] = true
+	if !sentinel.failover(context.Background()) || foActive(eng) != "n2.example.com" {
+		t.Fatalf("应切到备用: %s", foActive(eng))
+	}
+	down[foIP1] = false
+	eng.RequestStart()
+	eng.lifecycleMu.Lock()
+	eng.pickReachableNode(context.Background())
+	eng.lifecycleMu.Unlock()
+	eng.BeginStop()
+	if foActive(eng) != "n1.example.com" {
+		t.Fatalf("启动时应回主节点: %s", foActive(eng))
+	}
+}
+
+// 主节点域名解析不出来时，导入订阅直接用备用节点，不能整体失败。
+func TestApplyUsesStandbyWhenPrimaryUnresolvable(t *testing.T) {
+	eng, _, _ := foEngine(t)
+	sub, err := ParseSubscriptionBytes([]byte(foDoc(true, "gone.example.com", "n2.example.com")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := ApplySubscription(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.resolveNodeIPs(applied)
+	if err := eng.Apply(applied); err != nil || foActive(eng) != "n2.example.com" {
+		t.Fatalf("err=%v active=%s", err, foActive(eng))
+	}
+}
+
 // 显示已付到期日；能否使用仍按服务期限。
 func TestPaidUntilIsDisplayed(t *testing.T) {
 	s := &Subscription{ExpireAt: 4102444800, PaidUntil: 4102185600, Servers: []ServerConfig{{Address: "n1.example.com:443", Token: "t"}}}

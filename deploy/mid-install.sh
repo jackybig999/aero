@@ -13,7 +13,7 @@
 # setup 默认改用 8443 并提示“仅用于测试”；中台独占一台机器时用 443。
 #
 # 用法：bash mid-install.sh                   # 只安装，之后手工 aero-midctl setup
-#       AERO_VERSION=2.3.0 bash mid-install.sh
+#       AERO_VERSION=3.0.0 bash mid-install.sh
 #       一条命令装好并启动（域名须已解析到本机；没有证书时用 --email 让 acme.sh 签发，需 80 端口空闲）：
 #         curl -fsSL https://github.com/jackybig999/aero/releases/latest/download/mid-install.sh \
 #           | bash -s -- --domain mid.example.com --email you@example.com
@@ -22,7 +22,7 @@
 set -euo pipefail
 
 REPO="jackybig999/aero"
-VERSION="2.3.0"
+VERSION="3.0.0"
 VERSION="${AERO_VERSION:-$VERSION}"
 BIN=/usr/local/bin/aero-mid
 CLI=/usr/local/bin/aero-midctl
@@ -66,8 +66,16 @@ PREV_SAVED=0
 INSTALL_DONE=0
 WAS_ACTIVE=0
 STOPPED=0   # 1=本脚本为备份停了服务：失败退出时要拉起
+BK=""       # 升级前备份目录
+NODES_BAK="" # 非空=新版本启动过，还原时须放回这份节点清单
 restore_prev() {
   [[ $PREV_SAVED -eq 1 ]] || return 0
+  # 新版本启动时会把节点管理密钥改写成密文，旧版本读不了：停掉它，放回升级前的清单
+  if [[ -n "$NODES_BAK" ]]; then
+    systemctl stop aero-mid >/dev/null 2>&1 || true
+    install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$NODES_BAK" "$DATA/aero_endpoints.json" \
+      || echo "警告: 没能放回节点清单，请手工复制 $NODES_BAK 到 $DATA/" >&2
+  fi
   local f
   for f in "$BIN" "$CLI" "${UNITS[@]/#/$UNITDIR/}"; do
     if [[ -f "$f.prev" ]]; then mv -f "$f.prev" "$f"; fi
@@ -269,6 +277,7 @@ if [[ $UPGRADE -eq 1 ]]; then
     [[ -z "$mdomain" ]] && return 0
     curl -fsS --connect-timeout 3 -m 5 --resolve "$mdomain:${mport:-443}:127.0.0.1" "https://$mdomain:${mport:-443}/health" >/dev/null 2>&1
   }
+  if [[ -n "$BK" && -f "$BK/aero_endpoints.json" ]]; then NODES_BAK="$BK/aero_endpoints.json"; fi
   if systemctl restart aero-mid 2>/dev/null; then
     for _ in $(seq 1 15); do
       sleep 1
@@ -296,8 +305,9 @@ else
 MID_HOST=0.0.0.0
 MID_PORT=443
 MID_ARGS=
-# 取消注释并填入 32 位以上随机串，可固定SSH 凭据的主密钥（不写则自动生成 ${DATA}/cred.key）。
-# 正式环境建议设置，并把它和数据库备份分开保管：备份泄漏不应连带密钥。
+# 取消注释并填入 32 位以上随机串，可固定 SSH 凭据与节点管理密钥的主密钥（不写则自动生成 ${DATA}/cred.key）。
+# 只能在首次启动前设置；已经登记过节点后新增或更换它，原有密文解不开，中台拒绝启动。
+# 设置后与数据库备份分开保管：备份泄漏不应连带密钥。
 #SSH_CRED_KEY=
 ENV
   chown root:root "$ETC/mid.env"; chmod 0600 "$ETC/mid.env"   # systemd 以 root 读取 EnvironmentFile，服务用户不需要读它

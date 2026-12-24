@@ -151,7 +151,21 @@ func (v *Service) SetDisabled(ctx context.Context, actor, uid string, disabled b
 
 // CloseAccount 注销并匿名化：保留 uid、订单与账本。授权未取消完或有待核对订单时拒绝。
 func (v *Service) CloseAccount(ctx context.Context, actor, uid string) error {
-	if err := v.tx(ctx, func(tx *sql.Tx) error { return notAdmin(ctx, tx, uid) }); err != nil {
+	// 先查能不能注销：有待处理的单就别把自动续费停了
+	if err := v.tx(ctx, func(tx *sql.Tx) error {
+		if err := notAdmin(ctx, tx, uid); err != nil {
+			return err
+		}
+		var open int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM orders WHERE uid=? AND status IN ('review','disputed')", uid).Scan(&open); err != nil {
+			return err
+		}
+		if open > 0 {
+			return fmt.Errorf("%w: unfinished agreements or orders", ErrConflict)
+		}
+		return nil
+	}); err != nil {
 		return fmt.Errorf("close account: %w", err)
 	}
 	if err := v.CancelAutoRenew(ctx, uid); err != nil {

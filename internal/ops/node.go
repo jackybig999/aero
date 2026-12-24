@@ -151,7 +151,7 @@ type Credentials struct {
 	Domain      string `json:"domain,omitempty"`
 }
 
-// SecretBox 用 AES-256-GCM 加密落盘的敏感字段（SSH 口令、支付密钥）。
+// SecretBox 用 AES-256-GCM 加密落盘的敏感字段（SSH 口令、节点管理密钥）。
 type SecretBox struct {
 	gcm cipher.AEAD
 }
@@ -908,7 +908,9 @@ type EndpointInfo struct {
 	IP       string `json:"ip,omitempty"`
 	Port     int    `json:"port"`
 	AdminKey string `json:"admin_key"`
-	HasAdmin bool   `json:"has_admin"`
+	// AdminKeyEnc 只用于落盘：AdminKey 经 SecretBox 加密后的密文；内存里恒为空。
+	AdminKeyEnc string `json:"admin_key_enc,omitempty"`
+	HasAdmin    bool   `json:"has_admin"`
 	// FeedKeyHash 是节点 C4 feed_key 的 SHA-256（hex）；明文只在安装时写入节点，中台不保存（ADR-0022）。
 	FeedKeyHash string    `json:"feed_key_sha256,omitempty"`
 	Installed   bool      `json:"installed"`
@@ -949,6 +951,7 @@ func (ep EndpointInfo) public() EndpointInfo {
 type EndpointStore struct {
 	mu        sync.RWMutex
 	path      string
+	box       *SecretBox // 加解密节点管理密钥
 	items     map[uint64]EndpointInfo
 	relocated map[uint64]time.Time // 上次按端口表找节点的时刻（edge_relocate.go）
 }
@@ -957,12 +960,13 @@ type endpointSnapshot struct {
 	Items []EndpointInfo `json:"items"`
 }
 
-func NewEndpointStore(path string) (*EndpointStore, error) {
+func NewEndpointStore(path string, box *SecretBox) (*EndpointStore, error) {
 	if path == "" {
 		path = filepath.Join("data", "aero_endpoints.json")
 	}
 	es := &EndpointStore{
 		path:  path,
+		box:   box,
 		items: make(map[uint64]EndpointInfo),
 	}
 	// 文件不存在才当作空表；读不了或 JSON 损坏必须让启动失败——管理密钥只存在这里，
@@ -984,8 +988,21 @@ func (s *EndpointStore) load() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	plaintext := false
 	for _, it := range snap.Items {
+		if it.AdminKeyEnc != "" {
+			key, err := s.box.Decrypt(it.AdminKeyEnc)
+			if err != nil { // 主密钥不对：让启动失败，不能把密文当“没有密钥”覆盖掉
+				return fmt.Errorf("decrypt admin key of vps %d (wrong cred.key or SSH_CRED_KEY?): %w", it.VPSID, err)
+			}
+			it.AdminKey, it.AdminKeyEnc = key, ""
+		} else if it.AdminKey != "" {
+			plaintext = true
+		}
 		s.items[it.VPSID] = it
+	}
+	if plaintext { // 旧版本落的是明文：立即改写为密文
+		return s.persistLocked()
 	}
 	return nil
 }
@@ -993,6 +1010,11 @@ func (s *EndpointStore) load() error {
 func (s *EndpointStore) persistLocked() error {
 	snap := endpointSnapshot{Items: make([]EndpointInfo, 0, len(s.items))}
 	for _, it := range s.items {
+		enc, err := s.box.Encrypt(it.AdminKey)
+		if err != nil {
+			return fmt.Errorf("encrypt admin key of vps %d: %w", it.VPSID, err)
+		}
+		it.AdminKey, it.AdminKeyEnc = "", enc
 		snap.Items = append(snap.Items, it)
 	}
 	b, err := json.MarshalIndent(snap, "", "  ")

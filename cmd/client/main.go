@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +30,12 @@ import (
 
 	"github.com/aero-protocol/aero/internal/client"
 )
+
+// urlInText 匹配错误文本里的网址。
+var urlInText = regexp.MustCompile(`https?://[^\s"']+`)
+
+// withoutURLs 去掉文本里的网址：net/http 的错误带完整订阅地址（路径里含订阅标识），不能回给界面。
+func withoutURLs(s string) string { return urlInText.ReplaceAllString(s, "<订阅地址>") }
 
 var (
 	connectLimiter = rate.NewLimiter(rate.Every(100*time.Millisecond), 10) // 10 burst, 10 RPS on localhost
@@ -250,7 +257,7 @@ func main() {
 		applied, err := eng.LoadAndApplySubscription(req.Sub)
 		if err != nil {
 			log.Printf("[API] import failed after %v", time.Since(tImport).Round(time.Millisecond))
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "error", "error": err.Error()})
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "error", "error": withoutURLs(err.Error())})
 			return
 		}
 		log.Printf("[API] import ok in %v (nodes=%d)", time.Since(tImport).Round(time.Millisecond), len(applied.Servers))
