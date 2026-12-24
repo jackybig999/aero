@@ -30,6 +30,9 @@ import (
 
 const dispatchSchemaVersion = 1
 
+// ErrInvalidNodes：指定的节点不存在、重复或过多。
+var ErrInvalidNodes = errors.New("sub: invalid node list")
+
 const dispatchSchema = `
 CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) STRICT;
 CREATE TABLE nodes (                -- 只存游标；节点的域名与密钥以装配方给的清单为准
@@ -220,11 +223,11 @@ func (d *Dispatcher) SetNodes(ctx context.Context, uid string, primary uint64, s
 	want := append([]uint64{primary}, standby...)
 	for i, id := range want {
 		if _, ok := nodes[id]; !ok || slices.Contains(want[:i], id) {
-			return fmt.Errorf("set nodes: unknown or repeated node %d", id)
+			return fmt.Errorf("%w: unknown or repeated node %d", ErrInvalidNodes, id)
 		}
 	}
 	if len(want) >= dispatchHostsMax {
-		return errors.New("set nodes: too many nodes")
+		return fmt.Errorf("%w: too many nodes", ErrInvalidNodes)
 	}
 	d.pub.Lock()
 	err := d.tx(ctx, func(tx *sql.Tx) error {
@@ -247,6 +250,124 @@ func (d *Dispatcher) SetNodes(ctx context.Context, uid string, primary uint64, s
 		return fmt.Errorf("set nodes: %w", err)
 	}
 	return d.publish(ctx, uid)
+}
+
+// AccountLink 是账户当前的订阅链接与节点分配。
+type AccountLink struct {
+	URL     string // 主订阅链接；账户没有可用订阅时为空
+	Primary uint64 // 0 = 未分配
+	Standby []uint64
+}
+
+// Link 查账户的订阅链接与节点。备用节点的链接不给出：备用只用于主链接取不到时刷新（ADR-0035）。
+func (d *Dispatcher) Link(ctx context.Context, uid string) (AccountLink, error) {
+	var link AccountLink
+	nodes := d.nodes()
+	err := d.tx(ctx, func(tx *sql.Tx) error {
+		roles, err := rolesOf(ctx, tx, uid)
+		if err != nil {
+			return err
+		}
+		for _, id := range sortedIDs(roles) {
+			switch roles[id] {
+			case rolePrimary:
+				link.Primary = id
+			case roleStandby:
+				link.Standby = append(link.Standby, id)
+			}
+		}
+		node, ok := nodes[link.Primary]
+		if !ok {
+			return nil
+		}
+		old, err := entriesOf(ctx, tx, uid)
+		if err != nil {
+			return err
+		}
+		if e, ok := old[link.Primary]; ok && e.entry.State == accountActive {
+			link.URL = "https://" + node.Domain + "/sub/" + e.entry.Slug
+		}
+		return nil
+	})
+	if err != nil {
+		return AccountLink{}, fmt.Errorf("account link: %w", err)
+	}
+	return link, nil
+}
+
+// retiredKeep 是每个账户保留的旧 token 哈希个数（契约上限 64）。
+const retiredKeep = 16
+
+// ResetLink 换掉账户的订阅码与连接 token：旧链接取不到订阅，旧 token 不能再建连接。
+func (d *Dispatcher) ResetLink(ctx context.Context, uid string) error {
+	d.pub.Lock()
+	err := d.tx(ctx, func(tx *sql.Tx) error {
+		var token string
+		err := tx.QueryRowContext(ctx, "DELETE FROM creds WHERE uid=? RETURNING token", uid).Scan(&token)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return d.retire(ctx, tx, uid, sha256Hex(token))
+	})
+	d.pub.Unlock()
+	if err != nil {
+		return fmt.Errorf("reset link: %w", err)
+	}
+	d.wake()
+	return d.publish(ctx, uid)
+}
+
+// retire 让节点继续认得旧 token 并按“已吊销”拒绝：直接丢掉哈希，它就成了未知 token，还拿旧订阅的
+// 设备会把自己的来源 IP 打进失败封禁（api/sub-revocation.yaml）。旧哈希不能留在有效条目里，
+// 所以另放在一条停用的占位条目上（uid 由账户 uid 派生，只含哈希，注销后保留也无个人信息）。
+func (d *Dispatcher) retire(ctx context.Context, tx *sql.Tx, uid, hash string) error {
+	old, err := entriesOf(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	ghost := sha256Hex("retired:" + uid)[:32]
+	ghosts, err := entriesOf(ctx, tx, ghost)
+	if err != nil {
+		return err
+	}
+	for id := range old {
+		hashes := append(slices.Clip(ghosts[id].entry.TokenSHA256), hash)
+		hashes = hashes[max(0, len(hashes)-retiredKeep):]
+		b, err := json.Marshal(feedEntry{UID: ghost, State: accountDisabled, ExpireAt: 1,
+			Quota: feedQuota{LimitBytes: -1}, TokenSHA256: hashes})
+		if err != nil {
+			return err
+		}
+		if err := d.put(ctx, tx, id, ghost, string(b)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// put 写一条节点条目并推进该节点的 rev。
+func (d *Dispatcher) put(ctx context.Context, tx *sql.Tx, node uint64, uid, body string) error {
+	if err := d.ensureNode(ctx, tx, node); err != nil {
+		return err
+	}
+	var rev int64
+	if err := tx.QueryRowContext(ctx, "UPDATE nodes SET rev=rev+1 WHERE node_id=? RETURNING rev", node).Scan(&rev); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO node_entries(node_id,uid,rev,body) VALUES(?,?,?,?)
+		 ON CONFLICT(node_id,uid) DO UPDATE SET rev=excluded.rev, body=excluded.body`, node, uid, rev, body)
+	return err
+}
+
+// wake 唤醒挂起的长轮询。
+func (d *Dispatcher) wake() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	close(d.changed)
+	d.changed = make(chan struct{})
 }
 
 func assign(ctx context.Context, tx *sql.Tx, uid string, node uint64, role string) error {
@@ -309,16 +430,7 @@ func (d *Dispatcher) publish(ctx context.Context, uid string) error {
 			if o, ok := old[id]; ok && o.raw == body {
 				continue
 			}
-			if err := d.ensureNode(ctx, tx, id); err != nil {
-				return err
-			}
-			var rev int64
-			if err := tx.QueryRowContext(ctx, "UPDATE nodes SET rev=rev+1 WHERE node_id=? RETURNING rev", id).Scan(&rev); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO node_entries(node_id,uid,rev,body) VALUES(?,?,?,?)
-				 ON CONFLICT(node_id,uid) DO UPDATE SET rev=excluded.rev, body=excluded.body`, id, uid, rev, body); err != nil {
+			if err := d.put(ctx, tx, id, uid, body); err != nil {
 				return err
 			}
 			wrote = true
@@ -326,10 +438,7 @@ func (d *Dispatcher) publish(ctx context.Context, uid string) error {
 		return nil
 	})
 	if err == nil && wrote {
-		d.mu.Lock()
-		close(d.changed)
-		d.changed = make(chan struct{})
-		d.mu.Unlock()
+		d.wake()
 	}
 	return err
 }

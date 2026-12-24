@@ -107,6 +107,14 @@ func (s *Store) SavePlan(ctx context.Context, actor string, p Plan) error {
 	})
 }
 
+// Audit 记一条管理员操作；操作本身不改账务库时用（如换节点、重置链接）。
+func (s *Store) Audit(ctx context.Context, actor, action, target string) error {
+	if actor == "" {
+		return fmt.Errorf("%w: actor", ErrInvalid)
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error { return s.audit(ctx, tx, actor, action, target) })
+}
+
 func (s *Store) audit(ctx context.Context, tx *sql.Tx, actor, action, target string) error {
 	_, err := tx.ExecContext(ctx, "INSERT INTO audit_log(actor,action,target,at) VALUES(?,?,?,?)",
 		actor, action, target, s.now().Unix())

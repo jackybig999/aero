@@ -15,9 +15,15 @@ import (
 // maintainEvery 是账务定时任务与下发核对的间隔。
 const maintainEvery = time.Minute
 
+// accounts 是装配好的账务与下发；close 停掉定时任务并关库。
+type accounts struct {
+	service  *pay.Service
+	dispatch *sub.Dispatcher
+	close    func()
+}
+
 // startAccounts 装配账务（pay）与按节点下发（sub）：账务的权益变化即时发布，另定时核对补漏。
-// 返回的函数停掉定时任务并关库。
-func startAccounts(ctx context.Context, dataDir string, issuer *sub.TokenIssuer, nodes func() []sub.DispatchNode) (func(), error) {
+func startAccounts(ctx context.Context, dataDir string, issuer *sub.TokenIssuer, nodes func() []sub.DispatchNode) (*accounts, error) {
 	store, err := pay.Open(ctx, dataDir)
 	if err != nil {
 		return nil, err
@@ -66,11 +72,11 @@ func startAccounts(ctx context.Context, dataDir string, issuer *sub.TokenIssuer,
 			}
 		}
 	}()
-	return func() {
+	return &accounts{service: service, dispatch: dispatcher, close: func() {
 		cancel()
 		<-done
 		closeAll()
-	}, nil
+	}}, nil
 }
 
 // dispatchAccount 把账务的权益换成下发需要的账户事实。

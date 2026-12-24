@@ -499,3 +499,50 @@ func TestDispatchLongPoll(t *testing.T) {
 	}
 	f.d.Stop()
 }
+
+func TestAccountLinkAndReset(t *testing.T) {
+	ctx := context.Background()
+	f := newDFX(t, 1, 2)
+	f.paid(ua, "alice")
+	f.publish(ua)
+	link, err := f.d.Link(ctx, ua)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.Primary != 1 || !slices.Equal(link.Standby, []uint64{2}) ||
+		!regexp.MustCompile(`^https://n1\.example\.com/sub/alice[a-z2-7]{6}$`).MatchString(link.URL) {
+		t.Fatalf("link = %+v", link)
+	}
+	f.pollAll()
+	before := f.table[1][ua]
+	if err := f.d.ResetLink(ctx, ua); err != nil {
+		t.Fatal(err)
+	}
+	f.pollAll()
+	after := f.table[1][ua]
+	if after.Slug == before.Slug || after.Token == before.Token || slices.Equal(after.TokenSHA256, before.TokenSHA256) {
+		t.Fatalf("credentials not rotated: %+v %+v", before, after)
+	}
+	if got, err := f.d.Link(ctx, ua); err != nil || got.URL != "https://n1.example.com/sub/"+after.Slug {
+		t.Fatalf("link after reset = %+v, %v", got, err)
+	}
+	// 旧 token 节点仍认得，只是停用：按“已吊销”拒绝，不算失败尝试。
+	ghost := sha256Hex("retired:" + ua)[:32]
+	for _, node := range []uint64{1, 2} {
+		got, ok := f.table[node][ghost]
+		if !ok || got.State != accountDisabled || !slices.Equal(got.TokenSHA256, before.TokenSHA256) {
+			t.Fatalf("node %d retired = %+v", node, got)
+		}
+	}
+	// 停用账户没有可用链接。
+	a := f.accts[ua]
+	a.Disabled = true
+	f.accts[ua] = a
+	f.publish(ua)
+	if got, err := f.d.Link(ctx, ua); err != nil || got.URL != "" {
+		t.Fatalf("disabled link = %+v, %v", got, err)
+	}
+	if got, err := f.d.Link(ctx, ub); err != nil || got.URL != "" || got.Primary != 0 {
+		t.Fatalf("unknown account = %+v, %v", got, err)
+	}
+}

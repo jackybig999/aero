@@ -18,10 +18,11 @@ import (
 // keyFile 与 pay.db 同目录；丢了它，邮箱、电话、渠道密钥都解不开，备份必须带上。
 const keyFile = "pay.key"
 
-// keys 由主密钥派生：seal 用于字段加密，index 用于唯一性查询指纹，两者分开。
+// keys 由主密钥派生：seal 用于字段加密，index 用于唯一性查询指纹，session 用于签会话令牌，三者分开。
 type keys struct {
-	seal  cipher.AEAD
-	index []byte
+	seal    cipher.AEAD
+	index   []byte
+	session []byte
 }
 
 // create 为 false 时密钥文件必须已经存在。
@@ -38,7 +39,7 @@ func loadKeys(path string, create bool) (keys, error) {
 	if err != nil {
 		return keys{}, err
 	}
-	return keys{seal: seal, index: derive(master, "index")}, nil
+	return keys{seal: seal, index: derive(master, "index"), session: derive(master, "session")}, nil
 }
 
 func derive(master []byte, label string) []byte {

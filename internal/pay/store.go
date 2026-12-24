@@ -19,7 +19,7 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 // 调用方按这些错误分类响应；细节用 %w 附加。
 var (
@@ -27,6 +27,8 @@ var (
 	ErrConflict = errors.New("pay: already exists")
 	ErrNotFound = errors.New("pay: not found")
 	ErrAuth     = errors.New("pay: authentication failed")
+	// ErrCancelPending：自动续费已在本地停止，渠道侧取消失败、稍后重试。
+	ErrCancelPending = errors.New("pay: auto renewal not yet cancelled at the payment channel")
 )
 
 // Store 是 pay.db 的唯一写入者。单连接：写事务天然串行，事务内“先查再写”不会被插队。
@@ -80,6 +82,15 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		switch v {
 		case schemaVersion:
+			return s.checkKey(ctx, tx)
+		case 1:
+			if _, err := tx.ExecContext(ctx,
+				"ALTER TABLE users ADD COLUMN admin INTEGER NOT NULL DEFAULT 0 CHECK (admin IN (0,1))"); err != nil {
+				return fmt.Errorf("migrate schema to 2: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+				return err
+			}
 			return s.checkKey(ctx, tx)
 		case 0:
 			if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {

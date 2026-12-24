@@ -78,6 +78,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.v = v
 	v.channels["mock"] = f.m
+	v.reconciled = f.clock.Add(10000 * day) // 模拟渠道的流水默认为空，定时对账另有专门用例
 	f.ok(err)
 	_, err = s.db.ExecContext(ctx, "INSERT INTO channels(channel,secrets_enc,enabled) VALUES('mock',x'00',1)")
 	f.ok(err)
@@ -890,4 +891,22 @@ func TestSameTierRenewalAddsAtOnce(t *testing.T) {
 		}
 		f.clock = addMonths(f.clock, 1)
 	}
+}
+
+func TestPeriodicReconcile(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	o := f.buy(false)
+	f.callback(f.paid(o, "pay-1", ""))
+	f.v.reconciled = time.Time{}
+	if err := f.v.Maintain(ctx); err == nil {
+		t.Fatal("账本有而渠道流水没有，应报出")
+	}
+	f.want("SELECT COUNT(*) FROM recon_items WHERE result='missing_gateway'", 1)
+	// 一天内不重复核对。
+	f.ok(f.v.Maintain(ctx))
+	f.m.statement = []Event{f.paid(o, "pay-1", "")}
+	f.clock = f.clock.Add(reconcileEvery)
+	f.ok(f.v.Maintain(ctx))
+	f.want("SELECT COUNT(*) FROM recon_items WHERE result='matched'", 1)
 }

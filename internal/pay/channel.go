@@ -1,7 +1,10 @@
 package pay
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"time"
@@ -99,18 +102,53 @@ type Lister interface {
 	Transactions(ctx context.Context, from, to time.Time) ([]Event, error)
 }
 
-// factories 用加密存库的渠道配置构造渠道。
-var factories = map[string]func(config []byte) (Channel, error){
-	manualName: func([]byte) (Channel, error) { return manual{}, nil },
+// Factory 用加密存库的渠道配置构造渠道。
+type Factory func(config []byte) (Channel, error)
+
+// factories 是随程序发布的渠道。接入正式渠道：加一个实现文件，在这里加一行。
+var factories = map[string]Factory{
+	manualName: newManual,
 }
 
-const manualName = "manual"
+const (
+	manualName      = "manual"
+	maxInstructions = 2000
+)
 
 // manual 是兜底渠道：用户线下付款，管理员核对后确认（Service.ConfirmManual）。
-type manual struct{}
+type manual struct{ instructions string }
+
+// manualConfig 是人工渠道的配置：给付款人看的收款方式说明。
+type manualConfig struct {
+	Instructions string `json:"instructions"`
+}
+
+func newManual(config []byte) (Channel, error) {
+	var c manualConfig
+	if len(bytes.TrimSpace(config)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(config))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&c); err != nil {
+			return nil, fmt.Errorf("%w: manual config: %w", ErrInvalid, err)
+		}
+	}
+	if len(c.Instructions) > maxInstructions {
+		return nil, fmt.Errorf("%w: instructions too long", ErrInvalid)
+	}
+	return manual{instructions: c.Instructions}, nil
+}
 
 func (manual) Name() string { return manualName }
 
-func (manual) Checkout(_ context.Context, o Order) (Checkout, error) {
-	return Checkout{Ref: o.No, Info: "请按付款页说明付款，并在备注中填写订单号 " + o.No}, nil
+// lead 是付款说明里订单号之前的部分。
+func (m manual) lead() string {
+	text := m.instructions
+	if text == "" {
+		text = "请联系管理员付款"
+	}
+	return text + "\n付款时请备注订单号 "
+}
+
+func (m manual) Checkout(_ context.Context, o Order) (Checkout, error) {
+	return Checkout{Ref: o.No, Info: m.lead() + o.No}, nil
 }

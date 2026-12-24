@@ -13,6 +13,9 @@ const (
 	syncWindow       = 7 * day
 	payloadRetention = 180 * day
 	batchLimit       = 200
+	reconcileEvery   = day
+	reconcileWindow  = 3 * day
+	reconcileRetry   = time.Hour
 )
 
 type dueAgreement struct {
@@ -79,7 +82,15 @@ func (v *Service) CancelAutoRenew(ctx context.Context, uid string) error {
 		return err
 	}
 	v.notify(uid)
-	return v.cancelPending(ctx, "uid=?", uid)
+	return pendingErr(v.cancelPending(ctx, "uid=?", uid))
+}
+
+// pendingErr 标明“本地已生效，只是渠道侧的取消还要重试”。
+func pendingErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrCancelPending, err)
 }
 
 // ForceCanceled 用于渠道已失效、只能在渠道侧人工终止的授权。
@@ -92,6 +103,21 @@ func (v *Service) ForceCanceled(ctx context.Context, actor, uid string) error {
 	})
 }
 
+// notAdmin 拒绝停用、注销管理员账号：停掉就没有人能登录控制台恢复。
+func notAdmin(ctx context.Context, tx *sql.Tx, uid string) error {
+	var admin bool
+	err := tx.QueryRowContext(ctx, "SELECT admin FROM users WHERE uid=?", uid).Scan(&admin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if admin {
+		return fmt.Errorf("%w: administrator account", ErrConflict)
+	}
+	return nil
+}
+
 // SetDisabled 停用立即生效；自动续费同时取消（取消失败不阻塞停用）。
 func (v *Service) SetDisabled(ctx context.Context, actor, uid string, disabled bool) error {
 	status := "active"
@@ -99,6 +125,9 @@ func (v *Service) SetDisabled(ctx context.Context, actor, uid string, disabled b
 		status = "disabled"
 	}
 	err := v.tx(ctx, func(tx *sql.Tx) error {
+		if err := notAdmin(ctx, tx, uid); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, "UPDATE users SET status=? WHERE uid=? AND status<>'closed'", status, uid)
 		if err != nil {
 			return err
@@ -117,11 +146,14 @@ func (v *Service) SetDisabled(ctx context.Context, actor, uid string, disabled b
 		return fmt.Errorf("set disabled: %w", err)
 	}
 	v.notify(uid)
-	return v.cancelPending(ctx, "uid=?", uid)
+	return pendingErr(v.cancelPending(ctx, "uid=?", uid))
 }
 
 // CloseAccount 注销并匿名化：保留 uid、订单与账本。授权未取消完或有待核对订单时拒绝。
 func (v *Service) CloseAccount(ctx context.Context, actor, uid string) error {
+	if err := v.tx(ctx, func(tx *sql.Tx) error { return notAdmin(ctx, tx, uid) }); err != nil {
+		return fmt.Errorf("close account: %w", err)
+	}
 	if err := v.CancelAutoRenew(ctx, uid); err != nil {
 		return err
 	}
@@ -306,6 +338,37 @@ func (v *Service) refreshTerms(ctx context.Context) error {
 	return nil
 }
 
+// reconcileDue 每天对有流水接口的渠道核对一次最近几天；对不上的笔数作为错误报出。
+func (v *Service) reconcileDue(ctx context.Context) error {
+	now := v.now()
+	if now.Sub(v.reconciled) < reconcileEvery {
+		return nil
+	}
+	v.reconciled = now
+	v.mu.RLock()
+	var names []string
+	for name, c := range v.channels {
+		if _, ok := c.(Lister); ok {
+			names = append(names, name)
+		}
+	}
+	v.mu.RUnlock()
+	var failed error
+	for _, name := range names {
+		// 上界放宽一分钟：刚记的账和时钟略快的渠道也算在内。
+		counts, err := v.Reconcile(ctx, name, now.Add(-reconcileWindow), now.Add(time.Minute))
+		if err != nil {
+			v.reconciled = now.Add(reconcileRetry - reconcileEvery) // 调用失败：过一会儿再试，不等一天
+			failed = errors.Join(failed, err)
+			continue
+		}
+		if bad := counts["missing_local"] + counts["missing_gateway"] + counts["amount_mismatch"]; bad > 0 {
+			failed = errors.Join(failed, fmt.Errorf("reconcile %s: %d unmatched: %v", name, bad, counts))
+		}
+	}
+	return failed
+}
+
 // Maintain 执行一轮定时任务；由调用方按固定间隔调用，任一项失败不影响其他项。
 func (v *Service) Maintain(ctx context.Context) error {
 	errs := []error{
@@ -313,6 +376,7 @@ func (v *Service) Maintain(ctx context.Context) error {
 		v.syncPending(ctx),
 		v.chargeDue(ctx),
 		v.refreshTerms(ctx),
+		v.reconcileDue(ctx),
 	}
 	names, err := v.strings(ctx, "SELECT DISTINCT channel FROM payment_events WHERE status='received'")
 	errs = append(errs, err)

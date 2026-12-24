@@ -101,9 +101,15 @@ func (s *Store) Register(ctx context.Context, a NewAccount) (string, error) {
 
 // Authenticate 用用户名或邮箱加密码登录。账号不存在、已停用、密码错误一律返回 ErrAuth。
 func (s *Store) Authenticate(ctx context.Context, login, password string) (string, error) {
+	uid, _, err := s.authenticate(ctx, login, password)
+	return uid, err
+}
+
+// authenticate 另返回通过校验的那份密码哈希：会话须用它签名，期间密码被重置时令牌即失效。
+func (s *Store) authenticate(ctx context.Context, login, password string) (string, string, error) {
 	login = strings.ToLower(strings.TrimSpace(login))
 	if login == "" || len(login) > maxEmail || password == "" || len(password) > maxPassword {
-		return "", ErrAuth
+		return "", "", ErrAuth
 	}
 	query, arg := "SELECT uid,password_hash FROM users WHERE username=? AND status='active'", login
 	if strings.Contains(login, "@") {
@@ -114,21 +120,21 @@ func (s *Store) Authenticate(ctx context.Context, login, password string) (strin
 	if errors.Is(err, sql.ErrNoRows) {
 		// 账号不存在也做一次同样开销的计算，避免靠耗时探测用户名。
 		if _, err := s.hashPassword(ctx, password); err != nil {
-			return "", err
+			return "", "", err
 		}
-		return "", ErrAuth
+		return "", "", ErrAuth
 	}
 	if err != nil {
-		return "", fmt.Errorf("authenticate: %w", err)
+		return "", "", fmt.Errorf("authenticate: %w", err)
 	}
 	ok, err := s.checkPassword(ctx, hash, password)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !ok {
-		return "", ErrAuth
+		return "", "", ErrAuth
 	}
-	return uid, nil
+	return uid, hash, nil
 }
 
 func strongEnough(p string) bool {

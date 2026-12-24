@@ -10,6 +10,7 @@ CREATE TABLE users (                   -- 账号 + 当前权益，一户一行
   phone_enc BLOB, phone_idx TEXT UNIQUE,
   password_hash TEXT,
   status TEXT NOT NULL CHECK (status IN ('active','disabled','closed')),
+  admin INTEGER NOT NULL DEFAULT 0 CHECK (admin IN (0,1)),
   plan_code TEXT, expire_at INTEGER NOT NULL DEFAULT 0, period_start INTEGER NOT NULL DEFAULT 0,
   traffic_limit INTEGER NOT NULL DEFAULT -1 CHECK (traffic_limit=-1 OR traffic_limit>0),
   max_devices INTEGER NOT NULL DEFAULT 3 CHECK (max_devices>0),

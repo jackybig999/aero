@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -20,13 +22,17 @@ type Service struct {
 	*Store
 	publish func(uid string)
 
-	mu       sync.RWMutex
-	channels map[string]Channel
+	mu        sync.RWMutex
+	channels  map[string]Channel
+	factories map[string]Factory
+
+	reconciled time.Time // 上次定时对账；只有 Maintain 读写
 }
 
 // NewService 按库里的渠道配置构造渠道；人工确认渠道总在。配置了但没有实现的渠道报错。
 func NewService(ctx context.Context, store *Store, publish func(uid string)) (svc *Service, err error) {
-	svc = &Service{Store: store, publish: publish, channels: map[string]Channel{manualName: manual{}}}
+	svc = &Service{Store: store, publish: publish, channels: map[string]Channel{manualName: manual{}},
+		factories: maps.Clone(factories)}
 	rows, err := store.db.QueryContext(ctx, "SELECT channel,secrets_enc FROM channels")
 	if err != nil {
 		return nil, fmt.Errorf("load channels: %w", err)
@@ -50,7 +56,9 @@ func NewService(ctx context.Context, store *Store, publish func(uid string)) (sv
 }
 
 func (v *Service) build(name string, config []byte) error {
-	factory, ok := factories[name]
+	v.mu.RLock()
+	factory, ok := v.factories[name]
+	v.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("%w: channel %q has no implementation", ErrInvalid, name)
 	}
@@ -64,10 +72,65 @@ func (v *Service) build(name string, config []byte) error {
 	return nil
 }
 
+// AddChannel 在本实例上加一种渠道实现，之后由 SaveChannel 配置启用。
+// 随程序发布的渠道写在 factories 里；这个入口给测试里的模拟渠道用。
+func (v *Service) AddChannel(name string, factory Factory) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.factories[name] = factory
+}
+
+// ChannelInfo 是一个渠道对外可见的状态；配置里的密钥不回显。
+type ChannelInfo struct {
+	Name         string
+	Enabled      bool
+	AutoRenew    bool   // 支持自动扣款
+	Instructions string // 仅人工渠道：收款方式说明
+}
+
+// Channels 列出全部渠道实现及其启用状态。
+func (v *Service) Channels(ctx context.Context) ([]ChannelInfo, error) {
+	enabled, err := v.strings(ctx, "SELECT channel FROM channels WHERE enabled=1")
+	if err != nil {
+		return nil, fmt.Errorf("list channels: %w", err)
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	out := make([]ChannelInfo, 0, len(v.factories))
+	for _, name := range slices.Sorted(maps.Keys(v.factories)) {
+		info := ChannelInfo{Name: name, Enabled: slices.Contains(enabled, name)}
+		if c, ok := v.channels[name]; ok {
+			_, info.AutoRenew = c.(Canceler)
+			if m, ok := c.(manual); ok {
+				info.Instructions = m.instructions
+			}
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
 // SaveChannel 保存渠道配置（加密）并启停。停用只停止新下单。
+// config 为 nil 表示沿用已存的配置：密钥不回显，启停时不必重填。
 func (v *Service) SaveChannel(ctx context.Context, actor, name string, config []byte, enabled bool) error {
 	if actor == "" {
 		return fmt.Errorf("%w: actor", ErrInvalid)
+	}
+	if config == nil {
+		var sealed []byte
+		err := v.db.QueryRowContext(ctx, "SELECT secrets_enc FROM channels WHERE channel=?", name).Scan(&sealed)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			config = []byte("{}")
+		case err != nil:
+			return fmt.Errorf("save channel: %w", err)
+		default:
+			old, err := v.keys.decrypt(sealed, "channel:"+name)
+			if err != nil {
+				return err
+			}
+			config = []byte(old)
+		}
 	}
 	if err := v.build(name, config); err != nil {
 		return err
@@ -82,6 +145,16 @@ func (v *Service) SaveChannel(ctx context.Context, actor, name string, config []
 			 ON CONFLICT(channel) DO UPDATE SET secrets_enc=excluded.secrets_enc, enabled=excluded.enabled`,
 			name, sealed, enabled); err != nil {
 			return fmt.Errorf("save channel: %w", err)
+		}
+		// 收款方式改了，未付的人工单不能再指着旧账户。
+		if c, err := v.channel(name); err == nil {
+			if m, ok := c.(manual); ok {
+				if _, err := tx.ExecContext(ctx,
+					"UPDATE orders SET checkout_info=? || order_no WHERE channel=? AND status=? AND checkout_ref IS NOT NULL",
+					m.lead(), name, OrderPending); err != nil {
+					return fmt.Errorf("save channel: %w", err)
+				}
+			}
 		}
 		return v.audit(ctx, tx, actor, fmt.Sprintf("save_channel enabled=%t", enabled), name)
 	})
