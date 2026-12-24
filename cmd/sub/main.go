@@ -26,7 +26,7 @@ import (
 //go:embed all:web
 var embeddedWebFS embed.FS
 
-const Version = "3.1.1"
+const Version = "3.2.0"
 
 // backupDir 是备份定时器写入的目录。
 func backupDir() string {

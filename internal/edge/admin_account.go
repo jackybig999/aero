@@ -36,6 +36,8 @@ var (
 	ErrAdminAccountNotFound = errors.New("admin account not initialized")
 	// ErrAdminPasswordInvalid 表示新密码长度不合规（10..128 字节）。
 	ErrAdminPasswordInvalid = errors.New("password length must be 10..128 bytes")
+	// ErrAdminUsernameInvalid 表示新用户名不合规（它同时是管理员订阅链接的前缀，只收小写字母与数字）。
+	ErrAdminUsernameInvalid = errors.New("username must be 3..32 lowercase letters or digits")
 	// ErrAdminAccountExists 表示节点管理员账号已存在，拒绝覆盖。
 	ErrAdminAccountExists = errors.New("admin account already exists")
 	// ErrAdminAccountChanged 表示改密码期间账号文件被别的进程改动，已放弃写入。
@@ -71,6 +73,7 @@ type AdminAccountStore interface {
 	Load() (AdminAccount, error)
 	Init() (username, password string, err error)
 	SetPassword(password string) (epoch int64, err error)
+	SetUsername(username string) (epoch int64, err error)
 	Verify(username, password string) (ok bool, epoch int64, err error)
 }
 
@@ -256,6 +259,22 @@ func (s *fileAdminAccountStore) SetPassword(password string) (int64, error) {
 	}
 	// argon2 计算较慢且与账号记录无关，放在锁外，缩短持锁时间。
 	hash := hashEdgePassword(password)
+	return s.update(func(rec *adminAccountRecord) { rec.PasswordHash = hash })
+}
+
+// SetUsername 改管理员用户名；与改密码一样让已签发的会话失效，管理员订阅链接随之更换。
+func (s *fileAdminAccountStore) SetUsername(username string) (int64, error) {
+	if !ValidAdminUsername(username) {
+		return 0, ErrAdminUsernameInvalid
+	}
+	if _, err := s.readRecord(); err != nil {
+		return 0, err
+	}
+	return s.update(func(rec *adminAccountRecord) { rec.Username = username })
+}
+
+// update 改账号记录并让 epoch +1。
+func (s *fileAdminAccountStore) update(change func(*adminAccountRecord)) (int64, error) {
 	unlock, err := s.lock()
 	if err != nil {
 		return 0, err
@@ -270,7 +289,8 @@ func (s *fileAdminAccountStore) SetPassword(password string) (int64, error) {
 			return 0, err
 		}
 		base := rec.Epoch
-		rec.PasswordHash, rec.Epoch, rec.UpdatedAt = hash, base+1, time.Now().Unix()
+		change(&rec)
+		rec.Epoch, rec.UpdatedAt = base+1, time.Now().Unix()
 		data, err := json.MarshalIndent(rec, "", "  ")
 		if err != nil {
 			return 0, fmt.Errorf("marshal admin account: %w", err)

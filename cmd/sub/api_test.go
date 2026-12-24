@@ -422,3 +422,19 @@ func TestRegisterLimitSkipsAdmin(t *testing.T) {
 	f.call("POST", "/api/v1/auth/register", "forged", body(registerPerHour), 429, nil)
 	f.call("POST", "/api/v1/auth/register", admin, body(registerPerHour), 200, nil)
 }
+
+// 只有管理员能改自己的用户名；改完用新名登录。
+func TestChangeAdminUsername(t *testing.T) {
+	f := newAPIFixture(t)
+	var session sessionView
+	f.call("POST", "/api/v1/auth/register", "", `{"username":"dave","email":"dave@example.com","password":"passw0rdx"}`, 200, &session)
+	f.call("POST", "/api/v1/auth/username", session.Token, `{"password":"passw0rdx","username":"root1"}`, 403, nil)
+	admin := f.login("admin", "admin-secret-1")
+	f.call("POST", "/api/v1/auth/username", admin, `{"password":"wrong-pass-1","username":"boss"}`, 400, nil)
+	f.call("POST", "/api/v1/auth/username", admin, `{"password":"admin-secret-1","username":"dave"}`, 409, nil)
+	f.call("POST", "/api/v1/auth/username", admin, `{"password":"admin-secret-1","username":"boss"}`, 200, &session)
+	if session.Account.Username != "boss" || !session.Account.Admin {
+		t.Fatalf("account = %+v", session.Account)
+	}
+	f.login("boss", "admin-secret-1")
+}

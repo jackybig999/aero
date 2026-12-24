@@ -893,6 +893,39 @@ func TestConsoleLoginRateLimitJailAndChangePassword(t *testing.T) {
 		t.Fatalf("new token after password change = %d, want 200", recNew.Code)
 	}
 
+	// 改用户名：当前密码错 403；成功后旧会话失效、返回的新 token 可用、新名可登
+	rename := func(body, ip string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/console/api/account/username", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+newTok)
+		req.RemoteAddr = ip
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := rename(`{"password":"wrong","username":"boss01"}`, "198.51.100.50:1"); rec.Code != http.StatusForbidden {
+		t.Fatalf("rename with wrong password = %d", rec.Code)
+	}
+	if rec := rename(`{"password":"NewStrongPassword!9","username":"Bad Name"}`, "198.51.100.51:1"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid username = %d", rec.Code)
+	}
+	recName := rename(`{"password":"NewStrongPassword!9","username":"boss01"}`, "198.51.100.52:1")
+	var nameOut map[string]any
+	_ = json.Unmarshal(recName.Body.Bytes(), &nameOut)
+	renamedTok, _ := nameOut["token"].(string)
+	if recName.Code != http.StatusOK || renamedTok == "" {
+		t.Fatalf("rename = %d %s", recName.Code, recName.Body.String())
+	}
+	if rec := doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+newTok, "198.51.100.53:1"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old token after rename = %d", rec.Code)
+	}
+	if rec := doReqWithRemote(srv, http.MethodGet, "/console/api/account", "Bearer "+renamedTok, "198.51.100.53:1"); !strings.Contains(rec.Body.String(), "boss01") {
+		t.Fatalf("account after rename = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := postLogin(srv, loginPath, `{"username":"boss01","password":"NewStrongPassword!9"}`, "198.51.100.54:1"); rec.Code != http.StatusOK {
+		t.Fatalf("login with new name = %d", rec.Code)
+	}
+	newTok = renamedTok
+
 	// sessions == nil 拒绝
 	chNil := NewConsoleHandler(testConsoleKey, nil, nil, nil, nil, nil, nil, nil)
 	recNil := httptest.NewRecorder()

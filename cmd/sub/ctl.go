@@ -546,7 +546,8 @@ func (m *midctl) install(setupArgs []string) error {
 				return rollback(err)
 			}
 		}
-		if err := m.systemctl(append([]string{"enable"}, timers...)...); err != nil {
+		// 全新安装也要 --now：只 enable 的话重启机器前定时器不跑，备份与证书同步都停着。
+		if err := m.systemctl(append([]string{"enable", "--now"}, timers...)...); err != nil {
 			m.say("警告: %v", err)
 		}
 		drop()
@@ -1047,7 +1048,7 @@ func (m *midctl) adminPassword() error {
 	if err != nil {
 		return err
 	}
-	m.say("管理员 %s 的初始密码: %s（改过密码后这个值即作废，可删除 %s/%s）", adminUsername, strings.TrimSpace(string(data)), midData, adminPasswordFile)
+	m.say("中台管理员的初始用户名 %s、初始密码 %s（在后台改过后即作废，密码文件可删除：%s/%s）", adminUsername, strings.TrimSpace(string(data)), midData, adminPasswordFile)
 	return nil
 }
 

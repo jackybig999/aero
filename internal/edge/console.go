@@ -374,6 +374,10 @@ func (h *ConsoleHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 		h.handleAPIChangePassword(w, r, acct)
 		return true
 
+	case p == "/console/api/account/username" && r.Method == http.MethodPost:
+		h.handleAPIChangeUsername(w, r, acct)
+		return true
+
 	case p == "/console/api/status" && r.Method == http.MethodGet:
 		h.handleAPIStatus(w, r)
 		return true
@@ -423,79 +427,104 @@ func (h *ConsoleHandler) primaryDomain() string {
 }
 
 func (h *ConsoleHandler) handleAPIChangePassword(w http.ResponseWriter, r *http.Request, acct AdminAccount) {
-	if h.accounts == nil || h.sessions == nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"account store unavailable"}`))
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid request"}`))
+	if !h.decodeAccountChange(w, r, &req) || !h.verifyCurrentPassword(w, r, acct, req.OldPassword) {
 		return
 	}
+	if _, err := h.accounts.SetPassword(req.NewPassword); err != nil {
+		if errors.Is(err, ErrAdminPasswordInvalid) {
+			consoleFail(w, http.StatusBadRequest, "new password rejected: use 10-128 bytes")
+			return
+		}
+		log.Printf("[CONSOLE] change password failed: %v", err)
+		consoleFail(w, http.StatusInternalServerError, "change password failed")
+		return
+	}
+	h.issueAfterChange(w)
+}
+
+// handleAPIChangeUsername 改管理员用户名（须验当前密码）。管理员订阅链接以用户名开头，改名后更换。
+func (h *ConsoleHandler) handleAPIChangeUsername(w http.ResponseWriter, r *http.Request, acct AdminAccount) {
+	var req struct {
+		Password string `json:"password"`
+		Username string `json:"username"`
+	}
+	if !h.decodeAccountChange(w, r, &req) || !h.verifyCurrentPassword(w, r, acct, req.Password) {
+		return
+	}
+	if _, err := h.accounts.SetUsername(req.Username); err != nil {
+		if errors.Is(err, ErrAdminUsernameInvalid) {
+			consoleFail(w, http.StatusBadRequest, "username rejected: use 3-32 lowercase letters or digits")
+			return
+		}
+		log.Printf("[CONSOLE] change username failed: %v", err)
+		consoleFail(w, http.StatusInternalServerError, "change username failed")
+		return
+	}
+	h.issueAfterChange(w)
+}
+
+func consoleFail(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSONStatus(w, status, map[string]any{"ok": false, "error": message})
+}
+
+func (h *ConsoleHandler) decodeAccountChange(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if h.accounts == nil || h.sessions == nil {
+		consoleFail(w, http.StatusServiceUnavailable, "account store unavailable")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		consoleFail(w, http.StatusBadRequest, "invalid request")
+		return false
+	}
+	return true
+}
+
+// verifyCurrentPassword 改账号前校验当前密码；失败时已写好响应。
+func (h *ConsoleHandler) verifyCurrentPassword(w http.ResponseWriter, r *http.Request, acct AdminAccount, password string) bool {
 	select {
 	case h.verifySem <- struct{}{}:
 		defer func() { <-h.verifySem }()
 	default:
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Retry-After", "1")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"busy, retry later"}`))
-		return
+		consoleFail(w, http.StatusTooManyRequests, "busy, retry later")
+		return false
 	}
-	ok, _, err := h.accounts.Verify(acct.Username, req.OldPassword)
+	ok, _, err := h.accounts.Verify(acct.Username, password)
 	if err != nil {
-		// 账号文件读不出来是服务端自身故障，不是旧密码错误：返回 500 并记日志，不计入封禁表
-		log.Printf("[CONSOLE] [ERROR] change password: verify old password: %v", err)
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"account store unavailable"}`))
-		return
+		// 账号文件读不出来是服务端自身故障，不是密码错误：返回 500 并记日志，不计入封禁表
+		log.Printf("[CONSOLE] [ERROR] account change: verify password: %v", err)
+		consoleFail(w, http.StatusInternalServerError, "account store unavailable")
+		return false
 	}
 	if !ok {
 		h.recordAuthFailure(r)
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"old password incorrect"}`))
-		return
+		consoleFail(w, http.StatusForbidden, "old password incorrect")
+		return false
 	}
-	if _, err := h.accounts.SetPassword(req.NewPassword); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		if errors.Is(err, ErrAdminPasswordInvalid) {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"ok":false,"error":"new password rejected: use 10-128 bytes"}`))
-			return
-		}
-		log.Printf("[CONSOLE] change password failed: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"change password failed"}`))
-		return
-	}
+	return true
+}
+
+// issueAfterChange 账号改过后旧会话全部失效，给当前页面发一个新的。
+func (h *ConsoleHandler) issueAfterChange(w http.ResponseWriter) {
 	updated, err := h.accounts.Load()
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"reload account failed"}`))
+		consoleFail(w, http.StatusInternalServerError, "reload account failed")
 		return
 	}
 	tok, exp, err := h.sessions.Issue(updated)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"ok":false,"error":"issue session failed"}`))
+		consoleFail(w, http.StatusInternalServerError, "issue session failed")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]any{"ok": true, "token": tok, "expires_at": exp.Unix()})
+	writeJSON(w, map[string]any{"ok": true, "token": tok, "expires_at": exp.Unix(), "username": updated.Username})
 }
 
 func (h *ConsoleHandler) handleAPIStatus(w http.ResponseWriter, r *http.Request) {

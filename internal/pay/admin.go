@@ -20,12 +20,13 @@ const (
 )
 
 // EnsureAdmin 保证管理员账号与它的套餐存在；可重复调用。password 只在新建账号时调用。
-// 同名账号已存在但没有管理员标记时报错，不提升它的权限。
+// 已有管理员（按标记找，它可能改过名）就沿用；username 只用于首次创建。
+// 还没有管理员而同名账号已存在时报错，不提升它的权限。
 func (v *Service) EnsureAdmin(ctx context.Context, username string, password func() (string, error)) error {
 	var uid string
 	var admin bool
 	var expire int64
-	err := v.db.QueryRowContext(ctx, "SELECT uid,admin,expire_at FROM users WHERE username=?", username).Scan(&uid, &admin, &expire)
+	err := v.db.QueryRowContext(ctx, "SELECT uid,admin,expire_at FROM users WHERE admin=1 OR username=? ORDER BY admin DESC, created_at LIMIT 1", username).Scan(&uid, &admin, &expire)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if uid, err = v.createAdmin(ctx, username, password); err != nil {

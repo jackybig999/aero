@@ -111,6 +111,45 @@ func (s *Store) ChangePassword(ctx context.Context, uid, old, next string) error
 	return s.setPassword(ctx, uid, uid, next, hash)
 }
 
+// ChangeUsername 是改自己的用户名：当前密码必须对。会话按 uid 签发，不受影响。
+func (s *Store) ChangeUsername(ctx context.Context, uid, password, next string) error {
+	a, hash, err := s.account(ctx, uid)
+	if err != nil {
+		return err
+	}
+	if password == "" || len(password) > maxPassword {
+		return ErrAuth
+	}
+	ok, err := s.checkPassword(ctx, hash, password)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrAuth
+	}
+	name := strings.ToLower(strings.TrimSpace(next))
+	if !rxUsername.MatchString(name) {
+		return fmt.Errorf("%w: username", ErrInvalid)
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var taken int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE username=? AND uid<>?", name, uid).Scan(&taken); err != nil {
+			return fmt.Errorf("set username: %w", err)
+		}
+		if taken > 0 {
+			return fmt.Errorf("%w: username", ErrConflict)
+		}
+		res, err := tx.ExecContext(ctx, "UPDATE users SET username=? WHERE uid=? AND status<>'closed' AND password_hash=?", name, uid, hash)
+		if err != nil {
+			return fmt.Errorf("set username: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return errors.Join(err, ErrAuth)
+		}
+		return s.audit(ctx, tx, a.Username, "set_username", uid)
+	})
+}
+
 // SetPassword 是管理员重置密码。
 func (s *Store) SetPassword(ctx context.Context, actor, uid, next string) error {
 	if actor == "" {

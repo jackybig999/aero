@@ -801,6 +801,61 @@ func FetchSubscription(ctx context.Context, rawURL string, opt SubFetchOptions) 
 	return nil, fmt.Errorf("fetch subscription (all sources failed): %w", err)
 }
 
+// 主端口单次请求的上限，与多久没结果就并行试候选端口。
+const (
+	subPrimaryTimeout = 10 * time.Second
+	subHedgeDelay     = 2500 * time.Millisecond
+)
+
+// subAttempt 是一路订阅拉取的结果。
+type subAttempt struct {
+	sub  *Subscription
+	body []byte
+	port int
+	err  error
+}
+
+func (a subAttempt) ok() bool { return a.err == nil && a.sub != nil && len(a.sub.Servers) > 0 }
+
+// hedgeSubFetch 先跑 primary；它 delay 内没结束或失败了才启动 fallback，两路谁先成功用谁，另一路取消。
+// primary 明确回 403 时直接结束。都不成功时 win 为 nil，返回两路各自的结果。
+func hedgeSubFetch(ctx context.Context, delay time.Duration, primary, fallback func(context.Context) subAttempt) (win *subAttempt, p, f subAttempt) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pCh, fCh := make(chan subAttempt, 1), make(chan subAttempt, 1) // 有缓冲：落后的一路结束时不会卡住
+	go func() { pCh <- primary(ctx) }()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	started, pDone, fDone := false, false, false
+	start := func() {
+		if !started {
+			started = true
+			go func() { fCh <- fallback(ctx) }()
+		}
+	}
+	for !pDone || !fDone {
+		select {
+		case <-timer.C:
+			start()
+		case p = <-pCh:
+			pDone = true
+			if p.ok() {
+				return &p, p, f
+			}
+			if p.err != nil && strings.Contains(p.err.Error(), "HTTP 403") {
+				return nil, p, f
+			}
+			start()
+		case f = <-fCh:
+			fDone = true
+			if f.ok() {
+				return &f, p, f
+			}
+		}
+	}
+	return nil, p, f
+}
+
 // fetchFromNode 从一台节点取订阅：记住的端口 → 443 → 候选端口阶梯（ADR-0005）。u 是无端口的订阅地址。
 // 节点明确拒绝时，返回的错误带 "HTTP 403"（到期或超额）或 "HTTP 404"（没有这个订阅，只认 443 的回答：
 // 候选端口上的 404 可能来自别的服务）。其他失败的错误一律不带这两个字样。不读写订阅缓存。
@@ -828,38 +883,45 @@ func fetchFromNode(ctx context.Context, u *url.URL, rawURL string, opt SubFetchO
 		SetCachedSubPort(hostOnly, 0)
 	}
 
-	// 2. 主通道 443 探针：紧缩超时为 2.5s（或 opt.Timeout 较小值），防止在防火墙黑洞下死等 15s
-	primaryTimeout := 2500 * time.Millisecond
+	// 2. 主通道 443；3. 它慢或失败时并行启动候选端口阶梯（ADR-0005），谁先拿到用谁。
+	// 主端口那次请求在阶梯启动后仍继续等：首次解析加 TLS 超过 2.5s 的链路不能因此被判为不通。
+	primaryTimeout := subPrimaryTimeout
 	if opt.Timeout > 0 && opt.Timeout < primaryTimeout {
 		primaryTimeout = opt.Timeout
 	}
-	primaryCtx, primaryCancel := context.WithTimeout(ctx, primaryTimeout)
-	tPrimary := time.Now()
-	sub, body, err := fetchSingleSubURL(primaryCtx, rawURL, opt)
-	primaryCancel()
-
-	if err == nil && sub != nil && len(sub.Servers) > 0 {
-		SetCachedSubPort(hostOnly, 443)
-		log.Printf("[SUB] primary 443 ok in %v", time.Since(tPrimary).Round(time.Millisecond))
-		return sub, body, nil
+	win, primary, ladder := hedgeSubFetch(ctx, min(subHedgeDelay, primaryTimeout),
+		func(ctx context.Context) subAttempt {
+			pctx, cancel := context.WithTimeout(ctx, primaryTimeout)
+			defer cancel()
+			sub, body, err := fetchSingleSubURL(pctx, rawURL, opt)
+			// ctx 已取消说明候选端口先成功了；403 在下面单独记。
+			if err != nil && ctx.Err() == nil && !strings.Contains(err.Error(), "HTTP 403") {
+				log.Printf("[SUB] primary 443 failed after %v (%s)", time.Since(t0).Round(time.Millisecond), subErrKind(err))
+			}
+			return subAttempt{sub: sub, body: body, port: 443, err: err}
+		},
+		func(ctx context.Context) subAttempt {
+			log.Printf("[SUB] no subscription from 443 after %v, trying candidate ports", time.Since(t0).Round(time.Millisecond))
+			sub, body, port, err := probeCandidatePortsLadder(ctx, scheme, hostOnly, u.RequestURI(), opt)
+			return subAttempt{sub: sub, body: body, port: port, err: err}
+		})
+	if win != nil {
+		SetCachedSubPort(hostOnly, win.port)
+		from := "primary"
+		if win.port != 443 {
+			from = "candidate port"
+		}
+		log.Printf("[SUB] %s %d ok in %v", from, win.port, time.Since(t0).Round(time.Millisecond))
+		return win.sub, win.body, nil
 	}
-	// 主端口明确回 403：订阅已被吊销或超额（与显式端口分支一致），不再跑端口阶梯。404 不在这里短路：
-	// 443 可能被别的服务占用（端口阶梯正是为此而设，ADR-0005），其 404 不代表订阅被删。
+	err, ladderErr := primary.err, ladder.err
+	// 主端口明确回 403：订阅已被吊销或超额（与显式端口分支一致）。404 不这样处理：
+	// 443 可能被别的服务占用（端口阶梯正是为此而设），其 404 不代表订阅被删。
 	if err != nil && strings.Contains(err.Error(), "HTTP 403") {
 		log.Printf("[SUB] primary 443 answered %s: subscription revoked or expired", subErrKind(err))
 		return nil, nil, err
 	}
-	log.Printf("[SUB] primary 443 failed after %v (%s), trying candidate ports", time.Since(tPrimary).Round(time.Millisecond), subErrKind(err))
-
-	// 3. 主端口 443 遇阻，启动 RFC 8305 阶梯并发探测 StandardCandidatePorts
-	tLadder := time.Now()
-	altSub, altBody, winPort, ladderErr := probeCandidatePortsLadder(ctx, scheme, hostOnly, u.RequestURI(), opt)
-	if ladderErr == nil && altSub != nil && len(altSub.Servers) > 0 {
-		SetCachedSubPort(hostOnly, winPort)
-		log.Printf("[SUB] candidate port %d ok in %v (total %v)", winPort, time.Since(tLadder).Round(time.Millisecond), time.Since(t0).Round(time.Millisecond))
-		return altSub, altBody, nil
-	}
-	log.Printf("[SUB] candidate ports failed after %v (%s), total %v", time.Since(tLadder).Round(time.Millisecond), subErrKind(ladderErr), time.Since(t0).Round(time.Millisecond))
+	log.Printf("[SUB] 443 (%s) and candidate ports (%s) failed, total %v", subErrKind(err), subErrKind(ladderErr), time.Since(t0).Round(time.Millisecond))
 
 	switch {
 	case ladderErr != nil && strings.Contains(ladderErr.Error(), "HTTP 403"):

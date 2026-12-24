@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -151,5 +152,29 @@ func TestLoginRateLimiter_WindowAndBoundedCap(t *testing.T) {
 	}
 	if _, exists := l2.entries["10.0.0.0"]; exists {
 		t.Fatal("oldest entry was not evicted")
+	}
+}
+
+// 改用户名：旧会话失效、旧名登不进、新名可登；不合规的名字被拒。
+func TestAdminSetUsername(t *testing.T) {
+	store := OpenAdminAccountStore(t.TempDir())
+	user, pass, err := store.Init()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "ab", "Admin", "a b", "a/b", strings.Repeat("a", 33)} {
+		if _, err := store.SetUsername(bad); !errors.Is(err, ErrAdminUsernameInvalid) {
+			t.Errorf("%q accepted: %v", bad, err)
+		}
+	}
+	epoch, err := store.SetUsername("boss01")
+	if err != nil || epoch != 2 {
+		t.Fatalf("rename: %d %v", epoch, err)
+	}
+	if ok, _, _ := store.Verify(user, pass); ok {
+		t.Fatal("old username still works")
+	}
+	if ok, _, _ := store.Verify("boss01", pass); !ok {
+		t.Fatal("new username rejected")
 	}
 }

@@ -88,6 +88,32 @@ async function act(fn) {
   }
 }
 
+// 修改自己的用户名：要求当前密码。登录状态保留。
+async function changeMyUsername() {
+  let note = '新用户名 3–32 位小写字母、数字或下划线，之后用它登录。';
+  for (;;) {
+    const v = await openForm('修改用户名', [
+      { name: 'username', label: '新用户名', type: 'text' },
+      { name: 'password', label: '当前密码', type: 'password' },
+    ], note);
+    if (!v) return;
+    try {
+      await post('/auth/username', { password: v.password, username: v.username });
+    } catch (e) {
+      if (!localStorage.getItem(TOKEN_KEY)) return; // 会话已失效，界面已回到登录页
+      if (/password is wrong/.test(e.message)) note = '当前密码不对。';
+      else if (/conflict|exists|taken/i.test(e.message)) note = '这个用户名已被占用。';
+      else if (/username/.test(e.message)) note = '用户名须是 3–32 位小写字母、数字或下划线。';
+      else note = e.message;
+      continue;
+    }
+    await fetchCurrentUserFromDb();
+    await modalAlert('用户名已修改。');
+    await loadCurrentTab();
+    return;
+  }
+}
+
 // 修改自己的登录密码：要求当前密码，新密码输两次。改完全部登录失效，回到登录页。
 async function changeMyPassword() {
   let note = '新密码至少 8 位，含字母和数字。改完需要用新密码重新登录。';
@@ -413,6 +439,7 @@ window.addEventListener('DOMContentLoaded', () => {
   delegate('channelsTableBody', orderActions);
   delegate('plansTableBody', planActions);
 
+  $('btnMyUsername').addEventListener('click', changeMyUsername);
   $('btnMyPassword').addEventListener('click', changeMyPassword);
   $('userSearch').addEventListener('input', renderUsers);
   $('btnAddUser').addEventListener('click', addUser);

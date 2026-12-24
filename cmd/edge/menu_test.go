@@ -124,3 +124,13 @@ func TestDevNullIsNotATerminal(t *testing.T) {
 		t.Fatal("/dev/null 被当成终端：远程安装全新节点会停在域名提问上失败")
 	}
 }
+
+// 菜单配色：卸载项红色，分类青色。
+func TestColorMenu(t *testing.T) {
+	out := colorMenu(menuText)
+	for _, want := range []string{cRed + "  18. 卸载 AERO 节点" + cOff, cCyan + "【维护】" + cOff, cGreen + "   0. 退出" + cOff} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}

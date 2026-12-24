@@ -164,7 +164,9 @@ func (c *connectTCPConn) readResponse() {
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		c.respErr = c.s.noteRejection(rejectionFrom("connect", resp))
+		return
 	}
+	c.s.noteAccepted()
 }
 
 // awaitResponse 等响应头；遵守读截止时间，超时返回可重试的超时错误（不缓存，截止时间放宽后可以继续等）。

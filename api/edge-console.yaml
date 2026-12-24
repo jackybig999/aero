@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO edge web console API (C14)
-  version: 0.2.0
+  version: 0.3.0
   description: |
     状态：draft（2026-12-01）。依据 docs/adr/0021；实现：internal/edge/console.go、console_session.go、admin_account.go。
     偏差声明（L0 §4.1）：本契约在实现之后补写（ADR-0021 的 Q-29/Q-30 由执行者先行实现），已按实现逐条核对；
@@ -74,6 +74,25 @@ paths:
         "401": { $ref: "#/components/responses/SessionExpired" }
         "403": { description: "旧密码错误", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
         "500": { description: "存储失败", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+  /console/api/account/username:
+    post:
+      operationId: changeConsoleUsername
+      summary: 修改管理员用户名（校验当前密码；成功后其他会话全部失效，管理员订阅链接更换）
+      description: 当前密码错误返回 403 并计入 AuthFailureJail；用户名不合规返回 400；存储失败返回 500。
+      security: [{ session: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangeUsernameRequest" }
+      responses:
+        "200": { description: "返回新会话 token（epoch 已 +1）", content: { application/json: { schema: { $ref: "#/components/schemas/SessionResponse" } } } }
+        "400": { description: "请求体不合法或用户名不合规", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "401": { $ref: "#/components/responses/SessionExpired" }
+        "403": { description: "当前密码错误", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "429": { description: "口令校验繁忙；带 Retry-After", headers: { Retry-After: { schema: { type: integer } } }, content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "503": { description: "账号库不可用", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
+        "500": { description: "存储失败", content: { application/json: { schema: { $ref: "#/components/schemas/Failure" } } } }
   /console/api/{resource}:
     get:
       operationId: consoleApiGeneric
@@ -119,6 +138,12 @@ components:
       properties:
         old_password: { type: string }
         new_password: { type: string, minLength: 10, maxLength: 128, description: "按字节计" }
+    ChangeUsernameRequest:
+      type: object
+      required: [password, username]
+      properties:
+        password: { type: string }
+        username: { type: string, pattern: "^[a-z0-9]{3,32}$" }
     SessionResponse:
       type: object
       required: [ok, token, expires_at]

@@ -74,7 +74,7 @@ const helpText = `AERO 节点命令（aero 与 aero-edge 是同一个程序）
   aero warp on|off        出站是否全部走本机 WARP
   aero info | net         节点地址与控制台链接 | TUN 与转发规则
   aero config get|set …   其他配置项
-  aero admin init|passwd|show
+  aero admin init|passwd|rename|show
   aero check
 `
 

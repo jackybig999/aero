@@ -19,7 +19,7 @@ func adminCmd(args []string) int { return runAdminCmd(args, os.Stdin, os.Stdout,
 
 func runAdminCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: aero-edge admin <init|passwd|show> [-data-dir DIR] [-config FILE]")
+		fmt.Fprintln(stderr, "usage: aero-edge admin <init|passwd|rename 新用户名|show> [-data-dir DIR] [-config FILE]")
 		return 2
 	}
 	sub := args[0]
@@ -31,9 +31,13 @@ func runAdminCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if sub == "passwd" {
 		fs.BoolVar(&useStdin, "stdin", false, "read new password from stdin")
 	}
-	if err := fs.Parse(args[1:]); err != nil || fs.NArg() > 0 {
-		if fs.NArg() > 0 {
-			fmt.Fprintln(stderr, "admin: unexpected arguments")
+	want := 0
+	if sub == "rename" {
+		want = 1
+	}
+	if err := fs.Parse(args[1:]); err != nil || fs.NArg() != want {
+		if fs.NArg() != want {
+			fmt.Fprintln(stderr, "admin: wrong number of arguments")
 		}
 		return 2
 	}
@@ -73,6 +77,14 @@ func runAdminCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				}
 			}
 		} else if errors.Is(err, edge.ErrAdminAccountNotFound) {
+			err = errors.New("账号尚未初始化，请先执行 init")
+		}
+	case "rename":
+		if _, err = store.SetUsername(fs.Arg(0)); err == nil {
+			fmt.Fprintf(stdout, "ADMIN_USERNAME=%s\n管理员订阅链接已随用户名更换，在 Web 控制台查看。\n", fs.Arg(0))
+			return 0
+		}
+		if errors.Is(err, edge.ErrAdminAccountNotFound) {
 			err = errors.New("账号尚未初始化，请先执行 init")
 		}
 	case "show":

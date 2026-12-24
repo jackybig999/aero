@@ -43,7 +43,7 @@ func TestConsoleUsersJSElementIDsExistInHTML(t *testing.T) {
 func TestConsoleFrontendUsesC13ExceptAccount(t *testing.T) {
 	for name, js := range map[string]string{"console.js": string(consoleJS), "users.js": string(consoleUsersJS), "overview.js": string(consoleOverviewJS), "pages.js": string(consolePagesJS)} {
 		for _, m := range regexp.MustCompile(`/console/api/[a-z/]+`).FindAllString(js, -1) {
-			if m != "/console/api/account" && m != "/console/api/account/password" {
+			if m != "/console/api/account" && m != "/console/api/account/password" && m != "/console/api/account/username" {
 				t.Errorf("%s calls legacy %s; the console front-end must use /admin/v1/* (only the console's own account endpoints are C14)", name, m)
 			}
 		}

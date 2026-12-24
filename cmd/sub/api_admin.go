@@ -39,6 +39,7 @@ func respondForbidden(w http.ResponseWriter) {
 
 func (s *accountAPI) registerAdmin(mux *http.ServeMux) {
 	for pattern, h := range map[string]handler{
+		"POST /api/v1/auth/username":                         s.changeUsername,
 		"GET /api/v1/admin/accounts":                         s.accounts,
 		"GET /api/v1/admin/accounts/{uid}":                   s.accountDetail,
 		"POST /api/v1/admin/accounts/{uid}/disabled":         s.setDisabled,

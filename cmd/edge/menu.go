@@ -196,7 +196,7 @@ const menuText = `
    7. 证书（检查 / 签发）
    8. 修改主端口
    9. 重置管理密钥（中台与脚本调用用）
-  10. 控制台管理员账号（查看用户名 / 重置密码）
+  10. 控制台管理员账号（查看 / 改用户名 / 重置密码）
 【网络与性能】
   11. 全局隧道开关（CONNECT-IP）
   12. 拥塞控制（lossy / cubic）
@@ -210,6 +210,33 @@ const menuText = `
   18. 卸载 AERO 节点
    0. 退出
 `
+
+// 菜单配色沿用 3.0.0 的脚本：分类青色，项目绿色，卸载红色。菜单只在终端里显示。
+const (
+	cRed    = "\033[31m"
+	cGreen  = "\033[32m"
+	cYellow = "\033[33m"
+	cCyan   = "\033[36m"
+	cOff    = "\033[0m"
+)
+
+func paint(color, s string) string { return color + s + cOff }
+
+func colorMenu(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		switch item := strings.TrimSpace(line); {
+		case item == "":
+		case strings.HasPrefix(item, "【"):
+			lines[i] = paint(cCyan, line)
+		case strings.HasPrefix(item, "18."):
+			lines[i] = paint(cRed, line)
+		default:
+			lines[i] = paint(cGreen, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
 
 // menuCommand 把菜单选择换成命令参数；返回 nil 表示取消。
 func (m *manager) menuCommand(choice string) []string {
@@ -239,6 +266,9 @@ func (m *manager) menuCommand(choice string) []string {
 	case "9":
 		return confirmed("重置管理密钥（旧密钥立即失效）?", "key")
 	case "10":
+		if v := m.ask("新用户名（3-32 位小写字母或数字，回车不改）: ", ""); v != "" {
+			return []string{"admin", "rename", "-config", m.path(configPath), v}
+		}
 		if m.confirm("重置控制台管理员密码（旧登录会话全部失效；选否只查看用户名）?") {
 			return []string{"admin", "passwd", "-config", m.path(configPath)}
 		}
@@ -291,15 +321,16 @@ func (m *manager) menu() error {
 	signal.Notify(interrupted, os.Interrupt)
 	defer signal.Stop(interrupted)
 	for {
-		state := "未运行"
+		state := paint(cRed, "未运行")
 		if m.active() {
-			state = "运行中"
+			state = paint(cGreen, "运行中")
 		}
 		domain := m.get("domain")
 		if domain == "" {
-			domain = "未设置"
+			domain = paint(cYellow, "未设置")
 		}
-		m.say("\n==== AERO 节点管理  v%s ====\n 服务: %s   域名: %s%s", m.version(), state, domain, strings.TrimRight(menuText, "\n"))
+		title := paint(cGreen, fmt.Sprintf("==== AERO 节点管理  v%s ====", m.version()))
+		m.say("\n%s\n 服务: %s   域名: %s%s", title, state, domain, colorMenu(strings.TrimRight(menuText, "\n")))
 		fmt.Fprint(m.out, "请选择 [0-18]: ")
 		line, err := m.in.ReadString('\n')
 		choice := strings.TrimSpace(line)

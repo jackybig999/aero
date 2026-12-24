@@ -138,6 +138,9 @@ func TestMidInstallFresh(t *testing.T) {
 	if !strings.Contains(content(t, m.path(midUnits+"/aero-mid.service")), "NoNewPrivileges=true") || f.called("systemctl restart") {
 		t.Fatalf("unit wrong or service started: %v", f.calls)
 	}
+	if !f.called("systemctl enable --now aero-mid-backup.timer aero-mid-certsync.timer") {
+		t.Fatalf("timers not started: %v", f.calls)
+	}
 }
 
 // 首装在 setup 那步失败后重跑同一行命令：走升级分支，但要接着配置，不能静默当成功。

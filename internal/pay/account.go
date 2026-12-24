@@ -46,6 +46,8 @@ func (s *Store) Register(ctx context.Context, a NewAccount) (string, error) {
 	switch {
 	case !rxUsername.MatchString(name):
 		return "", fmt.Errorf("%w: username", ErrInvalid)
+	case name == "admin": // 留给管理员：他改名后别人不能顶用；退回旧版本也按这个名字找管理员
+		return "", fmt.Errorf("%w: username, email or phone", ErrConflict)
 	case len(email) > maxEmail || !rxEmail.MatchString(email):
 		return "", fmt.Errorf("%w: email", ErrInvalid)
 	case phone != "" && !rxPhone.MatchString(phone):

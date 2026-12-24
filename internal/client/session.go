@@ -45,22 +45,54 @@ type Session struct {
 	onClose       func()
 	// authRejected：edge 已以 401 拒绝本会话的 token。之后的请求在本地直接返回该拒绝，不再发往 edge
 	// （否则每个应用连接都会再失败一次，触发 edge 的防爆破封禁）；token 更换后会新建会话。
-	authRejected  atomic.Pointer[EdgeRejectError]
+	authRejected atomic.Pointer[EdgeRejectError]
+	// probeAt（UnixNano）之后放一个请求去探测拒绝是否已解除：账号停用后又启用时 token 不变，不探就永远不恢复。
+	probeAt       atomic.Int64
 	onAuthFailure func()
 }
 
-// checkRejected 返回已记录的认证拒绝（本会话不再向 edge 发请求）。
-func (s *Session) checkRejected() error {
-	if r := s.authRejected.Load(); r != nil {
-		return r
+// 被拒后隔多久探一次。edge 一分钟内 5 次认证失败就封 IP。
+// 带原因的拒绝（停用、到期、超额）edge 不计失败；不认识的 token 每次都计，间隔要长得多。
+const (
+	blockedProbeInterval = time.Minute
+	unknownProbeInterval = 5 * time.Minute
+)
+
+func probeInterval(r *EdgeRejectError) time.Duration {
+	if r.Details != "" {
+		return blockedProbeInterval
 	}
-	return nil
+	return unknownProbeInterval
 }
 
+// checkRejected 返回已记录的认证拒绝（本会话不再向 edge 发请求）。每个间隔放行一个请求作探测。
+func (s *Session) checkRejected() error {
+	r := s.authRejected.Load()
+	if r == nil {
+		return nil
+	}
+	now, at := time.Now().UnixNano(), s.probeAt.Load()
+	if now >= at && s.probeAt.CompareAndSwap(at, now+int64(probeInterval(r))) {
+		return nil
+	}
+	return r
+}
+
+// noteAccepted 在 edge 接受了请求后解除拒绝标记。
+func (s *Session) noteAccepted() { s.authRejected.Store(nil) }
+
 // noteRejection 记录 edge 的拒绝；认证失败时标记会话并通知刷新 token（只通知一次）。
+// 其他拒绝（目标连不上、类别不允许等）说明 token 已被接受；429 与账户受限除外。
 func (s *Session) noteRejection(r *EdgeRejectError) error {
-	if r != nil && r.AuthFailure() && s.authRejected.CompareAndSwap(nil, r) && s.onAuthFailure != nil {
-		s.onAuthFailure()
+	switch {
+	case r == nil:
+	case r.AuthFailure():
+		s.probeAt.Store(time.Now().Add(probeInterval(r)).UnixNano()) // 先定下次探测时间，再挂标记
+		if s.authRejected.CompareAndSwap(nil, r) && s.onAuthFailure != nil {
+			s.onAuthFailure()
+		}
+	case r.Status != http.StatusTooManyRequests && !r.AccountBlocked():
+		s.noteAccepted()
 	}
 	return r
 }
@@ -193,6 +225,7 @@ func (s *Session) DialTCP(ctx context.Context, target string) (net.Conn, error) 
 		_ = str.Close()
 		return nil, s.noteRejection(rejectionFrom("connect", resp))
 	}
+	s.noteAccepted()
 
 	return newH3StreamConn(str, target), nil
 }
@@ -255,6 +288,7 @@ func (s *Session) DialMASQUE(ctx context.Context, target string) (*masque.Conn, 
 		_ = mconn.Close()
 		return nil, s.noteRejection(rejectionFrom("connect-udp", resp))
 	}
+	s.noteAccepted()
 
 	return mconn, nil
 }
@@ -303,6 +337,7 @@ func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, 
 		_ = ipConn.Close()
 		return nil, nil, s.noteRejection(rejectionFrom("connect-ip", resp))
 	}
+	s.noteAccepted()
 	// 核对节点实际使用的传输方式：旧节点没有该头是正常的，但出现了就必须是 datagram（不降级、不按其他方式使用）。
 	if got := resp.Header.Get(headerTransport); got != "" && got != "datagram" {
 		_ = ipConn.Close()
@@ -333,6 +368,9 @@ func (s *Session) DoHQuery(ctx context.Context, dnsReq []byte) ([]byte, error) {
 	if s.h3Conn == nil {
 		return nil, errors.New("h3Conn is nil")
 	}
+	if err := s.checkRejected(); err != nil { // 否则每个域名查询各记一次认证失败，很快被封
+		return nil, err
+	}
 
 	u := fmt.Sprintf("https://%s/dns-query", s.sni)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(dnsReq))
@@ -349,8 +387,12 @@ func (s *Session) DoHQuery(ctx context.Context, dnsReq []byte) ([]byte, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, s.noteRejection(rejectionFrom("doh", resp))
+		}
 		return nil, fmt.Errorf("doh status %d %s", resp.StatusCode, resp.Status)
 	}
+	s.noteAccepted()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

@@ -85,10 +85,38 @@ func TestEnsureAdmin(t *testing.T) {
 	f.clock = time.Unix(e.PaidUntil, 0).Add(-30 * day)
 	f.ok(f.v.EnsureAdmin(ctx, "admin", password))
 	f.want("SELECT COUNT(*) FROM orders WHERE plan_code='admin'", 2)
-	// 同名普通账号不提升权限。
-	if err := f.v.EnsureAdmin(ctx, "erin", password); !errors.Is(err, ErrConflict) {
+	// 改名：密码错、不合规、重名都拒；改成后用新名登录，旧会话仍有效。
+	token, _, err := f.v.NewSession(ctx, uid)
+	f.ok(err)
+	for _, c := range []struct {
+		password, name string
+		want           error
+	}{{"wrong-pass-1", "boss", ErrAuth}, {"admin-secret-1", "a b", ErrInvalid}, {"admin-secret-1", "erin", ErrConflict}} {
+		if err := f.v.ChangeUsername(ctx, uid, c.password, c.name); !errors.Is(err, c.want) {
+			t.Fatalf("rename to %q: %v", c.name, err)
+		}
+	}
+	f.ok(f.v.ChangeUsername(ctx, uid, "admin-secret-1", "Boss"))
+	if _, err := f.v.Authenticate(ctx, "admin", "admin-secret-1"); !errors.Is(err, ErrAuth) {
+		t.Fatalf("old name: %v", err)
+	}
+	if a, err := f.v.Session(ctx, token); err != nil || a.Username != "boss" || !a.Admin {
+		t.Fatalf("session after rename: %+v %v", a, err)
+	}
+	// 重启时按管理员标记找到改过名的账号，不能用初始密码另建一个 admin。
+	f.ok(f.v.EnsureAdmin(ctx, "admin", password))
+	f.want("SELECT COUNT(*) FROM users WHERE admin=1", 1)
+	f.want("SELECT COUNT(*) FROM users WHERE username='admin'", 0)
+}
+
+// 还没有管理员时，同名普通账号不提升权限。
+func TestEnsureAdminRefusesPlainUser(t *testing.T) {
+	f := newFixture(t)
+	password := func() (string, error) { return "admin-secret-1", nil }
+	if err := f.v.EnsureAdmin(context.Background(), "erin", password); !errors.Is(err, ErrConflict) {
 		t.Fatalf("existing user: %v", err)
 	}
+	f.want("SELECT COUNT(*) FROM users WHERE admin=1", 0)
 }
 
 func TestManualInstructionsAndAddedChannel(t *testing.T) {

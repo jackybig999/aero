@@ -259,6 +259,34 @@ func (s *accountAPI) changePassword(w http.ResponseWriter, r *http.Request, who 
 	return s.newSession(r, who.UID)
 }
 
+// changeUsername 改管理员自己的用户名（要当前密码）。
+func (s *accountAPI) changeUsername(w http.ResponseWriter, r *http.Request, who pay.Account) (any, error) {
+	var in struct {
+		Password string `json:"password"`
+		Username string `json:"username"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		return nil, err
+	}
+	now, key := s.now(), "password|"+who.UID // 与改密码共用猜密码的次数
+	if !s.failures.add(key, now) {
+		return nil, errTooMany
+	}
+	err := s.pay.ChangeUsername(r.Context(), who.UID, in.Password, in.Username)
+	if errors.Is(err, pay.ErrAuth) {
+		// 回 400 而不是 401：界面把 401 当作会话失效。
+		return nil, errors.Join(pay.ErrInvalid, errors.New("password is wrong"))
+	}
+	if errors.Is(err, pay.ErrConflict) || errors.Is(err, pay.ErrInvalid) {
+		s.failures.reset(key) // 密码已验对，重名或格式不合规不算猜密码
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.failures.reset(key)
+	return s.newSession(r, who.UID)
+}
+
 type planView struct {
 	Code         string `json:"code"`
 	Name         string `json:"name"`

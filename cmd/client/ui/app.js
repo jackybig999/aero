@@ -951,9 +951,10 @@ async function doClientLogin() {
     try {
       localStorage.setItem('aero_client_user', JSON.stringify({ server, username, user: u }))
     } catch {}
-    renderLoggedInUser(server, u, true)
+    const imported = await renderLoggedInUser(server, u, true)
     // 还没开通套餐时拿不到链接，会话也不保存：开通后要重新登录
-    msg(t(u.sub_url ? 'loginOk' : 'loginNoSub'), 'ok')
+    if (imported === false) msg(t('loginImportFail'), 'err')
+    else msg(t(u.sub_url ? 'loginOk' : 'loginNoSub'), 'ok')
     updateOnboard(null)
     switchTab('home')
   } catch (e) {
@@ -961,6 +962,7 @@ async function doClientLogin() {
   }
 }
 
+// 返回值：刚登录且有链接时是导入结果（true/false 的 Promise）。
 // fresh 为真表示刚登录：导入中台给的链接。启动时恢复登录只显示账号，不能拿旧链接盖掉用户后来导入的新链接。
 function renderLoggedInUser(server, user, fresh) {
   if ($('loginFormWrap')) $('loginFormWrap').style.display = 'none'
@@ -986,12 +988,15 @@ function renderLoggedInUser(server, user, fresh) {
     $('subCountBadge').textContent = t('subsAvailable', { count: sel.options.length })
   }
 
+  let imported
   if (fresh && sel.options.length > 0) {
     $('subUrl').value = sel.value
     try {
       localStorage.setItem(SUB_KEY, sel.value)
     } catch {}
-    api('POST', '/api/v1/import', { sub: sel.value }).catch(() => null)
+    imported = api('POST', '/api/v1/import', { sub: sel.value })
+      .then((r) => !(r && (r.status === 'error' || r.error)))
+      .catch(() => false)
   }
 
   sel.onchange = () => {
@@ -1003,6 +1008,7 @@ function renderLoggedInUser(server, user, fresh) {
       msg(t('subSwitched', { name: sel.options[sel.selectedIndex].text }), 'ok')
     }).catch(() => null)
   }
+  return imported
 }
 
 function doClientLogout() {

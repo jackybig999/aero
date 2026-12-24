@@ -344,6 +344,32 @@
         ].join('');
       } catch (e) { $('secList').innerHTML = '<div class="kv-row"><dd>读取失败</dd></div>'; }
     },
+    async changeUsername(ev) {
+      ev.preventDefault();
+      $('nameErr').textContent = '';
+      const username = $('newName').value.trim();
+      if (!/^[a-z0-9]{3,32}$/.test(username)) { $('nameErr').textContent = '用户名须是 3–32 位小写字母或数字'; return; }
+      const btn = $('nameSave');
+      busy(btn, true);
+      try {
+        // 与改密码一样走原始 fetch：成功后旧 token 立即失效
+        const res = await window.fetch('/console/api/account/username', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${C.getToken()}` },
+          body: JSON.stringify({ password: $('namePwd').value, username }),
+        });
+        if (res.status === 401 || (res.headers.get('Content-Type') || '').startsWith('text/html')) { C.logout(); return; }
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && data.token) {
+          C.setSessionToken(data.token);
+          $('nameForm').reset();
+          C.showToast('用户名已更新，管理员订阅链接已更换');
+          account.load();
+        } else {
+          $('nameErr').textContent = res.status === 403 ? '当前密码不正确' : (data.error || `修改失败 (${res.status})`);
+        }
+      } catch (e) { $('nameErr').textContent = `请求失败：${e.message}`; } finally { busy(btn, false); }
+    },
     async changePassword(ev) {
       ev.preventDefault();
       $('pwdErr').textContent = '';
@@ -388,6 +414,7 @@
   $('btnCertReload').addEventListener('click', () => settings.reloadCert());
   $('defaultsForm').addEventListener('submit', (ev) => settings.saveDefaults(ev));
   $('pwdForm').addEventListener('submit', (ev) => account.changePassword(ev));
+  $('nameForm').addEventListener('submit', (ev) => account.changeUsername(ev));
 
   window.addEventListener('beforeunload', (ev) => { // 游戏名单有未保存的修改时，关闭/刷新页面先提醒
     if (rules.isDirty()) { ev.preventDefault(); ev.returnValue = ''; }
