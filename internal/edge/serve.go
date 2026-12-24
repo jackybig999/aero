@@ -618,6 +618,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	// 7. GeoData Handler
 	geoHandler := NewGeoDataHandler(cfg.DataDir)
 	gameHandler := NewGameDataHandler(cfg.DataDir)
+	// 苹果描述文件：端口取启动时选定的数据面主端口（cfg.Listen 此时已定稿）。
+	if _, p, err := net.SplitHostPort(cfg.Listen); err == nil {
+		if port, perr := strconv.Atoi(p); perr == nil {
+			subHandler.Apple = &AppleRelay{Host: strings.TrimSpace(cfg.Domain), Port: port, Direct: geoHandler.Data}
+		}
+	}
 
 	// 8. Console, Sysinfo, Purity & WARP Installer (Milestone 3)
 	metricsCollector := NewMetricsCollector(2 * time.Second)

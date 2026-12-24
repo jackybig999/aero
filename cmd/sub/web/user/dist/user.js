@@ -194,8 +194,9 @@
       ${s.url ? `<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <input type="text" id="subUrlText" class="input-text mono" style="flex:1;min-width:240px" readonly value="${escapeHtml(s.url)}" />
           <button class="btn btn-primary" data-act="copy">复制订阅链接</button>
+          <a class="btn btn-ghost" href="${escapeHtml(s.url)}.mobileconfig">安装到 iPhone / Mac</a>
           <button class="btn btn-ghost" data-act="reset">重置链接</button></div>
-        <p style="font-size:12px;color:var(--muted);margin-top:8px">在客户端导入这个链接即可使用。链接等同账号凭据，不要发给别人；怀疑泄露时点“重置链接”。</p>`
+        <p style="font-size:12px;color:var(--muted);margin-top:8px">Windows 在客户端导入这个链接；iPhone / Mac（iOS 17、macOS 14 起）用 Safari 点“安装到 iPhone / Mac”，再到“设置”里安装描述文件。链接等同账号凭据，不要发给别人；怀疑泄露时点“重置链接”。</p>`
       : `<p style="font-size:12px;color:var(--amber);margin-top:10px">${expired ? '续费后订阅链接恢复可用。' : '节点正在分配，请稍后刷新页面。'}</p>`}
       <div style="margin-top:12px;display:flex;gap:8px">
         <button class="btn btn-ghost" data-act="shop">${expired ? '续费' : '续费 / 换套餐'}</button>

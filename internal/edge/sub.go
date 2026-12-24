@@ -920,6 +920,8 @@ type SubHandler struct {
 	CoverName string
 	// Cover 非空时是运维自定义的伪装页（ServerConfig.CoverFile），优先于内置页面。
 	Cover []byte
+	// Apple 非空时，订阅链接加 .mobileconfig 返回苹果描述文件。
+	Apple *AppleRelay
 }
 
 // notFound 对未命中的 /sub/ 路径返回 404 + 伪装页正文，而不是 Go 默认的纯文本 “404 page not found”
@@ -975,6 +977,8 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
+	secret, profile := strings.CutSuffix(secret, appleProfileSuffix)
+
 	// 1. Check user slug (/sub/{username}{6random})
 	var userSub UserSub
 	found := false
@@ -1000,6 +1004,10 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 				used = u
 			}
 		}
+		if profile {
+			h.serveAppleProfile(w, r, userSub.Token)
+			return true
+		}
 		body, err := h.Store.UserDocumentJSON(userSub, used)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -1018,6 +1026,14 @@ func (h *SubHandler) TryServe(w http.ResponseWriter, r *http.Request) bool {
 	adminSlug := h.Store.AdminSlug()
 	if adminSlug == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(adminSlug)) != 1 {
 		h.notFound(w)
+		return true
+	}
+	if profile {
+		token := ""
+		if doc := h.Store.AdminDocument(); len(doc.Servers) > 0 {
+			token = doc.Servers[0].Token
+		}
+		h.serveAppleProfile(w, r, token)
 		return true
 	}
 	body, err := h.Store.AdminDocumentJSON()

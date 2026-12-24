@@ -84,3 +84,11 @@ sub 目前还输出 `slug`、`sub_url`、`subUrl`、顶层 `token`、`subTicketS
 - client 的测试解析 `api/testdata/subscription-*.json` 并核对结果。
 - `subscription-node.json`、`subscription-node-altport.json` 是节点的实际输出（节点测试保证逐字段一致，
   `AERO_WRITE_GOLDEN=1` 重新生成）；`subscription-mid.json` 是旧版中台订阅的冻结样本（中台不再回订阅，ADR-0035），只用于客户端兼容；`tests/contract` 扫描它们是否出现端口。
+
+## 苹果描述文件（3.1.0 追加）
+
+`GET https://{节点}/sub/{订阅码}.mobileconfig` 返回 `application/x-apple-aspen-config`：iOS 17 / macOS 14 起的系统中继
+（`com.apple.relay.managed`），`HTTP3RelayURL` 指向本节点数据面主端口，凭据为该账户的 token（`Authorization: Bearer`），
+排除项是节点自己的域名与直连名单里的域名。账户校验与订阅相同：到期、超额回 403，未命中、节点没有域名回伪装页 404。
+限制：只含本节点（没有主备）；按 IP 的直连规则系统中继表达不了；节点换主端口后须重新安装。
+
