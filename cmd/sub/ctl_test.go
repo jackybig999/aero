@@ -140,6 +140,30 @@ func TestMidInstallFresh(t *testing.T) {
 	}
 }
 
+// 首装在 setup 那步失败后重跑同一行命令：走升级分支，但要接着配置，不能静默当成功。
+func TestMidReinstallContinuesSetup(t *testing.T) {
+	m, f, _ := testMidctl(t)
+	if err := m.install([]string{"--domain", "mid.example.com"}); err == nil {
+		t.Fatal("setup without certificate must fail")
+	}
+	f.active = false
+	cert, key := testPair(t, t.TempDir())
+	if err := m.install([]string{"--domain", "mid.example.com", "--cert", cert, "--key", key}); err != nil {
+		t.Fatal(err)
+	}
+	if m.env("MID_DOMAIN") != "mid.example.com" {
+		t.Fatal("setup did not run")
+	}
+}
+
+func TestMidInstallRefusesForeignUnit(t *testing.T) {
+	m, _, _ := testMidctl(t)
+	write(t, m, midUnits+"/aero-mid.service", "[Service]\nExecStart=/opt/aero/aero-mid\n")
+	if err := m.install(nil); err == nil || m.exists(midBin) {
+		t.Fatalf("foreign unit must block install: %v", err)
+	}
+}
+
 func TestMidInstallRefusesLegacy(t *testing.T) {
 	m, _, _ := testMidctl(t)
 	write(t, m, legacyDir+"/aero.db", "x")

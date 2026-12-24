@@ -178,6 +178,22 @@ func TestInstallUpgradeRollsBack(t *testing.T) {
 	}
 }
 
+// 首装没签到证书后重跑一行安装：服务从没起来过，有终端就接着走向导，不能只报“已还原”。
+func TestInstallAgainContinuesSetup(t *testing.T) {
+	m, f, _ := testManager(t)
+	put(t, m, binPath, "OLD")
+	put(t, m, configPath, "{}")
+	f.cfg["domain"] = "n1.example.com"
+	f.failCheck = true
+	if err := m.install(); err == nil || read(t, m, binPath) != "OLD" {
+		t.Fatalf("automation: restore and report: %v", err)
+	}
+	m.tty = true
+	if err := m.install(); err == nil || !strings.Contains(err.Error(), "检查未通过") || read(t, m, binPath) != "NEW" {
+		t.Fatalf("interactive: must reach the wizard with the new binary: %v", err)
+	}
+}
+
 func TestUpdate(t *testing.T) {
 	m, f, _ := testManager(t)
 	files := map[string][]byte{"edge_linux_" + runtime.GOARCH: []byte("BIN-3.2.0"), "edge-install.sh": []byte("#!/bin/sh\n")}

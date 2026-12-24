@@ -93,7 +93,7 @@ func preflightVerdict(kv map[string]string, email string) (string, error) {
 	}
 	var missing []string
 	if email == "" {
-		missing = append(missing, "中台没有配置证书邮箱（在中台执行 aero-midctl setup --email <邮箱>）")
+		missing = append(missing, "中台没有配置证书邮箱（在中台执行 aero-mid setup --email <邮箱>）")
 	}
 	if kv["PORT80"] == "busy" {
 		missing = append(missing, "节点的 80 端口被其他程序占用（请释放，或在节点上用 DNS 方式自行签发）")
@@ -113,7 +113,7 @@ func preflightVerdict(kv map[string]string, email string) (string, error) {
 // preflightNode 是安装前检查：任何一项不过都不改节点。installed 表示节点上已有程序和配置。
 func (s *VPSService) preflightNode(client *ssh.Client, domain, ip string) (detail string, installed bool, err error) {
 	if s.feedURL == "" {
-		return "", false, errors.New("中台没有配置账户下发地址（-feed-url）：节点拉不到账户数据。请先执行 aero-midctl setup --domain <中台域名>")
+		return "", false, errors.New("中台没有配置账户下发地址（-feed-url）：节点拉不到账户数据。请先执行 aero-mid setup --domain <中台域名>")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -164,7 +164,7 @@ func (s *VPSService) ensureNodeCert(client *ssh.Client, domain string) (string, 
 		return "节点已有覆盖域名的证书", err
 	}
 	if s.acmeEmail == "" {
-		return "", errors.New("节点没有覆盖该域名的证书，且中台没有配置证书邮箱（在中台执行 aero-midctl setup --email <邮箱>）")
+		return "", errors.New("节点没有覆盖该域名的证书，且中台没有配置证书邮箱（在中台执行 aero-mid setup --email <邮箱>）")
 	}
 	out, err := runSSH(client, "AERO_YES=1 AERO_EMAIL='"+s.acmeEmail+"' /usr/local/bin/aero cert 2>&1", 4*time.Minute)
 	if err != nil {

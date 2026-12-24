@@ -372,7 +372,15 @@ func (m *manager) install() error {
 
 	if out, err := m.edge("check", "-config", m.path(configPath)); err != nil {
 		m.say("%s", out)
-		return rollback(errors.New("新版本的检查未通过，服务保持运行旧进程"))
+		if active {
+			return rollback(errors.New("新版本的检查未通过，服务保持运行旧进程"))
+		}
+		// 服务本来就没起来（多半是上次首装没签到证书）：有人在场就接着走向导
+		if m.tty || m.getenv("AERO_DOMAIN") != "" {
+			drop()
+			return m.setup()
+		}
+		return rollback(errors.New("检查未通过（在终端里执行 aero setup 补齐配置）"))
 	}
 	m.ensureAdmin()
 	if !active {
@@ -477,6 +485,9 @@ func (m *manager) cert() error {
 	if !m.confirm("用 80 端口为 " + domain + " 签发 Let's Encrypt 证书?") {
 		return errors.New("已跳过签发")
 	}
+	if _, err := m.run(nil, "socat", "-V"); err != nil {
+		return errors.New("acme.sh 签发需要 socat（Debian/Ubuntu: apt install socat）")
+	}
 	if !m.port80() {
 		return errors.New("80 端口被占用，无法签发（AERO 不会停止别的服务）；请改用 DNS 方式自行签发")
 	}
@@ -547,6 +558,26 @@ func (m *manager) warp(args []string) error {
 }
 
 // ---- 升级与卸载 ----
+
+// hostResidue 判断宿主上是否还留着 edge 的转发规则或状态（查不出时按没有，与“全新安装从未运行过”一致）。
+func (m *manager) hostResidue() bool {
+	dir := m.get("data_dir")
+	if dir == "" {
+		dir = dataPath
+	}
+	if m.exists(dir + "/host-state.json") {
+		return true
+	}
+	if _, err := m.run(nil, "nft", "list", "table", "inet", "aero_edge"); err == nil {
+		return true
+	}
+	for _, cmd := range []string{"iptables-save", "ip6tables-save"} {
+		if out, err := m.run(nil, cmd); err == nil && strings.Contains(out, "aero_edge_default") {
+			return true
+		}
+	}
+	return false
+}
 
 func (m *manager) download(url, dst string) (err error) {
 	resp, err := m.client.Get(url)
@@ -653,7 +684,6 @@ func (m *manager) update(args []string) error {
 		if err != nil {
 			return err
 		}
-		_ = os.Remove(m.path(aliasPath)) // 旧脚本要在这里放它自己的 aero
 		return m.attach([]string{"AERO_VERSION=" + v}, "bash", script)
 	}
 	bin, err := m.fetch(v, "edge_linux_"+runtime.GOARCH, tmp)
@@ -679,8 +709,7 @@ func (m *manager) uninstall(args []string) error {
 	}
 	if m.exists(binPath) {
 		if out, err := m.edge("cleanup-host", "-config", m.path(configPath)); err != nil {
-			_, nft := m.run(nil, "nft", "list", "table", "inet", "aero_edge")
-			if m.exists(dataPath+"/host-state.json") || nft == nil {
+			if m.hostResidue() {
 				return fmt.Errorf("宿主上还有 AERO 的转发规则，已停止卸载（程序与数据未删）: %s", out)
 			}
 		}

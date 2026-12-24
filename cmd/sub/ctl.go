@@ -418,6 +418,14 @@ func (m *midctl) install(setupArgs []string) error {
 		if old, _ := filepath.Glob(m.path(legacyDir) + "/*.db"); len(old) > 0 {
 			return fmt.Errorf("发现旧版数据 %s：直接安装会在空目录里新建数据库。先把旧数据搬到 /var/lib/aero-mid 或改名旧目录", legacyDir)
 		}
+		// 不是本程序写的服务单元：数据在别处，覆盖它等于换成空库
+		unit, err := os.ReadFile(m.path(midUnits + "/aero-mid.service"))
+		if err == nil && !strings.Contains(string(unit), "EnvironmentFile="+midEnv) {
+			return errors.New("已有别的 aero-mid.service：先备份它指向的数据并移走该单元文件，再安装")
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	active := m.state() == "active"
 	if _, err := m.run(nil, "id", midUser); err != nil {
@@ -539,7 +547,10 @@ func (m *midctl) install(setupArgs []string) error {
 	if !active {
 		drop()
 		done = true
-		m.say("已升级到 v%s；服务原本没在运行，保持停止（需要时: aero-mid start）。", Version)
+		if len(setupArgs) > 0 { // 上次首装在 setup 那步失败后重跑同一行命令：接着配置
+			return m.setup(setupArgs)
+		}
+		m.say("已升级到 v%s；服务原本没在运行，保持停止（需要时: aero-mid start，没配置过: aero-mid setup）。", Version)
 		return nil
 	}
 	if err := m.systemctl("restart", midUser); err != nil || !m.stable() {
@@ -1167,7 +1178,6 @@ func (m *midctl) update(args []string) error {
 		if err != nil {
 			return err
 		}
-		_ = os.Remove(m.path(midAlias)) // 旧脚本要在这里放它自己的 aero-midctl
 		return m.attach([]string{"AERO_VERSION=" + v}, "bash", script)
 	}
 	bin, err := m.fetch(v, "mid_linux_"+runtime.GOARCH, tmp)

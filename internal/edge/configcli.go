@@ -349,7 +349,7 @@ func CheckNode(path string) []CheckItem {
 	case cfg.AdminKey == "":
 		add("WARN", "admin_key", "not set: edge generates a random key on first start")
 	case len(cfg.AdminKey) < minAdminKeyLen:
-		add("FAIL", "admin_key", "only %d characters; the remote management API needs at least %d (aero config set admin_key random)", len(cfg.AdminKey), minAdminKeyLen)
+		add("FAIL", "admin_key", "only %d characters; the remote management API needs at least %d (aero config set admin_key random, then aero restart; update the center)", len(cfg.AdminKey), minAdminKeyLen)
 	default:
 		add("OK", "admin_key", "%d characters", len(cfg.AdminKey))
 	}

@@ -700,7 +700,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if trimmedKey := strings.TrimSpace(cfg.AdminKey); len(trimmedKey) >= minAdminKeyLen {
 		srv.remoteAdmin = newRemoteAdmin(srv, trimmedKey, cfg.RemoteAdminV1 == nil || *cfg.RemoteAdminV1)
 	} else {
-		log.Printf("[ADMIN] [WARN] remote management API disabled: admin key shorter than %d characters (run `aero config set admin_key random`)", minAdminKeyLen)
+		log.Printf("[ADMIN] [WARN] remote management API disabled: admin key shorter than %d characters (run `aero config set admin_key random`, then `aero restart`)", minAdminKeyLen)
 	}
 	constructed = true
 	return srv, nil
