@@ -932,7 +932,7 @@ type feedEnvelope struct {
 	Sig     string `json:"sig"`
 }
 
-// encodeFeed 把载荷编码成签名信封（两套下发共用）。
+// encodeFeed 把载荷编码成签名信封。
 func encodeFeed(issuer *TokenIssuer, p *feedPayload) ([]byte, error) {
 	p.Kid = issuer.Kid()
 	raw, err := json.Marshal(p)
@@ -944,7 +944,7 @@ func encodeFeed(issuer *TokenIssuer, p *feedPayload) ([]byte, error) {
 	return json.Marshal(feedEnvelope{Kid: p.Kid, Payload: enc, Sig: base64.RawURLEncoding.EncodeToString(sig)})
 }
 
-// feedNodeHost 与订阅生成（SubBuilder）取主机名的规则一致：去端口；IP 形式不下发订阅，也不派生 token。
+// feedNodeHost 取节点的主机名：去端口；IP 形式返回空串（账户只分给用域名访问的节点）。
 func feedNodeHost(h string) string {
 	h = strings.TrimSpace(h)
 	if hh, _, err := net.SplitHostPort(h); err == nil {
@@ -967,12 +967,12 @@ func sha256Hex(s string) string {
 // rejectFeed 回应密钥缺失或错误：404（与未知路径不可区分），按来源限速。
 func rejectFeed(w http.ResponseWriter, r *http.Request) {
 	limitKey := feedLimitKey(r)
-	if retry := loginLimiter.blocked(limitKey, time.Now()); retry > 0 {
+	if retry := feedLimiter.blocked(limitKey, time.Now()); retry > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	loginLimiter.fail(limitKey, time.Now())
+	feedLimiter.fail(limitKey, time.Now())
 	http.NotFound(w, r)
 }
 

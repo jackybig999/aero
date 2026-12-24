@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,11 +67,15 @@ func TestGoldenMidFeedApplies(t *testing.T) {
 		}
 	}
 	// 1.1.0 追加的 max_devices：节点按它限设备数
-	if uid, max := srv.deviceIdentity("aero_tok_alice", nil); uid != "u_alice-1" || max != 3 {
-		t.Errorf("device identity = %q %d, want u_alice-1 3", uid, max)
+	const aliceUID = "a11ce000000000000000000000000001"
+	if uid, max := srv.deviceIdentity("aero_tok_alice", nil); uid != aliceUID || max != 3 {
+		t.Errorf("device identity = %q %d, want %s 3", uid, max, aliceUID)
 	}
-	if e := table.entries["u_alice-1"]; e == nil || e.MaxDevices != 3 {
+	if e := table.entries[aliceUID]; e == nil || e.MaxDevices != 3 {
 		t.Errorf("max_devices not read from the feed: %+v", e)
+	} else if e.Slug != "aliceabc123" || e.Token != "aero_tok_alice" || e.PaidUntil != 1893456000 ||
+		!slices.Equal(e.Hosts, []string{"n1.example.com", "n2.example.com"}) { // 节点代中台回订阅用
+		t.Errorf("subscription fields not read from the feed: %+v", e)
 	}
 }
 

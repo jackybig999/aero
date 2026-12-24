@@ -20,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -691,9 +690,6 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 	// 严格遵循规则 P3：中台登记状态 (ep.Installed) 为第一权威门禁
 	// 若中台尚未安装或已注销/卸载，严禁判定为健康在线，坚决杜绝第三方进程端口或未清理进程误报
 	if !isInstalled {
-		if s.nodeSvc != nil {
-			_, _ = s.nodeSvc.DeleteMatching(id, vps.IP)
-		}
 		return map[string]any{
 			"vps_id": id, "domain": vps.Domain, "ip": vps.IP, "via": "mid-platform-registry",
 			"ok":        false,
@@ -752,7 +748,6 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 		if ep.Port > 0 {
 			targetPort = ep.Port // 可能刚按端口表找到了新端口
 		}
-		s.markNodeOnline(id, vps, targetPort)
 		ports := make([]map[string]any, 0, len(st.ListenPorts))
 		for _, p := range st.ListenPorts {
 			ports = append(ports, map[string]any{"port": p, "proto": "tcp/udp", "role": "https/quic/aero", "listen": true})
@@ -766,8 +761,8 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 			"nodes":        node(st.Ready, "HTTP/3 QUIC (原生单栈)"),
 			"warp":         st.Warp,
 			"egress":       st.Egress,
-			"log_tail": fmt.Sprintf("[Edge 诊断] %s · 运行 %d 秒 · 在线连接 %d · 活动隧道 %d · 监听端口 %v · 计量接口 %v · WARP接管 %v%s",
-				st.Version, st.UptimeSec, st.Sessions.Active, st.Sessions.Tunnels, st.ListenPorts, st.UsageAPI, st.Warp.Enabled, egressDegradedNote(st.Egress)),
+			"log_tail": fmt.Sprintf("[Edge 诊断] %s · 运行 %d 秒 · 在线连接 %d · 活动隧道 %d · 监听端口 %v · WARP接管 %v%s",
+				st.Version, st.UptimeSec, st.Sessions.Active, st.Sessions.Tunnels, st.ListenPorts, st.Warp.Enabled, egressDegradedNote(st.Egress)),
 		}
 	} else {
 		// 3. 管理接口不可用：只做公开的 TLS 证书探测（不发送任何密钥），如实报告
@@ -791,31 +786,6 @@ func (s *VPSService) Diagnose(ctx context.Context, id uint64) (map[string]any, e
 	diagCache[id] = diagCacheEntry{diag: cloneDiagMap(res), createdAt: time.Now()}
 	diagCacheMu.Unlock()
 	return res, nil
-}
-
-// markNodeOnline 节点在线时同步中台节点库（不存在则登记）。
-func (s *VPSService) markNodeOnline(id uint64, vps *VPSHost, port int) {
-	if s.nodeSvc == nil {
-		return
-	}
-	geo := ResolveIPRegion(vps.IP)
-	s.nodeSvc.mu.Lock()
-	found := false
-	for _, n := range s.nodeSvc.nodes {
-		if n.VPSID == id || (vps.IP != "" && n.IP == vps.IP) {
-			n.Status, n.Region, n.UpdatedAt = true, geo, time.Now()
-			found = true
-			break
-		}
-	}
-	s.nodeSvc.mu.Unlock()
-	if !found {
-		host := vps.Domain
-		if host == "" {
-			host = vps.IP
-		}
-		_, _ = s.nodeSvc.CreateNode(vps.Name, geo, host, "aero-quic", int32(port), 500, false, 100, id)
-	}
 }
 
 // RenewCert 让节点重新加载证书（C13 /admin/v1/cert/reload）。证书由节点系统的 acme.sh/certbot 签发与续期，
@@ -848,91 +818,6 @@ func (s *VPSService) RestartEdge(ctx context.Context, id uint64) (map[string]any
 	}
 	InvalidateDiagCache(id)
 	return map[string]any{"ok": true, "message": "已请求优雅重启：节点排空连接后由 systemd 重新拉起"}, nil
-}
-
-// ============================================================================
-// Harvest & VPS Edge Installation (from vps_install.go)
-// ============================================================================
-
-// ============================================================================
-// GeoIP Resolution & Cache (from geoip.go)
-// ============================================================================
-
-var (
-	geoCache  sync.Map
-	geoClient = &http.Client{Timeout: 3 * time.Second}
-)
-
-var countryCN = map[string]string{
-	"US": "美国",
-	"JP": "日本",
-	"HK": "中国香港",
-	"TW": "中国台湾",
-	"SG": "新加坡",
-	"KR": "韩国",
-	"GB": "英国",
-	"DE": "德国",
-	"FR": "法国",
-	"CA": "加拿大",
-	"AU": "澳大利亚",
-	"RU": "俄罗斯",
-	"NL": "荷兰",
-	"IN": "印度",
-}
-
-var geoCountryCache sync.Map
-
-// ResolveIPRegion resolves an IP address to a human-readable Region string e.g. "美国 · 洛杉矶".
-// Results are cached in-memory to prevent redundant external queries.
-func ResolveIPRegion(ip string) string {
-	ip = strings.TrimSpace(ip)
-	if ip == "" || ip == "127.0.0.1" || strings.HasPrefix(ip, "192.168.") || strings.HasPrefix(ip, "10.") {
-		return "本地测试节点"
-	}
-	if val, ok := geoCache.Load(ip); ok {
-		if s, ok := val.(string); ok && s != "" {
-			return s
-		}
-	}
-
-	type ipAPIResp struct {
-		Status      string `json:"status"`
-		Country     string `json:"country"`
-		CountryCode string `json:"countryCode"`
-		City        string `json:"city"`
-		AS          string `json:"as"`
-	}
-
-	url := fmt.Sprintf("%s%s?fields=status,country,city,countryCode,as", geoAPIBase, ip)
-	resp, err := geoClient.Get(url)
-	if err == nil && resp.StatusCode == http.StatusOK {
-		var data ipAPIResp
-		if jsonErr := json.NewDecoder(resp.Body).Decode(&data); jsonErr == nil && data.Status == "success" {
-			_ = resp.Body.Close()
-			// ip-api 免费接口只有明文 HTTP：返回内容不可信，只保留字母、数字与常见标点，防止被中间人注入标记进管理端/用户端页面。
-			data.Country, data.City, data.AS = sanitizeGeoText(data.Country), sanitizeGeoText(data.City), sanitizeGeoText(data.AS)
-			cCode := strings.ToUpper(sanitizeGeoText(data.CountryCode))
-			geoCountryCache.Store(ip, cCode)
-			cName := countryCN[cCode]
-			if cName == "" {
-				cName = data.Country
-			}
-			result := cName
-			if data.City != "" {
-				result = fmt.Sprintf("%s · %s", cName, data.City)
-			}
-			if data.AS != "" {
-				result = fmt.Sprintf("%s (%s)", result, data.AS)
-			}
-			geoCache.Store(ip, result)
-			return result
-		}
-		_ = resp.Body.Close()
-	}
-
-	fallback := "全球骨干接入点 (AS-Direct)"
-	geoCache.Store(ip, fallback)
-	return fallback
 }
 
 // ============================================================================
@@ -1472,13 +1357,6 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 		return
 	}
 	globalTaskManager.AppendLog(taskID, fmt.Sprintf("[验收] 管理接口可达：v%s，端口 %d。", got.Version, got.Port))
-	// 纳管即开启计量（ADR-0022 决定 9）：跨节点用量与单节点硬限的 used_elsewhere 依赖各节点 C6
-	if on, err := svc.SetUsageAPI(ctx, vpsID, true); err != nil || !on {
-		globalTaskManager.AppendLog(taskID, fmt.Sprintf("[计量 警告] 开启 usage_api 失败（该节点流量暂不计入跨节点合计）: %v", err))
-	} else {
-		globalTaskManager.AppendLog(taskID, "[计量] 已开启 usage_api。")
-	}
-	svc.markNodeOnline(vpsID, &VPSHost{ID: vpsID, Name: cred.Name, IP: cred.IP, Domain: domain}, got.Port)
 	if err := svc.waitNodeAccounts(client, vpsID); err != nil {
 		failInstall(taskID, "verify_accounts", err.Error())
 		return
@@ -1669,33 +1547,11 @@ fi
 			_ = svc.eps.Upsert(ep)
 		}
 	}
-	if svc.nodeSvc != nil {
-		_, _ = svc.nodeSvc.DeleteMatching(vpsID, cred.IP)
-	}
 
 	InvalidateDiagCache(vpsID)
 	globalTaskManager.AppendLog(taskID, "===> AERO Edge 深度卸载完成，中台已同步切换为未安装状态！ <===")
 	globalTaskManager.SetStep(taskID, "verify_clean", "success", "卸载完成", 100, "卸载完成")
 	globalTaskManager.Finish(taskID, "success", "")
-}
-
-// geoAPIBase 是 IP 归属查询接口的前缀（免费 ip-api 只有明文 HTTP；测试里替换成本地服务，避免联网）。
-var geoAPIBase = "http://ip-api.com/json/"
-
-// sanitizeGeoText 只保留字母（含中文）、数字、空格与 ._-·()/，截断到 64 个字符。
-func sanitizeGeoText(s string) string {
-	var b strings.Builder
-	n := 0
-	for _, r := range s {
-		if n >= 64 {
-			break
-		}
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '.' || r == '_' || r == '-' || r == '·' || r == '(' || r == ')' || r == '/' {
-			b.WriteRune(r)
-			n++
-		}
-	}
-	return strings.TrimSpace(b.String())
 }
 
 // egressDegradedNote 返回追加到诊断日志末尾的降级提示；节点没有 egress 字段（旧版本）或出站健康时为空。

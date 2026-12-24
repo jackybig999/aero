@@ -19,7 +19,7 @@ func TestEndpointResponsesNeverContainAdminKey(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"version":"2.1.4"}`))
 	})
-	ep.AdminKey, ep.HasAdmin, ep.MeteringKey, ep.FeedKeyHash = secret, true, "mk-SECRET", "fk-SECRET"
+	ep.AdminKey, ep.HasAdmin, ep.FeedKeyHash = secret, true, "fk-SECRET"
 	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestEndpointResponsesNeverContainAdminKey(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status %d: %s", rec.Code, body)
 			}
-			for _, bad := range []string{secret, "mk-SECRET", "fk-SECRET"} {
+			for _, bad := range []string{secret, "fk-SECRET"} {
 				if strings.Contains(body, bad) {
 					t.Fatalf("响应含 %q: %s", bad, body)
 				}

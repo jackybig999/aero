@@ -546,3 +546,93 @@ func TestAccountLinkAndReset(t *testing.T) {
 		t.Fatalf("unknown account = %+v, %v", got, err)
 	}
 }
+
+// 密钥错误按来源限速（窗口内 8 次）；持正确密钥的节点不受影响。
+func TestDispatchBadKeyRateLimited(t *testing.T) {
+	f := newDFX(t, 1)
+	get := func(key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://mid.example.com/v1/edge/feed", nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.RemoteAddr = "192.0.2.77:1000" // 本用例独占，限速表是进程级的
+		rec := httptest.NewRecorder()
+		f.d.ServeHTTP(rec, req)
+		return rec
+	}
+	for i := range feedMaxFails {
+		if code := get("wrong").Code; code != http.StatusNotFound {
+			t.Fatalf("第 %d 次：%d", i+1, code)
+		}
+	}
+	if rec := get("wrong"); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("超限后：%d %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if code := get(nodeKey(1)).Code; code != http.StatusOK {
+		t.Fatalf("正确密钥：%d", code)
+	}
+}
+
+func TestFailLimiterTableIsBounded(t *testing.T) {
+	l := &failLimiter{m: map[string]*feedAttempt{}}
+	now := time.Unix(1_800_000_000, 0)
+	for i := range feedMaxEntries + 10 {
+		l.fail(strconv.Itoa(i), now.Add(time.Duration(i)*time.Millisecond))
+	}
+	if _, oldest := l.m["0"]; len(l.m) != feedMaxEntries || oldest {
+		t.Fatalf("entries=%d oldest kept=%v", len(l.m), oldest)
+	}
+	if l.fail("later", now.Add(2*feedFailWindow)); len(l.m) != 1 {
+		t.Fatalf("过期项未清：%d", len(l.m))
+	}
+}
+
+// 挂起的长轮询有上限；节点断开后让出名额；Stop 唤醒其余的。
+func TestDispatchLongPollLimitAndStop(t *testing.T) {
+	f := newDFX(t, 1, 2, 3)
+	f.pollAll()
+	query := "wait=20&since=" + strconv.FormatInt(f.cursor[3], 10)
+	limit := max(4, 2*len(f.nodes))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{}, limit)
+	for i := range limit {
+		reqCtx := context.Background()
+		if i == 0 {
+			reqCtx = ctx
+		}
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodGet, "https://mid.example.com/v1/edge/feed?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+nodeKey(3))
+		go func() {
+			f.d.ServeHTTP(httptest.NewRecorder(), req)
+			done <- struct{}{}
+		}()
+	}
+	waiting := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+			f.d.mu.Lock()
+			got := f.d.waiting
+			f.d.mu.Unlock()
+			if got == n {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("挂起数 %d，期望 %d", got, n)
+			}
+		}
+	}
+	waiting(limit)
+	if rec := f.get(nodeKey(3), query); rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("超出挂起上限：%d", rec.Code)
+	}
+	cancel()
+	waiting(limit - 1)
+	f.d.Stop()
+	for range limit {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Stop 后长轮询没有返回")
+		}
+	}
+	waiting(0)
+}

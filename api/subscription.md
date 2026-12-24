@@ -82,5 +82,5 @@ sub 目前还输出 `slug`、`sub_url`、`subUrl`、顶层 `token`、`subTicketS
 ## 7. 一致性
 - edge 的测试校验其输出符合 `subscription.schema.json`（只含已定义字段、必填齐全）；sub 见 §6。
 - client 的测试解析 `api/testdata/subscription-*.json` 并核对结果。
-- `subscription-mid.json`、`subscription-node.json`、`subscription-node-altport.json` 是中台与节点的实际输出（各自的测试保证逐字段一致，
-  `AERO_WRITE_GOLDEN=1` 重新生成）；`tests/contract` 扫描它们是否出现端口。
+- `subscription-node.json`、`subscription-node-altport.json` 是节点的实际输出（节点测试保证逐字段一致，
+  `AERO_WRITE_GOLDEN=1` 重新生成）；`subscription-mid.json` 是旧版中台订阅的冻结样本（中台不再回订阅，ADR-0035），只用于客户端兼容；`tests/contract` 扫描它们是否出现端口。

@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -152,40 +151,5 @@ func TestReportKeepsSentWhenSourceUnknown(t *testing.T) {
 	w.report(context.Background(), []alert{once})
 	if len(f.texts) != 1 {
 		t.Fatalf("messages = %q", f.texts)
-	}
-}
-
-// 退款的订单不再报“开通失败”；账本里读不到时仍按未开通；两类名额分开。
-func TestUnfulfilledDropsSettledOrders(t *testing.T) {
-	payDB, err := NewAeroPayDB(filepath.Join(t.TempDir(), "pay.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = payDB.Close() })
-	order := &Order{OrderNo: "ORD-REFUND", UserID: 1, PlanID: 1, AmountCents: 999, Status: "pending", PayChannel: "creem"}
-	if err := payDB.RecordIncome(order); err != nil {
-		t.Fatal(err)
-	}
-	h := &PayWebhookHandler{payDB: payDB, userStore: NewMemoryUserStore()}
-	if _, _, err := payDB.CompleteIncome(order.OrderNo, completionRefs{TradeNo: "t1"}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	h.noteUnfulfilled(order.OrderNo, false)
-	if got := h.Unfulfilled(); len(got) != 1 {
-		t.Fatalf("paid order without fulfillment = %v", got)
-	}
-	if _, err := payDB.RecordRefund(order.OrderNo, "t1", "evt-r", refundAmount{Full: true}); err != nil {
-		t.Fatal(err)
-	}
-	if got := h.Unfulfilled(); len(got) != 0 {
-		t.Fatalf("refunded order still listed: %v", got)
-	}
-
-	for i := range paymentAlertMax + 1 {
-		h.noteUnfulfilled("M-"+strconv.Itoa(i), true)
-	}
-	h.noteUnfulfilled("ORD-NEW", false) // 账本里没有；人工单占满自己的名额，不挤掉失败单
-	if got := len(h.Unfulfilled()); got != paymentAlertMax+1 {
-		t.Fatalf("unfulfilled = %d", got)
 	}
 }

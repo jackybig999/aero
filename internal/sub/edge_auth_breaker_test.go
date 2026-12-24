@@ -124,29 +124,6 @@ func TestEdgeAPI_AuthBreaker_Statuses(t *testing.T) {
 	}
 }
 
-// 撤销用户走 edgeDo 直连，也必须受熔断约束（删除、停用都会触发，容易把错误密钥打到 5 次）。
-func TestRemoveUserFromEdge_AuthBreaker(t *testing.T) {
-	resetEdgeAuthBreaker(t)
-	var hits atomic.Int32
-	ep := fakeEdge(t, func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte("<html></html>"))
-	})
-	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
-	_ = eps.Upsert(ep)
-	svc := &VPSService{eps: eps}
-	for i := 0; i < 6; i++ {
-		_ = svc.removeUserFromEdge(ep, "u000000")
-	}
-	if got := hits.Load(); got != edgeAuthMaxFails {
-		t.Fatalf("node was hit %d times, want %d", got, edgeAuthMaxFails)
-	}
-	if err := svc.removeUserFromEdge(ep, "u000000"); !errors.Is(err, errEdgeAuthSuspended) {
-		t.Fatalf("want suspended, got %v", err)
-	}
-}
-
 // 并发：在途请求也计入额度，已有 2 次失败时只能再放行 1 个请求；暂停到期后只放行 1 个探测。
 func TestEdgeAuthBreaker_Concurrency(t *testing.T) {
 	now := resetEdgeAuthBreaker(t)

@@ -391,11 +391,10 @@ func TestSetACMEEmailRejectsShellMetacharacters(t *testing.T) {
 	}
 }
 
-// fakeEdgeNode 是一台能走完安装流水线的假节点：SSH 回放命令结果，C13 回状态与计量开关。
+// fakeEdgeNode 是一台能走完安装流水线的假节点：SSH 回放命令结果，C13 回状态。
 type fakeEdgeNode struct {
 	*installHarness
 	checkFails atomic.Bool
-	usageOn    atomic.Bool
 	port       int
 	feedKey    atomic.Value // 节点配置里写入的 feed_key
 	status     func() map[string]any
@@ -416,16 +415,13 @@ func newFakeEdgeNode(t *testing.T) *fakeEdgeNode {
 		switch r.URL.Path {
 		case "/admin/v1/status":
 			_ = json.NewEncoder(w).Encode(f.status())
-		case "/admin/v1/usage-api":
-			f.usageOn.Store(true)
-			_, _ = w.Write([]byte(`{"enabled":true,"node_id":"n","metering_key":"mk"}`))
 		default:
 			http.NotFound(w, r)
 		}
 	})
 	f.port = ep.Port
 	f.status = func() map[string]any {
-		return map[string]any{"version": "9.9.9", "ready": true, "listen_ports": []int{f.port}, "usage_api": f.usageOn.Load(),
+		return map[string]any{"version": "9.9.9", "ready": true, "listen_ports": []int{f.port},
 			"feed_enabled": true, "feed_last_ok": fakeNodeClock + 1}
 	}
 	prevWait, prevPoll := accountsWait, accountsPoll
@@ -481,7 +477,7 @@ func newFakeEdgeNode(t *testing.T) *fakeEdgeNode {
 	return f
 }
 
-// 检查不过：任务失败并写明 FAIL 项，节点不算已安装；处理后重试成功，沿用管理密钥并开启计量。
+// 检查不过：任务失败并写明 FAIL 项，节点不算已安装；处理后重试成功，沿用管理密钥。
 func TestInstallFailedCheckIsReportedAndRetryable(t *testing.T) {
 	f := newFakeEdgeNode(t)
 	f.checkFails.Store(true)
@@ -493,9 +489,6 @@ func TestInstallFailedCheckIsReportedAndRetryable(t *testing.T) {
 	if !ok || first.Installed || len(first.AdminKey) < 32 || first.FeedKeyHash != "" || f.node.ran("config set feed_key") != 0 {
 		t.Fatalf("endpoint after failed check: %+v", first)
 	}
-	if f.usageOn.Load() {
-		t.Fatal("usage api enabled although the node never started")
-	}
 
 	f.checkFails.Store(false)
 	task = f.install(0)
@@ -503,7 +496,7 @@ func TestInstallFailedCheckIsReportedAndRetryable(t *testing.T) {
 		t.Fatalf("retry: %s %q %v", task.Status, task.Error, task.Logs)
 	}
 	got, _ := f.svc.eps.Get(f.vps)
-	if !got.Installed || got.AdminKey != first.AdminKey || got.Port != f.port || got.MeteringKey != "mk" || got.Version != "9.9.9" {
+	if !got.Installed || got.AdminKey != first.AdminKey || got.Port != f.port || got.Version != "9.9.9" {
 		t.Fatalf("endpoint after retry: %+v", got)
 	}
 
@@ -518,7 +511,7 @@ func TestInstallFailedCheckIsReportedAndRetryable(t *testing.T) {
 		t.Fatalf("upgrade: %s", task.Status)
 	}
 	after, _ := f.svc.eps.Get(f.vps)
-	if !after.Installed || after.MeteringKey != "mk" || after.Port != f.port || after.FeedKeyHash != got.FeedKeyHash {
+	if !after.Installed || after.Port != f.port || after.FeedKeyHash != got.FeedKeyHash {
 		t.Fatalf("endpoint after failed upgrade: %+v", after)
 	}
 	if f.node.ran("config set feed_key") != wrote {
@@ -557,7 +550,7 @@ func TestInstallKeepsExplicitCertificate(t *testing.T) {
 	}
 }
 
-// 刷新节点期间别处换了 C4 密钥哈希：刷新只写端口、版本、计量字段，不能用旧快照盖回去。
+// 刷新节点期间别处换了 C4 密钥哈希：刷新只写端口、版本字段，不能用旧快照盖回去。
 func TestRefreshEndpointKeepsConcurrentFeedKey(t *testing.T) {
 	f := newFakeEdgeNode(t)
 	if task := f.install(f.port); task.Status != "success" {

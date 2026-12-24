@@ -218,28 +218,6 @@ func TestFileVPSStore_PasswordWriteFailsWithoutBox(t *testing.T) {
 	}
 }
 
-// 管理接口保存支付密钥：没有 SecretBox 时拒绝，且库里不能出现明文。
-func TestSaveAccount_RejectsWhenSecretCannotBeEncrypted(t *testing.T) {
-	payDB, err := NewAeroPayDB(filepath.Join(t.TempDir(), "aeropay.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = payDB.Close() })
-	h := &PayWebhookHandler{payDB: payDB, box: nil}
-	body := `{"channel":"creem","api_key":"plain-api-key","webhook_secret":"plain-whsec","enabled":true}`
-	rec := httptest.NewRecorder()
-	h.SaveAccount(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
-	}
-	var apiKey, webhook string
-	if err := payDB.db.QueryRow(`SELECT api_key_enc, webhook_secret_enc FROM pay_channel_config WHERE channel='creem'`).Scan(&apiKey, &webhook); err == nil {
-		if strings.Contains(apiKey, "plain-api-key") || strings.Contains(webhook, "plain-whsec") {
-			t.Fatalf("明文密钥被写入库: %q %q", apiKey, webhook)
-		}
-	}
-}
-
 func TestFileVPSStore_PersistsAndReloads(t *testing.T) {
 	t.Setenv("SSH_CRED_KEY", "")
 	dir := t.TempDir()

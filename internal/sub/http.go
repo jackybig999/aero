@@ -10,30 +10,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
-
-// safeGo launches a background goroutine protected by recover() against panics,
-// fulfilling GLOBAL MASTER RULES v1.4.0 and Level 1 Rule 8.
-func safeGo(name string, fn func()) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[PANIC RECOVER] goroutine %s panicked: %v\n%s", name, r, debug.Stack())
-			}
-		}()
-		fn()
-	}()
-}
 
 // ============================================================================
 // Shared HTTP JSON Serialization Helpers
@@ -56,143 +41,9 @@ func errResp(code int, msg string) map[string]any {
 	return map[string]any{"code": code, "message": msg}
 }
 
-// decodeStrictJSON decodes request JSON body and disallows unknown fields per PROJECT_RULES.md P19.
-func decodeStrictJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("strict decode: %w", err)
-	}
-	return nil
-}
-
 // ============================================================================
-// Authentication & Security Middleware (from middleware.go)
+// HTTP middleware
 // ============================================================================
-
-type CtxKey string
-
-const (
-	CtxUserID  CtxKey = "user_id"
-	CtxIsStaff CtxKey = "is_staff"
-)
-
-// TokenVerifier validates a session token and returns (userID, isStaff, error).
-type TokenVerifier func(token string) (userID uint64, isStaff bool, err error)
-
-// Gate wraps the app mux and enforces authentication on protected API endpoints.
-type Gate struct {
-	Verify TokenVerifier
-	Next   http.Handler
-}
-
-func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Path
-	method := r.Method
-
-	if method == http.MethodOptions {
-		g.Next.ServeHTTP(w, r)
-		return
-	}
-
-	// Non-API paths (/health, /sub/..., /admin/..., /login) bypass gate
-	if !strings.HasPrefix(path, "/api/") {
-		g.Next.ServeHTTP(w, r)
-		return
-	}
-
-	// 公开接口不要求凭据；但带了有效令牌就“软鉴权”写入上下文（无令牌或无效按匿名放行），
-	// 让 CreateUser 之类的公开入口能区分管理员与匿名调用方。
-	if isPublicAPI(method, path) {
-		if tok := ExtractToken(r); tok != "" {
-			if uid, staff, err := g.Verify(tok); err == nil {
-				r = r.WithContext(WithUser(r, uid, staff))
-			}
-		}
-		g.Next.ServeHTTP(w, r)
-		return
-	}
-
-	token := ExtractToken(r)
-	if token == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 1003, "message": "unauthorized: login required"})
-		return
-	}
-
-	uid, staff, err := g.Verify(token)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"code": 1003, "message": "invalid token"})
-		return
-	}
-
-	ctx := WithUser(r, uid, staff)
-	r = r.WithContext(ctx)
-
-	if isUserOpenAPI(method, path) {
-		g.Next.ServeHTTP(w, r)
-		return
-	}
-
-	if !staff {
-		writeJSON(w, http.StatusForbidden, map[string]any{"code": 1003, "message": "admin privilege required"})
-		return
-	}
-
-	g.Next.ServeHTTP(w, r)
-}
-
-func isPublicAPI(method, path string) bool {
-	if method == http.MethodPost && path == "/api/v1/auth/login/" {
-		return true
-	}
-	if method == http.MethodPost && path == "/api/v1/users/" {
-		return true
-	}
-	if method == http.MethodGet && path == "/api/v1/plans/" {
-		return true
-	}
-	if method == http.MethodGet && (path == "/api/v1/payments/in/channels/" || path == "/api/v1/payments/in/channels") {
-		return true
-	}
-	// 节点列表、可用节点与心跳不是公开接口：节点的地址/端口属于敏感信息，心跳会改写节点状态。
-	if method == http.MethodPost && strings.HasPrefix(path, "/api/v1/webhooks/") {
-		return true
-	}
-	// 沙盒收银台页面只是静态页（浏览器跳转无法带令牌），完成动作 POST /mock/complete 必须是管理员。
-	if method == http.MethodGet && path == "/api/v1/payments/mock/checkout" {
-		return true
-	}
-	return false
-}
-
-func isUserOpenAPI(method, path string) bool {
-	if strings.HasPrefix(path, "/api/v1/orders/") {
-		return true
-	}
-	if strings.HasPrefix(path, "/api/v1/user/subscription") {
-		return true
-	}
-	if method == http.MethodPost && path == "/api/v1/user/node/" { // 只换调用者自己的节点
-		return true
-	}
-	if method == http.MethodGet && path == "/api/v1/auth/me/" {
-		return true
-	}
-	// 已登录用户在用户中心里选节点需要可用节点列表（完整列表与心跳仅管理员）。
-	if method == http.MethodGet && path == "/api/v1/nodes/available/" {
-		return true
-	}
-	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/users/") && strings.HasSuffix(path, "/traffic/") {
-		return true
-	}
-	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/users/") {
-		rest := strings.TrimPrefix(path, "/api/v1/users/")
-		if rest != "" && !strings.Contains(strings.Trim(rest, "/"), "/") {
-			return true
-		}
-	}
-	return false
-}
 
 // Recover catches panics and prevents the middle platform from crashing.
 func Recover(next http.Handler) http.Handler {
@@ -233,14 +84,6 @@ func ExtractToken(r *http.Request) string {
 		return strings.TrimSpace(s)
 	}
 	return ""
-}
-
-// WithUser binds user session values into request context.
-func WithUser(r *http.Request, userID uint64, isStaff bool) context.Context {
-	ctx := r.Context()
-	ctx = context.WithValue(ctx, CtxUserID, userID)
-	ctx = context.WithValue(ctx, CtxIsStaff, isStaff)
-	return ctx
 }
 
 // ============================================================================
@@ -467,30 +310,6 @@ func (h *AeroHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/aero/vps/{id}/warp/", h.SetWarp)
 	mux.HandleFunc("POST /api/v1/aero/vps/{id}/purity/check/", h.CheckPurity)
 	mux.HandleFunc("GET /api/v1/aero/vps/{id}/purity/", h.GetPurity)
-	mux.HandleFunc("PUT /api/v1/aero/vps/{id}/usage-api/", h.SetUsageAPI)
-
-}
-
-// SetUsageAPI 开关节点计量（经 C13；密钥由中台登记，不返回给管理端）。
-func (h *AeroHandler) SetUsageAPI(w http.ResponseWriter, r *http.Request) {
-	id, err := parseVPSID(r)
-	if err != nil {
-		writeJSON(w, 422, errResp(1002, "invalid vps id"))
-		return
-	}
-	var req struct {
-		Enabled *bool `json:"enabled"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.Enabled == nil {
-		writeJSON(w, 422, errResp(1002, "enabled is required"))
-		return
-	}
-	enabled, err := h.svc.SetUsageAPI(r.Context(), id, *req.Enabled)
-	if err != nil {
-		writeJSON(w, 502, errResp(1006, err.Error()))
-		return
-	}
-	writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]bool{"enabled": enabled}})
 }
 
 func (h *AeroHandler) VPSOptions(w http.ResponseWriter, r *http.Request) {
@@ -832,7 +651,7 @@ func (h *AeroHandler) GetPurity(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// TokenIssuer 返回 C3 签发公钥（管理员接口）：运维据此配置节点 edge.json 的 token_issuers。不返回私钥。
+// TokenIssuer 返回中台签名公钥（管理员接口）：运维据此配置节点 edge.json 的 token_issuers。不返回私钥。
 func (h *AeroHandler) TokenIssuer(w http.ResponseWriter, r *http.Request) {
 	ti := h.svc.issuer
 	if ti == nil {

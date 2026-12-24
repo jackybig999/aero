@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -201,62 +200,5 @@ func TestSetPortDoesNotOverwrite(t *testing.T) {
 	}
 	if got, _ := eps.Get(7); got.Installed || got.Port != 443 {
 		t.Fatalf("entry changed: %+v", got)
-	}
-}
-
-// 计量轮询在登记端口上连不上、或拿到别的网站的页面时找回节点，本轮就把用量拉到。
-func TestUsagePollRelocates(t *testing.T) {
-	for name, oldPortHasSite := range map[string]bool{"连不上": false, "被别的网站占用": true} {
-		t.Run(name, func(t *testing.T) { testUsagePollRelocates(t, oldPortHasSite) })
-	}
-}
-
-func testUsagePollRelocates(t *testing.T, oldPortHasSite bool) {
-	var polled atomic.Int32
-	fake := fakeEdge(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/usage" {
-			polled.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"node_id":"n","records":[],"next_cursor":"0"}`))
-			return
-		}
-		statusOK(w, r)
-	})
-	site := httptest.NewTLSServer(http.HandlerFunc(decoy))
-	t.Cleanup(site.Close)
-	node := edgeDial
-	t.Cleanup(func() { edgeDial = node })
-	edgeDial = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
-		switch _, p, _ := net.SplitHostPort(addr); {
-		case p == "2083":
-			return node(ctx, network, addr, timeout)
-		case p == "443" && oldPortHasSite:
-			return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, site.Listener.Addr().String())
-		}
-		return nil, errors.New("connection refused")
-	}
-	dir := t.TempDir()
-	eps, err := NewEndpointStore(filepath.Join(dir, "eps.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fake.Port, fake.MeteringKey = 443, "mk"
-	if err := eps.Upsert(fake); err != nil {
-		t.Fatal(err)
-	}
-	c, err := OpenUsageCollector(filepath.Join(dir, "usage.db"), eps)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close() })
-	tlsCfg := edgeTLSConfig.Clone()
-	tlsCfg.ServerName = "example.com"
-	c.client = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return edgeDial(ctx, network, addr, time.Second)
-		}}}
-	c.PollOnce(context.Background())
-	if got, _ := eps.Get(7); got.Port != 2083 || polled.Load() != 1 {
-		t.Fatalf("port = %d, polled = %d", got.Port, polled.Load())
 	}
 }

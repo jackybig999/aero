@@ -8,10 +8,35 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func vpsStatus(t *testing.T, m *HealthMonitor, id uint64) string {
+	t.Helper()
+	h, err := m.svc.store.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.Status
+}
+
+func assignEndpoints(t *testing.T, ids ...uint64) *EndpointStore {
+	t.Helper()
+	eps, err := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		name := "node-" + string(rune('0'+id))
+		if err := eps.Upsert(EndpointInfo{VPSID: id, Name: name, Host: name + ".example.com", Port: 443, Installed: true, FeedKeyHash: sha256Hex(name)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return eps
+}
 
 // healthFixture 是一台假节点：down 置位时连不上，cover 置位时只回伪装站。
 func healthFixture(t *testing.T) (m *HealthMonitor, id uint64, down, cover *atomic.Bool) {
@@ -45,15 +70,6 @@ func healthFixture(t *testing.T) (m *HealthMonitor, id uint64, down, cover *atom
 		t.Fatal(err)
 	}
 	return NewHealthMonitor(&VPSService{eps: eps, store: store}, nil), h.ID, down, cover
-}
-
-func vpsStatus(t *testing.T, m *HealthMonitor, id uint64) string {
-	t.Helper()
-	h, err := m.svc.store.Get(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return h.Status
 }
 
 // 单次失败不改状态；连续 3 次记故障，连续 2 次成功才恢复。

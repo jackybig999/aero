@@ -79,8 +79,6 @@ func main() {
 		fmt.Println("ok")
 		return
 	}
-	cleanupPushed := flag.String("cleanup-pushed", "", "list | apply: show or delete the node-side user copies that earlier versions pushed (apply archives them in -data first), then exit")
-	restorePushed := flag.String("restore-pushed", "", "push an archive written by -cleanup-pushed apply back to the nodes, then exit")
 	showVer := flag.Bool("version", false, "print version and exit")
 	hostFlag := flag.String("host", "0.0.0.0", "middle platform listen host")
 	portFlag := flag.String("port", "18080", "middle platform listen port")
@@ -123,13 +121,6 @@ func main() {
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		log.Fatalf("failed to init data dir: %v", err)
-	}
-
-	if *cleanupPushed != "" || *restorePushed != "" {
-		if err := sub.RunPushedCleanup(context.Background(), dataDir, *cleanupPushed, *restorePushed, os.Stdout); err != nil {
-			log.Fatalf("pushed-user cleanup: %v", err)
-		}
-		return
 	}
 
 	// Telegram 告警的 token 只从环境读，不走命令行参数（会被 ps 看到）

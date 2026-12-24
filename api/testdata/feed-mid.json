@@ -1,80 +1,92 @@
 {
   "description": "C4 黄金样本：sub 的实际 feed 输出；edge 用 public_key 与 feed_key 校验 envelope 并应用。payload 是 envelope 内容的可读副本。不要手改。",
-  "envelope": "{\"kid\":\"sub-golden\",\"payload\":\"eyJ2IjoxLCJraWQiOiJzdWItZ29sZGVuIiwibm9kZV9pZCI6ImZrLTI3MWE0MTNiZDMzOWM1NzAiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsInNpbmNlIjowLCJuZXh0Ijo0LCJoYXNfbW9yZSI6ZmFsc2UsImZ1bGwiOnRydWUsImVudHJpZXMiOlt7InVpZCI6InVfYWxpY2UtMSIsInJldiI6MSwic3RhdGUiOiJhY3RpdmUiLCJleHBpcmVfYXQiOjE4OTM0NTYwMDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiYzI1NTczODExMmQ5OGRjOTllYmNmZDNhNWRjZWVjNmZmODMwZDY3YjI5NWNiNDQwMzAxZjAzN2Q4NjEyOTQ0ZSJdLCJtYXhfZGV2aWNlcyI6M30seyJ1aWQiOiJ1X2JvYmJ5LTIiLCJyZXYiOjIsInN0YXRlIjoiZGlzYWJsZWQiLCJleHBpcmVfYXQiOjE4OTM0NTYwMDAsInF1b3RhIjp7IndpbmRvd19zdGFydCI6MTc5OTkxMzYwMCwibGltaXRfYnl0ZXMiOjEwNzM3NDE4MjQwMCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiOGJmODA3ZDljOTZmMmUwOGQzZmU4MzNlZDcyZjE3MTI4YThmNjQ2N2UwMmU5Y2UxZjA0ODZlMzFkMWUxNTFhYSJdLCJtYXhfZGV2aWNlcyI6M30seyJ1aWQiOiJ1X2Nhcm9sLTMiLCJyZXYiOjMsInN0YXRlIjoiZXhwaXJlZCIsImV4cGlyZV9hdCI6MTc5OTk5NjQwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNDAwLCJ1c2VkX2Vsc2V3aGVyZV9ieXRlcyI6MH0sInRva2VuX3NoYTI1NiI6WyI1OWI3MzMwMzA4ZTEwYmRmNDRkOTAzY2FlNTA3YjE1YWY0YzQ5YmMzYmU5YTcxOTFjMDEwODllM2U0N2JmOTgyIl0sIm1heF9kZXZpY2VzIjozfSx7InVpZCI6InVfZGF2aWQtNCIsInJldiI6NCwic3RhdGUiOiJkaXNhYmxlZCIsImV4cGlyZV9hdCI6MTg5MzQ1NjAwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNDAwLCJ1c2VkX2Vsc2V3aGVyZV9ieXRlcyI6MH0sInRva2VuX3NoYTI1NiI6WyI0YmNhZjZjZWFiOWY0Mzg2NWQyODM0NDg0Y2YxMGQwMzlkZjNiYzUwNDFlYTgwZWNhY2U2NzVkZjdlMDg0ZjViIl0sIm1heF9kZXZpY2VzIjozfV0sImp0aV9yZXZva2VkIjpbXX0\",\"sig\":\"aFlltOOF3ZYBx4zVEl07-zACY8-rPHJzBr7lqmPh--0S07D9koasmKMLtQfUqfRmzvbha-ZfYgadPHkEoC-iAw\"}",
-  "feed_key": "abababababababababababababababababababababababababababababababab",
+  "envelope": "{\"kid\":\"sub-golden\",\"payload\":\"eyJ2IjoxLCJraWQiOiJzdWItZ29sZGVuIiwibm9kZV9pZCI6ImZrLTQ2OGQwMTllYTgxMjI0YWUiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsInNpbmNlIjowLCJuZXh0IjoxODAwMDAwMDA4LCJoYXNfbW9yZSI6ZmFsc2UsImZ1bGwiOnRydWUsImVudHJpZXMiOlt7InVpZCI6ImExMWNlMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxIiwicmV2IjoxODAwMDAwMDAxLCJzdGF0ZSI6ImFjdGl2ZSIsImV4cGlyZV9hdCI6MTg5MzQ1NjAwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiYzI1NTczODExMmQ5OGRjOTllYmNmZDNhNWRjZWVjNmZmODMwZDY3YjI5NWNiNDQwMzAxZjAzN2Q4NjEyOTQ0ZSJdLCJtYXhfZGV2aWNlcyI6Mywic2x1ZyI6ImFsaWNlYWJjMTIzIiwidG9rZW4iOiJhZXJvX3Rva19hbGljZSIsImhvc3RzIjpbIm4xLmV4YW1wbGUuY29tIiwibjIuZXhhbXBsZS5jb20iXSwicGFpZF91bnRpbCI6MTg5MzQ1NjAwMH0seyJ1aWQiOiJiMGJiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMiIsInJldiI6MTgwMDAwMDAwNSwic3RhdGUiOiJkaXNhYmxlZCIsImV4cGlyZV9hdCI6MSwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiOGJmODA3ZDljOTZmMmUwOGQzZmU4MzNlZDcyZjE3MTI4YThmNjQ2N2UwMmU5Y2UxZjA0ODZlMzFkMWUxNTFhYSJdfSx7InVpZCI6ImNhNTAxMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAzIiwicmV2IjoxODAwMDAwMDA2LCJzdGF0ZSI6ImFjdGl2ZSIsImV4cGlyZV9hdCI6MTc5OTk5NjQwMCwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiNTliNzMzMDMwOGUxMGJkZjQ0ZDkwM2NhZTUwN2IxNWFmNGM0OWJjM2JlOWE3MTkxYzAxMDg5ZTNlNDdiZjk4MiJdLCJtYXhfZGV2aWNlcyI6Mywic2x1ZyI6ImNhcm9sYWJjMTIzIiwidG9rZW4iOiJhZXJvX3Rva19jYXJvbCIsImhvc3RzIjpbIm4xLmV4YW1wbGUuY29tIiwibjIuZXhhbXBsZS5jb20iXSwicGFpZF91bnRpbCI6MTc5OTk5NjQwMH0seyJ1aWQiOiJkYTUxZDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwNCIsInJldiI6MTgwMDAwMDAwOCwic3RhdGUiOiJkaXNhYmxlZCIsImV4cGlyZV9hdCI6MSwicXVvdGEiOnsid2luZG93X3N0YXJ0IjoxNzk5OTEzNjAwLCJsaW1pdF9ieXRlcyI6MTA3Mzc0MTgyNCwidXNlZF9lbHNld2hlcmVfYnl0ZXMiOjB9LCJ0b2tlbl9zaGEyNTYiOlsiNGJjYWY2Y2VhYjlmNDM4NjVkMjgzNDQ4NGNmMTBkMDM5ZGYzYmM1MDQxZWE4MGVjYWNlNjc1ZGY3ZTA4NGY1YiJdfV0sImp0aV9yZXZva2VkIjpbXX0\",\"sig\":\"yBM46YJ5HWb9NVotBqjwiR9SEKSENbdkz20b_ys8owqPg2DSQ6UdWsD7MS43PZaEDKF88v4lB5zJHffYDBFtBQ\"}",
+  "feed_key": "1111111111111111111111111111111111111111",
   "kid": "sub-golden",
   "payload": {
-    "v": 1,
-    "kid": "sub-golden",
-    "node_id": "fk-271a413bd339c570",
-    "issued_at_ms": 1800000000000,
-    "since": 0,
-    "next": 4,
-    "has_more": false,
-    "full": true,
     "entries": [
       {
-        "uid": "u_alice-1",
-        "rev": 1,
-        "state": "active",
         "expire_at": 1893456000,
+        "hosts": [
+          "n1.example.com",
+          "n2.example.com"
+        ],
+        "max_devices": 3,
+        "paid_until": 1893456000,
         "quota": {
-          "window_start": 1799913600,
-          "limit_bytes": 107374182400,
-          "used_elsewhere_bytes": 0
+          "limit_bytes": 1073741824,
+          "used_elsewhere_bytes": 0,
+          "window_start": 1799913600
         },
+        "rev": 1800000001,
+        "slug": "aliceabc123",
+        "state": "active",
+        "token": "aero_tok_alice",
         "token_sha256": [
           "c255738112d98dc99ebcfd3a5dceec6ff830d67b295cb440301f037d8612944e"
         ],
-        "max_devices": 3
+        "uid": "a11ce000000000000000000000000001"
       },
       {
-        "uid": "u_bobby-2",
-        "rev": 2,
-        "state": "disabled",
-        "expire_at": 1893456000,
+        "expire_at": 1,
         "quota": {
-          "window_start": 1799913600,
-          "limit_bytes": 107374182400,
-          "used_elsewhere_bytes": 0
+          "limit_bytes": 1073741824,
+          "used_elsewhere_bytes": 0,
+          "window_start": 1799913600
         },
+        "rev": 1800000005,
+        "state": "disabled",
         "token_sha256": [
           "8bf807d9c96f2e08d3fe833ed72f17128a8f6467e02e9ce1f0486e31d1e151aa"
         ],
-        "max_devices": 3
+        "uid": "b0bb0000000000000000000000000002"
       },
       {
-        "uid": "u_carol-3",
-        "rev": 3,
-        "state": "expired",
         "expire_at": 1799996400,
+        "hosts": [
+          "n1.example.com",
+          "n2.example.com"
+        ],
+        "max_devices": 3,
+        "paid_until": 1799996400,
         "quota": {
-          "window_start": 1799913600,
-          "limit_bytes": 107374182400,
-          "used_elsewhere_bytes": 0
+          "limit_bytes": 1073741824,
+          "used_elsewhere_bytes": 0,
+          "window_start": 1799913600
         },
+        "rev": 1800000006,
+        "slug": "carolabc123",
+        "state": "active",
+        "token": "aero_tok_carol",
         "token_sha256": [
           "59b7330308e10bdf44d903cae507b15af4c49bc3be9a7191c01089e3e47bf982"
         ],
-        "max_devices": 3
+        "uid": "ca501000000000000000000000000003"
       },
       {
-        "uid": "u_david-4",
-        "rev": 4,
-        "state": "disabled",
-        "expire_at": 1893456000,
+        "expire_at": 1,
         "quota": {
-          "window_start": 1799913600,
-          "limit_bytes": 107374182400,
-          "used_elsewhere_bytes": 0
+          "limit_bytes": 1073741824,
+          "used_elsewhere_bytes": 0,
+          "window_start": 1799913600
         },
+        "rev": 1800000008,
+        "state": "disabled",
         "token_sha256": [
           "4bcaf6ceab9f43865d2834484cf10d039df3bc5041ea80ecace675df7e084f5b"
         ],
-        "max_devices": 3
+        "uid": "da51d000000000000000000000000004"
       }
     ],
-    "jti_revoked": []
+    "full": true,
+    "has_more": false,
+    "issued_at_ms": 1800000000000,
+    "jti_revoked": [],
+    "kid": "sub-golden",
+    "next": 1800000008,
+    "node_id": "fk-468d019ea81224ae",
+    "since": 0,
+    "v": 1
   },
   "public_key": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
 }

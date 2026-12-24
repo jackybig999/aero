@@ -101,7 +101,7 @@ var errEdgeAPIUnavailable = errors.New("节点管理接口不可用：未开启 
 // ---- 管理密钥失效熔断 ----
 //
 // 节点对“带了 Bearer 却错误”的来源计入 AuthFailureJail：1 分钟 5 次即封该 IP 15 分钟，且这张表与数据面共用。
-// 中台保存的管理密钥一旦过期或写错，探测、计量、同步用户等多条路径都会反复带着错误密钥请求，
+// 中台保存的管理密钥一旦过期或写错，探测、诊断、安装验收等多条路径都会反复带着错误密钥请求，
 // 很快把中台出口 IP 封掉（连带中台自己也被挡在节点之外，修好密钥后仍要等封禁到期）。
 // 判定“密钥被拒”的依据（见 edgeRejectedKey）：401/403，或在 status/subs 这两个必然存在的路径上收到伪装站。
 // 连续 edgeAuthMaxFails 次后暂停该节点 edgeAuthPause，期间不再发送密钥；成功一次或管理密钥被更换即恢复。
@@ -246,7 +246,6 @@ type edgeRemoteStatus struct {
 		Active  int   `json:"active"`
 		Tunnels int64 `json:"tunnels"`
 	} `json:"sessions"`
-	UsageAPI bool `json:"usage_api"`
 	// C4 拉取情况：最后一次校验通过的时刻（节点时钟，Unix 秒），安装验收用
 	FeedEnabled bool             `json:"feed_enabled"`
 	FeedLastOK  int64            `json:"feed_last_ok"`
@@ -284,12 +283,6 @@ type edgeEgressState struct {
 	LastError     string `json:"last_error"`
 	Source        string `json:"source"`
 	ConfigError   string `json:"config_error"`
-}
-
-type edgeUsageState struct {
-	Enabled     bool   `json:"enabled"`
-	NodeID      string `json:"node_id"`
-	MeteringKey string `json:"metering_key"`
 }
 
 // edgeAuthPreflight 对节点发一次 GET /admin/v1/status 判断密钥是否有效：JSON 2xx → 有效（中性：接口缺失属旧版节点）；
@@ -403,7 +396,7 @@ func preferEdgeErr(prev, next error) error {
 	return next
 }
 
-// RefreshEndpoint 经 C13 刷新节点登记（端口、版本、计量密钥）：依次尝试登记端口与候选端口
+// RefreshEndpoint 经 C13 刷新节点登记（端口、版本）：依次尝试登记端口与候选端口
 // （edge 遇端口被占用时会改用候选端口）。不登录节点、不读取节点文件；需要中台安装时登记的管理密钥。
 func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*EndpointInfo, error) {
 	if s.eps == nil {
@@ -432,16 +425,9 @@ func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*Endpoi
 		if !isEdgeTablePort(ep.Port) {
 			log.Printf("[EDGE] vps %d: main port %d is outside the port table; clients cannot find this node on it", vpsID, ep.Port)
 		}
-		ep.MeteringKey = ""
-		if st.UsageAPI {
-			var us edgeUsageState
-			if err := edgeAPI(ctx, ep, http.MethodGet, "/admin/v1/usage-api", nil, &us); err == nil && us.Enabled {
-				ep.MeteringKey = us.MeteringKey
-			}
-		}
 		// 只写刷新得到的字段：查询期间别处可能改过登记（安装任务换了 C4 密钥哈希）
 		got, ok, err := s.eps.Modify(vpsID, func(cur *EndpointInfo) {
-			cur.Port, cur.Version, cur.Installed, cur.MeteringKey = ep.Port, ep.Version, ep.Installed, ep.MeteringKey
+			cur.Port, cur.Version, cur.Installed = ep.Port, ep.Version, ep.Installed
 		})
 		if err != nil {
 			return nil, err
@@ -452,19 +438,6 @@ func (s *VPSService) RefreshEndpoint(ctx context.Context, vpsID uint64) (*Endpoi
 		return &got, nil
 	}
 	return nil, fmt.Errorf("vps %d 管理接口不可达: %w", vpsID, lastErr)
-}
-
-// SetUsageAPI 开关节点 C6 计量（C13 PUT /admin/v1/usage-api），并登记返回的计量只读密钥。
-func (s *VPSService) SetUsageAPI(ctx context.Context, vpsID uint64, enabled bool) (bool, error) {
-	ep, err := s.endpointFor(vpsID)
-	if err != nil {
-		return false, err
-	}
-	var us edgeUsageState
-	if err := s.eps.call(ctx, &ep, http.MethodPut, "/admin/v1/usage-api", map[string]bool{"enabled": enabled}, &us); err != nil {
-		return false, err
-	}
-	return us.Enabled, s.eps.SetMeteringKey(vpsID, us.MeteringKey)
 }
 
 // SetWarp 切换节点出站模式（C13 PUT /admin/v1/warp，2.2.0 起是兼容别名）：off 关闭（VPS 的 IP 直连），all 接管（全部流量经 WARP）。

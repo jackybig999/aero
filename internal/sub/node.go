@@ -28,518 +28,6 @@ import (
 )
 
 // ----------------------------------------------------------------------
-// Node Models & NodeService
-// ----------------------------------------------------------------------
-
-type Node struct {
-	ID            uint64     `json:"id"`
-	VPSID         uint64     `json:"vps_id"`
-	Name          string     `json:"name"`
-	Region        string     `json:"region"`
-	IP            string     `json:"ip"`
-	Address       string     `json:"address,omitempty"`
-	Port          int32      `json:"port"`
-	Protocol      string     `json:"protocol"`
-	Status        bool       `json:"status"`
-	MaxUsers      int32      `json:"max_users"`
-	CurrentUsers  int32      `json:"current_users"`
-	IsBackup      bool       `json:"is_backup"`
-	Weight        int32      `json:"weight"`
-	PurityScore   int        `json:"purity_score,omitempty"`
-	LatencyMS     int64      `json:"latency_ms,omitempty"`
-	BandwidthMB   int32      `json:"bandwidth_mb,omitempty"`
-	AgentVersion  string     `json:"agent_version,omitempty"`
-	LastHeartbeat *time.Time `json:"last_heartbeat,omitempty"`
-	ECHConfig     string     `json:"ech_config,omitempty" yaml:"ech_config"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-}
-
-func (n *Node) UnmarshalJSON(data []byte) error {
-	type Alias Node
-	aux := struct {
-		*Alias
-		LegacyECHConfig string `json:"echConfig"`
-		LegacyECH       string `json:"ech"`
-	}{
-		Alias: (*Alias)(n),
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if n.ECHConfig == "" && aux.LegacyECHConfig != "" {
-		n.ECHConfig = aux.LegacyECHConfig
-	}
-	if n.ECHConfig == "" && aux.LegacyECH != "" {
-		n.ECHConfig = aux.LegacyECH
-	}
-	return nil
-}
-
-type NodeService struct {
-	mu     sync.RWMutex
-	nodes  map[uint64]*Node
-	nextID uint64
-}
-
-func NewNodeService() *NodeService {
-	return &NodeService{
-		nodes:  make(map[uint64]*Node),
-		nextID: 1,
-	}
-}
-
-func (s *NodeService) CreateNode(name, region, ip, protocol string, port, max int32, backup bool, weight int32, vpsID uint64) (*Node, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	n := &Node{
-		ID:           s.nextID,
-		VPSID:        vpsID,
-		Name:         name,
-		Region:       region,
-		IP:           ip,
-		Address:      ip,
-		Port:         port,
-		Protocol:     protocol,
-		Status:       true,
-		MaxUsers:     max,
-		CurrentUsers: 0,
-		IsBackup:     backup,
-		Weight:       weight,
-		PurityScore:  100,
-		LatencyMS:    35,
-		BandwidthMB:  1000,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-	s.nextID++
-	s.nodes[n.ID] = n
-	return n, nil
-}
-
-func (s *NodeService) GetNode(id uint64) (*Node, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if n, ok := s.nodes[id]; ok {
-		cp := *n
-		return &cp, nil
-	}
-	return nil, errors.New("node not found")
-}
-
-// needsRegion 判断节点的 Region 是否还是占位值，需要经外网解析。
-func needsRegion(region string) bool {
-	return region == "" || region == "node" || region == "edge" || strings.HasPrefix(region, "VPS") || !strings.Contains(region, "AS")
-}
-
-// listNodes 返回节点快照：外网解析区域（ResolveIPRegion 最多 3 秒）放在锁外，避免被无关请求拖住全部节点操作。
-func (s *NodeService) listNodes(onlyAvailable bool) []Node {
-	type pending struct {
-		idx int
-		id  uint64
-		ip  string
-	}
-	var list []Node
-	var todo []pending
-	s.mu.RLock()
-	for _, n := range s.nodes {
-		if onlyAvailable && !n.Status {
-			continue
-		}
-		item := *n
-		if needsRegion(item.Region) {
-			ip := item.IP
-			if ip == "" {
-				ip = item.Address
-			}
-			if ip != "" {
-				todo = append(todo, pending{idx: len(list), id: n.ID, ip: ip})
-			}
-		}
-		list = append(list, item)
-	}
-	s.mu.RUnlock()
-	for _, p := range todo {
-		list[p.idx].Region = ResolveIPRegion(p.ip)
-	}
-	if len(todo) > 0 {
-		s.mu.Lock()
-		for _, p := range todo {
-			if n, ok := s.nodes[p.id]; ok && needsRegion(n.Region) {
-				n.Region = list[p.idx].Region
-			}
-		}
-		s.mu.Unlock()
-	}
-	return list
-}
-
-func (s *NodeService) ListAll() ([]Node, error) { return s.listNodes(false), nil }
-
-func (s *NodeService) ListAvailable() ([]Node, error) { return s.listNodes(true), nil }
-
-func (s *NodeService) Heartbeat(id uint64, version string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if n, ok := s.nodes[id]; ok {
-		now := time.Now()
-		n.Status = true
-		n.AgentVersion = version
-		n.LastHeartbeat = &now
-		n.UpdatedAt = now
-		return nil
-	}
-	return errors.New("node not found")
-}
-
-func (s *NodeService) ProbeNode(id uint64) (bool, int64, error) {
-	s.mu.RLock()
-	n, ok := s.nodes[id]
-	if !ok {
-		s.mu.RUnlock()
-		return false, 0, errors.New("node not found")
-	}
-	targetHost := strings.TrimSpace(n.IP)
-	if n.Address != "" {
-		targetHost = strings.TrimSpace(n.Address)
-	}
-	targetPort := n.Port
-	s.mu.RUnlock()
-	if host, _, err := net.SplitHostPort(targetHost); err == nil {
-		targetHost = host
-	}
-	if targetPort <= 0 {
-		targetPort = 443
-	}
-	targetAddr := net.JoinHostPort(targetHost, fmt.Sprint(targetPort))
-
-	// 拨号最长 3 秒：不得持有 NodeService 全局锁（否则一个无关请求就能阻塞全部节点操作）。
-	start := time.Now()
-	dialer := net.Dialer{Timeout: 3 * time.Second}
-	conn, err := dialer.Dial("tcp", targetAddr)
-	now := time.Now()
-	if err != nil {
-		s.mu.Lock()
-		if cur, ok := s.nodes[id]; ok {
-			cur.Status = false
-			cur.UpdatedAt = now
-		}
-		s.mu.Unlock()
-		return false, 0, fmt.Errorf("连通性探测失败 (%s: %w)", targetAddr, err)
-	}
-	_ = conn.Close()
-
-	latency := time.Since(start).Milliseconds()
-	s.mu.Lock()
-	if cur, ok := s.nodes[id]; ok {
-		cur.Status = true
-		cur.LatencyMS = latency
-		cur.LastHeartbeat = &now
-		cur.UpdatedAt = now
-	}
-	s.mu.Unlock()
-	return true, latency, nil
-}
-
-func (s *NodeService) DeleteNode(id uint64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.nodes, id)
-	return nil
-}
-
-func (s *NodeService) DeleteMatching(vpsID uint64, ip string) ([]uint64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var deleted []uint64
-	for id, n := range s.nodes {
-		if (vpsID > 0 && n.VPSID == vpsID) || (ip != "" && n.IP == ip) {
-			deleted = append(deleted, id)
-			delete(s.nodes, id)
-		}
-	}
-	return deleted, nil
-}
-
-func (s *NodeService) UpdateHostByVPS(vpsID uint64, newHost string) {
-	if vpsID == 0 || newHost == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, n := range s.nodes {
-		if n.VPSID == vpsID {
-			n.IP = newHost
-			n.UpdatedAt = time.Now()
-		}
-	}
-}
-
-// ----------------------------------------------------------------------
-// NodeHandler
-// ----------------------------------------------------------------------
-
-type NodeHandler struct {
-	svc      *NodeService
-	vpsStore VPSStore
-	vpsSvc   *VPSService
-	aeroDB   *AeroDB
-}
-
-func NewNodeHandler(svc *NodeService, vpsStore ...VPSStore) *NodeHandler {
-	h := &NodeHandler{svc: svc}
-	if len(vpsStore) > 0 {
-		h.vpsStore = vpsStore[0]
-	}
-	return h
-}
-
-func (h *NodeHandler) SetVPSService(v *VPSService) { h.vpsSvc = v }
-func (h *NodeHandler) SetAeroDB(db *AeroDB)        { h.aeroDB = db }
-
-func (h *NodeHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/v1/nodes/", h.Create)
-	mux.HandleFunc("GET /api/v1/nodes/", h.List)
-	mux.HandleFunc("GET /api/v1/nodes/available/", h.Available)
-	mux.HandleFunc("DELETE /api/v1/nodes/orphan/", h.CleanOrphans)
-	mux.HandleFunc("DELETE /api/v1/nodes/orphan", h.CleanOrphans)
-	mux.HandleFunc("DELETE /api/v1/nodes/", h.CascadeDelete)
-	mux.HandleFunc("GET /api/v1/nodes/{id}/", h.Get)
-	mux.HandleFunc("POST /api/v1/nodes/{id}/heartbeat/", h.Heartbeat)
-	mux.HandleFunc("DELETE /api/v1/nodes/{id}/", h.Delete)
-}
-
-func (h *NodeHandler) Create(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name     string `json:"name"`
-		Region   string `json:"region"`
-		IP       string `json:"ip"`
-		Protocol string `json:"protocol"`
-		Port     int32  `json:"port"`
-		MaxUsers int32  `json:"max_users"`
-		IsBackup bool   `json:"is_backup"`
-		Weight   int32  `json:"weight"`
-		VPSID    uint64 `json:"vps_id"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": "invalid body"})
-		return
-	}
-	if req.Protocol == "" {
-		req.Protocol = "aero"
-	}
-	if req.Port <= 0 {
-		req.Port = 443
-	}
-	if !isEdgeTablePort(int(req.Port)) {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": fmt.Sprintf("port must be one of %v", edgeCandidatePorts)})
-		return
-	}
-	if req.MaxUsers <= 0 {
-		req.MaxUsers = 100
-	}
-	if req.Weight <= 0 {
-		req.Weight = 1
-	}
-
-	n, err := h.svc.CreateNode(req.Name, req.Region, req.IP, req.Protocol, req.Port, req.MaxUsers, req.IsBackup, req.Weight, req.VPSID)
-	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"code": 0, "data": n})
-}
-
-func (h *NodeHandler) List(w http.ResponseWriter, r *http.Request) {
-	nodes, _ := h.svc.ListAll()
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{"results": nodes}})
-}
-
-func (h *NodeHandler) Available(w http.ResponseWriter, r *http.Request) {
-	nodes, _ := h.svc.ListAvailable()
-	if nodes == nil {
-		nodes = []Node{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": nodes})
-}
-
-func (h *NodeHandler) Get(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
-	n, err := h.svc.GetNode(id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"code": 1001, "message": "not found"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": n})
-}
-
-// validAgentVersion 限制心跳上报的版本号格式（只含字母数字与 ._+-，≤64 字节），防止把任意文本写进节点记录。
-func validAgentVersion(v string) bool {
-	if len(v) == 0 || len(v) > 64 {
-		return false
-	}
-	for _, c := range v {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '+' || c == '-') {
-			return false
-		}
-	}
-	return true
-}
-
-func (h *NodeHandler) Heartbeat(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
-	var req struct {
-		AgentVersion string `json:"agent_version"`
-	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": 1002, "message": "invalid json body: " + err.Error()})
-			return
-		}
-	}
-
-	if req.AgentVersion != "" {
-		if !validAgentVersion(req.AgentVersion) {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": "invalid agent_version"})
-			return
-		}
-		if err := h.svc.Heartbeat(id, req.AgentVersion); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"code": 1001, "message": err.Error(), "online": false})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "heartbeat registered", "online": true})
-		return
-	}
-
-	online, latency, err := h.svc.ProbeNode(id)
-	if err != nil || !online {
-		errMsg := "节点离线不可达"
-		if err != nil {
-			errMsg = err.Error()
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"code":    1003,
-			"online":  false,
-			"message": errMsg,
-		})
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"code":       0,
-		"online":     true,
-		"latency_ms": latency,
-		"message":    fmt.Sprintf("节点在线 (延迟: %d ms)", latency),
-	})
-}
-
-func (h *NodeHandler) Delete(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseUint(r.PathValue("id"), 10, 64)
-	n, _ := h.svc.GetNode(id)
-	if n != nil {
-		vpsID := n.VPSID
-		nodeName := n.Name
-		nodeIP := n.IP
-		// 只删除中台登记，不触碰节点上的 edge（卸载须走显式的卸载任务）。
-		h.deleteNodeRows(id, vpsID, nodeName, nodeIP)
-	}
-	_ = h.svc.DeleteNode(id)
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "success"})
-}
-
-// deleteNodeRows 删除 aero.db 中匹配的节点记录；只用非空条件（空 IP 曾生成 address LIKE '%%' 删除全部节点）。
-func (h *NodeHandler) deleteNodeRows(id, vpsID uint64, name, ip string) {
-	if h.aeroDB == nil {
-		return
-	}
-	var conds []string
-	var args []any
-	add := func(cond string, arg any) { conds = append(conds, cond); args = append(args, arg) }
-	if id > 0 {
-		add("id = ?", id)
-	}
-	if vpsID > 0 {
-		add("vps_id = ?", vpsID)
-	}
-	if name != "" {
-		add("name = ?", name)
-	}
-	if ip != "" {
-		add("address LIKE ?", "%"+ip+"%")
-	}
-	if len(conds) == 0 {
-		return
-	}
-	if _, err := h.aeroDB.db.Exec("DELETE FROM node WHERE "+strings.Join(conds, " OR "), args...); err != nil {
-		log.Printf("[NODE] delete node rows: %v", err)
-	}
-}
-
-func (h *NodeHandler) CascadeDelete(w http.ResponseWriter, r *http.Request) {
-	vpsID, _ := strconv.ParseUint(r.URL.Query().Get("vps_id"), 10, 64)
-	ip := r.URL.Query().Get("ip")
-	if vpsID == 0 && ip == "" {
-		var req struct {
-			VPSID uint64 `json:"vps_id"`
-			IP    string `json:"ip"`
-		}
-		if r.Body != nil {
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"code": 1002, "message": "invalid json body: " + err.Error()})
-				return
-			}
-		}
-		vpsID, ip = req.VPSID, req.IP
-	}
-	if vpsID == 0 && ip == "" {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"code": 1002, "message": "vps_id or ip required"})
-		return
-	}
-	// 只删除中台登记，不触碰节点上的 edge（卸载须走显式的卸载任务）。
-	h.deleteNodeRows(0, vpsID, "", ip)
-	ids, err := h.svc.DeleteMatching(vpsID, ip)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"code": 1006, "message": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{"deleted_ids": ids, "count": len(ids)}})
-}
-
-func (h *NodeHandler) CleanOrphans(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ValidVPSIDs []uint64 `json:"valid_vps_ids"`
-	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"code": 1002, "message": "invalid json body: " + err.Error()})
-			return
-		}
-	}
-	validMap := make(map[uint64]bool)
-	for _, id := range req.ValidVPSIDs {
-		validMap[id] = true
-	}
-	if len(validMap) == 0 && h.vpsStore != nil {
-		if hosts, err := h.vpsStore.List(); err == nil {
-			for _, v := range hosts {
-				validMap[v.ID] = true
-			}
-		}
-	}
-	h.svc.mu.Lock()
-	defer h.svc.mu.Unlock()
-	var deleted []uint64
-	for id, n := range h.svc.nodes {
-		if n.VPSID == 0 || (len(validMap) > 0 && !validMap[n.VPSID]) {
-			deleted = append(deleted, id)
-			delete(h.svc.nodes, id)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"code": 0, "message": "orphans cleaned", "data": map[string]any{"deleted_ids": deleted, "count": len(deleted)}})
-}
-
-// ----------------------------------------------------------------------
 // VPS Asset Domain Models & SecretBox
 // ----------------------------------------------------------------------
 
@@ -1421,9 +909,6 @@ type EndpointInfo struct {
 	Port     int    `json:"port"`
 	AdminKey string `json:"admin_key"`
 	HasAdmin bool   `json:"has_admin"`
-	// MeteringKey 是节点 C6 计量只读密钥（usage_api 开启后经 C13 /admin/v1/usage-api 获取）；只用于拉取 /v1/usage，
-	// 不经管理接口返回（见 public）。
-	MeteringKey string `json:"metering_key,omitempty"`
 	// FeedKeyHash 是节点 C4 feed_key 的 SHA-256（hex）；明文只在安装时写入节点，中台不保存（ADR-0022）。
 	FeedKeyHash string    `json:"feed_key_sha256,omitempty"`
 	Installed   bool      `json:"installed"`
@@ -1453,11 +938,10 @@ func (ep *EndpointInfo) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// public 返回给管理接口的副本：不含节点管理密钥、计量只读密钥与 feed_key 哈希。
+// public 返回给管理接口的副本：不含节点管理密钥与 feed_key 哈希。
 // 管理密钥只供中台后端调用节点 C13；前端靠 HasAdmin/admin_key_set 判断是否已登记，不需要明文。
 func (ep EndpointInfo) public() EndpointInfo {
 	ep.AdminKey = ""
-	ep.MeteringKey = ""
 	ep.FeedKeyHash = ""
 	return ep
 }
@@ -1552,19 +1036,6 @@ func (s *EndpointStore) Modify(vpsID uint64, change func(*EndpointInfo)) (Endpoi
 	return ep, true, s.persistLocked()
 }
 
-// SetMeteringKey 只更新节点的计量只读密钥（不覆盖并发写入的其他字段）；节点未登记时忽略。
-func (s *EndpointStore) SetMeteringKey(vpsID uint64, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ep, ok := s.items[vpsID]
-	if !ok || ep.MeteringKey == key {
-		return nil
-	}
-	ep.MeteringKey = key
-	s.items[vpsID] = ep
-	return s.persistLocked()
-}
-
 func (s *EndpointStore) Delete(vpsID uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1597,21 +1068,14 @@ type VPSService struct {
 	store       VPSStore
 	box         *SecretBox
 	eps         *EndpointStore
-	nodeSvc     *NodeService
-	userStore   UserStore
-	issuer      *TokenIssuer  // 全新安装时把公钥写入节点 token_issuers（auth_signed_token 仍默认关闭）
-	assigner    *NodeAssigner // 节点分配（ADR-0034）；nil 时下单的节点不校验也不生效
-	feedURL     string        // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
-	version     string        // 中台自身版本；节点安装同一版本
-	acmeEmail   string        // 节点签发证书用的 Let's Encrypt 账户邮箱；空表示中台没配
-	autoInstall bool          // 添加 VPS 后自动安装
-
-	revokeMu  sync.Mutex // 撤销队列（sub.go EnqueueRevoke）：单个 worker 串行处理，不为每次删除起一个 goroutine
-	revokeQ   []revokeJob
-	revokeRun bool
+	issuer      *TokenIssuer // 全新安装时把公钥写入节点 token_issuers，节点用它验下发签名
+	feedURL     string       // C4 账户状态拉取地址（https）；非空时安装流程写入节点 feed_url 与新生成的 feed_key
+	version     string       // 中台自身版本；节点安装同一版本
+	acmeEmail   string       // 节点签发证书用的 Let's Encrypt 账户邮箱；空表示中台没配
+	autoInstall bool         // 添加 VPS 后自动安装
 }
 
-// SetTokenIssuer 设置 C3 签发方，供安装流程写入节点配置的公钥。
+// SetTokenIssuer 设置中台签名密钥，供安装流程写入节点配置的公钥。
 func (s *VPSService) SetTokenIssuer(ti *TokenIssuer) {
 	s.issuer = ti
 }
@@ -1640,14 +1104,6 @@ func (s *VPSService) SetFeedURL(raw string) error {
 
 func NewVPSService(s VPSStore, box *SecretBox, eps *EndpointStore) *VPSService {
 	return &VPSService{store: s, box: box, eps: eps}
-}
-
-func (s *VPSService) SetNodeService(ns *NodeService) {
-	s.nodeSvc = ns
-}
-
-func (s *VPSService) SetUserStore(us UserStore) {
-	s.userStore = us
 }
 
 func (s *VPSService) Create(p CreateVPSParams) (*VPSHost, error) {
@@ -1683,14 +1139,6 @@ func (s *VPSService) Create(p CreateVPSParams) (*VPSHost, error) {
 		return nil, err
 	}
 
-	if s.nodeSvc != nil && host != nil {
-		targetHost := host.Domain
-		if targetHost == "" {
-			targetHost = host.IP
-		}
-		region := ResolveIPRegion(host.IP)
-		_, _ = s.nodeSvc.CreateNode(host.Name, region, targetHost, "aero-quic", 443, 500, false, 100, host.ID)
-	}
 	if host != nil {
 		// 新增 VPS 接入时自动前置触发出口纯净度、YouTube/Gemini 及 WARP 状态异步探针
 		go func(id uint64) {
@@ -1717,20 +1165,11 @@ func (s *VPSService) Delete(id uint64) error {
 		return errVPSBusy
 	}
 	defer unlockVPS(id)
-	vps, _ := s.store.Get(id)
-	ip := ""
-	if vps != nil {
-		ip = vps.IP
-	}
-
 	// 只忘记该 VPS（删除中台登记与凭据）；节点上的 edge 继续独立运行。要卸载请先运行卸载任务。
 	err := s.store.Delete(id)
 	if err == nil {
 		if s.eps != nil {
 			_ = s.eps.Delete(id)
-		}
-		if s.nodeSvc != nil {
-			_, _ = s.nodeSvc.DeleteMatching(id, ip)
 		}
 	}
 	return err
@@ -1775,9 +1214,6 @@ func (s *VPSService) UpdateDomain(id uint64, domain string) error {
 	}
 	err := s.store.UpdateDomain(id, cleanDomain)
 	if err == nil {
-		if s.nodeSvc != nil && cleanDomain != "" {
-			s.nodeSvc.UpdateHostByVPS(id, cleanDomain)
-		}
 		if s.eps != nil && cleanDomain != "" {
 			_, _, _ = s.eps.Modify(id, func(ep *EndpointInfo) { ep.Host = cleanDomain })
 		}

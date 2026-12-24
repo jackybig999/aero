@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -181,59 +180,6 @@ func TestDiagnoseProbeAndPurityViaC13(t *testing.T) {
 	}
 }
 
-// 刷新节点：登记端口不可达时依次尝试候选端口；计量密钥经 C13 获取并登记（不经管理接口返回）。
-func TestRefreshEndpointAndUsageToggleViaC13(t *testing.T) {
-	usageOn := false
-	ep := fakeEdge(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.Method + " " + r.URL.Path {
-		case "GET /admin/v1/status":
-			_, _ = fmt.Fprintf(w, `{"version":"1.4.0","ready":true,"listen_ports":[2087],"usage_api":%v}`, usageOn)
-		case "PUT /admin/v1/usage-api":
-			usageOn = true
-			_, _ = w.Write([]byte(`{"enabled":true,"node_id":"node-1","metering_key":"mk-123"}`))
-		case "GET /admin/v1/usage-api":
-			_, _ = fmt.Fprintf(w, `{"enabled":%v,"node_id":"node-1","metering_key":"mk-123"}`, usageOn)
-		}
-	})
-	inner := edgeDial
-	edgeDial = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
-		if _, p, _ := net.SplitHostPort(addr); p == "9" { // 登记端口已失效
-			return nil, errors.New("connection refused")
-		}
-		return inner(ctx, network, addr, timeout)
-	}
-	ep.Port = 9
-	eps, _ := NewEndpointStore(filepath.Join(t.TempDir(), "eps.json"))
-	_ = eps.Upsert(ep)
-	svc := &VPSService{eps: eps}
-	ctx := context.Background()
-
-	got, err := svc.RefreshEndpoint(ctx, ep.VPSID)
-	if err != nil || got.Port != 2087 || got.Version != "1.4.0" || got.MeteringKey != "" {
-		t.Fatalf("refresh: %+v %v", got, err)
-	}
-	if on, err := svc.SetUsageAPI(ctx, ep.VPSID, true); err != nil || !on {
-		t.Fatalf("enable usage: %v %v", on, err)
-	}
-	if stored, _ := eps.Get(ep.VPSID); stored.MeteringKey != "mk-123" || stored.Port != 2087 {
-		t.Fatalf("metering key not stored: %+v", stored)
-	}
-	// 采集器：没有登记密钥时经 C13 取得
-	_ = eps.SetMeteringKey(ep.VPSID, "")
-	c := &UsageCollector{eps: eps}
-	stored, _ := eps.Get(ep.VPSID)
-	if key := c.fetchMeteringKey(ctx, &stored); key != "mk-123" {
-		t.Fatalf("collector key fetch: %q", key)
-	}
-	if again, _ := eps.Get(ep.VPSID); again.MeteringKey != "mk-123" {
-		t.Fatal("collector did not store the fetched key")
-	}
-	if _, err := (&VPSService{eps: eps}).RefreshEndpoint(ctx, 12345); err == nil {
-		t.Fatal("unknown vps accepted")
-	}
-}
-
 // 中台只读显示节点出站状态（ADR-0033）：2.2.0 节点的 status.egress 能解析；旧节点没有这个字段时为 nil，不影响其他字段。
 func TestEdgeRemoteStatusEgressParsing(t *testing.T) {
 	var st edgeRemoteStatus
@@ -272,17 +218,44 @@ func TestSetWarpHandlerRejectsAIMode(t *testing.T) {
 }
 
 // 安装与节点登记只接受端口表内的主端口（ADR-0034）。
-func TestInstallAndCreateRejectPortOutsideTable(t *testing.T) {
+func TestInstallRejectsPortOutsideTable(t *testing.T) {
 	h := NewAeroHandler(NewVPSService(NewMemoryVPSStore(), nil, nil))
 	rec := httptest.NewRecorder()
 	h.Install(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"vps_id":1,"port":444}`)))
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Errorf("install port 444 = %d, want 422", rec.Code)
 	}
-	nh := NewNodeHandler(nil)
-	rec = httptest.NewRecorder()
-	nh.Create(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"n","ip":"203.0.113.1","port":8080}`)))
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Errorf("create node port 8080 = %d, want 422", rec.Code)
+}
+
+// 刷新节点：登记端口不可达时依次尝试候选端口，并登记节点版本。
+func TestRefreshEndpointViaC13(t *testing.T) {
+	ep := fakeEdge(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"1.4.0","ready":true,"listen_ports":[2087]}`))
+	})
+	inner := edgeDial
+	edgeDial = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+		if _, p, _ := net.SplitHostPort(addr); p == "9" { // 登记端口已失效
+			return nil, errors.New("connection refused")
+		}
+		return inner(ctx, network, addr, timeout)
+	}
+	t.Cleanup(func() { edgeDial = inner })
+	ep.Port = 9
+	eps := assignEndpoints(t)
+	if err := eps.Upsert(ep); err != nil {
+		t.Fatal(err)
+	}
+	svc := &VPSService{eps: eps}
+
+	got, err := svc.RefreshEndpoint(context.Background(), ep.VPSID)
+	if err != nil || got.Port != 2087 || got.Version != "1.4.0" {
+		t.Fatalf("refresh: %+v %v", got, err)
+	}
+	if stored, _ := eps.Get(ep.VPSID); stored.Port != 2087 {
+		t.Fatalf("port not stored: %+v", stored)
+	}
+	if _, err := svc.RefreshEndpoint(context.Background(), 12345); err == nil {
+		t.Fatal("unknown vps accepted")
 	}
 }
