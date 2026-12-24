@@ -43,3 +43,17 @@ target/
 /WAIVERS.md
 dist/
 !cmd/sub/web/*/dist/
+
+# 本机协作脚本、开发小工具与内部记录，不进公开仓库
+/tools/team-guard.sh
+/tools/team-wt.sh
+/tools/check-scope.sh
+/tools/scorecard/
+/tools/uipreview/
+/tools/udpprobe/
+/.github/workflows/netem.yml
+/docs/ai-channel-verification.md
+/docs/r-sessions-capacity.md
+/docs/host-state-verification.md
+/docs/standards.md
+/docs/system-browser-leaks.md

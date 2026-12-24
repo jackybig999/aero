@@ -190,7 +190,7 @@ func ConfigGet(path, key string) (string, error) {
 	switch key {
 	case "warp":
 		return configGetWarp(path, m), nil
-	case "congestion_control": // 未设置或无效时返回默认值（不含环境变量覆盖），方便 aero cc 直接显示当前生效的取值
+	case "congestion_control": // 未设置或无效时返回默认值（不含环境变量覆盖），方便 aero config get 直接显示当前生效的取值
 		if v, _ := m[key].(string); ValidCongestionControl(v) {
 			return v, nil
 		}
@@ -349,7 +349,7 @@ func CheckNode(path string) []CheckItem {
 	case cfg.AdminKey == "":
 		add("WARN", "admin_key", "not set: edge generates a random key on first start")
 	case len(cfg.AdminKey) < minAdminKeyLen:
-		add("FAIL", "admin_key", "only %d characters; the remote management API needs at least %d (aero key)", len(cfg.AdminKey), minAdminKeyLen)
+		add("FAIL", "admin_key", "only %d characters; the remote management API needs at least %d (aero config set admin_key random)", len(cfg.AdminKey), minAdminKeyLen)
 	default:
 		add("OK", "admin_key", "%d characters", len(cfg.AdminKey))
 	}
@@ -492,7 +492,7 @@ func ConsoleURLFromConfig(path string) (string, error) {
 		return "", fmt.Errorf("domain is not set")
 	}
 	if len(key) < minAdminKeyLen {
-		return "", fmt.Errorf("admin_key shorter than %d characters (run `aero key`)", minAdminKeyLen)
+		return "", fmt.Errorf("admin_key shorter than %d characters (run `aero config set admin_key random`)", minAdminKeyLen)
 	}
 	port := 443
 	if listen != "" {
@@ -530,6 +530,6 @@ func checkEgress(path string, m map[string]any, add func(level, name, format str
 	if egressReachable(socksAddr(fin)) {
 		add("OK", "egress", "all traffic via %q (%s, source=%s); if it fails, new connections fall back to direct", fin.Tag, socksAddr(fin), src)
 	} else {
-		add("WARN", "egress", "default outbound %q (%s) is not reachable now: new connections fall back to direct (this VPS's own IP) until it is up (aero warp status / aero warp off)", fin.Tag, socksAddr(fin))
+		add("WARN", "egress", "default outbound %q (%s) is not reachable now: new connections fall back to direct (this VPS's own IP) until it is up (aero egress show / aero warp off)", fin.Tag, socksAddr(fin))
 	}
 }

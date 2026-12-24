@@ -12,7 +12,7 @@ info:
 
     传输：只用 `https://`；edge 按 `feed_url` 的主机名严格校验中台证书（TLS ≥1.2，不接受自签名、
     不提供跳过校验的开关）。中台 **MUST** 有域名与有效证书（可经 Cloudflare 或反向代理终止 TLS），
-    见 deploy/README 的中台部署说明。
+    见 docs/deploy-mid.md。
 
     鉴权：`Authorization: Bearer <feed_key>`。feed_key 每节点独立、只读，与管理密钥、计量只读密钥、
     用户 token 互不复用（ADR-0002 凭证分离）。中台纳管节点时生成并经 `aero-edge config set feed_key -`

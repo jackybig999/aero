@@ -743,7 +743,7 @@ func (h *ConsoleHandler) handleAPIWarpToggle(w http.ResponseWriter, r *http.Requ
 		if *req.Enabled && warpAll && h.server != nil && h.server.dialGuard != nil && !h.server.takeoverReachable() {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"ok":false,"error":"the WARP local proxy is not reachable; install and start the official client in proxy mode first (aero warp install)."}`))
+			_, _ = w.Write([]byte(`{"ok":false,"error":"the WARP local proxy is not reachable; install and start the official client in proxy mode first (install the official Cloudflare WARP client in proxy mode)."}`))
 			return
 		}
 		if h.server == nil {

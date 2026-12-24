@@ -11,10 +11,6 @@ checks=(
   'internal/edge/admin.go|Version  = "[0-9.]+"'
   'cmd/sub/main.go|const Version = "[0-9.]+"'
   'internal/client/engine.go|ClientVersion = "[0-9.]+"'
-  'deploy/edge-install.sh|^VERSION="[0-9.]+"'
-  'deploy/aero|v[0-9]+\.[0-9]+\.[0-9]+'
-  'deploy/aero-midctl|中台运维命令 v[0-9]+\.[0-9]+\.[0-9]+'
-  'deploy/mid-install.sh|^VERSION="[0-9.]+"'
   'cmd/sub/web/admin/dist/index.html|官方管控中台 v[0-9.]+'
   'cmd/sub/web/admin/dist/admin.js|release_tag\) \|\| .v[0-9.]+'
   'cmd/client/ui/index.html|>v[0-9.]+</span>'
@@ -34,7 +30,7 @@ done
 [ $fail -eq 0 ] && echo "版本统一检查通过（$v）"
 # 提醒（不失败）：本地已有 v$v 标签且之后改了代码，说明还需升级 VERSION 才会发布
 if git rev-parse -q --verify "refs/tags/v$v" >/dev/null 2>&1; then
-  changed=$(git diff --name-only "v$v" HEAD -- cmd internal deploy go.mod go.sum | wc -l)
+  changed=$(git diff --name-only "v$v" HEAD -- cmd internal go.mod go.sum | wc -l)
   [ "$changed" -gt 0 ] && echo "提醒: v$v 已发布，之后有 $changed 个代码文件改动；发布前需升级 VERSION"
 fi
 exit $fail

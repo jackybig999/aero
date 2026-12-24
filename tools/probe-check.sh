@@ -120,6 +120,6 @@ else
 fi
 
 echo
-echo "未覆盖（黑盒测不到，需另行确认）：ECH 外层 ClientHello、aero cc、客户端 WFP；有效 token 才能访问的内容（如直连名单）。"
+echo "未覆盖（黑盒测不到，需另行确认）：ECH 外层 ClientHello、拥塞控制设置、客户端 WFP；有效 token 才能访问的内容（如直连名单）。"
 if [[ $fail -eq 0 ]]; then echo "结果：全部通过"; else echo "结果：有失败项"; fi
 exit $fail

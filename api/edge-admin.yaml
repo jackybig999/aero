@@ -4,7 +4,7 @@ info:
   version: 1.2.0
   description: |
     状态：final（2026-11-10，用户确认）。flag `local_admin_api` 默认 OFF，实现通过 §4.3 校验后方可 ON。
-    用途：运维 CLI（deploy/aero）与本机工具管理 edge。CLI **不得**再直接读写 edge 的配置或数据文件
+    用途：节点运维命令（aero）与本机工具管理 edge。CLI **不得**再直接读写 edge 的配置或数据文件
     （ADR-0001；现有 cmd_add_token 会把 tokens.json 写成错误格式，导致 edge 无法启动）。
     传输：仅 unix socket `/run/aero/edge.sock`（目录 0700、socket 0600，属主 root）；不监听任何 TCP 端口。
     鉴权：socket 文件权限 + 内核对端凭据（Linux SO_PEERCRED），只接受 uid 0 或 edge 自身 uid。

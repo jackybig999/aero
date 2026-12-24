@@ -968,7 +968,7 @@ async function loadAeroDiagnose(vpsId, force = false) {
       logBox.textContent = diag.log_tail || '暂无内核输出';
     }
 
-    // 8. Sub Box（ADR-0021：节点管理员订阅只在节点上用 aero info 查看，中台不显示地址）
+    // 8. Sub Box（ADR-0021：节点管理员订阅只在节点上用 aero status 查看，中台不显示地址）
     $('aeroSubAdminKeyStatus').textContent = sub.admin_key_set === true ? '已登记' : '未登记';
     $('aeroSubLocalStatus').innerHTML = `<span class="tag ${sub.local_ok ? 'tag-green' : 'tag-amber'}">${sub.local_ok ? 'OK' : 'FAIL'}</span>`;
     $('aeroSubPublicStatus').innerHTML = `<span class="tag ${sub.public_ok ? 'tag-green' : 'tag-amber'}">${sub.public_ok ? 'OK (直连畅通)' : '不可达'}</span>`;
@@ -1025,7 +1025,7 @@ function renderPurityInfo(purity) {
   } else if (purity.warp_installed) {
     wTag.innerHTML = '<span class="tag tag-amber">⚠️ WARP 已安装未启动 (端口 40000 离线)</span>';
   } else if (purity.is_cn_marked) {
-    wTag.innerHTML = '<span class="tag tag-red">⚠️ 未配置 WARP（可在节点上执行 aero warp install）</span>';
+    wTag.innerHTML = '<span class="tag tag-red">⚠️ 未配置 WARP（可在节点上安装 WARP 官方客户端）</span>';
   } else {
     wTag.innerHTML = '<span class="tag tag-muted">WARP 未安装</span>';
   }
@@ -1040,7 +1040,7 @@ function renderPurityInfo(purity) {
 }
 
 // 出站模式开关（C13 PUT /admin/v1/warp，2.2.0 起是兼容别名）：off=VPS 的 IP 直连，all=接管（全部流量经 WARP）。
-// WARP 客户端在节点上用 `aero warp install` 安装，中台不安装。
+// WARP 客户端由运维在节点上按 Cloudflare 官方文档安装，中台与节点程序都不安装。
 async function setAeroWarpMode(mode) {
   if (!currentAeroVpsId) return alert('请先在上方下拉框选择目标 VPS 主机！');
   try {
@@ -1059,13 +1059,13 @@ function renderAeroWarpMode(st, egress) {
   const sel = $('aeroWarpMode');
   if (sel && st) {
     sel.value = st.enabled ? 'all' : 'off';
-    sel.title = st.available ? '节点 WARP 代理可用' : '节点未检测到 WARP 代理：请在节点上执行 aero warp install';
+    sel.title = st.available ? '节点 WARP 代理可用' : '节点未检测到 WARP 代理：请在节点上安装 WARP 官方客户端（代理模式，端口 40000）';
   }
   const alertEl = $('aeroEgressAlert');
   if (!alertEl || egress === undefined) return; // 没传 egress（切换模式后的即时渲染）：沿用已有提示，等重新加载再更新
   if (egress && egress.healthy === false) {
     const mins = egress.degraded_since > 0 ? Math.max(0, Math.floor((Date.now() / 1000 - egress.degraded_since) / 60)) : 0;
-    alertEl.innerHTML = `<span class="tag tag-red" title="节点日志里有 [EGRESS] degraded；节点上执行 aero warp status 查看">⚠ 出站已降级：WARP 不通，节点正在用 VPS 自己的 IP 直连${mins > 0 ? `（已 ${mins} 分钟）` : ''}</span>`;
+    alertEl.innerHTML = `<span class="tag tag-red" title="节点日志里有 [EGRESS] degraded；节点上执行 aero egress show 查看">⚠ 出站已降级：WARP 不通，节点正在用 VPS 自己的 IP 直连${mins > 0 ? `（已 ${mins} 分钟）` : ''}</span>`;
   } else if (egress && egress.config_error) {
     alertEl.innerHTML = '<span class="tag tag-amber" title="节点上的 egress.json 无效，沿用上一份可用配置">⚠ 出站配置文件无效</span>';
   } else {
@@ -1228,7 +1228,7 @@ async function openAeroPreflightDrawer(action, customPort = 0) {
     const isOk = diag && diag.ok;
     const installedVer = (diag && (diag.version || (diag.service && diag.service.version))) || '';
     const src = latestAeroSourceStatus;
-    const releaseTag = (src && src.release_tag) || 'v3.0.0';
+    const releaseTag = (src && src.release_tag) || 'v3.1.0';
 
     if (isInstalled && isOk) {
       // 场景 1：目标主机已安装且正常在线（防重复安装拦截）

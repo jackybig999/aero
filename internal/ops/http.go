@@ -577,7 +577,7 @@ func (h *AeroHandler) RestartEdge(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"code": 0, "data": res})
 }
 
-// SetWarp 切换节点的出站模式（off=VPS 直连、all=接管），经 C13；WARP 客户端由节点上的 aero warp install 安装。旧的 ai 档已取消。
+// SetWarp 切换节点的出站模式（off=VPS 直连、all=接管），经 C13；WARP 客户端由运维在节点上按 Cloudflare 官方文档安装。旧的 ai 档已取消。
 func (h *AeroHandler) SetWarp(w http.ResponseWriter, r *http.Request) {
 	id, err := parseVPSID(r)
 	if err != nil {

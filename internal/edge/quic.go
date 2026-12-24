@@ -1254,7 +1254,7 @@ const CongestionControlEnv = "AERO_CONGESTION_CONTROL"
 
 // DefaultCongestionControl 是服务端（下行，由节点发送）的默认值：lossy（ADR-0019 方案 B）。
 // 依据：本机 netem 矩阵（往返 190ms、20 Mbit/s 瓶颈）无丢包时与 cubic 持平，0.1% 丢包 cubic 约 4 Mbit/s、lossy 约 18 Mbit/s，1% 丢包 cubic 下载超时、lossy 约 18 Mbit/s。
-// 节点用 `aero cc cubic` 回退到上游行为；已显式设置 congestion_control 的节点不受默认值影响。
+// 节点用 `aero config set congestion_control cubic` 回退到上游行为；已显式设置 congestion_control 的节点不受默认值影响。
 const DefaultCongestionControl = "lossy"
 
 // ValidCongestionControl 判断 congestion_control 的取值是否合法。

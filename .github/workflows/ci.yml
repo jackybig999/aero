@@ -14,7 +14,7 @@ jobs:
   # Job 1: Linux — Edge Server + Midplatform + Linux/Android Client
   # ──────────────────────────────────────────────────────────────────────────
   build-server:
-    name: Linux Build & Test (Edge Server + Mid + Client)
+    name: Linux Build & Test (Edge Server + Mid)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -57,9 +57,6 @@ jobs:
           bash tools/check-ui-colors.sh
           bash tools/check-ui-vars.sh
 
-      - name: Deploy Script Syntax
-        run: for f in deploy/aero deploy/aero-midctl deploy/edge-install.sh deploy/edge-uninstall.sh deploy/mid-install.sh; do bash -n "$f"; done
-
       - name: Forked Library Tests (third_party/connect-ip-go, ADR-0017)
         # fork 目录有独立的 go.mod，主模块的 ./... 不包含它
         run: |
@@ -82,9 +79,9 @@ jobs:
         env:
           AERO_REQUIRE_NETNS: "1"   # 命名空间或 TUN 不可用时失败而不是跳过
         run: |
-          go vet ./internal/edge ./cmd/edge ./internal/sub ./internal/pay ./internal/ops ./cmd/sub ./internal/client ./cmd/client ./internal/desk ./cmd/desk ./tools/... ./tests/...
+          go vet ./internal/edge ./cmd/edge ./internal/sub ./internal/pay ./internal/ops ./cmd/sub ./internal/client ./cmd/client ./internal/desk ./cmd/desk ./tests/...
           set +e
-          go test -json -race -shuffle=on -cover ./internal/edge ./cmd/edge ./internal/sub ./internal/pay ./internal/ops ./cmd/sub ./internal/client ./cmd/client ./cmd/desk ./tools/... ./tests/... > test.json 2>&1
+          go test -json -race -shuffle=on -cover ./internal/edge ./cmd/edge ./internal/sub ./internal/pay ./internal/ops ./cmd/sub ./internal/client ./cmd/client ./cmd/desk ./tests/... > test.json 2>&1
           rc=$?
           # 输出完整文本日志；仅失败测试自身的输出写成 ::error:: 注解（公开可读）
           python3 tools/ci-test-report.py test.json
@@ -101,12 +98,6 @@ jobs:
           GOOS=linux GOARCH=arm64 go build -v \
             -ldflags="-s -w" \
             -o dist/server/edge_linux_arm64 ./cmd/edge
-          # 节点运维命令与安装/卸载脚本随 Release 发布并进入 SHA256SUMS（安装时按同一版本校验）
-          install -m 0755 deploy/aero dist/server/aero
-          install -m 0755 deploy/edge-install.sh dist/server/edge-install.sh
-          install -m 0755 deploy/edge-uninstall.sh dist/server/edge-uninstall.sh
-          install -m 0755 deploy/mid-install.sh dist/server/mid-install.sh
-          install -m 0755 deploy/aero-midctl dist/server/aero-midctl
 
       - name: Build Midplatform Control Plane (linux/amd64 & linux/arm64)
         run: |
@@ -117,33 +108,7 @@ jobs:
             -ldflags="-s -w" \
             -o dist/server/mid_linux_arm64 ./cmd/sub
 
-      - name: Build Linux Client CLI (linux/amd64 & linux/arm64)
-        run: |
-          GOOS=linux GOARCH=amd64 go build -v \
-            -ldflags="-s -w" \
-            -o dist/server/aeroprot_linux_amd64 ./cmd/client
-          GOOS=linux GOARCH=arm64 go build -v \
-            -ldflags="-s -w" \
-            -o dist/server/aeroprot_linux_arm64 ./cmd/client
-
-      - name: Build Android Client (arm64 & amd64)
-        run: |
-          GOOS=android GOARCH=arm64 go build -v \
-            -ldflags="-s -w" \
-            -o dist/server/aeroprot_android_arm64 ./cmd/client
-
-          NDK_CLANG=$(find /usr/local/lib/android/sdk/ndk/ "$ANDROID_HOME/ndk" -name "x86_64-linux-android*-clang" 2>/dev/null | sort -V | tail -1 || true)
-          if [ -n "$NDK_CLANG" ] && [ -x "$NDK_CLANG" ]; then
-            CGO_ENABLED=1 CC="$NDK_CLANG" GOOS=android GOARCH=amd64 go build -v \
-              -ldflags="-s -w" \
-              -o dist/server/aeroprot_android_amd64 ./cmd/client
-          else
-            GOOS=android GOARCH=amd64 go build -v \
-              -ldflags="-s -w" \
-              -o dist/server/aeroprot_android_amd64 ./cmd/client || true
-          fi
-
-      - name: Upload Server & Linux/Android Client Artifacts
+      - name: Upload Server Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-server-linux
@@ -217,7 +182,7 @@ jobs:
   # Job 3: macOS & iOS — Client & Desk (arm64 & amd64)
   # ──────────────────────────────────────────────────────────────────────────
   build-client-macos:
-    name: macOS & iOS Build & Test (Client & Desk)
+    name: macOS Build & Test (Client)
     runs-on: macos-latest
     steps:
       - name: Checkout Code
@@ -240,16 +205,7 @@ jobs:
           GOOS=darwin GOARCH=arm64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroprot_mac_arm64 ./cmd/client
           GOOS=darwin GOARCH=amd64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroprot_mac_amd64 ./cmd/client
 
-      - name: Build iOS Client (arm64)
-        run: |
-          SDKPATH=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
-          if [ -n "$SDKPATH" ]; then
-            CGO_ENABLED=1 CC="$(xcrun --sdk iphoneos --find clang) -isysroot $SDKPATH -target arm64-apple-ios14.0" GOOS=ios GOARCH=arm64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroprot_ios_arm64 ./cmd/client
-          else
-            GOOS=ios GOARCH=arm64 go build -v -ldflags="-s -w" -o dist/client-macos/aeroprot_ios_arm64 ./cmd/client || true
-          fi
-
-      - name: Upload macOS & iOS Client Artifacts
+      - name: Upload macOS Client Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-client-macos
@@ -301,7 +257,7 @@ jobs:
             echo "Release v$VER already exists; not republishing. Bump VERSION to publish." >> $GITHUB_STEP_SUMMARY
             # 已发布版本之后又改了代码却没升版本号：这些改动不会进入任何 Release，明确提示
             if git rev-parse -q --verify "refs/tags/v$VER" >/dev/null; then
-              CHANGED=$(git diff --name-only "v$VER" HEAD -- cmd internal deploy go.mod go.sum)
+              CHANGED=$(git diff --name-only "v$VER" HEAD -- cmd internal go.mod go.sum)
               if [ -n "$CHANGED" ]; then
                 N=$(echo "$CHANGED" | wc -l)
                 echo "::warning title=VERSION not bumped::v$VER is already released, but $N code file(s) changed since; they will not be published until VERSION is bumped."

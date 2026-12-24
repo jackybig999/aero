@@ -9,8 +9,8 @@
   const esc = C.escapeHtml;
 
   const ERR_TEXT = {
-    EDGE_WARP_UNAVAILABLE: '本机没有可用的 WARP 代理：先在节点上执行 aero warp install',
-    EDGE_EGRESS_UNAVAILABLE: '该出站当前连不上：确认本机 WARP 客户端在 proxy 模式并已连接（节点上执行 aero warp status）',
+    EDGE_WARP_UNAVAILABLE: '本机没有可用的 WARP 代理：先在节点上安装 WARP 官方客户端（代理模式，端口 40000）',
+    EDGE_EGRESS_UNAVAILABLE: '该出站当前连不上：确认本机 WARP 客户端在 proxy 模式并已连接（节点上执行 aero egress show）',
     EDGE_RATE_LIMITED: '操作太频繁，请稍后再试',
     EDGE_UPSTREAM_FAILED: '上游全部获取失败，现有名单保持不变',
     EDGE_PAYLOAD_TOO_LARGE: '内容超过 256 KiB',
@@ -78,7 +78,7 @@
       const lines = [];
       if (e && take && !e.healthy) {
         const since = e.degraded_since > 0 ? `，已持续 ${window.AeroLogic.fmtDuration(Math.floor(Date.now() / 1000) - e.degraded_since)}` : '';
-        lines.push(`出站已降级${since}：默认出站“${e.final}”不通（${e.last_error || '未知原因'}），新连接正在用这台 VPS 自己的 IP 出去，目标站点能看到数据中心 IP。请检查 WARP 客户端（节点上执行 aero warp status）；恢复后会自动切回。`);
+        lines.push(`出站已降级${since}：默认出站“${e.final}”不通（${e.last_error || '未知原因'}），新连接正在用这台 VPS 自己的 IP 出去，目标站点能看到数据中心 IP。请检查 WARP 客户端（节点上执行 aero egress show）；恢复后会自动切回。`);
       }
       if (e && e.config_error) lines.push(`出站配置文件 egress.json 无效，节点沿用上一份可用配置：${e.config_error}`);
       banner.hidden = lines.length === 0;
@@ -88,7 +88,7 @@
       sel.querySelectorAll('option').forEach((o) => { o.disabled = o.value === 'all' && !take && !available; });
       $('warpHint').textContent = available
         ? 'WARP 是插件：edge 只使用本机已安装的官方客户端（proxy 模式 127.0.0.1:40000），不安装、不配置它。'
-        : '本机没有检测到可用的 WARP 代理：先在节点上执行 aero warp install 安装官方客户端，这里才能开启。';
+        : '本机没有检测到可用的 WARP 代理：先在节点上装好 Cloudflare WARP 官方客户端（代理模式，端口 40000），这里才能开启。';
     },
     async setWarp() {
       const mode = $('warpToggle').value;

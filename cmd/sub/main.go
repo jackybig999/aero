@@ -7,7 +7,6 @@ package main
 import (
 	"context"
 	"embed"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -27,30 +26,26 @@ import (
 //go:embed all:web
 var embeddedWebFS embed.FS
 
-const Version = "3.0.0"
+const Version = "3.1.0"
 
-// backupDir 是备份定时器写入的目录（deploy/aero-midctl 的 BACKUPS）。
+// backupDir 是备份定时器写入的目录。
 func backupDir() string {
 	if d := os.Getenv("AERO_BACKUP_DIR"); d != "" {
 		return d
 	}
-	return "/var/backups/aero-mid"
-}
-
-func sendTestAlert() error {
-	tg, err := ops.NewTelegram(os.Getenv("AERO_TG_BOT_TOKEN"), os.Getenv("AERO_TG_CHAT_ID"))
-	if err != nil {
-		return err
-	}
-	if tg == nil {
-		return errors.New("AERO_TG_BOT_TOKEN and AERO_TG_CHAT_ID are not set")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return tg.Send(ctx, "AERO 中台\n测试告警：Telegram 配置可用")
+	return midBackup
 }
 
 func main() {
+	// 运维子命令（安装、备份、升级等，见 ctl.go）。以 aero-midctl 之名直接敲时显示帮助。
+	if len(os.Args) > 1 {
+		if code, handled := ctlCommand(newMidctl(), os.Args[1:]); handled {
+			os.Exit(code)
+		}
+	} else if filepath.Base(os.Args[0]) == "aero-midctl" {
+		fmt.Print(midHelp)
+		return
+	}
 
 	// 子命令 verify：检查给定的备份文件（SQLite 库与 JSON 清单）（恢复前确认备份可用）。
 	if len(os.Args) > 1 && os.Args[1] == "verify" {
@@ -69,15 +64,6 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(dest)
-		return
-	}
-	// 子命令 alert-test：按环境里的配置发一条测试告警（aero-midctl telegram 用）。
-	if len(os.Args) > 1 && os.Args[1] == "alert-test" {
-		if err := sendTestAlert(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		fmt.Println("ok")
 		return
 	}
 	showVer := flag.Bool("version", false, "print version and exit")

@@ -306,7 +306,7 @@ func TestInstallStopsAtPreflight(t *testing.T) {
 	if task.Status != "failed" || step.Status != "failed" || !strings.Contains(task.Error, "socat") {
 		t.Fatalf("task=%s step=%s err=%q", task.Status, step.Status, task.Error)
 	}
-	if h.node.ran("edge-install.sh") != 0 || h.node.ran("config set") != 0 {
+	if h.node.ran("\"$T/$F\" install") != 0 || h.node.ran("config set") != 0 {
 		t.Fatalf("node was modified: %q", h.node.cmds)
 	}
 	if _, ok := h.svc.eps.Get(h.vps); ok {
@@ -438,8 +438,8 @@ func newFakeEdgeNode(t *testing.T) *fakeEdgeNode {
 				out += "EDGE=yes\nEDGE_VERSION=2.2.5\n"
 			}
 			return out, 0
-		case strings.Contains(cmd, "edge-install.sh"):
-			// 与 deploy/edge-install.sh 一致：已装节点先检查，不过就还原并失败
+		case strings.Contains(cmd, "\"$T/$F\" install"):
+			// 与节点程序的 install 一致：已装节点先检查，不过就还原并失败
 			if f.installed.Load() && f.noCert.Load() && !f.certFile.Load() {
 				return "FAIL cert         没有证书\n新版本的检查未通过，已还原旧版本\n", 1
 			}
@@ -615,7 +615,7 @@ func TestCreateVPSStartsInstall(t *testing.T) {
 	release := make(chan struct{})
 	base := f.node.run
 	f.node.run = func(cmd, stdin string) (string, int) {
-		if strings.Contains(cmd, "edge-install.sh") {
+		if strings.Contains(cmd, "\"$T/$F\" install") {
 			<-release
 		}
 		return base(cmd, stdin)

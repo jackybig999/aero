@@ -1166,7 +1166,7 @@ func DefaultInstallSteps() []DeployStep {
 		{Key: "source_check", Title: "安装源前置检测", Status: "pending"},
 		{Key: "ssh_connect", Title: "SSH 连通与环境检测", Status: "pending"},
 		{Key: "preflight", Title: "安装前检查（域名解析、证书条件）", Status: "pending"},
-		{Key: "binary_deploy", Title: "安装服务端（edge-install.sh，SHA256 校验）", Status: "pending"},
+		{Key: "binary_deploy", Title: "安装服务端（SHA256 校验）", Status: "pending"},
 		{Key: "service_config", Title: "节点配置（域名、管理密钥）", Status: "pending"},
 		{Key: "node_cert", Title: "节点证书", Status: "pending"},
 		{Key: "verify_health", Title: "检查通过后启动", Status: "pending"},
@@ -1241,8 +1241,8 @@ func RunInstallTask(taskID uint64, vpsID uint64, customPort int, svc *VPSService
 	globalTaskManager.AppendLog(taskID, "[检查] "+detail)
 	globalTaskManager.SetStep(taskID, "preflight", "success", detail, 40, "拉取官方源")
 
-	// 步骤 3 起（ADR-0016）：安装只安装服务端——在节点上运行同一版本 Release 中的 edge-install.sh
-	// （按 SHA256SUMS 校验后安装程序、运维命令 aero 与服务单元，不安装其他软件、不改系统）。
+	// 安装只安装服务端（ADR-0016）：在节点上下载同一版本的节点程序，校验后执行它的 install
+	// （放置程序与服务单元，不安装其他软件）。
 	// 证书缺失时经节点的 `aero cert` 签发；WARP 等仍由运维在节点上用 `aero setup` 完成；检查通过才启动服务。
 	globalTaskManager.SetStep(taskID, "binary_deploy", "running", "安装服务端...", 45, "安装服务端")
 	if src.SourceType != "github" || strings.TrimSpace(src.ReleaseTag) == "" {
@@ -1377,7 +1377,7 @@ func failInstall(taskID uint64, step, reason string) {
 // nodeDomainPattern 限定节点域名（证书与中台管理都按域名；也用于安全地拼入远程命令）。
 var nodeDomainPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,62}\.)+[A-Za-z]{2,63}$`)
 
-// runEdgeInstaller 在节点上下载同一 Release 的 edge-install.sh 与 SHA256SUMS，校验安装脚本后执行。
+// runEdgeInstaller 在节点上下载同一 Release 的节点程序，按 SHA256SUMS 校验后让它自己安装（含升级失败还原）。
 func runEdgeInstaller(client *ssh.Client, repo, tag string) (string, error) {
 	ver := strings.TrimPrefix(tag, "v")
 	if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(ver) || !regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`).MatchString(repo) {
@@ -1385,15 +1385,17 @@ func runEdgeInstaller(client *ssh.Client, repo, tag string) (string, error) {
 	}
 	script := fmt.Sprintf(`set -e
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+case "$(uname -m)" in x86_64|amd64) F=edge_linux_amd64 ;; aarch64|arm64) F=edge_linux_arm64 ;; *) echo "不支持的架构"; exit 1 ;; esac
 B=https://github.com/%s/releases/download/v%s
-curl -fsSL --retry 3 -o "$T/edge-install.sh" "$B/edge-install.sh"
+curl -fsSL --retry 3 -o "$T/$F" "$B/$F"
 curl -fsSL --retry 3 -o "$T/SHA256SUMS" "$B/SHA256SUMS"
-( cd "$T" && awk '$2=="edge-install.sh"' SHA256SUMS | sha256sum -c --quiet - )
-AERO_VERSION=%s bash "$T/edge-install.sh"
-`, repo, ver, ver)
+( cd "$T" && awk -v n="$F" '$2==n' SHA256SUMS | sha256sum -c --quiet - )
+chmod 0755 "$T/$F"
+"$T/$F" install </dev/null
+`, repo, ver)
 	out, err := runSSH(client, script, 240*time.Second)
 	if err != nil {
-		return out, fmt.Errorf("edge-install.sh 失败: %w", err)
+		return out, fmt.Errorf("安装节点程序失败: %w", err)
 	}
 	return out, nil
 }
@@ -1521,14 +1523,12 @@ func RunUninstallTask(taskID uint64, vpsID uint64, svc *VPSService) {
 	// 步骤 3：清理文件与环境（同时清理 nftables 与 iptables 重定向规则，恢复宿主机初始状态）
 	globalTaskManager.SetStep(taskID, "clean_files", "running", "深度清理核心文件、配置与网络规则...", 80, "清理文件与网络规则")
 	globalTaskManager.AppendLog(taskID, "[清理] 正在清理 /usr/local/bin/aero-edge、systemd 单元、运行配置及 NAT 重定向规则...")
-	// 使用节点自带的卸载脚本（与 aero uninstall 相同；只删除 AERO 自己的单元、程序与数据，不卸载 acme.sh、WARP）。
+	// 用节点程序自己的卸载（只删 AERO 的单元、程序与数据，不动 acme.sh、WARP）；3.0.0 及更早是卸载脚本。
 	cleanCmd := `set +e
 if [ -x /usr/local/lib/aero/edge-uninstall.sh ]; then
   bash /usr/local/lib/aero/edge-uninstall.sh --purge
-else  # 1.4.0 及更早：没有卸载脚本
-  [ -x /usr/local/bin/aero-edge ] && /usr/local/bin/aero-edge cleanup-host -config /etc/aero/edge.json
-  rm -rf /usr/local/bin/aero-edge /usr/local/bin/aero /etc/systemd/system/aero-edge.service /etc/systemd/system/aero-edge.service.d /etc/aero /var/lib/aero
-  systemctl daemon-reload
+else
+  AERO_YES=1 /usr/local/bin/aero-edge uninstall --purge
 fi
 `
 	if out, err := runSSH(client, cleanCmd, 60*time.Second); err != nil {

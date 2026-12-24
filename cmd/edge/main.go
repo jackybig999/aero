@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,6 +23,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		if code, handled := manageCommand(newManager(), os.Args[1:]); handled {
+			os.Exit(code)
+		}
+	} else if filepath.Base(os.Args[0]) == "aero" { // 直接敲 aero 看帮助，不能启动服务
+		os.Exit(cmdHelp())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "cleanup-host" {
 		os.Exit(cleanupHostCmd(os.Args[2:]))
 	}
@@ -305,7 +313,7 @@ func checkCmd(args []string) int {
 	return rc
 }
 
-// consoleURLCmd 实现 `aero-edge console-url [-config FILE]`：只读，输出控制台完整网址（含密钥，供 aero info 显示）。
+// consoleURLCmd 实现 `aero-edge console-url [-config FILE]`：只读，输出控制台完整网址（含密钥，供 aero status 显示）。
 func consoleURLCmd(args []string) int {
 	fs := flag.NewFlagSet("console-url", flag.ContinueOnError)
 	path := fs.String("config", defaultConfigPath, "edge config file")
