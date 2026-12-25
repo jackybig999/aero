@@ -69,7 +69,7 @@ func (s *QUICServer) hopDoH() (*http.Client, error) {
 			},
 			QUICConfig: func() *quic.Config {
 				c := DefaultQUICConfig()
-				c.CongestionControl = s.hopCongestionControl()
+				applyCongestionControl(c, s.hopCongestionControl())
 				return c
 			}(),
 		}

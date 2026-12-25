@@ -145,7 +145,7 @@ func TestRemoteNodeSettingsDefaultsAndSessionToken(t *testing.T) {
 	}
 	var ns NodeSettings
 	decodeInto(t, rec, &ns)
-	if ns.CongestionControl != "lossy" || ns.Role != "single" || ns.UserDefaultsConfigured || ns.LocalUserCount != 6 {
+	if ns.CongestionControl != "bbr" || ns.Role != "single" || ns.UserDefaultsConfigured || ns.LocalUserCount != 6 {
 		t.Fatalf("defaults = %+v", ns)
 	}
 }

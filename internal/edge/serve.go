@@ -60,7 +60,7 @@ type ServerConfig struct {
 	RateIP                     int    `json:"rate_ip"`                      // new conns/s/IP
 	BWUser                     int    `json:"bw_user"`                      // bytes/s per token
 	BWTotalMbps                int    `json:"bw_total_mbps,omitempty"`      // 节点出口可用带宽（Mbit/s，上下行合计）；>0 启用自适应公平（ADR-0024），缺省 0 不启用
-	CongestionControl          string `json:"congestion_control,omitempty"` // lossy（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制，ADR-0019；节点用 aero config set congestion_control cubic 回退
+	CongestionControl          string `json:"congestion_control,omitempty"` // bbr（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制；节点用 aero config set congestion_control cubic 回退
 	AdvertiseHost              string `json:"advertise_host"`               // host in subscription
 	CoverName                  string `json:"cover_name"`                   // cover site title
 	CoverFile                  string `json:"cover_file,omitempty"`         // 自定义伪装页（单个自包含 HTML）的路径；空 = 内置页面

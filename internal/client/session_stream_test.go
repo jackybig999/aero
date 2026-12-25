@@ -73,6 +73,7 @@ func TestDialTCPCancelDialCtxDoesNotKillStream(t *testing.T) {
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
+		w.(http.Flusher).Flush()
 		str := w.(http3.HTTPStreamer).HTTPStream()
 		defer str.Close()
 		buf := make([]byte, 4)
@@ -108,6 +109,7 @@ func TestH3StreamConnCloseCancelsReadOnServerWrite(t *testing.T) {
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
+		w.(http.Flusher).Flush()
 		str := w.(http3.HTTPStreamer).HTTPStream()
 		defer str.Close()
 		chunk := make([]byte, 4096)

@@ -18,13 +18,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aero-protocol/aero/third_party/bbr"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/congestion"
 )
 
 var (
 	role    = flag.String("role", "", "server|client")
 	proto   = flag.String("proto", "quic", "quic|tcp")
-	cc      = flag.String("cc", "lossy", "")
+	cc      = flag.String("cc", "bbr", "")
 	addr    = flag.String("addr", "10.0.1.2:4433", "")
 	dur     = flag.Duration("d", 60*time.Second, "")
 	appRate = flag.Int("apprate", 0, "前 30 秒的应用发送速率 KB/s")
@@ -78,7 +80,7 @@ func server() {
 		bulk(c)
 		return
 	}
-	ln, err := quic.ListenAddr(*addr, &tls.Config{Certificates: []tls.Certificate{cert()}, NextProtos: []string{"t"}}, &quic.Config{CongestionControl: *cc, MaxIncomingStreams: 1000})
+	ln, err := quic.ListenAddr(*addr, &tls.Config{Certificates: []tls.Certificate{cert()}, NextProtos: []string{"t"}}, withCC(&quic.Config{MaxIncomingStreams: 1000}))
 	if err != nil {
 		panic(err)
 	}
@@ -119,8 +121,8 @@ func client() {
 		}
 		rd = c
 	} else {
-		c, err := quic.DialAddr(ctx, *addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"t"}}, &quic.Config{
-			InitialStreamReceiveWindow: 16 << 20, MaxStreamReceiveWindow: 32 << 20, InitialConnectionReceiveWindow: 32 << 20, MaxConnectionReceiveWindow: 64 << 20, CongestionControl: *cc})
+		c, err := quic.DialAddr(ctx, *addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"t"}}, withCC(&quic.Config{
+			InitialStreamReceiveWindow: 16 << 20, MaxStreamReceiveWindow: 32 << 20, InitialConnectionReceiveWindow: 32 << 20, MaxConnectionReceiveWindow: 64 << 20}))
 		if err != nil {
 			panic(err)
 		}
@@ -197,4 +199,13 @@ func main() {
 	} else {
 		client()
 	}
+}
+
+func withCC(c *quic.Config) *quic.Config {
+	if *cc == "bbr" {
+		c.NewCongestionController = func(n congestion.ByteCount) congestion.CongestionControl {
+			return bbr.NewBbrSender(bbr.DefaultClock{}, n, bbr.ProfileStandard)
+		}
+	}
+	return c
 }

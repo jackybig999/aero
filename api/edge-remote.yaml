@@ -541,7 +541,7 @@ components:
         listen: { type: string, description: 主监听，如 ":443" }
         role: { type: string, enum: [single, ingress, egress] }
         profile: { type: string }
-        congestion_control: { type: string, enum: [lossy, cubic] }
+        congestion_control: { type: string, enum: [bbr, cubic] }
         bw_total_mbps: { type: integer, minimum: 0 }
         max_conn: { type: integer, description: 全局并发隧道上限（生效值） }
         max_conn_user: { type: integer, minimum: 0 }

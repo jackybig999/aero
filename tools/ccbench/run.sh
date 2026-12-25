@@ -12,11 +12,10 @@ out=$root/tmp/ccbench-run
 mkdir -p "$out"
 (cd "$here" && go build -o "$out/bin-new" .)
 if [ -n "$base" ]; then
+  # 基准版整棵取出、用它自己的 ccbench 构建：拥塞控制接口在版本间不同
   rm -rf "$out/base" && mkdir -p "$out/base"
-  git -C "$root" archive "$base" third_party/quic-go | tar -x -C "$out/base"
-  sed "s|=> ../../third_party/quic-go|=> $out/base/third_party/quic-go|" "$here/go.mod" > "$out/base.mod"
-  cp "$here/go.sum" "$out/base.sum"
-  (cd "$here" && go build -modfile="$out/base.mod" -o "$out/bin-old" .)
+  git -C "$root" archive "$base" | tar -x -C "$out/base"
+  (cd "$out/base/tools/ccbench" && go build -o "$out/bin-old" .)
   export VERS="old new"
 else
   cp "$out/bin-new" "$out/bin-old" # 对手流场景用得到

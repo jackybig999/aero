@@ -115,6 +115,7 @@ func startTCPProxyServer(t *testing.T, ps *tcpProxyServer) *Session {
 			time.Sleep(ps.respDelay)      // 模拟远端 TCP 连接建立的时间：抢先发送的客户端不应为此等待
 			if r.Proto != "connect-tcp" { // 标准 CONNECT：原始字节回显
 				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
 				str := w.(http3.HTTPStreamer).HTTPStream()
 				_, _ = io.Copy(str, str)
 				_ = str.Close()
@@ -122,6 +123,7 @@ func startTCPProxyServer(t *testing.T, ps *tcpProxyServer) *Session {
 			}
 			w.Header().Set("Capsule-Protocol", "?1")
 			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
 			str := w.(http3.HTTPStreamer).HTTPStream()
 			br := bufio.NewReader(str) // 抢先发送的数据在流里等着，响应之后才被读到
 			data, err := readCapsules(br)

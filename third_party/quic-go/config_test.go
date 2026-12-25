@@ -29,40 +29,40 @@ func TestConfigValidation(t *testing.T) {
 		require.Equal(t, uint64(10), conf.MaxStreamReceiveWindow)
 	})
 
+	t.Run("congestion control", func(t *testing.T) {
+		require.NoError(t, validateConfig(&Config{CongestionControl: CongestionControlPrague}))
+		require.EqualError(t, validateConfig(&Config{CongestionControl: 42}), "invalid congestion control algorithm: 42")
+	})
+
 	t.Run("stream limits", func(t *testing.T) {
-		conf := &Config{
+		conf := populateConfig(&Config{
 			MaxIncomingStreams:    1<<60 + 1,
 			MaxIncomingUniStreams: 1<<60 + 2,
-		}
-		require.NoError(t, validateConfig(conf))
+		})
 		require.Equal(t, int64(1<<60), conf.MaxIncomingStreams)
 		require.Equal(t, int64(1<<60), conf.MaxIncomingUniStreams)
 	})
 
 	t.Run("flow control windows", func(t *testing.T) {
-		conf := &Config{
+		conf := populateConfig(&Config{
 			MaxStreamReceiveWindow:     quicvarint.Max + 1,
 			MaxConnectionReceiveWindow: quicvarint.Max + 2,
-		}
-		require.NoError(t, validateConfig(conf))
+		})
 		require.Equal(t, uint64(quicvarint.Max), conf.MaxStreamReceiveWindow)
 		require.Equal(t, uint64(quicvarint.Max), conf.MaxConnectionReceiveWindow)
 	})
 
 	t.Run("initial packet size", func(t *testing.T) {
 		// not set
-		conf := &Config{InitialPacketSize: 0}
-		require.NoError(t, validateConfig(conf))
+		conf := populateConfig(&Config{InitialPacketSize: 0})
 		require.Zero(t, conf.InitialPacketSize)
 
 		// too small
-		conf = &Config{InitialPacketSize: 10}
-		require.NoError(t, validateConfig(conf))
+		conf = populateConfig(&Config{InitialPacketSize: 10})
 		require.Equal(t, uint16(1200), conf.InitialPacketSize)
 
 		// too large
-		conf = &Config{InitialPacketSize: protocol.MaxPacketBufferSize + 1}
-		require.NoError(t, validateConfig(conf))
+		conf = populateConfig(&Config{InitialPacketSize: protocol.MaxPacketBufferSize + 1})
 		require.Equal(t, uint16(protocol.MaxPacketBufferSize), conf.InitialPacketSize)
 	})
 }
@@ -108,12 +108,12 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 			f.Set(reflect.ValueOf(uint64(4321)))
 		case "MaxConnectionReceiveWindow":
 			f.Set(reflect.ValueOf(uint64(10)))
-		case "CongestionControl":
-			f.Set(reflect.ValueOf("lossy"))
 		case "MaxIncomingStreams":
 			f.Set(reflect.ValueOf(int64(11)))
 		case "MaxIncomingUniStreams":
 			f.Set(reflect.ValueOf(int64(12)))
+		case "RequireStreamCreditRelease":
+			f.Set(reflect.ValueOf(true))
 		case "StatelessResetKey":
 			f.Set(reflect.ValueOf(&StatelessResetKey{1, 2, 3, 4}))
 		case "KeepAlivePeriod":
@@ -130,6 +130,10 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 			f.Set(reflect.ValueOf(true))
 		case "EnableStreamResetPartialDelivery":
 			f.Set(reflect.ValueOf(true))
+		case "NewCongestionController": // AERO 补丁：函数字段无法比较，另行置空
+			continue
+		case "CongestionControl":
+			f.Set(reflect.ValueOf(CongestionControlPrague))
 		default:
 			t.Fatalf("all fields must be accounted for, but saw unknown field %q", fn)
 		}
@@ -188,6 +192,9 @@ func TestConfigDefaultValues(t *testing.T) {
 	require.EqualValues(t, protocol.DefaultMaxIncomingUniStreams, c.MaxIncomingUniStreams)
 	require.False(t, c.DisablePathMTUDiscovery)
 	require.Nil(t, c.GetConfigForClient)
+	// Keep zero to distinguish the default from an explicitly configured floor.
+	require.Zero(t, c.InitialPacketSize)
+	require.Equal(t, protocol.ByteCount(protocol.InitialPacketSize), c.initialPacketSize())
 }
 
 func TestConfigZeroLimits(t *testing.T) {

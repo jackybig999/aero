@@ -147,7 +147,7 @@ func configSetLocked(path, key, value string) (string, error) {
 		m[key] = value
 	case "congestion_control":
 		if !ValidCongestionControl(value) {
-			return "", fmt.Errorf("congestion_control must be lossy or cubic")
+			return "", fmt.Errorf("congestion_control must be bbr or cubic")
 		}
 		m[key] = value
 	case "connect_ip_r_sessions": // ADR-0023：ai 类每个连接的 capsule 会话数；1 即与旧行为相同
@@ -280,8 +280,8 @@ func CheckNode(path string) []CheckItem {
 		return out
 	}
 	add("OK", "config", "%s", path)
-	if cc := strings.TrimSpace(cfg.CongestionControl); cc != "" && !ValidCongestionControl(cc) {
-		add("FAIL", "congestion_control", "%q is invalid (aero-edge config set congestion_control lossy|cubic)", cc)
+	if cc := strings.TrimSpace(cfg.CongestionControl); cc != "" && cc != "lossy" && !ValidCongestionControl(cc) /* 3.2 及以前写下的 lossy 按默认值处理 */ {
+		add("FAIL", "congestion_control", "%q is invalid (aero-edge config set congestion_control bbr|cubic)", cc)
 	} else {
 		add("OK", "congestion_control", "%s", ResolveCongestionControl(cc))
 	}

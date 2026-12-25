@@ -19,6 +19,7 @@ const defaultInitialPacketSize = 1350
 type Transport struct {
 	// TLSClientConfig is the TLS client config used when dialing the QUIC connection to the proxy.
 	// It must set the "h3" ALPN.
+	// If ServerName is empty, the hostname of the request URL is used.
 	TLSClientConfig *tls.Config
 
 	// QUICConfig is the QUIC config used when dialing the QUIC connection.
@@ -30,7 +31,8 @@ type Transport struct {
 }
 
 // Dial opens a QUIC connection to the proxy and then dials a proxied connection.
-// Closing the returned Conn also closes the QUIC connection to the proxy.
+// Closing the returned Conn also closes the QUIC connection to the proxy,
+// once the proxy has closed its side of the stream, or after 1s.
 // To establish multiple proxied connections over one proxy connection, use [Transport.NewClientConn].
 func (t *Transport) Dial(req *Request) (*Conn, *http.Response, error) {
 	httpReq := req.httpRequest()
@@ -49,6 +51,10 @@ func (t *Transport) Dial(req *Request) (*Conn, *http.Response, error) {
 	if tlsConf == nil {
 		tlsConf = &tls.Config{NextProtos: []string{http3.NextProtoH3}}
 	}
+	if tlsConf.ServerName == "" {
+		tlsConf = tlsConf.Clone()
+		tlsConf.ServerName = httpReq.URL.Hostname()
+	}
 	dial := t.DialAddr
 	if dial == nil {
 		dial = quic.DialAddr
@@ -63,12 +69,12 @@ func (t *Transport) Dial(req *Request) (*Conn, *http.Response, error) {
 	}
 	c, err := t.NewClientConn(conn)
 	if err != nil {
-		conn.CloseWithError(0, "")
+		conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
 		return nil, nil, err
 	}
-	pconn, rsp, err := c.dial(req, func() error { return conn.CloseWithError(0, "") })
+	pconn, rsp, err := c.dial(req, func() error { return conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
 	if err != nil {
-		conn.CloseWithError(0, "")
+		conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
 		return nil, rsp, err
 	}
 	return pconn, rsp, nil

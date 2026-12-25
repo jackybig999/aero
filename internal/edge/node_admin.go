@@ -29,7 +29,7 @@ type NodeSettings struct {
 	Listen                 string `json:"listen"`         // 主监听（如 :443）
 	Role                   string `json:"role"`           // single | ingress | egress
 	Profile                string `json:"profile"`
-	CongestionControl      string `json:"congestion_control"` // lossy | cubic
+	CongestionControl      string `json:"congestion_control"` // bbr | cubic
 	BWTotalMbps            int    `json:"bw_total_mbps"`      // 0 = 不做自适应公平限速
 	MaxConn                int    `json:"max_conn"`           // 全局并发隧道上限（生效值）
 	MaxConnUser            int    `json:"max_conn_user"`      // 0 = 档位默认
@@ -69,7 +69,7 @@ func (s *Server) nodeSettings() NodeSettings {
 		ns.Role = "single"
 	}
 	if ns.CongestionControl == "" {
-		ns.CongestionControl = "lossy"
+		ns.CongestionControl = DefaultCongestionControl
 	}
 	if cfg.MaxConn > 0 {
 		ns.MaxConn = cfg.MaxConn

@@ -6,7 +6,7 @@ package client
 import "testing"
 
 func TestCongestionControlDefaultAndOverride(t *testing.T) {
-	cases := []struct{ env, want string }{{"", "lossy"}, {"lossy", "lossy"}, {"cubic", "cubic"}, {"bbr", "lossy"}, {"CUBIC", "lossy"}}
+	cases := []struct{ env, want string }{{"", "bbr"}, {"bbr", "bbr"}, {"cubic", "cubic"}, {"lossy", "bbr"}, {"CUBIC", "bbr"}}
 	for _, c := range cases {
 		t.Setenv(CongestionControlEnv, c.env)
 		if got := congestionControl(); got != c.want {

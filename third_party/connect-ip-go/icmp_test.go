@@ -1,7 +1,7 @@
 package connectip
 
 import (
-	"net"
+	"encoding/binary"
 	"net/netip"
 	"testing"
 
@@ -12,37 +12,61 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func composeICMPTooLargePacket(b []byte, mtu int) ([]byte, error) {
+	return newICMPTooLargePacket(b, uint32(mtu)).Marshal()
+}
+
 func TestICMPTooLargeIPv4(t *testing.T) {
 	src := netip.MustParseAddr("192.168.1.1")
 	dst := netip.MustParseAddr("8.8.8.8")
-	origHdr := &ipv4.Header{
-		Version:  4,
-		Len:      ipv4.HeaderLen,
-		TotalLen: 60,
-		TTL:      64,
-		Protocol: 6, // TCP
-		Src:      src.AsSlice(),
-		Dst:      dst.AsSlice(),
-	}
-	origBytes, err := origHdr.Marshal()
-	require.NoError(t, err)
-	data, err := composeICMPTooLargePacket(origBytes, 1200)
-	require.NoError(t, err)
 
-	// parse the resulting IPv4 header
-	hdr, err := ipv4.ParseHeader(data)
-	require.NoError(t, err)
-	require.Equal(t, 4, hdr.Version)
-	require.Equal(t, ipProtoICMP, hdr.Protocol)
-	require.Equal(t, dst.String(), hdr.Src.String())
-	require.Equal(t, src.String(), hdr.Dst.String())
-	require.Equal(t, uint16(hdr.Checksum), calculateIPv4Checksum(([20]byte)(data)))
-	// parse ICMP message
-	icmpMsg, err := icmp.ParseMessage(ipProtoICMP, data[ipv4.HeaderLen:])
-	require.NoError(t, err)
-	require.Equal(t, ipv4.ICMPTypeDestinationUnreachable, icmpMsg.Type)
-	require.Equal(t, 4, icmpMsg.Code)
-	// TODO: validate content
+	for _, tt := range []struct {
+		name      string
+		packetLen int
+		quoteLen  int
+	}{
+		{name: "small packet", packetLen: 60, quoteLen: 60},
+		{name: "large packet", packetLen: 1500, quoteLen: 548},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			origHdr := &ipv4.Header{
+				Version:  4,
+				Len:      ipv4.HeaderLen,
+				TotalLen: tt.packetLen,
+				TTL:      64,
+				Protocol: 6, // TCP
+				Src:      src.AsSlice(),
+				Dst:      dst.AsSlice(),
+			}
+			origBytes, err := origHdr.Marshal()
+			require.NoError(t, err)
+			// Ensure the length is in network byte order; Marshal uses native byte order on macOS.
+			binary.BigEndian.PutUint16(origBytes[2:4], uint16(origHdr.TotalLen))
+			for i := range origHdr.TotalLen - len(origBytes) {
+				origBytes = append(origBytes, byte(i))
+			}
+			data, err := composeICMPTooLargePacket(origBytes, 1200)
+			require.NoError(t, err)
+			require.Len(t, data, ipv4.HeaderLen+8+tt.quoteLen)
+
+			// parse the resulting IPv4 header
+			hdr, err := ipv4.ParseHeader(data)
+			require.NoError(t, err)
+			require.Equal(t, 4, hdr.Version)
+			require.Equal(t, ipProtoICMP, hdr.Protocol)
+			require.Equal(t, dst.String(), hdr.Src.String())
+			require.Equal(t, src.String(), hdr.Dst.String())
+			require.Equal(t, uint16(hdr.Checksum), calculateIPv4Checksum(data[:ipv4.HeaderLen]))
+			// parse ICMP message
+			icmpMsg, err := icmp.ParseMessage(ipProtoICMP, data[ipv4.HeaderLen:])
+			require.NoError(t, err)
+			require.Equal(t, ipv4.ICMPTypeDestinationUnreachable, icmpMsg.Type)
+			require.Equal(t, 4, icmpMsg.Code)
+			icmpBody, ok := icmpMsg.Body.(*icmp.DstUnreach)
+			require.True(t, ok)
+			require.Equal(t, origBytes[:tt.quoteLen], icmpBody.Data)
+		})
+	}
 }
 
 func TestICMPTooLargeIPv6(t *testing.T) {
@@ -75,45 +99,4 @@ func TestICMPTooLargeIPv6(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, mtu, icmpBody.MTU)
 	require.Equal(t, orig, icmpBody.Data)
-}
-
-func TestICMPFailures(t *testing.T) {
-	t.Run("empty packet", func(t *testing.T) {
-		_, err := composeICMPTooLargePacket([]byte{}, 1)
-		require.EqualError(t, err, "connect-ip: empty packet")
-	})
-
-	t.Run("too short IPv4 header", func(t *testing.T) {
-		origHdr := &ipv4.Header{
-			Version:  4,
-			Len:      ipv4.HeaderLen,
-			TotalLen: 60,
-			Src:      net.IPv4(1, 2, 3, 4),
-			Dst:      net.IPv4(5, 6, 7, 8),
-		}
-		data, err := origHdr.Marshal()
-		require.NoError(t, err)
-		_, err = composeICMPTooLargePacket(data[:ipv4.HeaderLen-1], 1)
-		require.EqualError(t, err, "connect-ip: IPv4 packet too short")
-	})
-
-	t.Run("too short IPv6 header", func(t *testing.T) {
-		data := []byte{
-			0x60, 0x00, 0x00, 0x00, // Version, Traffic Class, Flow Label
-			0x00, 0x00, // Payload Length
-			0x00, 0x40, // Next Header, Hop Limit
-		}
-		data = append(data, net.ParseIP("2001:db8::1").To16()...)
-		data = append(data, net.ParseIP("2001:db8::2").To16()...)
-		_, err := composeICMPTooLargePacket(data[:ipv6.HeaderLen-1], 1)
-		require.EqualError(t, err, "connect-ip: IPv6 packet too short")
-	})
-
-	t.Run("unknown IP version", func(t *testing.T) {
-		data := []byte{
-			0x30, 0x00, 0x00, 0x00, // what is IPv3?
-		}
-		_, err := composeICMPTooLargePacket(data, 1)
-		require.EqualError(t, err, "connect-ip: unknown IP version: 3")
-	})
 }

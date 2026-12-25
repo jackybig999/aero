@@ -89,14 +89,19 @@ func TestNewClientConnSharesHTTP3Connection(t *testing.T) {
 	url := "https://" + ln.LocalAddr().String()
 	template := uritemplate.MustNew(url + "/connect-ip")
 
+	proxyErrChan := make(chan error, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/connect-ip", func(w http.ResponseWriter, r *http.Request) {
 		req, err := ParseProxyRequest(r, template)
 		require.NoError(t, err)
 		_, err = (&Proxy{}).Proxy(w, req)
-		require.NoError(t, err)
+		if err != nil {
+			proxyErrChan <- err
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 	})
 	mux.HandleFunc("GET /hello", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/blocked", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	s := http3.Server{Handler: mux, TLSConfig: tlsConf, EnableDatagrams: true}
 	go func() { s.Serve(ln) }()
 	defer s.Close()
@@ -121,6 +126,13 @@ func TestNewClientConnSharesHTTP3Connection(t *testing.T) {
 	}
 
 	checkHTTP()
+	// the server never responds
+	blockedCtx, blockedCancel := context.WithCancel(ctx)
+	time.AfterFunc(100*time.Millisecond, blockedCancel)
+	blockedReq, err := NewRequest(blockedCtx, uritemplate.MustNew(url+"/blocked"))
+	require.NoError(t, err)
+	_, _, err = NewClientConn(h3conn).Dial(blockedReq)
+	require.ErrorIs(t, err, context.Canceled)
 	req, err := NewRequest(ctx, template)
 	require.NoError(t, err)
 	tunnel, rsp, err := NewClientConn(h3conn).Dial(req)
@@ -129,4 +141,20 @@ func TestNewClientConnSharesHTTP3Connection(t *testing.T) {
 	checkHTTP()
 	require.NoError(t, tunnel.Close())
 	checkHTTP()
+
+	// the proxy rejects clients that didn't enable HTTP Datagrams
+	qconn2, err := quic.DialAddr(
+		ctx,
+		ln.LocalAddr().String(),
+		&tls.Config{ServerName: "localhost", RootCAs: certPool, NextProtos: []string{http3.NextProtoH3}},
+		&quic.Config{EnableDatagrams: true},
+	)
+	require.NoError(t, err)
+	defer qconn2.CloseWithError(0, "")
+	req, err = NewRequest(ctx, template)
+	require.NoError(t, err)
+	_, rsp, err = NewClientConn((&http3.Transport{}).NewClientConn(qconn2)).Dial(req)
+	require.ErrorContains(t, err, "server responded with 500")
+	require.Equal(t, http.StatusInternalServerError, rsp.StatusCode)
+	require.EqualError(t, <-proxyErrChan, "connect-ip: client didn't enable datagrams")
 }

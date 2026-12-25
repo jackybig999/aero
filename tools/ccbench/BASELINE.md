@@ -4,7 +4,7 @@
 - 机器：WSL2，14 核；链路由命名空间模拟（往返 200ms）。只能与同一台机器上的结果比，换机器须重跑。
 - 命令：`bash tools/ccbench/run.sh matrix`、`bash tools/ccbench/run.sh hbw`（各 3 次取中位数）
 - 升级数据面部件时用 A/B：`bash tools/ccbench/run.sh matrix <升级前版本>`，同一时刻两版对跑。
-- 拥塞控制换接口后（阶段 1），`main.go` 里的 `CongestionControl` 字段要跟着改。
+- 基准版用它自己那一版的 `tools/ccbench` 构建，所以基准须是含本目录的提交（06f88ca 起）。
 
 ## matrix
 ```

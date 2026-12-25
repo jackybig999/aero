@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 
 	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/udp"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -22,8 +23,8 @@ func TestSendQueueTransientWriteErrorKeepsRunning(t *testing.T) {
 		q := newSendQueue(c)
 
 		wrapped := fmt.Errorf("write udp4: %w", platformNoBufsErr)
-		require.True(t, isTransientSendErr(wrapped))
-		require.False(t, isTransientSendErr(errors.New("other")))
+		require.True(t, udp.IsTransientSendErr(wrapped))
+		require.False(t, udp.IsTransientSendErr(errors.New("other")))
 
 		var got []string
 		gomock.InOrder(

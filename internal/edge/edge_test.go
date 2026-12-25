@@ -2158,6 +2158,9 @@ func TestCONNECTIPRoundtrip(t *testing.T) {
 	if len(assigned) == 0 {
 		t.Fatal("expected at least 1 assigned prefix")
 	}
+	if _, err := ipConn.Routes(ctx); err != nil { // 路由下发前发包会被本地丢弃
+		t.Fatalf("Routes failed: %v", err)
+	}
 	assignedIP := assigned[0].IPPrefix.Addr()
 	if !strings.HasPrefix(assignedIP.String(), "10.88.") {
 		t.Fatalf("expected assigned IP in 10.88.0.0/16, got %s", assignedIP.String())
@@ -3063,6 +3066,9 @@ func TestPhase5Gate_RealICMPForwarding(t *testing.T) {
 	}
 	if len(assigned) == 0 {
 		t.Fatal("expected at least 1 assigned prefix")
+	}
+	if _, err := ipConn.Routes(ctx); err != nil { // 路由下发前发包会被本地丢弃
+		t.Fatalf("Routes failed: %v", err)
 	}
 	assignedIP := assigned[0].IPPrefix.Addr()
 

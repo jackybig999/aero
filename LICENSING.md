@@ -18,5 +18,8 @@
 ## 第三方代码
 第三方依赖保留各自的许可证，见 `go.mod` 与各依赖自带的 LICENSE。准入规则见 L0 §7.6 与 ADR-0018，白名单在 `tools/licenses-allowed.txt`，由 CI 的 `tools/check-licenses.sh` 检查。第三方代码若被 fork 进本仓库（如 `third_party/`），保留原许可证文件与版权声明，不改授权。
 
+- `third_party/quic-go`、`third_party/connect-ip-go`：上游 MIT。
+- `third_party/bbr`：源自 Hysteria（MIT，版权 Toby），其中 BBR 部分移植自 Chromium / QUICHE（BSD-3-Clause，版权 The Chromium Authors）。见该目录的 `LICENSE.md`、`LICENSE.chromium.md`、`FORK.md`。
+
 ## 说明
 本文件说明授权意图，不是法律意见；正式条款以 `LICENSE` 与商业授权合同为准。

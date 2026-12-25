@@ -78,13 +78,13 @@ func (m *manager) congestion(args []string) error {
 		return err
 	}
 	switch v := arg(args); v {
-	case "lossy", "cubic":
+	case "bbr", "cubic":
 		return m.configure("congestion_control", v)
 	case "", "status":
-		m.say("拥塞控制: %s（aero cc lossy|cubic）", m.get("congestion_control"))
+		m.say("拥塞控制: %s（aero cc bbr|cubic）", m.get("congestion_control"))
 		return nil
 	}
-	return fmt.Errorf("%w: aero cc lossy|cubic", errUsage)
+	return fmt.Errorf("%w: aero cc bbr|cubic", errUsage)
 }
 
 func (m *manager) bandwidth(args []string) error {
@@ -199,7 +199,7 @@ const menuText = `
   10. 控制台管理员账号（查看 / 改用户名 / 重置密码）
 【网络与性能】
   11. 全局隧道开关（CONNECT-IP）
-  12. 拥塞控制（lossy / cubic）
+  12. 拥塞控制（bbr / cubic）
   13. 节点出口带宽（测速 / 设置 / 关闭）
   14. WARP 出站开关
 【信息】
@@ -279,8 +279,8 @@ func (m *manager) menuCommand(choice string) []string {
 		}
 		return confirmed("关闭全局隧道（只保留 TCP/UDP 代理与 DoH）?", "tunnel", "off")
 	case "12":
-		next := "lossy"
-		if m.get("congestion_control") == "lossy" {
+		next := "bbr"
+		if m.get("congestion_control") == "bbr" {
 			next = "cubic"
 		}
 		return confirmed("切换为 "+next+"（重启服务，客户端短暂断开）?", "cc", next)

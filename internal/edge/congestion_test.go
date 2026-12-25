@@ -13,13 +13,14 @@ import (
 func TestResolveCongestionControl(t *testing.T) {
 	t.Setenv(CongestionControlEnv, "")
 	cases := []struct{ env, cfg, want string }{
-		{"", "", "lossy"}, // 服务端默认（ADR-0019 方案 B；节点用 aero cc cubic 回退）
-		{"", "lossy", "lossy"},
+		{"", "", "bbr"},      // 服务端默认（节点用 aero cc cubic 回退）
+		{"", "lossy", "bbr"}, // 旧配置里的 lossy 按默认值
+		{"", "bbr", "bbr"},
 		{"", "cubic", "cubic"},
-		{"", "bogus", "lossy"},      // 无效配置回落到默认
-		{"cubic", "lossy", "cubic"}, // 环境变量优先
-		{"lossy", "cubic", "lossy"},
-		{"bogus", "lossy", "lossy"}, // 无效环境变量被忽略
+		{"", "bogus", "bbr"},      // 无效配置回落到默认
+		{"cubic", "bbr", "cubic"}, // 环境变量优先
+		{"bbr", "cubic", "bbr"},
+		{"bogus", "bbr", "bbr"}, // 无效环境变量被忽略
 	}
 	for _, c := range cases {
 		t.Setenv(CongestionControlEnv, c.env)
@@ -31,7 +32,7 @@ func TestResolveCongestionControl(t *testing.T) {
 
 func TestConfigSetCongestionControl(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "edge.json")
-	for _, v := range []string{"lossy", "cubic"} {
+	for _, v := range []string{"bbr", "cubic"} {
 		if _, err := ConfigSet(path, "congestion_control", v); err != nil {
 			t.Fatalf("set %q: %v", v, err)
 		}
@@ -39,7 +40,7 @@ func TestConfigSetCongestionControl(t *testing.T) {
 			t.Fatalf("get after set %q: %q %v", v, got, err)
 		}
 	}
-	for _, bad := range []string{"", "bbr", "CUBIC ", "true"} {
+	for _, bad := range []string{"", "lossy", "CUBIC ", "true"} {
 		if _, err := ConfigSet(path, "congestion_control", bad); err == nil {
 			t.Errorf("set %q 应被拒绝", bad)
 		}
@@ -53,9 +54,9 @@ func TestCheckNodeReportsCongestionControl(t *testing.T) {
 	t.Setenv(CongestionControlEnv, "")
 	dir := t.TempDir()
 	for _, tc := range []struct{ cfg, level, detail string }{
-		{`{"congestion_control":"lossy"}`, "OK", "lossy"},
-		{`{}`, "OK", "lossy"},
-		{`{"congestion_control":"bbr"}`, "FAIL", "invalid"},
+		{`{"congestion_control":"bbr"}`, "OK", "bbr"},
+		{`{}`, "OK", "bbr"},
+		{`{"congestion_control":"bogus"}`, "FAIL", "invalid"},
 	} {
 		p := filepath.Join(dir, "edge.json")
 		if err := os.WriteFile(p, []byte(tc.cfg), 0o600); err != nil {
@@ -81,14 +82,14 @@ func TestHopCongestionControlFollowsConfig(t *testing.T) {
 	if got := nilServer.hopCongestionControl(); got != DefaultCongestionControl {
 		t.Errorf("nil server: %q", got)
 	}
-	for cfgValue, want := range map[string]string{"": "lossy", "lossy": "lossy", "cubic": "cubic", "bogus": "lossy"} {
+	for cfgValue, want := range map[string]string{"": "bbr", "bbr": "bbr", "cubic": "cubic", "bogus": "bbr"} {
 		s := &QUICServer{cfg: &ServerConfig{CongestionControl: cfgValue}}
 		if got := s.hopCongestionControl(); got != want {
 			t.Errorf("cfg=%q: got %q, want %q", cfgValue, got, want)
 		}
 	}
-	t.Setenv(CongestionControlEnv, "lossy")
-	if got := (&QUICServer{cfg: &ServerConfig{CongestionControl: "cubic"}}).hopCongestionControl(); got != "lossy" {
+	t.Setenv(CongestionControlEnv, "bbr")
+	if got := (&QUICServer{cfg: &ServerConfig{CongestionControl: "cubic"}}).hopCongestionControl(); got != "bbr" {
 		t.Errorf("环境变量应优先: %q", got)
 	}
 }
@@ -105,10 +106,10 @@ func TestConfigGetCongestionControlDefault(t *testing.T) {
 	if got, _ := ConfigGet(path, "congestion_control"); got != DefaultCongestionControl {
 		t.Errorf("无效值应显示默认: %q", got)
 	}
-	if _, err := ConfigSet(path, "congestion_control", "lossy"); err != nil {
+	if _, err := ConfigSet(path, "congestion_control", "bbr"); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := ConfigGet(path, "congestion_control"); got != "lossy" {
+	if got, _ := ConfigGet(path, "congestion_control"); got != "bbr" {
 		t.Errorf("设置后: %q", got)
 	}
 }

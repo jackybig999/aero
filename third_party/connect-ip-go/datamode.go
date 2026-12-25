@@ -1,4 +1,4 @@
-// AERO fork of github.com/quic-go/connect-ip-go v0.4.0 (MIT, see LICENSE).
+// AERO fork of github.com/quic-go/connect-ip-go v0.9.0 (MIT, see LICENSE).
 // This file is an addition: see FORK.md for the list of changes.
 
 package connectip
@@ -88,18 +88,6 @@ func splitDataPayload(payload []byte) (contextID uint64, packet []byte, err erro
 		return 0, nil, fmt.Errorf("connect-ip: malformed datagram capsule: %w", err)
 	}
 	return contextID, payload[n:], nil
-}
-
-// ProxyWithMode is like [Proxy.Proxy] but selects how IP packets are carried.
-func (s *Proxy) ProxyWithMode(w http.ResponseWriter, _ *ProxyRequest, mode DataMode) (*Conn, error) {
-	if mode != DataModeDatagram && mode != DataModeCapsule {
-		return nil, errors.New("connect-ip: unknown data mode")
-	}
-	w.Header().Set(http3.CapsuleProtocolHeader, capsuleProtocolHeaderValue)
-	w.WriteHeader(http.StatusOK)
-
-	str := w.(http3.HTTPStreamer).HTTPStream()
-	return newProxiedConnMode(str, nil, mode), nil
 }
 
 // DialWithMode is like [ClientConn.Dial] but selects how IP packets are carried.

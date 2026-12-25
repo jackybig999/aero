@@ -26,9 +26,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aero-protocol/aero/third_party/bbr"
 	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/masque-go"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/congestion"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/qlog"
 	"github.com/quic-go/quic-go/quicvarint"
@@ -964,7 +966,7 @@ func (s *QUICServer) dialHopConn(nextHopAddr string) (*hopPooledConn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	hopCfg := DefaultQUICConfig()
-	hopCfg.CongestionControl = s.hopCongestionControl()
+	applyCongestionControl(hopCfg, s.hopCongestionControl())
 	qConn, err := quic.DialAddr(ctx, nextHopAddr, tlsConf, hopCfg)
 	if err != nil {
 		// 故意用 %v 而不是 %w，原因见 dialNextHopUDP。
@@ -989,7 +991,9 @@ func (s *QUICServer) dialNextHopUDP(nextHopAddr, target, hopCred string) (net.Co
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer dialCancel()
-	qConn, err := quic.DialAddr(dialCtx, nextHopAddr, tlsConf, &quic.Config{EnableDatagrams: true, CongestionControl: s.hopCongestionControl()})
+	hopCfg := &quic.Config{EnableDatagrams: true}
+	applyCongestionControl(hopCfg, s.hopCongestionControl())
+	qConn, err := quic.DialAddr(dialCtx, nextHopAddr, tlsConf, hopCfg)
 	if err != nil {
 		// 故意用 %v 而不是 %w：下一跳地址解析失败若被 rejectDial 识别成 DNS 错误，会返回
 		// destination_ip_unroutable，与契约“出口失败一律 502 connection_refused”不符（api/dataplane.md §8）。
@@ -1266,16 +1270,25 @@ func (s *QUICServer) releaseUDPSlot(token string) {
 // CongestionControlEnv 与客户端同名：设置后优先于配置文件（测试与临时回退用）。
 const CongestionControlEnv = "AERO_CONGESTION_CONTROL"
 
-// DefaultCongestionControl 是服务端（下行，由节点发送）的默认值：lossy（ADR-0019 方案 B）。
-// 依据：本机 netem 矩阵（往返 190ms、20 Mbit/s 瓶颈）无丢包时与 cubic 持平，0.1% 丢包 cubic 约 4 Mbit/s、lossy 约 18 Mbit/s，1% 丢包 cubic 下载超时、lossy 约 18 Mbit/s。
-// 节点用 `aero config set congestion_control cubic` 回退到上游行为；已显式设置 congestion_control 的节点不受默认值影响。
-const DefaultCongestionControl = "lossy"
+// DefaultCongestionControl 是服务端（下行，由节点发送）的默认值：BBR（third_party/bbr，经 quic-go 的拥塞控制接口接入）。
+// 节点用 `aero config set congestion_control cubic` 换回 quic-go 自带的 NewReno；旧配置里的 "lossy" 按默认值处理。
+const DefaultCongestionControl = "bbr"
 
 // ValidCongestionControl 判断 congestion_control 的取值是否合法。
-func ValidCongestionControl(v string) bool { return v == "lossy" || v == "cubic" }
+func ValidCongestionControl(v string) bool { return v == "bbr" || v == "cubic" }
+
+// applyCongestionControl 按名字给 cfg 装发送方；cubic 表示用 quic-go 自带的 NewReno。
+func applyCongestionControl(cfg *quic.Config, name string) {
+	if name == "cubic" {
+		return
+	}
+	cfg.NewCongestionController = func(size congestion.ByteCount) congestion.CongestionControl {
+		return bbr.NewBbrSender(bbr.DefaultClock{}, size, bbr.ProfileStandard)
+	}
+}
 
 // ResolveCongestionControl 决定下行使用的拥塞控制：环境变量 > 配置 > 默认（DefaultCongestionControl）；无效的值回落到默认。
-// 背景见 ADR-0019：上游基于丢包的拥塞控制在长距离随机丢包链路上吞吐只有 1~5 Mbit/s；lossy 对随机丢包不敏感。
+// 背景见 ADR-0019：上游基于丢包的拥塞控制在长距离随机丢包链路上吞吐只有 1~5 Mbit/s。
 func ResolveCongestionControl(cfgValue string) string {
 	if v := os.Getenv(CongestionControlEnv); ValidCongestionControl(v) {
 		return v
@@ -1323,8 +1336,9 @@ func StartQUIC(addr string, tlsConfig *tls.Config, server *QUICServer, ctx conte
 	if server != nil && server.cfg != nil {
 		cfgCC = server.cfg.CongestionControl
 	}
-	quicCfg.CongestionControl = ResolveCongestionControl(cfgCC)
-	log.Printf("[EDGE] QUIC congestion control: %s", quicCfg.CongestionControl)
+	cc := ResolveCongestionControl(cfgCC)
+	applyCongestionControl(quicCfg, cc)
+	log.Printf("[EDGE] QUIC congestion control: %s", cc)
 
 	// 根据部署 Profile 动态收紧接收窗口，防范 512MB VPS 内存撑爆 (SEC-02)
 	if server != nil && server.cfg != nil {

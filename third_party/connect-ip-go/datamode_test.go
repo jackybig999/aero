@@ -1,4 +1,4 @@
-// AERO fork of github.com/quic-go/connect-ip-go v0.4.0 (MIT, see LICENSE).
+// AERO fork of github.com/quic-go/connect-ip-go v0.9.0 (MIT, see LICENSE).
 // Tests for the capsule data mode added in datamode.go.
 
 package connectip
@@ -30,8 +30,9 @@ import (
 // (io.Pipe semantics), which makes back-pressure observable.
 type pipeStream struct {
 	mockStream
-	r *io.PipeReader
-	w *io.PipeWriter
+	r       *io.PipeReader
+	w       *io.PipeWriter
+	writing atomic.Int32
 }
 
 func newPipeStreams() (a, b *pipeStream) {
@@ -40,9 +41,13 @@ func newPipeStreams() (a, b *pipeStream) {
 	return &pipeStream{r: ar, w: aw}, &pipeStream{r: br, w: bw}
 }
 
-func (p *pipeStream) Read(b []byte) (int, error)  { return p.r.Read(b) }
-func (p *pipeStream) Write(b []byte) (int, error) { return p.w.Write(b) }
-func (p *pipeStream) Close() error                { return p.w.Close() }
+func (p *pipeStream) Read(b []byte) (int, error) { return p.r.Read(b) }
+func (p *pipeStream) Write(b []byte) (int, error) {
+	p.writing.Add(1)
+	defer p.writing.Add(-1)
+	return p.w.Write(b)
+}
+func (p *pipeStream) Close() error { return p.w.Close() }
 func (p *pipeStream) CancelRead(quic.StreamErrorCode) {
 	_ = p.r.CloseWithError(io.ErrClosedPipe)
 }
@@ -50,7 +55,8 @@ func (p *pipeStream) CancelWrite(quic.StreamErrorCode) {
 	_ = p.w.CloseWithError(io.ErrClosedPipe)
 }
 func (p *pipeStream) SetWriteDeadline(t time.Time) error {
-	if !t.IsZero() && !t.After(time.Now()) { // like a real stream: an expired deadline interrupts a blocked Write
+	// like a real stream: an expired deadline interrupts a blocked Write, and only that
+	if !t.IsZero() && !t.After(time.Now()) && p.writing.Load() > 0 {
 		_ = p.w.CloseWithError(os.ErrDeadlineExceeded)
 	}
 	return nil
@@ -89,6 +95,7 @@ func ipv4Packet(src, dst netip.Addr, seq uint32) []byte {
 	copy(pkt[12:16], s[:])
 	copy(pkt[16:20], d[:])
 	binary.BigEndian.PutUint32(pkt[28:32], seq)
+	binary.BigEndian.PutUint16(pkt[10:12], calculateIPv4Checksum(pkt[:20]))
 	return pkt
 }
 
@@ -112,6 +119,8 @@ func pairedConns(t *testing.T, clientMode, proxyMode DataMode) (client, proxy *C
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	_, err := client.ReceiveAddressAssignment(ctx)
+	require.NoError(t, err)
+	_, err = client.Routes(ctx) // 路由到达前客户端会丢弃发往这些目的地的包
 	require.NoError(t, err)
 	return client, proxy
 }
@@ -185,7 +194,7 @@ func TestCapsuleModeBackpressureNoLossInOrder(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Less(t, sent.Load(), int64(total), "sender should have been back-pressured")
 	select {
-	case <-client.closeChan:
+	case <-client.ctx.Done():
 		t.Fatal("conn must stay open while back-pressured")
 	default:
 	}
@@ -216,10 +225,12 @@ func TestCapsuleModeDeliversQueuedPacketsAfterPeerClose(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Eventually(t, func() bool { return len(proxy.dataPackets) == n }, 3*time.Second, 5*time.Millisecond)
+	// 等最后一次 Write 返回：关闭时的写超时只应打断仍被阻塞的写
+	require.Eventually(t, func() bool { return client.str.(*pipeStream).writing.Load() == 0 }, 3*time.Second, 5*time.Millisecond)
 	require.NoError(t, client.Close()) // the proxy sees a clean end of stream
 
 	select {
-	case <-proxy.closeChan:
+	case <-proxy.ctx.Done():
 	case <-time.After(3 * time.Second):
 		t.Fatal("proxy did not observe the close")
 	}
@@ -424,6 +435,8 @@ func TestCapsuleModeOverRealHTTP3(t *testing.T) {
 			require.NoError(t, proxy.AssignAddresses([]netip.Prefix{netip.PrefixFrom(testClientAddr, 32)}))
 			require.NoError(t, proxy.AdvertiseRoute(allV4Routes))
 			_, err = client.ReceiveAddressAssignment(ctx)
+			require.NoError(t, err)
+			_, err = client.Routes(ctx)
 			require.NoError(t, err)
 
 			up := ipv4Packet(testClientAddr, testServerAddr, 42)

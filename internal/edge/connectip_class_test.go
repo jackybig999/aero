@@ -425,6 +425,11 @@ func TestConnectIPDualSessionsOverOneConnection(t *testing.T) {
 	if err != nil || len(aAssigned) == 0 {
 		t.Fatalf("ai assignment: %v %v", aAssigned, err)
 	}
+	for _, c := range []*connectip.Conn{dConn, aConn} { // 路由下发前发包会被本地丢弃
+		if _, err := c.Routes(ctx); err != nil {
+			t.Fatalf("routes: %v", err)
+		}
+	}
 	dAddr, aAddr := dAssigned[0].IPPrefix.Addr(), aAssigned[0].IPPrefix.Addr()
 	if !netip.MustParsePrefix(edgeDefaultPoolCIDR).Contains(dAddr) {
 		t.Fatalf("default address %s outside %s", dAddr, edgeDefaultPoolCIDR)
@@ -698,6 +703,9 @@ func TestConnectIPMultipleAISessionsOverOneConnection(t *testing.T) {
 		as, err := c.ReceiveAddressAssignment(ctx)
 		if err != nil || len(as) == 0 {
 			t.Fatalf("assignment: %v %v", as, err)
+		}
+		if _, err := c.Routes(ctx); err != nil { // 路由下发前发包会被本地丢弃
+			t.Fatalf("routes: %v", err)
 		}
 		return as[0].IPPrefix.Addr()
 	}

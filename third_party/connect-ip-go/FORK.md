@@ -1,7 +1,7 @@
 # AERO 对 connect-ip-go 的 fork
 
-- 上游：`github.com/quic-go/connect-ip-go` **v0.4.0**（MIT，版权 Marten Seemann；`LICENSE` 保持不变）
-- 上游模块校验（主模块 go.sum 原值）：`h1:m9xcVslaw9OzLQV79shdXHhKJZZhUmYQhWe6J342W3w=`
+- 上游：`github.com/quic-go/connect-ip-go` **v0.9.0**（MIT，版权 Marten Seemann；`LICENSE` 保持不变）
+- 上游模块校验（主模块 go.sum 原值）：`h1:IqOax/kYAfdmwu5/7DBvVOt6JV0jz6fgmk98jdmHbuA=`
 - 引入方式：主模块 `go.mod` 里 `replace github.com/quic-go/connect-ip-go => ./third_party/connect-ip-go`
 - 原因与设计：ADR-0017（双传输 CONNECT-IP）。上游只能经 QUIC DATAGRAM 发送 IP 包，并把类型 0x00 的 capsule 丢弃；本项目需要 RFC 9297 §3.5 的 DATAGRAM capsule 承载（流上的可靠传输）。
 - 授权：本目录保持上游的 MIT 许可，不改为 AGPL（ADR-0018、`LICENSING.md`）。新增的两个文件在头部写明了来源与许可。
@@ -11,7 +11,9 @@
 | 文件 | 性质 | 内容 |
 |---|---|---|
 | `datamode.go` | 新增 | `DataMode`（`DataModeDatagram` 默认、`DataModeCapsule`）；`(*Proxy).ProxyWithMode`、`(*ClientConn).DialWithMode`；`(*Conn).DataMode`、`DroppedModeMismatch`；DATAGRAM capsule 的编码与拆包；队列常量 |
-| `conn.go` | 修改 | `Conn` 增加 `mode` 等字段；`newProxiedConn` 改为包装 `newProxiedConnMode`；`readFromStream` 增加 DATAGRAM capsule 分支（`handleDataCapsule`）；`writeToStream` 出队后通知写端；`ReadPacket`/`WritePacket` 在 capsule 模式下走 `readPacketCapsule`/`writePacketCapsule`；数据报模式的 `WritePacket` 在连接已关闭时先返回 `closeErr`（原先对端先关闭的窗口内会返回 nil，`TestClosing` 在高负载下偶发失败；检查与发送之间仍有极小窗口，只能降低概率，不能保证 `SendDatagram` 之后才关闭的包被拒绝） |
+| `conn.go` | 修改 | `Conn` 增加 `mode` 等字段；`newProxiedConn` 改为包装 `newProxiedConnMode`；`readFromStream` 增加 DATAGRAM capsule 分支（`handleDataCapsule`）；`writeToStream` 出队后通知写端；`ReadPacket`/`WritePacket` 在 capsule 模式下走 `readPacketCapsule`/`writePacketCapsule` |
+| `proxy.go` | 修改 | `Proxy` 改为包装 `ProxyWithMode` |
+| `go.mod` | 修改 | `replace` quic-go 指向 `../quic-go`，与主模块用同一份 |
 | `client.go` | 修改 | `dial` 改为包装 `dialMode`，其余不变 |
 | `datamode_test.go` | 新增 | 编码、往返、反压不丢不乱序、对端关闭后已排队的包仍交付、多写者并发、Close 释放阻塞写、模式不一致丢弃、未知 Context ID、畸形 capsule 关闭连接、真实 HTTP/3 端到端（两种模式）、模糊测试 `FuzzCapsuleStream` |
 
@@ -41,6 +43,6 @@ go test -run='^$' -fuzz=FuzzCapsuleStream -fuzztime=60s ./...
 fork 目录有自己的 `go.mod`，所以主模块的 `go test ./...` 不会包含它；CI 另有一步运行上面的前两条。
 
 ## 升级上游时
-1. 对比上游新版本与 v0.4.0 在 `conn.go`、`client.go` 的差异，重放上表的改动。
+1. 对比上游新版本与 v0.9.0 在 `conn.go`、`client.go` 的差异，重放上表的改动。
 2. 运行上面的测试与主模块全量门禁。
 3. 更新本文件的“上游”与校验行。
