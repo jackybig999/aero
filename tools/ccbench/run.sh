@@ -2,10 +2,10 @@
 # 拥塞控制回测：三个网络命名空间模拟瓶颈链路，只在 `unshare -rn` 里改网络，不碰宿主。
 # 用法: bash tools/ccbench/run.sh matrix|hbw [对比基准的 git 版本]
 #   不给基准：只测当前工作区；给基准（提交号或本地有的标签，如 8217b01）：当前(new) 对 基准(old) 做 A/B。
-#   REPS 每个场景重复次数（默认 3）；结果写 tmp/ccbench-run/<集合>.txt，末尾打印汇总。
+#   REPS 每个场景重复次数（默认 3）；ONLY=正则 只跑名字匹配的场景（仅 matrix）；结果写 tmp/ccbench-run/<集合>.txt，末尾打印汇总。
 set -euo pipefail
 set_name=${1:-}; base=${2:-}
-case $set_name in matrix | hbw) ;; *) sed -n '2,5p' "$0"; exit 2 ;; esac
+case $set_name in matrix | hbw) ;; *) sed -n '2,6p' "$0"; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$here" rev-parse --show-toplevel)
 out=$root/tmp/ccbench-run

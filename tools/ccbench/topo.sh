@@ -1,6 +1,6 @@
 #!/bin/bash
 # 在 `unshare -rn` 里执行：本命名空间=路由器(瓶颈)，两个子命名空间=服务端、客户端。
-# 环境变量 LOSS(两向随机丢包) TBF(瓶颈) JIT VER ARGS COMP(none|tcp|reno) EVENT
+# 环境变量 LOSS(两向随机丢包) TBF(瓶颈) JIT VER ARGS COMP(none|tcp|reno|self) EVENT；self=同版本的第二条连接同瓶颈下载
 set -u
 unshare -n sleep 600 & S=$!
 unshare -n sleep 600 & C=$!
@@ -22,13 +22,14 @@ ns $C tc qdisc add dev c0 root netem delay 100ms loss $LOSS limit 100000 || exit
 tc qdisc add dev rc root tbf $TBF || exit 1
 export QUIC_GO_DISABLE_GSO=${NOGSO:-true}
 ns $S ./bin-$VER -role server $ARGS > srv.$TAG 2>&1 & SRV=$!
-if [ "$COMP" != none ]; then
-  if [ $COMP = tcp ]; then ns $S ./bin-new -role server -proto tcp -addr 10.0.1.2:5000 >/dev/null 2>&1 & CS=$!; sleep 0.3
-    ns $C ./bin-new -role client -proto tcp -addr 10.0.1.2:5000 -d ${DUR}s > comp.$TAG 2>&1 & CC=$!
-  else ns $S ./bin-old -role server -cc cubic -addr 10.0.1.2:5000 >/dev/null 2>&1 & CS=$!; sleep 0.3
-    ns $C ./bin-old -role client -cc cubic -probe=false -addr 10.0.1.2:5000 -d ${DUR}s > comp.$TAG 2>&1 & CC=$!
-  fi
-fi
+# 对手流：$1=二进制，其余参数两端共用
+rival() { ns $S ./$1 -role server -addr 10.0.1.2:5000 "${@:2}" >/dev/null 2>&1 & CS=$!; sleep 0.3
+  ns $C ./$1 -role client -addr 10.0.1.2:5000 -probe=false "${@:2}" -d ${DUR}s > comp.$TAG 2>&1 & CC=$!; }
+case "$COMP" in
+  tcp)  rival bin-new -proto tcp ;;
+  reno) rival bin-old -cc cubic ;;
+  self) rival bin-$VER -probe=true ;; # 两条连接同样发小请求，速率口径才对等
+esac
 sleep 0.3
 both() { ns $S tc qdisc change dev s0 root netem delay $1 $JITX loss $2 limit 100000; ns $C tc qdisc change dev c0 root netem delay $1 loss $2 limit 100000; }
 case "$EVENT" in
