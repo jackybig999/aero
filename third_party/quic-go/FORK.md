@@ -36,6 +36,14 @@ IP 数据报（DATAGRAM 帧）同样受它约束，所以经 TUN 与经 SOCKS（
 | `send_queue.go`、`sys_conn_df*.go` | 修改 | 发送循环遇到“系统发送缓冲暂时用尽”（Windows `WSAENOBUFS`、Linux/macOS `ENOBUFS`，新增 `isTransientSendErr`）只丢这一个包，不再当致命错误拆连接；上游只放过 `EMSGSIZE`。真机现象（2026-12-16）：Windows 偶发 `wsasendto: ... lacked sufficient buffer space`，整条隧道和全部 R 会话被拆，重连后地址还变了，网页转圈 |
 | `send_queue_transient_test.go`（及 `_linux/_windows/_darwin_test.go`） | 新增 | 瞬时发送错误后发送循环继续运行、后一个包照常发出；还原修改后该测试失败（2026-12-16 变异回测：去掉 `&& !isTransientSendErr(err)` 后 `go test -run TransientWrite .` 退出码 1，缺少第二次 Write；还原后 `go test -race -run SendQueue .` 通过） |
 
+## 删除条件（L0 §1.8）
+| 改动 | 什么时候删 |
+|---|---|
+| lossy 发送方、其观测计数、`Config.CongestionControl`、CUBIC 增长与溢出修复 | 阶段 1 接上独立 BBR 模块（经拥塞控制小接口）后整组删除 |
+| `frame_sorter.go` 空洞上限、`gap_index.go` | 升到上游 ≥0.67（已自带分块空洞查找）时删除 |
+| `transport.go` 的 stateless reset 触发下限 | 上游能对 25 字节级心跳包回 reset 时删除 |
+| `send_queue.go`、`sys_conn_df*.go` 的瞬时发送错误 | 上游不再因 `ENOBUFS`/`WSAENOBUFS` 拆连接时删除 |
+
 ## 运行测试
 fork 目录有自己的 `go.mod`，主模块的 `go test ./...` 不会包含它；CI 另有一步运行下面的命令（只跑被改动的包与编译检查，上游全量测试体积大且部分依赖不在离线缓存里）：
 ```bash

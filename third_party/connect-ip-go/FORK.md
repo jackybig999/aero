@@ -28,6 +28,9 @@
 - 数据模式不一致时：数据报模式收到 DATAGRAM capsule 会丢弃并计数；capsule 模式不读取 QUIC 数据报。
 - 数值（队列长度等）为估算，待 ADR-0017 P5 的丢包测量标定。
 
+## 删除条件（L0 §1.8）
+上游提供等价的 DATAGRAM capsule 传输模式，或 AERO 停用 capsule 模式（ADR-0017）时，整个 fork 删除，改用官方模块。
+
 ## 运行测试
 ```bash
 cd third_party/connect-ip-go
