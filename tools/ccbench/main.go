@@ -20,7 +20,6 @@ import (
 
 	"github.com/aero-protocol/aero/third_party/bbr"
 	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/congestion"
 )
 
 var (
@@ -203,9 +202,7 @@ func main() {
 
 func withCC(c *quic.Config) *quic.Config {
 	if *cc == "bbr" {
-		c.NewCongestionController = func(n congestion.ByteCount) congestion.CongestionControl {
-			return bbr.NewBbrSender(bbr.DefaultClock{}, n, bbr.ProfileStandard)
-		}
+		c.NewCongestionController = bbr.New
 	}
 	return c
 }

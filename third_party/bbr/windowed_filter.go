@@ -28,22 +28,18 @@ import "cmp"
 // turn is replaced by the third best. The newest sample replaces the third
 // best.
 
-type WindowedFilterValue interface {
-	any
-}
-
 type WindowedFilterTime interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~float32 | ~float64
 }
 
-type WindowedFilter[V WindowedFilterValue, T WindowedFilterTime] struct {
+type WindowedFilter[V any, T WindowedFilterTime] struct {
 	// Time length of window.
 	windowLength T
 	estimates    []entry[V, T]
 	comparator   func(V, V) int
 }
 
-type entry[V WindowedFilterValue, T WindowedFilterTime] struct {
+type entry[V any, T WindowedFilterTime] struct {
 	sample V
 	time   T
 }
@@ -59,18 +55,7 @@ func MaxFilter[O cmp.Ordered](a, b O) int {
 	return 0
 }
 
-// Compares two values and returns true if the first is less than or equal
-// to the second.
-func MinFilter[O cmp.Ordered](a, b O) int {
-	if a < b {
-		return 1
-	} else if a > b {
-		return -1
-	}
-	return 0
-}
-
-func NewWindowedFilter[V WindowedFilterValue, T WindowedFilterTime](windowLength T, comparator func(V, V) int) *WindowedFilter[V, T] {
+func NewWindowedFilter[V any, T WindowedFilterTime](windowLength T, comparator func(V, V) int) *WindowedFilter[V, T] {
 	return &WindowedFilter[V, T]{
 		windowLength: windowLength,
 		estimates:    make([]entry[V, T], 3, 3),
@@ -78,21 +63,8 @@ func NewWindowedFilter[V WindowedFilterValue, T WindowedFilterTime](windowLength
 	}
 }
 
-// Changes the window length.  Does not update any current samples.
-func (f *WindowedFilter[V, T]) SetWindowLength(windowLength T) {
-	f.windowLength = windowLength
-}
-
 func (f *WindowedFilter[V, T]) GetBest() V {
 	return f.estimates[0].sample
-}
-
-func (f *WindowedFilter[V, T]) GetSecondBest() V {
-	return f.estimates[1].sample
-}
-
-func (f *WindowedFilter[V, T]) GetThirdBest() V {
-	return f.estimates[2].sample
 }
 
 // Updates best estimates with |sample|, and expires and updates best
@@ -153,8 +125,4 @@ func (f *WindowedFilter[V, T]) Reset(newSample V, newTime T) {
 	f.estimates[2] = entry[V, T]{newSample, newTime}
 	f.estimates[1] = f.estimates[2]
 	f.estimates[0] = f.estimates[1]
-}
-
-func (f *WindowedFilter[V, T]) Clear() {
-	f.estimates = make([]entry[V, T], 3, 3)
 }

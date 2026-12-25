@@ -41,21 +41,20 @@ func (h *sentPacketHandler) flushExternalCC(priorInFlight protocol.ByteCount, no
 	if a == nil || (len(a.acked) == 0 && len(a.lost) == 0) {
 		return
 	}
-	a.cc.OnCongestionEventEx(priorInFlight, now, a.acked, a.lost)
+	a.cc.OnCongestionEvent(priorInFlight, now, a.acked, a.lost)
 	a.acked, a.lost = a.acked[:0], a.lost[:0]
 }
 
-func (a *externalCC) TimeUntilSend() monotime.Time           { return a.cc.TimeUntilSend(a.h.bytesInFlight) }
+func (a *externalCC) TimeUntilSend() monotime.Time           { return a.cc.TimeUntilSend() }
 func (a *externalCC) HasPacingBudget(now monotime.Time) bool { return a.cc.HasPacingBudget(now) }
 func (a *externalCC) OnPacketSent(t monotime.Time, pn protocol.PacketNumber, n protocol.ByteCount, retransmittable bool) {
 	a.cc.OnPacketSent(t, a.h.bytesInFlight, pn, n, retransmittable)
 }
 func (a *externalCC) CanSend(inFlight protocol.ByteCount) bool { return a.cc.CanSend(inFlight) }
 func (a *externalCC) GetCongestionWindow() protocol.ByteCount  { return a.cc.GetCongestionWindow() }
-func (a *externalCC) MaybeExitSlowStart()                      { a.cc.MaybeExitSlowStart() }
-func (a *externalCC) OnPacketAcked(pn protocol.PacketNumber, n, prior protocol.ByteCount, t monotime.Time) {
-	a.cc.OnPacketAcked(pn, n, prior, t)
-	a.acked = append(a.acked, congestion.AckedPacketInfo{PacketNumber: pn, BytesAcked: n, ReceivedTime: t})
+func (a *externalCC) MaybeExitSlowStart()                      {}
+func (a *externalCC) OnPacketAcked(pn protocol.PacketNumber, n, _ protocol.ByteCount, _ monotime.Time) {
+	a.acked = append(a.acked, congestion.AckedPacketInfo{PacketNumber: pn, BytesAcked: n})
 }
 
 // 丢包在 flushExternalCC 里按批上报（需要字节数，见 sent_packet_handler.go 的 detectLostPackets）。

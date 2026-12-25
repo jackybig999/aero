@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aero-protocol/aero/third_party/bbr"
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -546,7 +547,7 @@ func dialOnce(ctx context.Context, cfg *TransportConfig) (*Client, error) {
 		InitialConnectionReceiveWindow: 32 * 1024 * 1024,
 		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
 		InitialPacketSize:              0,
-		NewCongestionController:        newBBR,
+		NewCongestionController:        bbr.New,
 	}
 
 	factory := cfg.PacketConnFactory

@@ -30,7 +30,6 @@ import (
 	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/masque-go"
 	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/congestion"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/qlog"
 	"github.com/quic-go/quic-go/quicvarint"
@@ -989,7 +988,7 @@ func (s *QUICServer) dialNextHopUDP(nextHopAddr, target, hopCred string) (net.Co
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer dialCancel()
-	hopCfg := &quic.Config{EnableDatagrams: true, NewCongestionController: newBBR}
+	hopCfg := &quic.Config{EnableDatagrams: true, NewCongestionController: bbr.New}
 	qConn, err := quic.DialAddr(dialCtx, nextHopAddr, tlsConf, hopCfg)
 	if err != nil {
 		// 故意用 %v 而不是 %w：下一跳地址解析失败若被 rejectDial 识别成 DNS 错误，会返回
@@ -1264,12 +1263,6 @@ func (s *QUICServer) releaseUDPSlot(token string) {
 // 4. QUIC Listener & Connection Loop
 // ==========================================
 
-// newBBR 是节点的 QUIC 发送方（下行，以及入口到出口的上行）：third_party/bbr，经 quic-go 的拥塞控制接口接入。
-// 没有运行时开关；旧配置里的 congestion_control 字段会被忽略。
-func newBBR(size congestion.ByteCount) congestion.CongestionControl {
-	return bbr.NewBbrSender(bbr.DefaultClock{}, size, bbr.ProfileStandard)
-}
-
 // DefaultQUICConfig returns the hardened QUIC configuration for AERO edge nodes
 func DefaultQUICConfig() *quic.Config {
 	return &quic.Config{
@@ -1283,7 +1276,7 @@ func DefaultQUICConfig() *quic.Config {
 		InitialConnectionReceiveWindow: 64 * 1024 * 1024,  // 64 MB
 		MaxConnectionReceiveWindow:     128 * 1024 * 1024, // 128 MB connection window (Rule L6)
 		KeepAlivePeriod:                10 * time.Second,  // 10s KeepAlive (beats domestic NAT timeout)
-		NewCongestionController:        newBBR,
+		NewCongestionController:        bbr.New,           // 旧配置里的 congestion_control 字段会被忽略
 	}
 }
 

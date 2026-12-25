@@ -84,16 +84,6 @@ func (r *RingBuffer[T]) Front() *T {
 	return &r.ring[r.headPos]
 }
 
-// Back returns the back element.
-// It must not be called when the buffer is empty, that means that
-// callers might need to check if there are elements in the buffer first.
-func (r *RingBuffer[T]) Back() *T {
-	if r.Empty() {
-		panic("github.com/quic-go/quic-go/internal/utils/ringbuffer: back from an empty queue")
-	}
-	return r.Offset(r.Len() - 1)
-}
-
 // Grow the maximum size of the queue.
 // This method assume the queue is full.
 func (r *RingBuffer[T]) grow() {
@@ -106,13 +96,4 @@ func (r *RingBuffer[T]) grow() {
 	headLen := copy(r.ring, oldRing[r.headPos:])
 	copy(r.ring[headLen:], oldRing[:r.headPos])
 	r.headPos, r.tailPos, r.full = 0, len(oldRing), false
-}
-
-// Clear removes all elements.
-func (r *RingBuffer[T]) Clear() {
-	var zeroValue T
-	for i := range r.ring {
-		r.ring[i] = zeroValue
-	}
-	r.headPos, r.tailPos, r.full = 0, 0, false
 }

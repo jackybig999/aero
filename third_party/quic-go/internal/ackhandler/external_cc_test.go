@@ -27,23 +27,15 @@ type recordingCC struct {
 }
 
 func (c *recordingCC) SetRTTStatsProvider(congestion.RTTStatsProvider) {}
-func (c *recordingCC) TimeUntilSend(protocol.ByteCount) monotime.Time  { return 0 }
+func (c *recordingCC) TimeUntilSend() monotime.Time                    { return 0 }
 func (c *recordingCC) HasPacingBudget(monotime.Time) bool              { return true }
 func (c *recordingCC) CanSend(protocol.ByteCount) bool                 { return true }
-func (c *recordingCC) MaybeExitSlowStart()                             {}
-func (c *recordingCC) OnRetransmissionTimeout(bool)                    {}
 func (c *recordingCC) SetMaxDatagramSize(protocol.ByteCount)           {}
-func (c *recordingCC) InSlowStart() bool                               { return false }
-func (c *recordingCC) InRecovery() bool                                { return false }
 func (c *recordingCC) GetCongestionWindow() protocol.ByteCount         { return 1 << 20 }
 func (c *recordingCC) OnPacketSent(_ monotime.Time, _ protocol.ByteCount, pn protocol.PacketNumber, _ protocol.ByteCount, _ bool) {
 	c.sent = append(c.sent, pn)
 }
-func (c *recordingCC) OnPacketAcked(protocol.PacketNumber, protocol.ByteCount, protocol.ByteCount, monotime.Time) {
-}
-func (c *recordingCC) OnCongestionEvent(protocol.PacketNumber, protocol.ByteCount, protocol.ByteCount) {
-}
-func (c *recordingCC) OnCongestionEventEx(prior protocol.ByteCount, _ monotime.Time, acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo) {
+func (c *recordingCC) OnCongestionEvent(prior protocol.ByteCount, _ monotime.Time, acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo) {
 	b := ccBatch{prior: prior}
 	for _, p := range acked {
 		b.acked = append(b.acked, p.PacketNumber)
