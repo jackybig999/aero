@@ -47,23 +47,22 @@ var coverCSS []byte
 
 // ServerConfig configures the AERO edge server
 type ServerConfig struct {
-	Listen                     string `json:"listen"`                       // e.g. ":443"
-	Domain                     string `json:"domain"`                       // public domain / SNI
-	Token                      string `json:"token"`                        // initial auth token (auto if empty)
-	CertFile                   string `json:"cert_file"`                    // TLS cert PEM
-	KeyFile                    string `json:"key_file"`                     // TLS key PEM
-	DataDir                    string `json:"data_dir"`                     // data dir for users.db / client-sub.json
-	AdminKey                   string `json:"admin_key"`                    // admin auth key
-	Profile                    string `json:"profile"`                      // tiny|small|medium
-	MaxConn                    int    `json:"max_conn"`                     // max tunnels global
-	MaxConnUser                int    `json:"max_conn_user"`                // max tunnels per user
-	RateIP                     int    `json:"rate_ip"`                      // new conns/s/IP
-	BWUser                     int    `json:"bw_user"`                      // bytes/s per token
-	BWTotalMbps                int    `json:"bw_total_mbps,omitempty"`      // 节点出口可用带宽（Mbit/s，上下行合计）；>0 启用自适应公平（ADR-0024），缺省 0 不启用
-	CongestionControl          string `json:"congestion_control,omitempty"` // bbr（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制；节点用 aero config set congestion_control cubic 回退
-	AdvertiseHost              string `json:"advertise_host"`               // host in subscription
-	CoverName                  string `json:"cover_name"`                   // cover site title
-	CoverFile                  string `json:"cover_file,omitempty"`         // 自定义伪装页（单个自包含 HTML）的路径；空 = 内置页面
+	Listen                     string `json:"listen"`                  // e.g. ":443"
+	Domain                     string `json:"domain"`                  // public domain / SNI
+	Token                      string `json:"token"`                   // initial auth token (auto if empty)
+	CertFile                   string `json:"cert_file"`               // TLS cert PEM
+	KeyFile                    string `json:"key_file"`                // TLS key PEM
+	DataDir                    string `json:"data_dir"`                // data dir for users.db / client-sub.json
+	AdminKey                   string `json:"admin_key"`               // admin auth key
+	Profile                    string `json:"profile"`                 // tiny|small|medium
+	MaxConn                    int    `json:"max_conn"`                // max tunnels global
+	MaxConnUser                int    `json:"max_conn_user"`           // max tunnels per user
+	RateIP                     int    `json:"rate_ip"`                 // new conns/s/IP
+	BWUser                     int    `json:"bw_user"`                 // bytes/s per token
+	BWTotalMbps                int    `json:"bw_total_mbps,omitempty"` // 节点出口可用带宽（Mbit/s，上下行合计）；>0 启用自适应公平（ADR-0024），缺省 0 不启用
+	AdvertiseHost              string `json:"advertise_host"`          // host in subscription
+	CoverName                  string `json:"cover_name"`              // cover site title
+	CoverFile                  string `json:"cover_file,omitempty"`    // 自定义伪装页（单个自包含 HTML）的路径；空 = 内置页面
 	coverPage                  []byte // 启动时从 CoverFile 读入
 	LineType                   string `json:"line_type,omitempty" yaml:"line_type"`
 	ISPAffinity                string `json:"isp_affinity,omitempty" yaml:"isp_affinity"`

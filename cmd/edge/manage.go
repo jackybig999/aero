@@ -69,7 +69,6 @@ const helpText = `AERO 节点命令（aero 与 aero-edge 是同一个程序）
   aero domain|port [值]   改域名或主端口
   aero key                换管理密钥
   aero tunnel on|off      全局隧道（CONNECT-IP）
-  aero cc bbr|cubic       拥塞控制
   aero bw [measure|off|N] 节点出口带宽
   aero warp on|off        出站是否全部走本机 WARP
   aero info | net         节点地址与控制台链接 | TUN 与转发规则
@@ -189,8 +188,6 @@ func manageCommand(m *manager, args []string) (code int, handled bool) {
 		fn = m.listenPort
 	case "tunnel":
 		fn = m.tunnel
-	case "cc":
-		fn = m.congestion
 	case "bw":
 		if len(args) > 2 { // 带参数的 bw measure 交给 bwCmd
 			return 0, false

@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -67,11 +66,7 @@ func (s *QUICServer) hopDoH() (*http.Client, error) {
 				InsecureSkipVerify: s.allowLoopbackForTest.Load(),
 				NextProtos:         []string{"h3"},
 			},
-			QUICConfig: func() *quic.Config {
-				c := DefaultQUICConfig()
-				applyCongestionControl(c, s.hopCongestionControl())
-				return c
-			}(),
+			QUICConfig: DefaultQUICConfig(),
 		}
 		s.hopDoHc.tr = tr
 		s.hopDoHc.client = &http.Client{

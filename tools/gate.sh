@@ -7,6 +7,12 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 export GOPROXY="${GOPROXY:-off}"
+# 不留垃圾：测试与 go build 的临时文件都放进本次独占的目录，退出时（含失败、中断）整个删掉。
+run_tmp=$(mktemp -d /tmp/aero-gate.XXXXXX)
+trap 'rm -rf "$run_tmp"' EXIT
+export TMPDIR="$run_tmp" GOTMPDIR="$run_tmp"
+# 编译缓存有几个 GB：环境把它指到 /tmp（内存盘）时改用磁盘上的默认位置。
+case "$(go env GOCACHE)" in /tmp/*) export GOCACHE="$HOME/.cache/go-build" ;; esac
 mkdir -p tmp
 echo "[gate] root=$root head=$(git rev-parse --short HEAD)"
 

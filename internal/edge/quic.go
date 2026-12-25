@@ -965,9 +965,7 @@ func (s *QUICServer) dialHopConn(nextHopAddr string) (*hopPooledConn, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	hopCfg := DefaultQUICConfig()
-	applyCongestionControl(hopCfg, s.hopCongestionControl())
-	qConn, err := quic.DialAddr(ctx, nextHopAddr, tlsConf, hopCfg)
+	qConn, err := quic.DialAddr(ctx, nextHopAddr, tlsConf, DefaultQUICConfig())
 	if err != nil {
 		// 故意用 %v 而不是 %w，原因见 dialNextHopUDP。
 		return nil, fmt.Errorf("dial next hop %s over quic: %v", nextHopAddr, err)
@@ -991,8 +989,7 @@ func (s *QUICServer) dialNextHopUDP(nextHopAddr, target, hopCred string) (net.Co
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer dialCancel()
-	hopCfg := &quic.Config{EnableDatagrams: true}
-	applyCongestionControl(hopCfg, s.hopCongestionControl())
+	hopCfg := &quic.Config{EnableDatagrams: true, NewCongestionController: newBBR}
 	qConn, err := quic.DialAddr(dialCtx, nextHopAddr, tlsConf, hopCfg)
 	if err != nil {
 		// 故意用 %v 而不是 %w：下一跳地址解析失败若被 rejectDial 识别成 DNS 错误，会返回
@@ -1267,46 +1264,10 @@ func (s *QUICServer) releaseUDPSlot(token string) {
 // 4. QUIC Listener & Connection Loop
 // ==========================================
 
-// CongestionControlEnv 与客户端同名：设置后优先于配置文件（测试与临时回退用）。
-const CongestionControlEnv = "AERO_CONGESTION_CONTROL"
-
-// DefaultCongestionControl 是服务端（下行，由节点发送）的默认值：BBR（third_party/bbr，经 quic-go 的拥塞控制接口接入）。
-// 节点用 `aero config set congestion_control cubic` 换回 quic-go 自带的 NewReno；旧配置里的 "lossy" 按默认值处理。
-const DefaultCongestionControl = "bbr"
-
-// ValidCongestionControl 判断 congestion_control 的取值是否合法。
-func ValidCongestionControl(v string) bool { return v == "bbr" || v == "cubic" }
-
-// applyCongestionControl 按名字给 cfg 装发送方；cubic 表示用 quic-go 自带的 NewReno。
-func applyCongestionControl(cfg *quic.Config, name string) {
-	if name == "cubic" {
-		return
-	}
-	cfg.NewCongestionController = func(size congestion.ByteCount) congestion.CongestionControl {
-		return bbr.NewBbrSender(bbr.DefaultClock{}, size, bbr.ProfileStandard)
-	}
-}
-
-// ResolveCongestionControl 决定下行使用的拥塞控制：环境变量 > 配置 > 默认（DefaultCongestionControl）；无效的值回落到默认。
-// 背景见 ADR-0019：上游基于丢包的拥塞控制在长距离随机丢包链路上吞吐只有 1~5 Mbit/s。
-func ResolveCongestionControl(cfgValue string) string {
-	if v := os.Getenv(CongestionControlEnv); ValidCongestionControl(v) {
-		return v
-	}
-	if ValidCongestionControl(cfgValue) {
-		return cfgValue
-	}
-	return DefaultCongestionControl
-}
-
-// hopCongestionControl 是入口节点向出口节点拨号时使用的拥塞控制：与本节点监听侧用同一个设置（ADR-0019）。
-// 入口到出口很可能就是跨境的那一段，上行数据由入口发送，不能只改监听侧。
-func (s *QUICServer) hopCongestionControl() string {
-	var v string
-	if s != nil && s.cfg != nil {
-		v = s.cfg.CongestionControl
-	}
-	return ResolveCongestionControl(v)
+// newBBR 是节点的 QUIC 发送方（下行，以及入口到出口的上行）：third_party/bbr，经 quic-go 的拥塞控制接口接入。
+// 没有运行时开关；旧配置里的 congestion_control 字段会被忽略。
+func newBBR(size congestion.ByteCount) congestion.CongestionControl {
+	return bbr.NewBbrSender(bbr.DefaultClock{}, size, bbr.ProfileStandard)
 }
 
 // DefaultQUICConfig returns the hardened QUIC configuration for AERO edge nodes
@@ -1322,6 +1283,7 @@ func DefaultQUICConfig() *quic.Config {
 		InitialConnectionReceiveWindow: 64 * 1024 * 1024,  // 64 MB
 		MaxConnectionReceiveWindow:     128 * 1024 * 1024, // 128 MB connection window (Rule L6)
 		KeepAlivePeriod:                10 * time.Second,  // 10s KeepAlive (beats domestic NAT timeout)
+		NewCongestionController:        newBBR,
 	}
 }
 
@@ -1332,13 +1294,6 @@ func StartQUIC(addr string, tlsConfig *tls.Config, server *QUICServer, ctx conte
 	}
 
 	quicCfg := DefaultQUICConfig()
-	var cfgCC string
-	if server != nil && server.cfg != nil {
-		cfgCC = server.cfg.CongestionControl
-	}
-	cc := ResolveCongestionControl(cfgCC)
-	applyCongestionControl(quicCfg, cc)
-	log.Printf("[EDGE] QUIC congestion control: %s", cc)
 
 	// 根据部署 Profile 动态收紧接收窗口，防范 512MB VPS 内存撑爆 (SEC-02)
 	if server != nil && server.cfg != nil {

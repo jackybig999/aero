@@ -546,8 +546,8 @@ func dialOnce(ctx context.Context, cfg *TransportConfig) (*Client, error) {
 		InitialConnectionReceiveWindow: 32 * 1024 * 1024,
 		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
 		InitialPacketSize:              0,
+		NewCongestionController:        newBBR,
 	}
-	applyCongestionControl(quicConfig)
 
 	factory := cfg.PacketConnFactory
 	if factory == nil {

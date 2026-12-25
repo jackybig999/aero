@@ -73,20 +73,6 @@ func (m *manager) tunnel(args []string) error {
 	return m.configure("connect_ip", v)
 }
 
-func (m *manager) congestion(args []string) error {
-	if err := m.needRoot(); err != nil {
-		return err
-	}
-	switch v := arg(args); v {
-	case "bbr", "cubic":
-		return m.configure("congestion_control", v)
-	case "", "status":
-		m.say("拥塞控制: %s（aero cc bbr|cubic）", m.get("congestion_control"))
-		return nil
-	}
-	return fmt.Errorf("%w: aero cc bbr|cubic", errUsage)
-}
-
 func (m *manager) bandwidth(args []string) error {
 	if err := m.needRoot(); err != nil {
 		return err
@@ -199,15 +185,14 @@ const menuText = `
   10. 控制台管理员账号（查看 / 改用户名 / 重置密码）
 【网络与性能】
   11. 全局隧道开关（CONNECT-IP）
-  12. 拥塞控制（bbr / cubic）
-  13. 节点出口带宽（测速 / 设置 / 关闭）
-  14. WARP 出站开关
+  12. 节点出口带宽（测速 / 设置 / 关闭）
+  13. WARP 出站开关
 【信息】
-  15. 节点地址与 Web 控制台链接
-  16. TUN 与转发规则状态
+  14. 节点地址与 Web 控制台链接
+  15. TUN 与转发规则状态
 【维护】
-  17. 升级服务端
-  18. 卸载 AERO 节点
+  16. 升级服务端
+  17. 卸载 AERO 节点
    0. 退出
 `
 
@@ -229,7 +214,7 @@ func colorMenu(text string) string {
 		case item == "":
 		case strings.HasPrefix(item, "【"):
 			lines[i] = paint(cCyan, line)
-		case strings.HasPrefix(item, "18."):
+		case strings.HasPrefix(item, "17."):
 			lines[i] = paint(cRed, line)
 		default:
 			lines[i] = paint(cGreen, line)
@@ -279,28 +264,22 @@ func (m *manager) menuCommand(choice string) []string {
 		}
 		return confirmed("关闭全局隧道（只保留 TCP/UDP 代理与 DoH）?", "tunnel", "off")
 	case "12":
-		next := "bbr"
-		if m.get("congestion_control") == "bbr" {
-			next = "cubic"
-		}
-		return confirmed("切换为 "+next+"（重启服务，客户端短暂断开）?", "cc", next)
-	case "13":
 		m.say("当前: %s Mbit/s（0 为关闭）", m.get("bw_total_mbps"))
 		if v := m.ask("输入 Mbit/s、measure（测速）、off（关闭），回车取消: ", ""); v != "" {
 			return []string{"bw", v}
 		}
-	case "14":
+	case "13":
 		m.say("当前 WARP 出站: %s（需自行按 Cloudflare 官方文档安装客户端，代理模式 127.0.0.1:40000）", m.get("warp"))
 		if v := m.ask("输入 on（全部走 WARP）或 off（直连），回车取消: ", ""); v != "" {
 			return []string{"warp", v}
 		}
-	case "15":
+	case "14":
 		return []string{"info"}
-	case "16":
+	case "15":
 		return []string{"net"}
-	case "17":
+	case "16":
 		return []string{"update"}
-	case "18":
+	case "17":
 		return []string{"uninstall"}
 	default:
 		m.say("无效选择: %s", choice)
@@ -331,7 +310,7 @@ func (m *manager) menu() error {
 		}
 		title := paint(cGreen, fmt.Sprintf("==== AERO 节点管理  v%s ====", m.version()))
 		m.say("\n%s\n 服务: %s   域名: %s%s", title, state, domain, colorMenu(strings.TrimRight(menuText, "\n")))
-		fmt.Fprint(m.out, "请选择 [0-18]: ")
+		fmt.Fprint(m.out, "请选择 [0-17]: ")
 		line, err := m.in.ReadString('\n')
 		choice := strings.TrimSpace(line)
 		if choice == "0" || choice == "q" || (err != nil && choice == "") {

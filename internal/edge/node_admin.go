@@ -29,7 +29,7 @@ type NodeSettings struct {
 	Listen                 string `json:"listen"`         // 主监听（如 :443）
 	Role                   string `json:"role"`           // single | ingress | egress
 	Profile                string `json:"profile"`
-	CongestionControl      string `json:"congestion_control"` // bbr | cubic
+	CongestionControl      string `json:"congestion_control"` // 已弃用：恒为 bbr；C13 必填字段，下个主版本删除
 	BWTotalMbps            int    `json:"bw_total_mbps"`      // 0 = 不做自适应公平限速
 	MaxConn                int    `json:"max_conn"`           // 全局并发隧道上限（生效值）
 	MaxConnUser            int    `json:"max_conn_user"`      // 0 = 档位默认
@@ -55,7 +55,7 @@ func (s *Server) nodeSettings() NodeSettings {
 	ns := NodeSettings{
 		Version: Version, Protocol: Protocol, APILevel: APILevel,
 		Domain: s.primaryDomain(), AdvertiseHost: cfg.AdvertiseHost, Listen: cfg.Listen,
-		Role: cfg.Role, Profile: cfg.Profile, CongestionControl: cfg.CongestionControl,
+		Role: cfg.Role, Profile: cfg.Profile, CongestionControl: "bbr",
 		BWTotalMbps: cfg.BWTotalMbps, MaxConn: DefaultMaxGlobal, MaxConnUser: cfg.MaxConnUser, RateIP: cfg.RateIP,
 		ConnectIP:              cfg.ConnectIP == nil || *cfg.ConnectIP,
 		ConnectIPRSessions:     defaultRSessions,
@@ -67,9 +67,6 @@ func (s *Server) nodeSettings() NodeSettings {
 	}
 	if ns.Role == "" {
 		ns.Role = "single"
-	}
-	if ns.CongestionControl == "" {
-		ns.CongestionControl = DefaultCongestionControl
 	}
 	if cfg.MaxConn > 0 {
 		ns.MaxConn = cfg.MaxConn

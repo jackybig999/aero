@@ -255,7 +255,6 @@
         ].join('');
         $('setPerf').innerHTML = [
           r('出口带宽', n.bw_total_mbps > 0 ? `${n.bw_total_mbps} Mbit/s` : '未设置', n.bw_total_mbps > 0 ? '用户少时不限速，拥塞时按用户公平分配' : '没设置就不做自适应公平限速'),
-          r('拥塞控制', n.congestion_control, 'bbr：为长距离丢包线路优化（默认）；cubic：回退到传统算法'),
           r('全局并发隧道上限', n.max_conn),
           r('每用户并发上限', n.max_conn_user > 0 ? n.max_conn_user : '档位默认'),
           r('每 IP 新连接速率', n.rate_ip > 0 ? `${n.rate_ip}/秒` : '档位默认'),

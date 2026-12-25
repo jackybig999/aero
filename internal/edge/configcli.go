@@ -34,7 +34,7 @@ var (
 const minAdminKeyLen = 32
 
 // configKeys 是允许经命令行修改的配置项（其余配置由 edge 自己维护）。
-var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "congestion_control", "feed_url", "feed_key", "cover_file"}
+var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "feed_url", "feed_key", "cover_file"}
 
 func readConfigMap(path string) (map[string]any, error) {
 	m := map[string]any{}
@@ -145,11 +145,6 @@ func configSetLocked(path, key, value string) (string, error) {
 			}
 		}
 		m[key] = value
-	case "congestion_control":
-		if !ValidCongestionControl(value) {
-			return "", fmt.Errorf("congestion_control must be bbr or cubic")
-		}
-		m[key] = value
 	case "connect_ip_r_sessions": // ADR-0023：ai 类每个连接的 capsule 会话数；1 即与旧行为相同
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 || !validRSessions(n) {
@@ -190,11 +185,6 @@ func ConfigGet(path, key string) (string, error) {
 	switch key {
 	case "warp":
 		return configGetWarp(path, m), nil
-	case "congestion_control": // 未设置或无效时返回默认值（不含环境变量覆盖），方便 aero config get 直接显示当前生效的取值
-		if v, _ := m[key].(string); ValidCongestionControl(v) {
-			return v, nil
-		}
-		return DefaultCongestionControl, nil
 	case "connect_ip_r_sessions": // 未设置时返回默认值，方便直接显示当前生效的取值；文件里是非法值时报错（节点不会用它启动）
 		raw, ok := m[key]
 		if v, isNum := raw.(float64); !ok || raw == nil || (isNum && v == 0) { // 0 与启动时一致：视为未配置
@@ -280,11 +270,6 @@ func CheckNode(path string) []CheckItem {
 		return out
 	}
 	add("OK", "config", "%s", path)
-	if cc := strings.TrimSpace(cfg.CongestionControl); cc != "" && cc != "lossy" && !ValidCongestionControl(cc) /* 3.2 及以前写下的 lossy 按默认值处理 */ {
-		add("FAIL", "congestion_control", "%q is invalid (aero-edge config set congestion_control bbr|cubic)", cc)
-	} else {
-		add("OK", "congestion_control", "%s", ResolveCongestionControl(cc))
-	}
 	if !validRSessions(cfg.ConnectIPRSessions) {
 		add("FAIL", "connect_ip_r_sessions", "%d is invalid (aero-edge config set connect_ip_r_sessions 1..%d)", cfg.ConnectIPRSessions, maxRSessions)
 	} else if cfg.ConnectIPRSessions == 0 {
