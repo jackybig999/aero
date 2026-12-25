@@ -47,6 +47,7 @@ type classServer struct {
 	transportFor func(class string) (transport string, mode connectip.DataMode) // transport 为空表示不回该头（旧节点）
 	status       int                                                            // 非 0 时直接以该状态拒绝
 	proxyStatus  string
+	noRoutes     bool // 只分配地址、不下发路由
 	seenClass    chan string
 	seenIndex    chan string // 每个请求的 Aero-Class-Index 头（没有则为空串）；缓冲满时丢弃
 }
@@ -93,6 +94,9 @@ func startClassServer(t *testing.T, cs *classServer) *Session {
 			}
 			defer conn.Close()
 			_ = conn.AssignAddresses([]netip.Prefix{netip.MustParsePrefix("10.88.130.9/32")})
+			if !cs.noRoutes {
+				_ = conn.AdvertiseRoute([]connectip.IPRoute{{StartIP: netip.MustParseAddr("0.0.0.0"), EndIP: netip.MustParseAddr("255.255.255.255")}})
+			}
 			<-r.Context().Done()
 		}),
 	}

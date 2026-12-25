@@ -775,10 +775,12 @@ func (s *QUICServer) dialUDP(network string, laddr, raddr *net.UDPAddr) (*net.UD
 }
 
 type quicStreamConn struct {
-	stream *http3.RequestStream
-	qConn  *quic.Conn
-	shared bool      // qConn 是入口到出口的共享连接：Close 只结束这一个流，不关连接
-	lease  *hopLease // 共享连接的租约，Close 时归还
+	stream    *http3.RequestStream
+	qConn     *quic.Conn
+	shared    bool       // qConn 是入口到出口的共享连接：Close 只结束这一个流，不关连接
+	lease     *hopLease  // 共享连接的租约，Close 时归还
+	wmu       sync.Mutex // http3 流的 Close 不能与 Write 并发
+	closeOnce sync.Once  // 中继会从两处 Close；重复调用不能被当成“有 Write 在途”
 }
 
 func (c *quicStreamConn) Read(b []byte) (int, error) {
@@ -786,6 +788,8 @@ func (c *quicStreamConn) Read(b []byte) (int, error) {
 }
 
 func (c *quicStreamConn) Write(b []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	return c.stream.Write(b)
 }
 
@@ -796,7 +800,16 @@ func (c *quicStreamConn) Close() error {
 			// 共享连接上不会再有人读这个流：取消读方向，避免对端继续发送占着流量窗口。
 			c.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 		}
-		err1 = c.stream.Close()
+		c.closeOnce.Do(func() {
+			if c.wmu.TryLock() {
+				defer c.wmu.Unlock()
+				err1 = c.stream.Close()
+			} else {
+				// 有 Write 在途（可能阻塞在流控上）：只能重置发送方向。此时 Close 会在写了一半的 DATA 帧后面发 FIN。
+				// 只出现在放弃连接时（取消、出错、空闲超时）；出口未确认的上传数据随之丢弃。
+				c.stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+			}
+		})
 	}
 	if c.lease != nil {
 		c.lease.release()
@@ -1850,6 +1863,10 @@ func (s *QUICServer) relayTCP(w http.ResponseWriter, r *http.Request, token stri
 	if !ok {
 		return
 	}
+	// 取流前显式发出响应头：quic-go 0.67 起 HTTPStream 不再代发。
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
 	var str tcpTunnelStream = streamer.HTTPStream()
 	if capsule {
 		str = newCapsuleTCPStream(str)
@@ -2109,9 +2126,12 @@ func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	// 先设响应头并写 200，再取 HTTPStream：取流会立即发出响应头，之后才设的头发不出去。
+	// 先设响应头并写 200、发出，再取 HTTPStream：发出之后才设的头发不出去；quic-go 0.67 起 HTTPStream 不再代发。
 	w.Header().Set("Capsule-Protocol", "?1")
 	w.WriteHeader(http.StatusOK)
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
 	str := streamer.HTTPStream()
 	defer str.Close()
 

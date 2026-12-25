@@ -12,7 +12,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -786,27 +785,6 @@ func (c *Client) Conn() *quic.Conn {
 	return c.conn
 }
 
-// Stream 统一流接口
-type Stream interface {
-	io.ReadWriteCloser
-	SetDeadline(t time.Time) error
-	SetReadDeadline(t time.Time) error
-	SetWriteDeadline(t time.Time) error
-}
-
-// OpenStream 打开双向流
-func (c *Client) OpenStream(ctx context.Context) (Stream, error) {
-	if c == nil || c.conn == nil {
-		return nil, errors.New("client connection closed")
-	}
-	c.lastActive.Store(time.Now().UnixMilli())
-	stream, err := c.conn.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("open stream: %w", err)
-	}
-	return &quicStreamWrapper{stream: stream}, nil
-}
-
 // Close 关闭 QUIC 连接，并释放 Dial 创建的 Transport 与 UDP socket（可重复调用）。
 func (c *Client) Close() error {
 	if c == nil {
@@ -844,24 +822,6 @@ func (c *Client) RemoteAddr() net.Addr {
 		return c.conn.RemoteAddr()
 	}
 	return nil
-}
-
-type quicStreamWrapper struct {
-	stream *quic.Stream
-}
-
-func (s *quicStreamWrapper) Read(p []byte) (int, error)  { return s.stream.Read(p) }
-func (s *quicStreamWrapper) Write(p []byte) (int, error) { return s.stream.Write(p) }
-func (s *quicStreamWrapper) Close() error                { return s.stream.Close() }
-
-func (s *quicStreamWrapper) SetDeadline(t time.Time) error {
-	return s.stream.SetDeadline(t)
-}
-func (s *quicStreamWrapper) SetReadDeadline(t time.Time) error {
-	return s.stream.SetReadDeadline(t)
-}
-func (s *quicStreamWrapper) SetWriteDeadline(t time.Time) error {
-	return s.stream.SetWriteDeadline(t)
 }
 
 // ISessionPool 会话池抽象接口

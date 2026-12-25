@@ -123,7 +123,9 @@ type connectTCPConn struct {
 	rdl        atomic.Int64 // 读截止时间（UnixNano，0 表示无）：等响应头时也要遵守
 	appliedRDL atomic.Int64 // 已下发给流的读截止时间
 
-	// 读状态（只有读协程使用）。读超时可以打断 Capsule 头的解析，状态保留后继续。
+	// 读状态（rmu 保护：读协程与 Close 之后的排空协程）。读超时可以打断 Capsule 头的解析，状态保留后继续。
+	rmu      sync.Mutex
+	dmu      sync.Mutex // Close 设下排空时限后，读截止时间不再被覆盖
 	hdr      [16]byte
 	hdrHave  int
 	capType  uint64
@@ -137,6 +139,7 @@ type connectTCPConn struct {
 	wmu     sync.Mutex
 	wbuf    []byte
 	wclosed bool
+	wfailed bool // 写失败过：可能只写出半个 Capsule，只能重置发送方向
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -227,6 +230,11 @@ func (c *connectTCPConn) Read(p []byte) (int, error) {
 	if err := c.awaitResponse(); err != nil {
 		return 0, err
 	}
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	if c.closed.Load() {
+		return 0, io.EOF
+	}
 	c.applyReadDeadline()
 	if len(p) == 0 {
 		return 0, nil
@@ -302,6 +310,9 @@ func (c *connectTCPConn) writeCapsule(typ uint64, payload []byte) error {
 	b = append(b, payload...)
 	c.wbuf = b
 	_, err := c.str.Write(b)
+	if err != nil {
+		c.wfailed = true
+	}
 	return err
 }
 
@@ -311,7 +322,7 @@ func (c *connectTCPConn) Write(p []byte) (int, error) {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if c.wclosed {
+	if c.wclosed || c.wfailed {
 		return 0, io.ErrClosedPipe
 	}
 	written := 0
@@ -337,46 +348,62 @@ func (c *connectTCPConn) CloseWrite() error {
 		return nil
 	}
 	c.wclosed = true
-	err := c.writeCapsule(capsuleTypeFinalData, nil)
-	if cerr := c.str.Close(); err == nil {
-		err = cerr
+	return c.finishWrite()
+}
+
+// finishWrite 结束发送方向（须持有 wmu）：发 FINAL_DATA 再关闭；写失败过就重置，不在半个 Capsule 后面接东西。
+func (c *connectTCPConn) finishWrite() error {
+	if c.wfailed {
+		c.str.CancelWrite(h3ConnectError)
+		return nil
 	}
-	return err
+	if err := c.writeCapsule(capsuleTypeFinalData, nil); err != nil {
+		c.str.CancelWrite(h3ConnectError)
+		return err
+	}
+	return c.str.Close()
 }
 
 // closeDrain 是 Close 之后排空读方向的时限：对端收到 FINAL_DATA 后通常很快关闭自己的方向；超时才取消。
 const closeDrain = 2 * time.Second
 
 // Close 结束连接：写方向还没结束就发 FINAL_DATA 并正常关闭发送方向（已写入的数据照常送达，与标准 CONNECT 的 Close 一致）；
-// 读方向在后台限时排空后再取消——立刻取消会让对端的请求流被中止，已写入的尾部数据随之丢失。
+// 有 Write 在途时（放弃连接）直接重置发送方向。读方向在后台限时排空后再取消——立刻取消会让对端的请求流被中止，已写入的尾部数据随之丢失。
 // 需要“异常中止”的调用方应使写失败（如 SetWriteDeadline 为过去时间）。
 func (c *connectTCPConn) Close() error {
 	c.closed.Store(true)
 	c.closeOnce.Do(func() {
-		c.wmu.Lock()
-		finished := c.wclosed
-		c.wclosed = true
-		if !finished {
-			// 流控满时写 FINAL_DATA 可能阻塞：限时，超时就放弃（取消发送方向）。
-			_ = c.str.SetWriteDeadline(time.Now().Add(time.Second))
-			if err := c.writeCapsule(capsuleTypeFinalData, nil); err != nil {
-				c.str.CancelWrite(h3ConnectError)
-			} else {
-				_ = c.str.Close()
-			}
+		aborted := !c.wmu.TryLock()
+		if aborted {
+			c.str.CancelWrite(h3ConnectError) // 在途的 Write 可能卡在流控上：先打断，否则拿不到锁
+			c.wmu.Lock()
 		}
+		if !c.wclosed && !aborted {
+			_ = c.str.SetWriteDeadline(time.Now().Add(time.Second)) // 流控满时写 FINAL_DATA 可能阻塞：限时
+			_ = c.finishWrite()
+		}
+		c.wclosed = true
 		c.wmu.Unlock()
-		go func() { // 排空读方向（有时限），之后取消；不占用调用方
-			select {
-			case <-c.ready:
-			case <-time.After(closeDrain):
-			}
-			_ = c.str.SetReadDeadline(time.Now().Add(closeDrain))
-			_, _ = io.Copy(io.Discard, c.br)
-			c.str.CancelRead(h3ConnectError)
-		}()
+		go c.drain() // 不占用调用方
 	})
 	return nil
+}
+
+// drain 限时排空读方向后取消。在途的 Read 受同一时限约束，它返回后这里才能接手读缓冲。
+func (c *connectTCPConn) drain() {
+	select {
+	case <-c.ready:
+	case <-time.After(2 * closeDrain):
+		c.str.CancelRead(h3ConnectError) // 响应头还没读完：不能和 ReadResponse 同时读流
+		return
+	}
+	c.dmu.Lock()
+	_ = c.str.SetReadDeadline(time.Now().Add(closeDrain))
+	c.dmu.Unlock()
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	_, _ = io.Copy(io.Discard, c.br)
+	c.str.CancelRead(h3ConnectError)
 }
 
 func (c *connectTCPConn) LocalAddr() net.Addr { return &net.TCPAddr{IP: net.ParseIP("127.0.0.1")} }
@@ -407,6 +434,11 @@ func (c *connectTCPConn) isReady() bool {
 // applyReadDeadline 把记录的读截止时间下发给流：只在响应头读完之后做（读响应的协程不能被流的超时打断，
 // 否则一次短超时会让整个连接永久失败）；响应前的截止时间由 awaitResponse 自己遵守。
 func (c *connectTCPConn) applyReadDeadline() {
+	c.dmu.Lock()
+	defer c.dmu.Unlock()
+	if c.closed.Load() {
+		return
+	}
 	if dl := c.rdl.Load(); dl != c.appliedRDL.Load() {
 		c.appliedRDL.Store(dl)
 		if dl == 0 {
