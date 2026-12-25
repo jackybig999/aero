@@ -20,7 +20,7 @@ import (
 
 var (
 	reconnectMinBackoff  = 500 * time.Millisecond
-	reconnectMaxBackoff  = 15 * time.Second
+	reconnectMaxBackoff  = 5 * time.Second // 节点恢复后最长这么久就会重试到
 	reconnectDialTimeout = 8 * time.Second
 )
 

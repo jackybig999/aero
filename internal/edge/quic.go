@@ -537,6 +537,7 @@ type QUICServer struct {
 	validator         *Validator
 	tokenVerifier     *TokenVerifier             // 非 nil 即启用 C3 签名 token（auth_signed_token）
 	connectIPDisabled bool                       // connect_ip=false：CONNECT-IP 返回 503，不使用 TUN
+	resetKey          *quic.StatelessResetKey    // 跨重启不变的 stateless reset 密钥（见 stateless_reset.go）
 	rSessions         int                        // ai 类每个连接允许的 capsule 会话数（ADR-0023）；0 取 defaultRSessions
 	usageMeter        atomic.Pointer[UsageMeter] // C6 计量；nil 表示不计量
 	rates             *rateTracker               // 每 uid 实时速率与最近在线（与计量开关无关）
@@ -1367,6 +1368,14 @@ func StartQUIC(addr string, tlsConfig *tls.Config, server *QUICServer, ctx conte
 			}
 			return c, nil
 		},
+	}
+
+	if server != nil && server.resetKey != nil {
+		port := 0
+		if ua, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+			port = ua.Port
+		}
+		tr.StatelessResetKey = portResetKey(server.resetKey, port)
 	}
 
 	ln, err := tr.Listen(quicTLS, quicCfg)

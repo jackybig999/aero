@@ -33,6 +33,10 @@ type cubicSender struct {
 	// lossTolerant 为真时，丢包率低且没有排队的丢包事件不降窗口（AERO fork，ADR-0019）。
 	lossTolerant bool
 	outcomes     lossStats
+	// lastCwndLimited：最近一次“用满窗口”的确认时刻，用来从 CUBIC 曲线时间里扣除应用受限时段（AERO fork）。
+	lastCwndLimited monotime.Time
+	// underused：上次用满窗口之后，出现过“窗口没用满的确认”或发送端完全空闲。只是等确认（窗口满着）不算。
+	underused bool
 	// recentRTT：最近约 1~2 个往返的 RTT 下沿，用来判断是否在排队（只在 lossTolerant 时记录）。
 	recentRTT rttFloor
 	// largestSentAtMildCut：轻降发生时已发出的最大包号。同一批丢失的包只轻降一次；
@@ -165,7 +169,7 @@ func (c *cubicSender) minCongestionWindow() protocol.ByteCount {
 
 func (c *cubicSender) OnPacketSent(
 	sentTime monotime.Time,
-	_ protocol.ByteCount,
+	bytesInFlight protocol.ByteCount, // 已包含本包
 	packetNumber protocol.PacketNumber,
 	bytes protocol.ByteCount,
 	isRetransmittable bool,
@@ -173,6 +177,9 @@ func (c *cubicSender) OnPacketSent(
 	c.pacer.SentPacket(sentTime, bytes)
 	if !isRetransmittable {
 		return
+	}
+	if bytesInFlight <= bytes { // 在途只有这一个包：之前是空闲的
+		c.underused = true
 	}
 	c.largestSentPacketNumber = packetNumber
 	c.hybridSlowStart.OnPacketSent(packetNumber)
@@ -297,10 +304,19 @@ func (c *cubicSender) maybeIncreaseCwnd(
 	// Do not increase the congestion window unless the sender is close to using
 	// the current window.
 	if !c.isCwndLimited(priorInFlight) {
-		c.cubic.OnApplicationLimited()
+		c.underused = true
 		c.maybeQlogStateChange(qlog.CongestionStateApplicationLimited)
 		return
 	}
+	// AERO fork：一个往返以内没撞到窗口属于发送节奏造成的缺口（RFC 9002 §7.8），超出的部分才算应用受限。
+	// 取舍：窗口一直满着、只是确认中断时不扣（那不是应用受限）；中断时间计入曲线，增长仍受“本次确认字节数的一半”限制。
+	if c.underused && !c.lastCwndLimited.IsZero() {
+		if idle := eventTime.Sub(c.lastCwndLimited) - c.rttStats.SmoothedRTT(); idle > 0 {
+			c.cubic.OnApplicationLimited(idle)
+		}
+	}
+	c.lastCwndLimited = eventTime
+	c.underused = false
 	if c.congestionWindow >= c.maxCongestionWindow() {
 		return
 	}
@@ -368,6 +384,8 @@ func (c *cubicSender) OnConnectionMigration() {
 	c.largestSentAtLastCutback = protocol.InvalidPacketNumber
 	c.lastCutbackExitedSlowstart = false
 	c.cubic.Reset()
+	c.lastCwndLimited = 0
+	c.underused = false
 	c.numAckedPackets = 0
 	c.congestionWindow = c.initialCongestionWindow
 	c.slowStartThreshold = c.initialMaxCongestionWindow

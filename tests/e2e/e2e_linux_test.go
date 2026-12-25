@@ -254,7 +254,9 @@ func runRoot(t *testing.T) {
 		out, _ := exec.Command("tc", "-s", "qdisc", "show", "dev", "veth-ac").CombinedOutput()
 		t.Logf("BOTTLENECK veth-ac (edge->client):\n%s", out)
 	}
-	stopProc(t, edge, "edge")
+	// 强杀：节点崩溃、断电或关闭通知丢包时客户端收不到 CONNECTION_CLOSE，靠节点持久化的 stateless reset 密钥尽快发现。
+	_ = edge.Process.Kill()
+	_ = edge.Wait()
 	edge = startEdge(t, dir, cfgFile, httpc)
 	_ = os.WriteFile(filepath.Join(dir, "edge-restarted"), nil, 0o644)
 
@@ -511,13 +513,16 @@ func roleClient(t *testing.T) {
 	// edge 重启后客户端应自动恢复
 	_ = os.WriteFile(filepath.Join(dir, "client-phase1"), nil, 0o644)
 	waitFile(t, filepath.Join(dir, "edge-restarted"), 60*time.Second)
-	if !waitTrue(t, 60*time.Second, func() bool {
-		body, err := socksHTTPGet(internetIP + ":80")
-		return err == nil && strings.Contains(body, "hello-e2e")
-	}) {
-		fail("client did not recover after edge restart")
+	// 空闲场景：这 10 秒里客户端不发任何业务请求，只靠心跳发现节点换了进程并重连；之后的第一个请求必须直接成功。
+	time.Sleep(10 * time.Second)
+	first := time.Now() // 总恢复时间 = 上面的 10 秒 + 这个请求；要求见下面的 3 秒上限
+	if got, err := socksHTTPGet(internetIP + ":80"); err != nil || !strings.Contains(got, "hello-e2e") {
+		fail("first request 10s after edge restart failed: %v", err)
 	}
-	t.Log("reconnect after edge restart: ok")
+	if d := time.Since(first); d > 3*time.Second {
+		fail("first request after edge restart took %v", d)
+	}
+	t.Logf("idle reconnect after edge restart: ok (first request %.2fs)", time.Since(first).Seconds())
 
 	// CONNECT-IP 全局隧道：客户端 TUN 模式下，普通 TCP/UDP（不经 SOCKS）经 客户端 TUN → CONNECT-IP →
 	// edge TUN → NAT 出口。需要 /dev/net/tun（CI 有，部分沙箱没有）。

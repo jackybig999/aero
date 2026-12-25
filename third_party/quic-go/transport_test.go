@@ -248,8 +248,8 @@ func TestTransportStatelessResetSending(t *testing.T) {
 		b, err := wire.AppendShortHeader(nil, connID, 1337, 2, protocol.KeyPhaseOne)
 		require.NoError(t, err)
 
-		// no stateless reset sent for packets smaller than MinStatelessResetSize
-		smallPacket := append(b, make([]byte, protocol.MinStatelessResetSize-len(b))...)
+		// AERO fork：不大于 MinReceivedStatelessResetSize 的包不回 reset
+		smallPacket := append(b, make([]byte, protocol.MinReceivedStatelessResetSize-len(b))...)
 		_, err = clientConn.WriteTo(smallPacket, tr.Conn.LocalAddr())
 		require.NoError(t, err)
 
@@ -266,14 +266,16 @@ func TestTransportStatelessResetSending(t *testing.T) {
 			eventRecorder.Events(qlog.PacketDropped{}),
 		)
 
-		// but a stateless reset is sent for packets larger than MinStatelessResetSize
-		_, err = clientConn.WriteTo(append(b, make([]byte, protocol.MinStatelessResetSize-len(b)+1)...), tr.Conn.LocalAddr())
+		// AERO fork：更大的包回 reset，且 reset 一定比触发它的包小（心跳大小的包也能换回 reset）
+		trigger := protocol.MinReceivedStatelessResetSize + 1
+		_, err = clientConn.WriteTo(append(b, make([]byte, trigger-len(b))...), tr.Conn.LocalAddr())
 		require.NoError(t, err)
 		clientConn.SetReadDeadline(time.Now().Add(time.Second))
 		p := make([]byte, 1024)
 		n, addr, err := clientConn.ReadFrom(p)
 		require.NoError(t, err)
 		require.Equal(t, addr, tr.Conn.LocalAddr())
+		require.Equal(t, trigger-1, n)
 		srt := newStatelessResetter(tr.StatelessResetKey).GetStatelessResetToken(connID)
 		require.Contains(t, string(p[:n]), string(srt[:]))
 	})

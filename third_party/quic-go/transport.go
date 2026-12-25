@@ -633,8 +633,9 @@ func (t *Transport) maybeSendStatelessReset(p receivedPacket) (statelessResetQue
 	}
 
 	// Don't send a stateless reset in response to very small packets.
-	// This includes packets that could be stateless resets.
-	if len(p.data) <= protocol.MinStatelessResetSize {
+	// AERO fork：上游对 42 字节及以下的包不回 reset，而只含 PING 的心跳约 25 字节，空闲连接因此发现不了节点重启。
+	// RFC 9000 §10.3、§10.3.3：reset 不小于 21 字节且必须比触发它的包小（防止两端互相 reset 成环）。
+	if len(p.data) <= protocol.MinReceivedStatelessResetSize {
 		return false
 	}
 
@@ -657,7 +658,8 @@ func (t *Transport) sendStatelessReset(p receivedPacket) {
 	}
 	token := t.statelessResetter.GetStatelessResetToken(connID)
 	t.logger.Debugf("Sending stateless reset to %s (connection ID: %s). Token: %#x", p.remoteAddr, connID, token)
-	data := make([]byte, protocol.MinStatelessResetSize-16, protocol.MinStatelessResetSize)
+	size := min(protocol.MinStatelessResetSize, len(p.data)-1)
+	data := make([]byte, size-16, size)
 	rand.Read(data)
 	data[0] = (data[0] & 0x7f) | 0x40
 	data = append(data, token[:]...)

@@ -29,6 +29,10 @@ type frameSorter struct {
 	queue   map[protocol.ByteCount]frameSorterEntry
 	readPos protocol.ByteCount
 	gaps    *list.List[byteInterval]
+	// index 按起点有序记录 gaps 的元素，查找走二分而不是遍历链表（AERO fork，见 gap_index.go）。
+	index gapIndex
+	// queuedBytes 是 queue 里缓存的总字节数（AERO fork，用于判断空洞是否由正常丢包造成）。
+	queuedBytes protocol.ByteCount
 }
 
 var errDuplicateStreamData = errors.New("duplicate stream data")
@@ -38,7 +42,7 @@ func newFrameSorter() *frameSorter {
 		gaps:  list.NewWithPool[byteInterval](&byteIntervalElementPool),
 		queue: make(map[protocol.ByteCount]frameSorterEntry),
 	}
-	s.gaps.PushFront(byteInterval{Start: 0, End: protocol.MaxByteCount})
+	s.index.insert(s.gaps.PushFront(byteInterval{Start: 0, End: protocol.MaxByteCount}))
 	return &s
 }
 
@@ -93,6 +97,7 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		if end-pos > oldEntryLen || (hasReplacedAtLeastOne && end-pos == oldEntryLen) {
 			// The existing frame is shorter than the new frame. Replace it.
 			delete(s.queue, pos)
+			s.queuedBytes -= oldEntryLen
 			pos += oldEntryLen
 			hasReplacedAtLeastOne = true
 			if oldEntry.DoneCb != nil {
@@ -120,7 +125,7 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 	if start <= startGap.Value.Start {
 		if end >= startGap.Value.End {
 			// The frame covers the whole startGap. Delete the gap.
-			s.gaps.Remove(startGap)
+			s.removeGap(startGap)
 		} else {
 			startGap.Value.Start = end
 		}
@@ -135,7 +140,7 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		for gap := startGapNext; gap.Value.End < endGapStart; gap = nextGap {
 			nextGap = gap.Next()
 			s.deleteConsecutive(gap.Value.End)
-			s.gaps.Remove(gap)
+			s.removeGap(gap)
 		}
 	}
 
@@ -148,12 +153,12 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 	if end == endGapEnd {
 		if !startGapEqualsEndGap {
 			// The frame covers the whole endGap. Delete the gap.
-			s.gaps.Remove(endGap)
+			s.removeGap(endGap)
 		}
 	} else {
 		if startGapEqualsEndGap && adjustedStartGapEnd {
 			// The frame split the existing gap into two.
-			s.gaps.InsertAfter(byteInterval{Start: end, End: startGapEnd}, startGap)
+			s.index.insert(s.gaps.InsertAfter(byteInterval{Start: end, End: startGapEnd}, startGap))
 		} else if !startGapEqualsEndGap {
 			endGap.Value.Start = end
 		}
@@ -169,24 +174,39 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		}
 	}
 
-	if s.gaps.Len() > protocol.MaxStreamFrameSorterGaps {
-		return errors.New("too many gaps in received data")
+	if n := s.gaps.Len(); n > protocol.MaxStreamFrameSorterGaps {
+		// 只算第一个空洞之后的乱序数据：前面连续但还没被读走的数据不能用来放宽上限。
+		outOfOrder := s.queuedBytes + protocol.ByteCount(len(data)) - (s.gaps.Front().Value.Start - s.readPos)
+		if n > protocol.MaxStreamFrameSorterGapsBulk || outOfOrder < protocol.ByteCount(n)*protocol.MinStreamBytesPerGap {
+			return errors.New("too many gaps in received data")
+		}
 	}
 
 	s.queue[start] = frameSorterEntry{Data: data, DoneCb: doneCb}
+	s.queuedBytes += protocol.ByteCount(len(data))
 	return nil
 }
 
+// removeGap 先从索引删除再从链表删除：链表删除会把元素放回对象池。
+func (s *frameSorter) removeGap(gap *list.Element[byteInterval]) {
+	s.index.remove(gap)
+	s.gaps.Remove(gap)
+}
+
+// findStartGap 返回包含 offset 的空洞（true），或 offset 之后的第一个空洞（false）。
+// AERO fork：上游从头遍历链表；放宽空洞上限后改为二分查找。
 func (s *frameSorter) findStartGap(offset protocol.ByteCount) (*list.Element[byteInterval], bool) {
-	for gap := s.gaps.Front(); gap != nil; gap = gap.Next() {
-		if offset >= gap.Value.Start && offset <= gap.Value.End {
+	next := s.gaps.Front()
+	if gap := s.index.floor(offset); gap != nil {
+		if offset <= gap.Value.End {
 			return gap, true
 		}
-		if offset < gap.Value.Start {
-			return gap, false
-		}
+		next = gap.Next()
 	}
-	panic("no gap found")
+	if next == nil {
+		panic("no gap found")
+	}
+	return next, false
 }
 
 func (s *frameSorter) findEndGap(startGap *list.Element[byteInterval], offset protocol.ByteCount) (*list.Element[byteInterval], bool) {
@@ -210,6 +230,7 @@ func (s *frameSorter) deleteConsecutive(pos protocol.ByteCount) {
 		}
 		oldEntryLen := protocol.ByteCount(len(oldEntry.Data))
 		delete(s.queue, pos)
+		s.queuedBytes -= oldEntryLen
 		if oldEntry.DoneCb != nil {
 			oldEntry.DoneCb()
 		}
@@ -223,6 +244,7 @@ func (s *frameSorter) Pop() (protocol.ByteCount, []byte, func()) {
 		return s.readPos, nil, nil
 	}
 	delete(s.queue, s.readPos)
+	s.queuedBytes -= protocol.ByteCount(len(entry.Data))
 	offset := s.readPos
 	s.readPos += protocol.ByteCount(len(entry.Data))
 	if s.gaps.Front().Value.End <= s.readPos {

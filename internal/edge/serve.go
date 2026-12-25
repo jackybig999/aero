@@ -674,6 +674,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	srv.instanceLock = lock
 	srv.hostStateDir = hostStateDir
 	srv.dataDir = absDataDir
+	if key, kerr := loadStatelessResetKey(absDataDir); kerr != nil {
+		log.Printf("[EDGE] [WARN] %v；节点重启后客户端要等空闲超时才会重连", kerr)
+	} else {
+		srv.quicServer.resetKey = key
+	}
 	adminAccounts := OpenAdminAccountStore(absDataDir)
 	subStore.SetAdminAccountSource(adminAccounts)
 	if consoleSessions, serr := NewConsoleSessions(absDataDir, adminAccounts); serr != nil {

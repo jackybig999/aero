@@ -70,6 +70,7 @@ jobs:
           cd third_party/quic-go
           go vet ./...
           go test -race -shuffle=on ./internal/congestion/... ./internal/ackhandler/...
+          go test -count=1 -race -shuffle=on -run 'FrameSorter|AeroStatelessReset|TransportStatelessReset|^TestCryptoStream|ReceiveStream' .
 
       - name: Allow user namespaces for isolated network tests
         # Ubuntu 默认用 AppArmor 限制非特权用户命名空间；命名空间测试（宿主状态、TUN、端到端）需要它。只影响 CI 虚拟机。

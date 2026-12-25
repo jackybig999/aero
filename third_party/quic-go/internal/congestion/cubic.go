@@ -111,18 +111,12 @@ func (c *Cubic) betaLastMax() float32 {
 	return (float32(c.numConnections) - 1 + betaLastMax) / float32(c.numConnections)
 }
 
-// OnApplicationLimited is called on ack arrival when sender is unable to use
-// the available congestion window. Resets Cubic state during quiescence.
-func (c *Cubic) OnApplicationLimited() {
-	// When sender is not using the available congestion window, the window does
-	// not grow. But to be RTT-independent, Cubic assumes that the sender has been
-	// using the entire window during the time since the beginning of the current
-	// "epoch" (the end of the last loss recovery period). Since
-	// application-limited periods break this assumption, we reset the epoch when
-	// in such a period. This reset effectively freezes congestion window growth
-	// through application-limited periods and allows Cubic growth to continue
-	// when the entire window is being used.
-	c.epoch = 0
+// OnApplicationLimited 把一段应用受限（没有用满窗口、窗口因此没有更新）的时间从曲线时间里扣掉（RFC 9438 §4.2、§5.8）。
+// AERO fork：原实现是把 epoch 清零。发送节奏与确认合并使“差几个包没用满”很常见，清零后曲线时间永远接近 0，窗口几乎不再增长。
+func (c *Cubic) OnApplicationLimited(idle time.Duration) {
+	if !c.epoch.IsZero() {
+		c.epoch = c.epoch.Add(idle)
+	}
 }
 
 // CongestionWindowAfterPacketLoss computes a new congestion window to use after
@@ -190,7 +184,9 @@ func (c *Cubic) CongestionWindowAfterAck(
 		offset = -offset
 	}
 
-	deltaCongestionWindow := protocol.ByteCount(cubeCongestionWindowScale*offset*offset*offset) * maxDatagramSize >> cubeScale
+	// AERO fork：原来用整数连乘，epoch 超过约 25 秒就溢出（窗口反而变小）。用浮点计算并设上限。
+	delta := float64(cubeCongestionWindowScale) * float64(offset) * float64(offset) * float64(offset) * float64(maxDatagramSize) / (1 << cubeScale)
+	deltaCongestionWindow := protocol.ByteCount(min(delta, 1<<40))
 	var targetCongestionWindow protocol.ByteCount
 	if elapsedTime > int64(c.timeToOriginPoint) {
 		targetCongestionWindow = c.originPointCongestionWindow + deltaCongestionWindow

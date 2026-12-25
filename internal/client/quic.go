@@ -308,11 +308,11 @@ func (c *Client) ActualPort() int {
 	return c.actualPort
 }
 
-// 保活间隔范围：每条连接在 [min, max] 内随机取一个值，避免所有客户端都按固定 10 秒发心跳（时间序列上的规律特征）。
-// 上限必须明显小于常见 UDP NAT 超时（约 30 秒）与 MaxIdleTimeout（90 秒）。
+// 保活间隔范围：每条连接在 [min, max] 内随机取一个值，避免所有客户端按同一固定周期发心跳（时间序列上的规律特征）。
+// 上限要小于 10 秒：节点重启后，空闲客户端靠下一个心跳换回 stateless reset 才知道旧连接已失效。
 const (
-	keepAlivePeriodMin = 10 * time.Second
-	keepAlivePeriodMax = 15 * time.Second
+	keepAlivePeriodMin = 5 * time.Second
+	keepAlivePeriodMax = 9 * time.Second
 )
 
 // keepAlivePeriod 返回本次拨号使用的保活间隔，范围 [keepAlivePeriodMin, keepAlivePeriodMax)。

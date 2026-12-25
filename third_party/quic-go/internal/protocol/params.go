@@ -6,7 +6,8 @@ import "time"
 const InitialPacketSize = 1280
 
 // MaxCongestionWindowPackets is the maximum congestion window in packet.
-const MaxCongestionWindowPackets = 10000
+// AERO fork：上游为 10000（往返 200ms 时约 500Mbit/s 封顶），提高到 20000 以支持 1Gbit/s。
+const MaxCongestionWindowPackets = 20000
 
 // MaxUndecryptablePackets limits the number of undecryptable packets that are queued in the connection.
 const MaxUndecryptablePackets = 32
@@ -73,6 +74,14 @@ const MaxNonAckElicitingAcks = 19
 // MaxStreamFrameSorterGaps is the maximum number of gaps between received StreamFrames
 // prevents DoS attacks against the streamFrameSorter
 const MaxStreamFrameSorterGaps = 1000
+
+// AERO fork：高带宽时延积链路上一次突发丢包就能留下超过 1000 个空洞（100Mbit/s、往返 200ms 实测断连）。
+// 超过上面的值后，只要乱序缓存里平均每个空洞至少有 MinStreamBytesPerGap 字节（真实丢包时空洞之间是整包数据），
+// 就继续接收，直到 MaxStreamFrameSorterGapsBulk（32MB 窗口内隔包丢失也够用）。用极小帧制造空洞的仍在 1000 处拒绝。
+const (
+	MaxStreamFrameSorterGapsBulk = 20000
+	MinStreamBytesPerGap         = 512
+)
 
 // MinStreamFrameBufferSize is the minimum data length of a received STREAM frame
 // that we use the buffer for. This protects against a DoS where an attacker would send us
