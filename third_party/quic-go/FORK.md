@@ -13,7 +13,7 @@
 | 文件 | 性质 | 内容 |
 |---|---|---|
 | `congestion/congestion.go`、`monotime/monotime.go` | 新增 | 对外的拥塞控制接口（形状取自 `apernet/quic-go`，MIT；只留本仓库用到的方法）与单调时钟类型 |
-| `internal/ackhandler/external_cc.go` | 新增 | 把外部控制器适配成内部 `SendAlgorithm`；握手确认后才接管；确认与丢包按批上报；`OnPacketSent` 传发送前的在途量（不含本包） |
+| `internal/ackhandler/external_cc.go` | 新增 | 把外部控制器适配成内部 `SendAlgorithm`；握手确认后才接管；确认与丢包按批上报；`OnPacketSent` 传发送前的在途量（不含本包）；批量上报时附最小未了结包号（发送历史首包，历史为空时为下一个包号） |
 | `internal/ackhandler/sent_packet_handler.go` | 修改 | 记录工厂与数据报大小；握手确认、连接迁移时建外部控制器；收集丢包字节数 |
 | `connection.go`、`interface.go`、`config.go`、`config_test.go` | 修改 | `Config.NewCongestionController` 字段及传递 |
 | `connection.go`（两个发送循环）、`internal/ackhandler/external_cc.go` | 修改 | 打包拿到 `errNothingToPack` 时向外部控制器上报应用受限（时机取自 QUICHE `CheckIfApplicationLimited`） |

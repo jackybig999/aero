@@ -27,7 +27,7 @@ func (c idleCountingCC) GetCongestionWindow() congestion.ByteCount       { retur
 func (c idleCountingCC) OnApplicationLimited(congestion.ByteCount)       { c.idle.Add(1) }
 func (c idleCountingCC) OnPacketSent(monotime.Time, congestion.ByteCount, congestion.PacketNumber, congestion.ByteCount, bool) {
 }
-func (c idleCountingCC) OnCongestionEvent(congestion.ByteCount, monotime.Time, []congestion.AckedPacketInfo, []congestion.LostPacketInfo) {
+func (c idleCountingCC) OnCongestionEvent(congestion.ByteCount, monotime.Time, []congestion.AckedPacketInfo, []congestion.LostPacketInfo, congestion.PacketNumber) {
 }
 
 // Linux 上默认走 GSO 发送循环，关掉 GSO 走另一条。

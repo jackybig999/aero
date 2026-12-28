@@ -309,7 +309,7 @@ func (b *bbrSender) GetCongestionWindow() congestion.ByteCount {
 }
 
 // OnCongestionEvent 按批处理同一事件里的确认与丢包。
-func (b *bbrSender) OnCongestionEvent(priorInFlight congestion.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
+func (b *bbrSender) OnCongestionEvent(priorInFlight congestion.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo, leastUnacked congestion.PacketNumber) {
 	totalBytesAckedBefore := b.sampler.TotalBytesAcked()
 	totalBytesLostBefore := b.sampler.TotalBytesLost()
 
@@ -389,18 +389,7 @@ func (b *bbrSender) OnCongestionEvent(priorInFlight congestion.ByteCount, eventT
 	b.calculateCongestionWindow(bytesAcked)
 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
 
-	// Cleanup internal state.
-	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
-	// The "least unacked" should actually be FirstOutstanding, but since we are not passing
-	// that through OnCongestionEvent, we will only do an estimate using acked/lost packets
-	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
-	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
-	var leastUnacked congestion.PacketNumber
-	if len(ackedPackets) != 0 {
-		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
-	} else {
-		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
-	}
+	// 清掉不会再被确认或判丢的包的发送状态；乱序迟到的包在此之前必须留着。
 	b.sampler.RemoveObsoletePackets(leastUnacked)
 
 	if isRoundStart {

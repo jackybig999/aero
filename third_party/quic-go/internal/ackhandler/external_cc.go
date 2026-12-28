@@ -48,7 +48,12 @@ func (h *sentPacketHandler) flushExternalCC(priorInFlight protocol.ByteCount, no
 	if a == nil || (len(a.acked) == 0 && len(a.lost) == 0) {
 		return
 	}
-	a.cc.OnCongestionEvent(priorInFlight, now, a.acked, a.lost)
+	// 发送历史里第一个包就是最小未了结包；历史空了则是下一个要分配的包号。
+	leastUnacked := h.hist.FirstPacketNumber()
+	if leastUnacked == protocol.InvalidPacketNumber {
+		leastUnacked, _ = h.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
+	}
+	a.cc.OnCongestionEvent(priorInFlight, now, a.acked, a.lost, leastUnacked)
 	a.acked, a.lost = a.acked[:0], a.lost[:0]
 }
 

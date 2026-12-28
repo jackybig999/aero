@@ -66,7 +66,11 @@ func (l *testLink) run(d time.Duration, appRate int, onStep func()) {
 		if len(acked) > 0 {
 			prior := l.inflight
 			l.inflight -= congestion.ByteCount(len(acked)) * testMTU
-			l.b.OnCongestionEvent(prior, l.at(), acked, nil)
+			least := l.pn + 1
+			if len(l.out) > 0 {
+				least = l.out[0].pn
+			}
+			l.b.OnCongestionEvent(prior, l.at(), acked, nil, least)
 		}
 		if onStep != nil {
 			onStep()
@@ -166,7 +170,7 @@ func TestLossEntersAndLeavesRecovery(t *testing.T) {
 	prior := l.inflight
 	l.inflight -= testMTU
 	l.b.OnCongestionEvent(prior, l.at(), []congestion.AckedPacketInfo{{PacketNumber: l.out[0].pn, BytesAcked: testMTU}},
-		[]congestion.LostPacketInfo{{PacketNumber: lost.pn, BytesLost: testMTU}})
+		[]congestion.LostPacketInfo{{PacketNumber: lost.pn, BytesLost: testMTU}}, l.out[1].pn)
 	l.inflight -= testMTU
 	l.out = l.out[1:]
 	if l.b.recoveryState != bbrRecoveryStateConservation {
@@ -178,6 +182,21 @@ func TestLossEntersAndLeavesRecovery(t *testing.T) {
 	l.run(2*time.Second, 0, nil)
 	if l.b.recoveryState != bbrRecoveryStateNotInRecovery {
 		t.Fatalf("一轮无丢包后仍在恢复：%d", l.b.recoveryState)
+	}
+}
+
+// 乱序：后发的包先确认时，先发未确认的包的发送状态要留到它被确认。
+func TestReorderedAckIsStillSampled(t *testing.T) {
+	l := newTestLink()
+	l.run(5*time.Second, 0, nil)
+	first, late := l.out[0].pn, l.out[10].pn
+	before := l.b.sampler.TotalBytesAcked()
+	prior := l.inflight
+	l.b.OnCongestionEvent(prior, l.at(), []congestion.AckedPacketInfo{{PacketNumber: late, BytesAcked: testMTU}}, nil, first)
+	l.b.OnCongestionEvent(prior-testMTU, l.at().Add(time.Millisecond),
+		[]congestion.AckedPacketInfo{{PacketNumber: first, BytesAcked: testMTU}}, nil, l.out[1].pn)
+	if got := l.b.sampler.TotalBytesAcked() - before; got != 2*testMTU {
+		t.Fatalf("两个包应都计入确认，实际 %d 字节", got)
 	}
 }
 

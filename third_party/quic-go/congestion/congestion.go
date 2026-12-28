@@ -45,7 +45,8 @@ type CongestionControl interface {
 	OnPacketSent(sentTime monotime.Time, bytesInFlight ByteCount, packetNumber PacketNumber, bytes ByteCount, isRetransmittable bool)
 	CanSend(bytesInFlight ByteCount) bool
 	// OnCongestionEvent 按批上报同一事件里的确认与丢包；priorInFlight 是处理前的在途字节数。
-	OnCongestionEvent(priorInFlight ByteCount, eventTime monotime.Time, ackedPackets []AckedPacketInfo, lostPackets []LostPacketInfo)
+	// leastUnacked 是本事件处理后仍可能被上报确认或丢包的最小包号，更小的包不会再出现。
+	OnCongestionEvent(priorInFlight ByteCount, eventTime monotime.Time, ackedPackets []AckedPacketInfo, lostPackets []LostPacketInfo, leastUnacked PacketNumber)
 	// OnApplicationLimited 表示拥塞窗口和 pacing 都放行、但连接此刻没有可发的数据（含被流控挡住）。
 	// quic-go 几乎没有发送缓冲，应用两次写入之间的微秒空当也会调用，是否算数由控制器决定。
 	OnApplicationLimited(bytesInFlight ByteCount)

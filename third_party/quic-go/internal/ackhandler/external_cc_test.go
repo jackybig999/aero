@@ -17,8 +17,9 @@ import (
 )
 
 type ccBatch struct {
-	prior       protocol.ByteCount
-	acked, lost []protocol.PacketNumber
+	prior        protocol.ByteCount
+	acked, lost  []protocol.PacketNumber
+	leastUnacked protocol.PacketNumber
 }
 
 type recordingCC struct {
@@ -41,8 +42,8 @@ func (c *recordingCC) OnPacketSent(_ monotime.Time, inFlight protocol.ByteCount,
 	c.sent = append(c.sent, pn)
 	c.inFlight = append(c.inFlight, inFlight)
 }
-func (c *recordingCC) OnCongestionEvent(prior protocol.ByteCount, _ monotime.Time, acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo) {
-	b := ccBatch{prior: prior}
+func (c *recordingCC) OnCongestionEvent(prior protocol.ByteCount, _ monotime.Time, acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo, leastUnacked protocol.PacketNumber) {
+	b := ccBatch{prior: prior, leastUnacked: leastUnacked}
 	for _, p := range acked {
 		b.acked = append(b.acked, p.PacketNumber)
 	}
@@ -105,6 +106,8 @@ func TestExternalCongestionControlAdapter(t *testing.T) {
 	require.Equal(t, []protocol.PacketNumber{pns[4]}, cc.batches[0].acked)
 	require.Contains(t, cc.batches[0].lost, pns[0])
 	require.NotContains(t, cc.batches[0].lost, probe)
+	// pns[2] 还没确认也没判丢，是最小未了结包
+	require.Equal(t, pns[2], cc.batches[0].leastUnacked)
 
 	// 丢包定时器单独触发：只有丢失
 	require.NoError(t, sph.OnLossDetectionTimeout(now.Add(time.Second)))
@@ -112,6 +115,7 @@ func TestExternalCongestionControlAdapter(t *testing.T) {
 	require.Empty(t, cc.batches[1].acked)
 	require.Contains(t, cc.batches[1].lost, pns[3])
 	require.ElementsMatch(t, pns[:4], append(cc.batches[0].lost, cc.batches[1].lost...))
+	require.Equal(t, ackOnly, cc.batches[1].leastUnacked)
 
 	// 连接迁移后换新的控制器，旧的不再收到事件
 	sph.MigratedPath(now.Add(time.Second), 1200, true)
@@ -122,4 +126,7 @@ func TestExternalCongestionControlAdapter(t *testing.T) {
 	require.Len(t, cc.batches, 2)
 	require.Equal(t, []protocol.PacketNumber{pn}, controllers[1].sent)
 	require.Len(t, controllers[1].batches, 1)
+	// 发送历史清空时给下一个要分配的包号
+	next, _ := sph.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
+	require.Equal(t, next, controllers[1].batches[0].leastUnacked)
 }
