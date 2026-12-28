@@ -256,7 +256,7 @@ func report(steady int, lat []time.Duration, series []int) {
 		}
 		return int(lat[int(q*float64(len(lat)-1))].Milliseconds())
 	}
-	fmt.Printf("avg=%d p50=%d p95=%d n=%d series=%v\n", int(float64(steady)/1024/(*dur-10*time.Second).Seconds()), p(0.5), p(0.95), len(lat), series)
+	fmt.Printf("avg=%d p50=%d p95=%d p99=%d n=%d series=%v\n", int(float64(steady)/1024/(*dur-10*time.Second).Seconds()), p(0.5), p(0.95), p(0.99), len(lat), series)
 }
 
 func closeConn(c *quic.Conn) {
@@ -264,7 +264,7 @@ func closeConn(c *quic.Conn) {
 	time.Sleep(time.Second)
 }
 
-// receiveDatagrams 的 p50/p95 是小包的单程时延（两端同一台机器，时钟一致），不是请求往返。
+// receiveDatagrams 的 p50/p95/p99 是小包的单程时延（两端同一台机器，时钟一致），不是请求往返。
 func receiveDatagrams(c *quic.Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), *dur)
 	defer cancel()
