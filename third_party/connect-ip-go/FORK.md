@@ -4,6 +4,7 @@
 - 上游模块校验（主模块 go.sum 原值）：`h1:IqOax/kYAfdmwu5/7DBvVOt6JV0jz6fgmk98jdmHbuA=`
 - 引入方式：主模块 `go.mod` 里 `replace github.com/quic-go/connect-ip-go => ./third_party/connect-ip-go`
 - 原因与设计：ADR-0017（双传输 CONNECT-IP）。上游只能经 QUIC DATAGRAM 发送 IP 包，并把类型 0x00 的 capsule 丢弃；本项目需要 RFC 9297 §3.5 的 DATAGRAM capsule 承载（流上的可靠传输）。
+- 现状（2026-12-28）：客户端只用数据报模式；capsule 模式只剩节点在用，为 ≤1.5.5 旧客户端保留（ADR-0028 决定 1）。
 - 授权：本目录保持上游的 MIT 许可，不改为 AGPL（ADR-0018、`LICENSING.md`）。新增的两个文件在头部写明了来源与许可。
 
 ## 相对上游的全部改动

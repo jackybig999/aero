@@ -7,7 +7,7 @@
 - 裁剪：去掉了上游的 `integrationtests/`、`interop/`、`assets/`、`example/`、`docs/`。
 
 ## 为什么要 fork
-上游只有内置发送方（默认 NewReno），没有对外的替换接口；长距离丢包链路需要接 BBR（`third_party/bbr`）。另有两处上游缺陷影响真机。
+上游只有内置发送方（默认 NewReno），没有对外的替换接口；长距离丢包链路需要接 BBR（`third_party/bbr`，ADR-0037）。另有两处上游缺陷影响真机。
 
 ## 相对上游的全部改动
 | 文件 | 性质 | 内容 |

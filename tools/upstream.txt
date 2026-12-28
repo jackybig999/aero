@@ -1,7 +1,7 @@
 # 关键部件清单（L0 §1.8），由 tools/check-upstream.sh 读取。
 #   go                              Go 工具链（当前版本取 go.mod 的 toolchain 行）
 #   mod <模块路径>                  Go 模块（当前版本取 go.mod；replace 到 third_party 的取所基于的上游版本）
-#   web <名> <发布页> <正则> <文件> 非 Go 模块：发布页与文件里用同一个正则取版本号
+#   web <名> <发布页> <正则> <文件> 非 Go 模块与标准草案：发布页与文件里用同一个正则取版本号
 #   defer <名> <已评估到的版本> <到期日 YYYY-MM-DD> <原因>
 #                                  暂缓升级；出现更高版本重新起算 7 天，到期后检查失败。
 #                                  只用于普通新版；高危漏洞逾期按 L0 §18.2 走 WAIVERS.md。
@@ -15,7 +15,4 @@ mod golang.org/x/sys
 mod modernc.org/sqlite
 mod golang.zx2c4.com/wireguard/windows
 web wintun https://www.wintun.net/ wintun-[0-9]+\.[0-9]+(\.[0-9]+)? .github/workflows/ci.yml
-
-defer github.com/quic-go/quic-go v0.67.0 2027-01-31 阶段1：换官方库并接 BBR，需先试编译
-defer github.com/quic-go/masque-go v0.7.0 2027-01-31 阶段1：随 quic-go 一起升
-defer github.com/quic-go/connect-ip-go v0.9.0 2027-01-31 阶段1：随 quic-go 一起升
+web bbr-draft https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/ draft-ietf-ccwg-bbr-[0-9]+ third_party/bbr/FORK.md

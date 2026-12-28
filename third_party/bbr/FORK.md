@@ -1,6 +1,8 @@
 # AERO 的 BBR 拥塞控制模块
 
-两端（client、edge）共用的发送方，经 `third_party/quic-go` 的拥塞控制接口接入。是 BBRv1 模型，**不符合** IETF 草案 BBRv3。属于主模块，没有自己的 `go.mod`。
+两端（client、edge）共用的发送方，经 `third_party/quic-go` 的拥塞控制接口接入。是 BBRv1 模型，**不符合** IETF 草案 BBRv3。属于主模块，没有自己的 `go.mod`。没有运行时开关、不响应 ECN-CE（ADR-0037）。
+
+跟踪的草案版本：draft-ietf-ccwg-bbr-07（`tools/upstream.txt` 从本文件取版本号；出新版时 `tools/check-upstream.sh` 失败，看过改动后更新这里）。
 
 ## 来源与许可
 - 来自 Hysteria `github.com/apernet/hysteria/core/v2` **v2.14.1** 的 `internal/congestion/bbr` 与 `internal/congestion/common/pacer.go`（MIT，版权 Toby；见 `LICENSE.md`）。

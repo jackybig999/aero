@@ -693,7 +693,7 @@ func socksHandshake(c net.Conn, cmd byte, target string) (net.Addr, error) {
 
 // applyNetem 在 dev 上按 AERO_E2E_NETEM（如 "delay 95ms 5ms loss 0.5%"）注入延迟与丢包，用来复现长距离、有丢包的链路；
 // AERO_E2E_TBF（如 "rate 20mbit burst 32kb limit 150kb"）在其后加一个带宽瓶颈（令牌桶，limit 是缓冲区大小），
-// 用来验证拥塞控制在真拥塞时仍会退让。两个都未设置时什么也不做。两端各设一次，所以在两个方向各生效一次。
+// 用来看发送方在瓶颈处过冲多少（瓶颈队列的丢包统计）。两个都未设置时什么也不做。两端各设一次，所以在两个方向各生效一次。
 func applyNetem(t *testing.T, dev string) {
 	t.Helper()
 	netem := strings.Fields(os.Getenv("AERO_E2E_NETEM"))
