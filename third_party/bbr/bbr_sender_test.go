@@ -99,19 +99,61 @@ func TestStartupConvergesToProbeBw(t *testing.T) {
 
 func TestProbeRttAfterMinRttExpires(t *testing.T) {
 	l := newTestLink()
-	var entered, left bool
+	var entries int
+	var stayed time.Duration
+	var inProbe, left, drained bool
 	l.run(25*time.Second, 0, func() {
 		if l.b.mode == bbrModeProbeRtt {
-			entered = true
-			if w := l.b.GetCongestionWindow(); w != minCongestionWindowPackets*testMTU {
+			if !inProbe {
+				inProbe, drained = true, false
+				entries++
+			}
+			stayed += time.Millisecond
+			w := l.b.GetCongestionWindow()
+			if w < linkBDP*4/10 || w > linkBDP*6/10 {
 				t.Fatalf("PROBE_RTT 中 cwnd %d", w)
 			}
-		} else if entered && l.b.mode == bbrModeProbeBw {
-			left = true
+			drained = drained || l.inflight <= w+testMTU
+		} else if inProbe {
+			inProbe = false
+			left = l.b.mode == bbrModeProbeBw
+			if !drained {
+				t.Fatal("在途量没降到窗口就离开了 PROBE_RTT")
+			}
 		}
 	})
-	if !entered || !left {
-		t.Fatalf("entered=%v left=%v", entered, left)
+	if entries == 0 || !left {
+		t.Fatalf("entries=%d left=%v", entries, left)
+	}
+	// 每次：排空、200ms、至少一个往返
+	if limit := time.Duration(entries) * (probeRttTime + 4*testRTT); stayed > limit {
+		t.Fatalf("PROBE_RTT 共停留 %v（%d 次），上限 %v", stayed, entries, limit)
+	}
+}
+
+// PROBE_RTT 窗口取“过期前 min_rtt”与当前值算出的半个 BDP 中较小者，下限 4 个包，恢复期窗口仍生效。
+func TestProbeRttCongestionWindow(t *testing.T) {
+	l := newTestLink()
+	l.run(5*time.Second, 0, nil)
+	b := l.b
+	before := b.halfBdp()
+	b.maybeUpdateMinRtt(b.minRttTimestamp.Add(minRttExpiry+time.Second), 3*testRTT)
+	b.mode = bbrModeProbeRtt
+	if w := b.GetCongestionWindow(); w != before {
+		t.Fatalf("过期样本抬高 min_rtt 后 cwnd %d，应按旧值 %d", w, before)
+	}
+	b.minRtt = testRTT / 2
+	if w := b.GetCongestionWindow(); w != b.halfBdp() || w >= before {
+		t.Fatalf("min_rtt 变小后 cwnd %d，半个 BDP %d，旧值 %d", w, b.halfBdp(), before)
+	}
+	b.recoveryState, b.recoveryWindow = bbrRecoveryStateConservation, b.minCongestionWindow+testMTU
+	if w := b.GetCongestionWindow(); w != b.recoveryWindow {
+		t.Fatalf("恢复期 cwnd %d，恢复窗口 %d", w, b.recoveryWindow)
+	}
+	b.recoveryState = bbrRecoveryStateNotInRecovery
+	b.minRtt = time.Millisecond
+	if w := b.GetCongestionWindow(); w != b.minCongestionWindow {
+		t.Fatalf("小 BDP 时 cwnd %d，下限 %d", w, b.minCongestionWindow)
 	}
 }
 

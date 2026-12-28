@@ -166,6 +166,9 @@ type bbrSender struct {
 	exitProbeRttAt monotime.Time
 	// Indicates whether a round-trip has passed since PROBE_RTT became active.
 	probeRttRoundPassed bool
+	// min_rtt 过期时按旧值算出的半个 BDP，PROBE_RTT 期间窗口不超过它：
+	// 覆盖它的过期样本多半含排队，按新值算会排不空队列。
+	probeRttSavedCwnd congestion.ByteCount
 
 	// Indicates whether the most recent bandwidth sample was marked as
 	// app-limited.
@@ -297,15 +300,14 @@ func (b *bbrSender) SetMaxDatagramSize(s congestion.ByteCount) {
 
 // GetCongestionWindow implements the SendAlgorithm interface.
 func (b *bbrSender) GetCongestionWindow() congestion.ByteCount {
-	if b.mode == bbrModeProbeRtt {
-		return b.probeRttCongestionWindow()
-	}
-
+	cwnd := b.congestionWindow
 	if b.recoveryState != bbrRecoveryStateNotInRecovery {
-		return min(b.congestionWindow, b.recoveryWindow)
+		cwnd = min(cwnd, b.recoveryWindow)
 	}
-
-	return b.congestionWindow
+	if b.mode == bbrModeProbeRtt {
+		cwnd = min(cwnd, b.probeRttCongestionWindow())
+	}
+	return cwnd
 }
 
 // OnCongestionEvent 按批处理同一事件里的确认与丢包。
@@ -454,14 +456,21 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
 	return max(congestionWindow, b.minCongestionWindow)
 }
 
-// The target congestion window during PROBE_RTT.
+// PROBE_RTT 的窗口：半个 BDP，下限 4 个包（draft-ietf-ccwg-bbr-07 §5.6.4.5 ProbeRTTCwnd）。
 func (b *bbrSender) probeRttCongestionWindow() congestion.ByteCount {
-	return b.minCongestionWindow
+	return max(min(b.halfBdp(), b.probeRttSavedCwnd), b.minCongestionWindow)
+}
+
+func (b *bbrSender) halfBdp() congestion.ByteCount {
+	return bdpFromRttAndBandwidth(b.getMinRtt(), b.bandwidthEstimate()) / 2
 }
 
 func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Duration) bool {
 	// Do not expire min_rtt if none was ever available.
 	minRttExpired := b.minRtt != 0 && now.After(b.minRttTimestamp.Add(minRttExpiry))
+	if minRttExpired {
+		b.probeRttSavedCwnd = b.halfBdp()
+	}
 	if minRttExpired || sampleMinRtt < b.minRtt || b.minRtt == 0 {
 		b.minRtt = sampleMinRtt
 		b.minRttTimestamp = now
@@ -595,9 +604,8 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 
 		if b.exitProbeRttAt.IsZero() {
 			// If the window has reached the appropriate size, schedule exiting
-			// PROBE_RTT.  The CWND during PROBE_RTT is kMinimumCongestionWindow, but
-			// we allow an extra packet since QUIC checks CWND before sending a
-			// packet.
+			// PROBE_RTT.  We allow an extra packet since QUIC checks CWND before
+			// sending a packet.
 			if b.bytesInFlight < b.probeRttCongestionWindow()+congestion.MaxPacketBufferSize {
 				b.exitProbeRttAt = now.Add(probeRttTime)
 				b.probeRttRoundPassed = false
