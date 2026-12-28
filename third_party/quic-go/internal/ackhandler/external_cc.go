@@ -48,7 +48,12 @@ func (h *sentPacketHandler) flushExternalCC(priorInFlight protocol.ByteCount, no
 func (a *externalCC) TimeUntilSend() monotime.Time           { return a.cc.TimeUntilSend() }
 func (a *externalCC) HasPacingBudget(now monotime.Time) bool { return a.cc.HasPacingBudget(now) }
 func (a *externalCC) OnPacketSent(t monotime.Time, pn protocol.PacketNumber, n protocol.ByteCount, retransmittable bool) {
-	a.cc.OnPacketSent(t, a.h.bytesInFlight, pn, n, retransmittable)
+	// 控制器要的是发送前的在途量：调用方已把 ack-eliciting 包计入，这里减掉本包。
+	inFlight := a.h.bytesInFlight
+	if retransmittable {
+		inFlight -= n
+	}
+	a.cc.OnPacketSent(t, inFlight, pn, n, retransmittable)
 }
 func (a *externalCC) CanSend(inFlight protocol.ByteCount) bool { return a.cc.CanSend(inFlight) }
 func (a *externalCC) GetCongestionWindow() protocol.ByteCount  { return a.cc.GetCongestionWindow() }

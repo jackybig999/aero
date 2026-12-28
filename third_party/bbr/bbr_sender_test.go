@@ -53,8 +53,8 @@ func (l *testLink) run(d time.Duration, appRate int, onStep func()) {
 		for l.b.CanSend(l.inflight) && l.b.HasPacingBudget(l.at()) && (appRate == 0 || credit >= float64(testMTU)) {
 			credit -= float64(testMTU)
 			l.pn++
-			l.inflight += testMTU
 			l.b.OnPacketSent(l.at(), l.inflight, l.pn, testMTU, true)
+			l.inflight += testMTU
 			l.linkFree = max(l.linkFree, l.now) + time.Duration(testMTU)*time.Second/linkRate
 			l.out = append(l.out, testPacket{l.pn, l.linkFree + testRTT})
 		}
@@ -109,6 +109,26 @@ func TestProbeRttAfterMinRttExpires(t *testing.T) {
 	if !entered || !left {
 		t.Fatalf("entered=%v left=%v", entered, left)
 	}
+}
+
+// 空闲超过 min_rtt 有效期后恢复发送：首包在途量为 0，应重置采样起点且不进 PROBE_RTT。
+func TestResumeAfterIdleSkipsProbeRtt(t *testing.T) {
+	l := newTestLink()
+	l.run(5*time.Second, 0, nil)
+	l.run(12*time.Second, 1, nil) // 应用只给 1 字节/秒：排空后静默
+	if l.inflight != 0 {
+		t.Fatalf("空闲后仍有在途 %d", l.inflight)
+	}
+	resumedAt := l.at()
+	l.run(time.Millisecond, 0, nil)
+	if !l.b.exitingQuiescence || l.b.sampler.lastAckedPacketSentTime != resumedAt {
+		t.Fatalf("exitingQuiescence=%v A0=%v 恢复时刻=%v", l.b.exitingQuiescence, l.b.sampler.lastAckedPacketSentTime, resumedAt)
+	}
+	l.run(time.Second, 0, func() {
+		if l.b.mode == bbrModeProbeRtt {
+			t.Fatalf("恢复发送后进了 PROBE_RTT")
+		}
+	})
 }
 
 func TestAppLimitedSamplesKeepEstimate(t *testing.T) {

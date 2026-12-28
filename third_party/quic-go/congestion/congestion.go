@@ -41,6 +41,7 @@ type CongestionControl interface {
 	SetRTTStatsProvider(provider RTTStatsProvider)
 	TimeUntilSend() monotime.Time
 	HasPacingBudget(now monotime.Time) bool
+	// OnPacketSent 的 bytesInFlight 是发送前的在途字节数，不含本包。
 	OnPacketSent(sentTime monotime.Time, bytesInFlight ByteCount, packetNumber PacketNumber, bytes ByteCount, isRetransmittable bool)
 	CanSend(bytesInFlight ByteCount) bool
 	// OnCongestionEvent 按批上报同一事件里的确认与丢包；priorInFlight 是处理前的在途字节数。

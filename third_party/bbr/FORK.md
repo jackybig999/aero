@@ -21,6 +21,9 @@
 
 以上清理不改行为：2026-12-25 用模拟链路把清理前后两版对跑（600 组随机参数、175 万次拥塞事件，固定起始相位），状态逐次一致（对跑脚本是一次性的，未入库）。
 
+## 与 QUICHE 的已知出入（沿用 Hysteria）
+`OnPacketSent` 只按 `bytesInFlight == 0` 置 `exitingQuiescence`，QUICHE 还要求采样器处于应用受限（2026-12-28 对照 google/quiche 源码）。后果是个别情况少进一次 PROBE_RTT；要对齐须单独一步并回测。
+
 ## 删除条件（L0 §1.8）
 官方 quic-go 自带可用的 BBR 时，整个目录删除。
 
