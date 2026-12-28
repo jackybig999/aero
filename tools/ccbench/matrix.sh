@@ -12,6 +12,10 @@ G-5m-loss5|5%|rate 5mbit burst 16kb limit 150kb|||none|no|60
 H-20m-jit10|0%|$D|10ms||none|no|60
 I-burst-recover|0%|$D|||none|burst|90
 J-applimited-then-bulk|0%|rate 20mbit burst 32kb limit 150kb||-apprate 200 -probe=false|none|no|60
+J2-finewrite-then-bulk|0%|rate 20mbit burst 32kb limit 150kb||-apprate 1000 -chunk 600 -probe=false|none|no|60
+B2-deep-stall|1%|$D||-stall 3ms|none|no|60
+E2-shallow-stall|0%|$SH||-stall 3ms|none|no|60
+Q2-100m-stall|1%|$M||-stall 3ms|none|no|60
 K-vs-tcp-clean|0%|$D|||tcp|no|90
 L-vs-tcp-loss1|1%|$D|||tcp|no|90
 M-vs-reno-quic|0%|$D|||reno|no|90

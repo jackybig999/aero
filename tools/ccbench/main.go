@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -30,6 +31,8 @@ var (
 	addr    = flag.String("addr", "10.0.1.2:4433", "")
 	dur     = flag.Duration("d", 60*time.Second, "")
 	appRate = flag.Int("apprate", 0, "前 30 秒的应用发送速率 KB/s")
+	chunk   = flag.Int("chunk", 8<<10, "-apprate 阶段每次写入的字节数；小于默认值时忙等，写入间隔可短于 1ms")
+	stall   = flag.Duration("stall", 0, "大下载阶段每 100ms 停写这么久（应用供数断续）")
 	probe   = flag.Bool("probe", true, "大下载进行时每秒发一个 50KB 小请求")
 	flood   = flag.Bool("bulk", true, "dgram：除小包外是否灌大流量")
 )
@@ -57,19 +60,28 @@ func cert() tls.Certificate {
 func bulk(w io.Writer) {
 	buf := make([]byte, 32<<10)
 	start := time.Now()
+	nextStall := start
 	sent := 0
 	for {
 		if *appRate > 0 && time.Since(start) < 30*time.Second {
 			if float64(sent) > float64(*appRate)*1024*time.Since(start).Seconds() {
-				time.Sleep(20 * time.Millisecond)
+				if *chunk < 8<<10 {
+					runtime.Gosched()
+				} else {
+					time.Sleep(20 * time.Millisecond)
+				}
 				continue
 			}
-			n, err := w.Write(buf[:8<<10])
+			n, err := w.Write(buf[:*chunk])
 			sent += n
 			if err != nil {
 				return
 			}
 			continue
+		}
+		if *stall > 0 && !time.Now().Before(nextStall) {
+			time.Sleep(*stall)
+			nextStall = time.Now().Add(100 * time.Millisecond)
 		}
 		if _, err := w.Write(buf); err != nil {
 			return
