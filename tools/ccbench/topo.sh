@@ -16,6 +16,7 @@ ns() { nsenter -t $1 -n "${@:2}"; }
 ns $S ip link set lo up; ns $S ip addr add 10.0.1.2/24 dev s0; ns $S ip link set s0 gso_max_size 1500 gso_max_segs 1; ns $S ip link set s0 up; ns $S ip route add default via 10.0.1.1
 ns $C ip link set lo up; ns $C ip addr add 10.0.2.2/24 dev c0; ns $C ip link set c0 gso_max_size 1500 gso_max_segs 1; ns $C ip link set c0 up; ns $C ip route add default via 10.0.2.1
 JITX=""; [ -n "$JIT" ] && JITX="$JIT rate 1000mbit"   # 带 rate 时 netem 保序，抖动不造成乱序
+case "$JIT" in "~"*) JITX=${JIT#?} ;; esac              # ~前缀：不带 rate，下行抖动会造成乱序
 DOWN="delay 100ms $JITX loss $LOSS limit 100000"
 ns $S tc qdisc add dev s0 root netem $DOWN || exit 1
 ns $C tc qdisc add dev c0 root netem delay 100ms loss $LOSS limit 100000 || exit 1

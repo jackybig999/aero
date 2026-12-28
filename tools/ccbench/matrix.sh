@@ -1,4 +1,4 @@
-# 由 run.sh 调用（工作目录是输出目录）。深/浅缓冲、丢包、抖动、突发、与 TCP/Reno/另一条同版本连接抢带宽、UDP 数据报。
+# 由 run.sh 调用（工作目录是输出目录）。深/浅缓冲、丢包、抖动、乱序、突发、与 TCP/Reno/另一条同版本连接抢带宽、UDP 数据报。
 # 场景: 名字|两向丢包|瓶颈|抖动|客户端与服务端附加参数|对手|事件|时长秒
 D="rate 20mbit burst 32kb limit 500kb"; SH="rate 20mbit burst 16kb limit 32kb"; M="rate 100mbit burst 128kb limit 2500kb"
 cat > scen.txt <<S
@@ -24,6 +24,9 @@ O-periodic-burst-loss1|1%|$D|||none|periodic|120
 P-rtt-spike-loss5|5%|$D|||none|spike|90
 Q-100m-burst-loss1|1%|$M|||none|burst|90
 R-100m-jit10|0%|$M|10ms||none|no|60
+H2-20m-reorder|0%|$D|~5ms||none|no|60
+C2-reorder-loss5|5%|$D|~5ms||none|no|60
+R2-100m-reorder-loss1|1%|$M|~2ms||none|no|60
 S-vs-tcp-burst|0%|$D|||tcp|burst|120
 T-dgram-deep-loss5|5%|$D||-proto dgram|none|no|60
 U-dgram-shallow-loss1|1%|$SH||-proto dgram|none|no|60
