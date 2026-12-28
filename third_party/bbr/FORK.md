@@ -17,9 +17,10 @@
 | `bbr_sender.go`、`bandwidth_sampler.go` | 只保留标准档位：删 conservative/aggressive 档及只有它们打开的分支（超冲检测、drain-to-target、ACK 聚合的 STARTUP 处理、overestimate avoidance 与 A0 候选点）、无读者的字段与访问器、`HYSTERIA_BBR_DEBUG` 打印 |
 | 同上与辅助文件 | 删无调用方的函数、`clock.go`（时间都由事件带入）；接口方法收到实际用到的几个，`OnCongestionEventEx` 改名 `OnCongestionEvent`；构造函数 `New` 签名即 `congestion.Factory` |
 | `bbr_sender.go` | PROBE_BW 起始相位改用 `math/rand/v2` |
+| `bbr_sender.go` | 应用受限另外接收连接上报（`OnApplicationLimited`：没有可发数据），与原有“确认事件时在途量低于一个 BDP”的判断并存、界限相同。界限不能放宽到拥塞窗口（QUICHE 的做法）：quic-go 几乎没有发送缓冲，大下载会停在 STARTUP、丢包 22%~34%。原判断不能删：删掉后高带宽丢包场景速率低约 3%~6% |
 | `bbr_sender_test.go` | 新增：标准库写法的单元测试（上游原测试依赖 testify，未带入） |
 
-以上清理不改行为：2026-12-25 用模拟链路把清理前后两版对跑（600 组随机参数、175 万次拥塞事件，固定起始相位），状态逐次一致（对跑脚本是一次性的，未入库）。
+除“应用受限另外接收连接上报”外，以上清理不改行为：2026-12-25 用模拟链路把清理前后两版对跑（600 组随机参数、175 万次拥塞事件，固定起始相位），状态逐次一致（对跑脚本是一次性的，未入库）。
 
 ## 与 QUICHE 的已知出入（沿用 Hysteria）
 `OnPacketSent` 只按 `bytesInFlight == 0` 置 `exitingQuiescence`，QUICHE 还要求采样器处于应用受限（2026-12-28 对照 google/quiche 源码）。后果是个别情况少进一次 PROBE_RTT；要对齐须单独一步并回测。

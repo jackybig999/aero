@@ -16,6 +16,8 @@
 | `internal/ackhandler/external_cc.go` | 新增 | 把外部控制器适配成内部 `SendAlgorithm`；握手确认后才接管；确认与丢包按批上报；`OnPacketSent` 传发送前的在途量（不含本包） |
 | `internal/ackhandler/sent_packet_handler.go` | 修改 | 记录工厂与数据报大小；握手确认、连接迁移时建外部控制器；收集丢包字节数 |
 | `connection.go`、`interface.go`、`config.go`、`config_test.go` | 修改 | `Config.NewCongestionController` 字段及传递 |
+| `connection.go`（两个发送循环）、`internal/ackhandler/external_cc.go` | 修改 | 打包拿到 `errNothingToPack` 时向外部控制器上报应用受限（时机取自 QUICHE `CheckIfApplicationLimited`） |
+| `app_limited_aero_test.go` | 新增 | 上一项在有、无 GSO 两条发送路径上的测试 |
 | `send_queue.go`、`internal/udp/transient_*.go` | 修改/新增 | 系统发送缓冲暂时用尽（`ENOBUFS`、`WSAENOBUFS`）只丢这一个包，不拆连接 |
 | `connection.go` | 修改 | 握手初期直接写套接字的路径同样放过瞬时发送错误 |
 | `send_queue_transient*_test.go`、`initial_write_aero_test.go` | 新增 | 上两项的回归测试 |
@@ -38,7 +40,7 @@ fork 目录有自己的 `go.mod`，主模块的 `go test ./...` 不包含它：
 cd third_party/quic-go
 go vet ./...
 go test -race -shuffle=on ./internal/congestion/... ./internal/ackhandler/...
-go test -count=1 -race -shuffle=on -run 'SendQueue|AeroStatelessReset|TransportStatelessReset|^TestConfig' .
+go test -count=1 -race -shuffle=on -run 'SendQueue|AeroAppLimited|AeroStatelessReset|TransportStatelessReset|^TestConfig' .
 ```
 
 ## 升级上游时

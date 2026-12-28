@@ -565,6 +565,13 @@ func (b *bbrSender) checkIfFullBandwidthReached(lastPacketSendState *sendTimeSta
 	}
 }
 
+// OnApplicationLimited 由连接在没有可发数据时调用，与确认事件里的判断共用 maybeAppLimited 的界限：
+// 在途量达到一个 BDP 就忽略（QUICHE 用拥塞窗口），否则大下载在应用两次写入之间的空当
+// 会让它一直算应用受限、停在 STARTUP。
+func (b *bbrSender) OnApplicationLimited(bytesInFlight congestion.ByteCount) {
+	b.maybeAppLimited(bytesInFlight)
+}
+
 func (b *bbrSender) maybeAppLimited(bytesInFlight congestion.ByteCount) {
 	if bytesInFlight < b.getTargetCongestionWindow(1) {
 		b.sampler.OnAppLimited()

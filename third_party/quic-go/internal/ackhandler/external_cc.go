@@ -26,6 +26,13 @@ func SetControllerFactory(h SentPacketHandler, f congestion.Factory) {
 	}
 }
 
+// OnApplicationLimited 由连接在发送循环里没有东西可打包时调用（此时窗口和 pacing 都放行）；内置发送方不需要。
+func OnApplicationLimited(h SentPacketHandler) {
+	if s, ok := h.(*sentPacketHandler); ok && s.external != nil {
+		s.external.cc.OnApplicationLimited(s.bytesInFlight)
+	}
+}
+
 func (h *sentPacketHandler) useExternalCC() {
 	if h.ccFactory == nil {
 		return

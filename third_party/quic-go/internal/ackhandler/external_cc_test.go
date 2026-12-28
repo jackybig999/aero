@@ -25,6 +25,7 @@ type recordingCC struct {
 	sent     []protocol.PacketNumber
 	inFlight []protocol.ByteCount // 每次 OnPacketSent 收到的在途量
 	batches  []ccBatch
+	idle     []protocol.ByteCount // 每次 OnApplicationLimited 收到的在途量
 }
 
 func (c *recordingCC) SetRTTStatsProvider(congestion.RTTStatsProvider) {}
@@ -33,6 +34,9 @@ func (c *recordingCC) HasPacingBudget(monotime.Time) bool              { return 
 func (c *recordingCC) CanSend(protocol.ByteCount) bool                 { return true }
 func (c *recordingCC) SetMaxDatagramSize(protocol.ByteCount)           {}
 func (c *recordingCC) GetCongestionWindow() protocol.ByteCount         { return 1 << 20 }
+func (c *recordingCC) OnApplicationLimited(n protocol.ByteCount) {
+	c.idle = append(c.idle, n)
+}
 func (c *recordingCC) OnPacketSent(_ monotime.Time, inFlight protocol.ByteCount, pn protocol.PacketNumber, _ protocol.ByteCount, _ bool) {
 	c.sent = append(c.sent, pn)
 	c.inFlight = append(c.inFlight, inFlight)
@@ -72,6 +76,7 @@ func TestExternalCongestionControlAdapter(t *testing.T) {
 
 	// 握手确认前不接管
 	send(now, protocol.EncryptionHandshake, false)
+	OnApplicationLimited(sph)
 	require.Empty(t, controllers)
 	sph.DropPackets(protocol.EncryptionHandshake, now)
 	require.Len(t, controllers, 1)
@@ -92,6 +97,8 @@ func TestExternalCongestionControlAdapter(t *testing.T) {
 	ackOnly := sph.PopPacketNumber(protocol.PacketNumberSpaceAppData)
 	sph.SentPacket(now, ackOnly, 0, nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 50, false, false)
 	require.Equal(t, protocol.ByteCount(7200), cc.inFlight[len(cc.inFlight)-1])
+	OnApplicationLimited(sph)
+	require.Equal(t, []protocol.ByteCount{7200}, cc.idle)
 	ack(now.Add(100*time.Millisecond), pns[4])
 	require.Len(t, cc.batches, 1)
 	require.Equal(t, protocol.ByteCount(6*1200), cc.batches[0].prior)

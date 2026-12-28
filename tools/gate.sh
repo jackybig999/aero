@@ -40,7 +40,7 @@ rm -f tmp/gate-fork-connectip.log tmp/gate-fork-quic.log # 防止 vet 先失败�
 (cd third_party/connect-ip-go && go vet ./... && go test -count=1 -race -shuffle=on ./... > "$root/tmp/gate-fork-connectip.log" 2>&1) \
   || { echo "third_party/connect-ip-go: vet/test FAILED (tmp/gate-fork-connectip.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-fork-connectip.log | head -20 || true; tail -20 tmp/gate-fork-connectip.log; exit 1; }
 (cd third_party/quic-go && go vet ./... && go test -count=1 -race -shuffle=on ./internal/congestion/... ./internal/ackhandler/... > "$root/tmp/gate-fork-quic.log" 2>&1 \
-  && go test -count=1 -race -shuffle=on -run 'SendQueue|AeroStatelessReset|TransportStatelessReset|^TestConfig' . >> "$root/tmp/gate-fork-quic.log" 2>&1) \
+  && go test -count=1 -race -shuffle=on -run 'SendQueue|AeroAppLimited|AeroStatelessReset|TransportStatelessReset|^TestConfig' . >> "$root/tmp/gate-fork-quic.log" 2>&1) \
   || { echo "third_party/quic-go: vet/test FAILED (tmp/gate-fork-quic.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-fork-quic.log | head -20 || true; tail -20 tmp/gate-fork-quic.log; exit 1; }
 
 for t in linux/amd64 windows/amd64 darwin/arm64 android/arm64; do

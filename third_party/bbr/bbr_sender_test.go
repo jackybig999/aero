@@ -142,6 +142,22 @@ func TestAppLimitedSamplesKeepEstimate(t *testing.T) {
 	}
 }
 
+// 连接上报应用受限：在途量不足一个 BDP 才算。
+func TestApplicationLimitedReport(t *testing.T) {
+	l := newTestLink()
+	l.run(5*time.Second, 0, nil)
+	b := l.b
+	b.sampler.isAppLimited = false
+	b.OnApplicationLimited(b.getTargetCongestionWindow(1))
+	if b.sampler.isAppLimited {
+		t.Fatal("在途量达到 BDP 时应忽略")
+	}
+	b.OnApplicationLimited(testMTU * 2)
+	if !b.sampler.isAppLimited || b.sampler.endOfAppLimitedPhase != l.pn {
+		t.Fatalf("isAppLimited=%v end=%d 最后发送=%d", b.sampler.isAppLimited, b.sampler.endOfAppLimitedPhase, l.pn)
+	}
+}
+
 func TestLossEntersAndLeavesRecovery(t *testing.T) {
 	l := newTestLink()
 	l.run(5*time.Second, 0, nil)
