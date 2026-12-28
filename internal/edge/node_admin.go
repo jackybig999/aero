@@ -29,13 +29,13 @@ type NodeSettings struct {
 	Listen                 string `json:"listen"`         // 主监听（如 :443）
 	Role                   string `json:"role"`           // single | ingress | egress
 	Profile                string `json:"profile"`
-	CongestionControl      string `json:"congestion_control"` // 已弃用：恒为 bbr；C13 必填字段，下个主版本删除
+	CongestionControl      string `json:"congestion_control"` // 已弃用：恒为 bbr；C13 必填字段，弃用满 90 日后随主版本删除
 	BWTotalMbps            int    `json:"bw_total_mbps"`      // 0 = 不做自适应公平限速
 	MaxConn                int    `json:"max_conn"`           // 全局并发隧道上限（生效值）
 	MaxConnUser            int    `json:"max_conn_user"`      // 0 = 档位默认
 	RateIP                 int    `json:"rate_ip"`            // 每 IP 每秒新连接数；0 = 档位默认
 	ConnectIP              bool   `json:"connect_ip"`
-	ConnectIPRSessions     int    `json:"connect_ip_r_sessions"` // 已弃用：恒为 1；C13 必填字段，下个主版本删除
+	ConnectIPRSessions     int    `json:"connect_ip_r_sessions"` // 已弃用：恒为 1；C13 必填字段，弃用满 90 日后随主版本删除
 	ECHEnabled             bool   `json:"ech_enabled"`
 	AuthSignedToken        bool   `json:"auth_signed_token"`
 	RemoteAdminV1          bool   `json:"remote_admin_v1"`

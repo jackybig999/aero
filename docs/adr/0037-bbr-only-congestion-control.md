@@ -13,7 +13,7 @@ ADR-0019 决定先做 lossy（方案 B），再用 BBR（方案 A）取代。换
    - 发送速率按带宽与最小 RTT 的估计决定。丢包并非完全忽略：探到满带宽后，丢包会进入恢复期，用恢复窗口限制在途量；STARTUP 阶段丢包过多会提前结束探测。
    - 相对来源代码的改动清单见 `third_party/bbr/FORK.md`。
 2. **没有运行时回退开关，只能退版本**。`congestion_control` 配置项、`AERO_CONGESTION_CONTROL`、`aero cc`、菜单项与 `check` 的对应项都已删除；旧配置里的字段忽略、不报错。
-   C13 的 `NodeSettings.congestion_control` 是必填响应字段，删除属于破坏性变更（L0 §4.6），所以保留、恒为 `bbr`、标记 deprecated，下个主版本删除。
+   C13 的 `NodeSettings.congestion_control` 是必填响应字段，删除属于破坏性变更（L0 §4.6），所以保留、恒为 `bbr`、标记 deprecated，弃用满 90 日后随主版本删除（ADR-0038）。
 3. **不响应 ECN-CE**。外部控制器接管后，对端回报的 CE 计数不会让发送方降速，所以同时停止给发出的包打 ECT 标记（RFC 9002 §7.1），让链路用丢包表达拥塞。只改发送方向，接收侧照常回报。
    以后要打开 ECT，须先让控制器响应 CE。
 

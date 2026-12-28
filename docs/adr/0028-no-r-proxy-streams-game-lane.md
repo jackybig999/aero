@@ -51,5 +51,5 @@
 - 节点删除 `ai` 类别、DATAGRAM capsule 传输、`ai` 地址池、`Aero-Class-Index`、配置项 `connect_ip_r_sessions` 与 `check` 的容量估算；旧配置里的该字段忽略、不报错。订阅不再下发 `transports`、`r_sessions`。
 - `third_party/connect-ip-go` 整个删除，改用官方 v0.9.0（满足原 `FORK.md` 的删除条件）。
 - 保留：C13 `NodeSettings.connect_ip_r_sessions` 是必填响应字段，恒为 1、标记 deprecated；订阅 schema 保留两个弃用字段；token 与用户数据里的类别值 `ai` 仍是合法数据，但不授权任何会话。
-- 后果：≤1.5.5 客户端只要开 TUN 就可能请求 `ai` 会话并得到 400。这是数据面的破坏性变更（L0 §4.6），发版版本号在发版时定。
+- 后果：≤1.5.5 客户端只要开 TUN 就可能请求 `ai` 会话并得到 400。这是数据面的破坏性变更（L0 §4.6），随 4.0.0 发布（ADR-0038）。
 
