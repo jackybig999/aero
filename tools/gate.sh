@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 提交前门禁（可在任意 git worktree 里运行）：任一步失败即非零退出，全部通过输出 GATE PASS。
-# 与 CI（.github/workflows/ci.yml）对齐：gofmt、组件隔离、版本一致、依赖许可证、两个 fork 的 vet 与测试、
+# 与 CI（.github/workflows/ci.yml）对齐：gofmt、组件隔离、版本一致、依赖许可证、quic-go fork 的 vet 与测试、
 # 四平台 vet、全量 go test -race、核心包覆盖率。注意：根目录由 git 决定（不再写死路径），所以在 worktree 里跑的是 worktree 的代码。
 # 离线：默认 GOPROXY=off；新依赖需先由调度联网预拉（见 tmp/team-protocol.md）。
 set -euo pipefail
@@ -34,11 +34,9 @@ bash -n tools/probe-check.sh || { echo "bash -n tools/probe-check.sh FAILED"; ex
 bash tools/test-probe-check.sh > tmp/gate-probe-check.log 2>&1 || { tail -20 tmp/gate-probe-check.log; echo "test-probe-check.sh FAILED"; exit 1; }
 grep "跳过" tmp/gate-probe-check.log && echo "[gate] 注意：巡检脚本自测被跳过（缺 openssl 或 python3）"
 
-# 两个 fork 有独立的 go.mod，主模块的 ./... 不包含它们（CI 同款）
+# quic-go fork 有独立的 go.mod，主模块的 ./... 不包含它（CI 同款）
 # 测试输出写进日志，失败时打印失败行与末尾，不再被 >/dev/null 吞掉原因。
-rm -f tmp/gate-fork-connectip.log tmp/gate-fork-quic.log # 防止 vet 先失败时读到上一次的旧日志
-(cd third_party/connect-ip-go && go vet ./... && go test -count=1 -race -shuffle=on ./... > "$root/tmp/gate-fork-connectip.log" 2>&1) \
-  || { echo "third_party/connect-ip-go: vet/test FAILED (tmp/gate-fork-connectip.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-fork-connectip.log | head -20 || true; tail -20 tmp/gate-fork-connectip.log; exit 1; }
+rm -f tmp/gate-fork-quic.log # 防止 vet 先失败时读到上一次的旧日志
 (cd third_party/quic-go && go vet ./... && go test -count=1 -race -shuffle=on ./internal/congestion/... ./internal/ackhandler/... > "$root/tmp/gate-fork-quic.log" 2>&1 \
   && go test -count=1 -race -shuffle=on -run 'SendQueue|AeroAppLimited|AeroStatelessReset|TransportStatelessReset|^TestConfig' . >> "$root/tmp/gate-fork-quic.log" 2>&1) \
   || { echo "third_party/quic-go: vet/test FAILED (tmp/gate-fork-quic.log)"; grep -E '^(--- FAIL|FAIL|panic)' tmp/gate-fork-quic.log | head -20 || true; tail -20 tmp/gate-fork-quic.log; exit 1; }

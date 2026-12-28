@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -107,7 +106,7 @@ func TestConnectTCPCloseWithBlockedReadAndWrite(t *testing.T) {
 
 // 节点只分配地址、没下发路由时 DialIP 不交出连接（connect-ip 会丢掉路由之前发出的包）。
 func TestDialIPRequiresRouteAdvertisement(t *testing.T) {
-	cs := &classServer{noRoutes: true, transportFor: func(string) (string, connectip.DataMode) { return "datagram", connectip.DataModeDatagram }}
+	cs := &classServer{noRoutes: true, transport: "datagram"}
 	sess := startClassServer(t, cs)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

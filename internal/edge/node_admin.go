@@ -35,7 +35,7 @@ type NodeSettings struct {
 	MaxConnUser            int    `json:"max_conn_user"`      // 0 = 档位默认
 	RateIP                 int    `json:"rate_ip"`            // 每 IP 每秒新连接数；0 = 档位默认
 	ConnectIP              bool   `json:"connect_ip"`
-	ConnectIPRSessions     int    `json:"connect_ip_r_sessions"` // 生效值
+	ConnectIPRSessions     int    `json:"connect_ip_r_sessions"` // 已弃用：恒为 1；C13 必填字段，下个主版本删除
 	ECHEnabled             bool   `json:"ech_enabled"`
 	AuthSignedToken        bool   `json:"auth_signed_token"`
 	RemoteAdminV1          bool   `json:"remote_admin_v1"`
@@ -58,7 +58,7 @@ func (s *Server) nodeSettings() NodeSettings {
 		Role: cfg.Role, Profile: cfg.Profile, CongestionControl: "bbr",
 		BWTotalMbps: cfg.BWTotalMbps, MaxConn: DefaultMaxGlobal, MaxConnUser: cfg.MaxConnUser, RateIP: cfg.RateIP,
 		ConnectIP:              cfg.ConnectIP == nil || *cfg.ConnectIP,
-		ConnectIPRSessions:     defaultRSessions,
+		ConnectIPRSessions:     1,
 		ECHEnabled:             cfg.ECHEnabled,
 		AuthSignedToken:        cfg.AuthSignedToken,
 		RemoteAdminV1:          cfg.RemoteAdminV1 == nil || *cfg.RemoteAdminV1,
@@ -70,9 +70,6 @@ func (s *Server) nodeSettings() NodeSettings {
 	}
 	if cfg.MaxConn > 0 {
 		ns.MaxConn = cfg.MaxConn
-	}
-	if s.quicServer != nil {
-		ns.ConnectIPRSessions = s.quicServer.connectIPRSessions()
 	}
 	if u, err := url.Parse(cfg.FeedURL); err == nil && cfg.FeedURL != "" {
 		ns.FeedHost = u.Host

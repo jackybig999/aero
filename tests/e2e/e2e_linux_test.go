@@ -272,12 +272,9 @@ func runRoot(t *testing.T) {
 		t.Fatalf("client role timed out\n%s", readFile(dir, "role-client.log"))
 	}
 	t.Logf("client role:\n%s", readFile(dir, "role-client.log"))
-	// ADR-0028：客户端不再请求 ai（R）会话。证据在 edge 一侧：edge 日志里有 default 会话建立（TUN 模式确实连上了），
-	// 且没有任何 class=ai 的会话（包括 edge 重启后的重连）。
-	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "[CONNECT-IP] session up class=default") {
-		t.Errorf("edge 日志里没有 default 会话建立记录，无法证明 TUN 数据面：\n%s", readFile(dir, "edge.log"))
-	} else if strings.Contains(string(el), "class=ai") {
-		t.Errorf("取消 R 之后客户端不应请求 ai 会话，edge 日志里却有 class=ai：\n%s", readFile(dir, "edge.log"))
+	// TUN 数据面的证据在 edge 一侧：日志里有 CONNECT-IP 会话建立（TUN 模式确实连上了）。
+	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "[CONNECT-IP] session up addr=") {
+		t.Errorf("edge 日志里没有 CONNECT-IP 会话建立记录，无法证明 TUN 数据面：\n%s", readFile(dir, "edge.log"))
 	}
 	// ADR-0030：节点在订阅里声明 tcp_proxy 含 connect-tcp，客户端的 TCP（含 TUN 内终结的连接）必须真的用了 CONNECT-TCP。
 	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "CONNECT-TCP（draft-ietf-httpbis-connect-tcp）已被客户端使用") {
@@ -943,7 +940,7 @@ func envSkip(t *testing.T, format string, a ...any) {
 	t.Skipf(format, a...)
 }
 
-// clientEnv 是客户端进程的环境；设置了 rSessionsE2EEnv 时让客户端也愿意开 N 条 ai 会话。
+// clientEnv 是客户端进程的环境。
 func clientEnv(dir string) []string {
 	env := append(os.Environ(), "SSL_CERT_FILE="+os.Getenv("AERO_E2E_CA"), "AERO_DATA_DIR="+filepath.Join(dir, "client-data"), "HOME="+dir)
 	return env

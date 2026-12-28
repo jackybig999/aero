@@ -302,14 +302,13 @@ func (s *Session) DialUDP(ctx context.Context, target string) (net.Conn, error) 
 	return newMasqueNetConn(mconn, target), nil
 }
 
-// 传输方式（ADR-0017、ADR-0028、api/dataplane.md §4.1）：客户端只建立 default 会话（QUIC DATAGRAM），
-// 不再建立 ai 会话。节点仍可能认识 Aero-Class: ai（兼容 ≤1.5.5 的旧客户端），但新客户端不请求它。
+// 传输方式（ADR-0017、ADR-0028、api/dataplane.md §4.1）：IP 包只经 QUIC DATAGRAM 承载，客户端不带 Aero-Class。
 const headerTransport = "Aero-Transport"
 
 // ErrTransportMismatch 表示节点返回的 Aero-Transport 不是 datagram。按设计不降级、不按其他方式使用。
 var ErrTransportMismatch = errors.New("CLIENT_TRANSPORT_MISMATCH")
 
-// DialIP establishes a CONNECT-IP tunnel session using connect-ip-go（数据报模式）。
+// DialIP establishes a CONNECT-IP tunnel session using connect-ip-go.
 func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, error) {
 	if s.closed.Load() {
 		return nil, nil, net.ErrClosed
@@ -325,7 +324,7 @@ func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, 
 	s.setAuthHeaders(ipReq.Header())
 
 	ipConn, resp, err := dialWithCtx(ctx, func() (*connectip.Conn, *http.Response, error) {
-		return s.connectIPConn.DialWithMode(ipReq, connectip.DataModeDatagram)
+		return s.connectIPConn.Dial(ipReq)
 	}, func(c *connectip.Conn) { _ = c.Close() })
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusOK { // 库在非 2xx 时返回响应与错误：保留拒绝原因

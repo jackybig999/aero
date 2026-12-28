@@ -42,5 +42,14 @@
   - 底层写入返回的 ICMP 回包（Packet Too Big）在下一次写入时才带回，TCP 停下等 ACK 时要等到下一次重传才拿到，每降一次 MTU 多花约一个重传超时；能收敛，必要时改成回调直接写回 TUN。
   - 按包分级会让同一条 UDP 流里的小包越过大包；已用“流里出现过大包就整条流按低优先级”缓解（登记 10 秒、最多 1024 条）；步骤 2 的游戏名单按流定级时一并解决。
   - D 会话与 Session 共用 QUIC 连接，关底层不一定能唤醒卡住的写入，所以 Close 对发送协程有 1 秒的等待上限。
-- 兼容：旧客户端仍可连新服务端；新客户端连旧服务端不受影响（不再请求 `ai`）。
+- 兼容：旧客户端仍可连新服务端（这一半已由修订 1 作废）；新客户端连旧服务端不受影响（不再请求 `ai`）。
 - 不做：不在 TUN 内终结 TCP（ADR-0012、ADR-0026），不降级到 TCP/TLS/h2（ADR-0017 决定 8、PROJECT_RULES.md:74）。
+
+## 修订 1（2026-12-28，用户决定：不需要再兼容 ≤1.5.5 客户端）
+决定 1 里“服务端继续接受 `Aero-Class: ai` 与订阅里的 `r_sessions`/`transports`”作废：
+
+- 节点删除 `ai` 类别、DATAGRAM capsule 传输、`ai` 地址池、`Aero-Class-Index`、配置项 `connect_ip_r_sessions` 与 `check` 的容量估算；旧配置里的该字段忽略、不报错。订阅不再下发 `transports`、`r_sessions`。
+- `third_party/connect-ip-go` 整个删除，改用官方 v0.9.0（满足原 `FORK.md` 的删除条件）。
+- 保留：C13 `NodeSettings.connect_ip_r_sessions` 是必填响应字段，恒为 1、标记 deprecated；订阅 schema 保留两个弃用字段；token 与用户数据里的类别值 `ai` 仍是合法数据，但不授权任何会话。
+- 后果：≤1.5.5 客户端只要开 TUN 就可能请求 `ai` 会话并得到 400。这是数据面的破坏性变更（L0 §4.6），发版版本号在发版时定。
+

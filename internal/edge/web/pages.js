@@ -261,7 +261,6 @@
         ].join('');
         $('setFeat').innerHTML = [
           r('IP 隧道（CONNECT-IP）', yn(n.connect_ip)),
-          r('AI 可靠会话数', n.connect_ip_r_sessions),
           r('ECH（加密 ClientHello）', yn(n.ech_enabled)),
           r('签名 token（中台签发）', yn(n.auth_signed_token)),
           r('管理密钥入口（中台/脚本）', yn(n.remote_admin_v1), '关闭后只有控制台能管理'),

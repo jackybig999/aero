@@ -57,13 +57,6 @@ jobs:
           bash tools/check-ui-colors.sh
           bash tools/check-ui-vars.sh
 
-      - name: Forked Library Tests (third_party/connect-ip-go, ADR-0017)
-        # fork 目录有独立的 go.mod，主模块的 ./... 不包含它
-        run: |
-          cd third_party/connect-ip-go
-          go vet ./...
-          go test -race -shuffle=on ./...
-
       - name: Forked Library Tests (third_party/quic-go)
         # fork 目录有独立的 go.mod；上游全量测试体积大，只跑被改动的部分与全量 vet
         run: |

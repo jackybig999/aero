@@ -8,17 +8,12 @@
       "ip": "198.51.100.7",
       "name": "us-1",
       "protocol": "connect-ip",
-      "r_sessions": 1,
       "sni": "us.example.net",
       "tcp_proxy": [
         "connect",
         "connect-tcp"
       ],
-      "token": "tok_alice",
-      "transports": [
-        "datagram",
-        "capsule"
-      ]
+      "token": "tok_alice"
     }
   ],
   "userId": "alice",

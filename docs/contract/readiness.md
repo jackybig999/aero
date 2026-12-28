@@ -3,7 +3,7 @@
 | 契约点 | 契约状态 | 后端状态 | 一致性校验（§4.3） | 对应 flag | flag 状态 | 备注 |
 |---|---|---|---|---|---|---|
 | C1 CONNECT-IP `class=default` | draft（api/dataplane.md） | 已实现：认证、地址分配、目的地址策略、拒绝原因（Proxy-Status）；客户端按拒绝类型处理重连（换 token、Retry-After、节点不可用） | tests/e2e：真实 TCP/UDP/CONNECT-IP（CI 必跑） | `class_default` | OFF | 场景参数待定（§9）；多跳第 1 步已实现，入口转发生产默认拒绝（实验开关 experimental_ingress）（§8：入口转发 TCP/UDP/DoH，入口禁用 CONNECT-IP），CONNECT-IP 中继不做（2026-12-10 用户决定：每台 VPS 独立服务，不做多跳；已有的入口转发保持实验开关、生产默认拒绝，不计划启用）；503 换节点已实现（10 分钟冷却）；出站 TCP 25 三条路径一致拦截；CONNECT-IP 每连接 1 个、每 token 不超过设备数、全局上限；token 吊销与配额待 C4（§9） |
-| C1 `class=ai` | draft | 未开始 | 未执行 | `class_ai` | OFF | 依赖 C9 |
+| C1 `class=ai` | 已取消（ADR-0028 修订 1，2026-12-28） | 已删除 | — | `class_ai` | OFF | — |
 | C1 `class=game` | draft | 未开始 | 未执行 | `class_game` | OFF | |
 | C1 `class=browser` | draft | 未开始 | 未执行 | `class_browser` | OFF | 依赖 C9、C10 |
 | C2 DoH | draft（api/dataplane.md §6） | 已重写为原样转发：全记录类型、NXDOMAIN 保留、截断改 TCP、上游失败 SERVFAIL、无 IPv6 出口时 AAAA 空应答、每 token 50 次/秒 | doh_test 以本地假上游验证；e2e 待加 | `doh` | OFF | 旧实现只解析 A 且只返回一个地址，其他类型与上游失败一律返回“无记录” |
