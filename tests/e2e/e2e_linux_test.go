@@ -400,6 +400,8 @@ func TestRole(t *testing.T) {
 		roleChainOrigin(t)
 	case "chainclient":
 		roleChainClient(t)
+	case "soakclient":
+		roleSoakClient(t)
 	default:
 		t.Skip("only runs as a helper role")
 	}
