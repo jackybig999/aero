@@ -394,6 +394,12 @@ func TestRole(t *testing.T) {
 		roleClient(t)
 	case "midclient":
 		roleMidClient(t)
+	case "chaininet":
+		roleChainInet(t)
+	case "chainorigin":
+		roleChainOrigin(t)
+	case "chainclient":
+		roleChainClient(t)
 	default:
 		t.Skip("only runs as a helper role")
 	}
@@ -828,7 +834,7 @@ func makeCertsWithOuter(t *testing.T, dir string) (caPEM []byte, certFile, keyFi
 	t.Helper()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	caTpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "AERO e2e CA"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTpl, caTpl, &caKey.PublicKey, caKey)
 	if err != nil {
@@ -837,7 +843,7 @@ func makeCertsWithOuter(t *testing.T, dir string) (caPEM []byte, certFile, keyFi
 	ca, _ := x509.ParseCertificate(caDER)
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: nodeDomain}, DNSNames: []string{nodeDomain},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, ca, &key.PublicKey, caKey)
 	if err != nil {
@@ -851,7 +857,7 @@ func makeCertsWithOuter(t *testing.T, dir string) (caPEM []byte, certFile, keyFi
 
 	okey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	otpl := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: echOuter}, DNSNames: []string{echOuter},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	oder, err := x509.CreateCertificate(rand.Reader, otpl, ca, &okey.PublicKey, caKey)
 	if err != nil {
