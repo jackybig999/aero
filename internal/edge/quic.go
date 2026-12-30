@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aero-protocol/aero/third_party/bbr"
 	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/masque-go"
 	"github.com/quic-go/quic-go"
@@ -538,7 +539,6 @@ type QUICServer struct {
 	tokenVerifier     *TokenVerifier             // 非 nil 即启用 C3 签名 token（auth_signed_token）
 	connectIPDisabled bool                       // connect_ip=false：CONNECT-IP 返回 503，不使用 TUN
 	resetKey          *quic.StatelessResetKey    // 跨重启不变的 stateless reset 密钥（见 stateless_reset.go）
-	rSessions         int                        // ai 类每个连接允许的 capsule 会话数（ADR-0023）；0 取 defaultRSessions
 	usageMeter        atomic.Pointer[UsageMeter] // C6 计量；nil 表示不计量
 	rates             *rateTracker               // 每 uid 实时速率与最近在线（与计量开关无关）
 	rateSamplerOnce   sync.Once
@@ -555,7 +555,6 @@ type QUICServer struct {
 	hopDials          atomic.Int64 // 入口向出口新建 QUIC 连接的次数（测试断言复用用）
 	connTracker       *ConnTracker
 	ipPool            *IPPool
-	aiPool            *IPPool // ai 类别会话的地址池（10.88.128.0/17）；nil 表示不提供该类别
 	ipv6Pool          *IPv6Pool
 	globalRouter      *GlobalTunnelRouter
 	globalReaderMu    sync.Mutex
@@ -775,10 +774,12 @@ func (s *QUICServer) dialUDP(network string, laddr, raddr *net.UDPAddr) (*net.UD
 }
 
 type quicStreamConn struct {
-	stream *http3.RequestStream
-	qConn  *quic.Conn
-	shared bool      // qConn 是入口到出口的共享连接：Close 只结束这一个流，不关连接
-	lease  *hopLease // 共享连接的租约，Close 时归还
+	stream    *http3.RequestStream
+	qConn     *quic.Conn
+	shared    bool       // qConn 是入口到出口的共享连接：Close 只结束这一个流，不关连接
+	lease     *hopLease  // 共享连接的租约，Close 时归还
+	wmu       sync.Mutex // http3 流的 Close 不能与 Write 并发
+	closeOnce sync.Once  // 中继会从两处 Close；重复调用不能被当成“有 Write 在途”
 }
 
 func (c *quicStreamConn) Read(b []byte) (int, error) {
@@ -786,6 +787,8 @@ func (c *quicStreamConn) Read(b []byte) (int, error) {
 }
 
 func (c *quicStreamConn) Write(b []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	return c.stream.Write(b)
 }
 
@@ -796,7 +799,16 @@ func (c *quicStreamConn) Close() error {
 			// 共享连接上不会再有人读这个流：取消读方向，避免对端继续发送占着流量窗口。
 			c.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 		}
-		err1 = c.stream.Close()
+		c.closeOnce.Do(func() {
+			if c.wmu.TryLock() {
+				defer c.wmu.Unlock()
+				err1 = c.stream.Close()
+			} else {
+				// 有 Write 在途（可能阻塞在流控上）：只能重置发送方向。此时 Close 会在写了一半的 DATA 帧后面发 FIN。
+				// 只出现在放弃连接时（取消、出错、空闲超时）；出口未确认的上传数据随之丢弃。
+				c.stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+			}
+		})
 	}
 	if c.lease != nil {
 		c.lease.release()
@@ -950,9 +962,7 @@ func (s *QUICServer) dialHopConn(nextHopAddr string) (*hopPooledConn, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	hopCfg := DefaultQUICConfig()
-	hopCfg.CongestionControl = s.hopCongestionControl()
-	qConn, err := quic.DialAddr(ctx, nextHopAddr, tlsConf, hopCfg)
+	qConn, err := quic.DialAddr(ctx, nextHopAddr, tlsConf, DefaultQUICConfig())
 	if err != nil {
 		// 故意用 %v 而不是 %w，原因见 dialNextHopUDP。
 		return nil, fmt.Errorf("dial next hop %s over quic: %v", nextHopAddr, err)
@@ -976,7 +986,8 @@ func (s *QUICServer) dialNextHopUDP(nextHopAddr, target, hopCred string) (net.Co
 	}
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer dialCancel()
-	qConn, err := quic.DialAddr(dialCtx, nextHopAddr, tlsConf, &quic.Config{EnableDatagrams: true, CongestionControl: s.hopCongestionControl()})
+	hopCfg := &quic.Config{EnableDatagrams: true, NewCongestionController: bbr.New}
+	qConn, err := quic.DialAddr(dialCtx, nextHopAddr, tlsConf, hopCfg)
 	if err != nil {
 		// 故意用 %v 而不是 %w：下一跳地址解析失败若被 rejectDial 识别成 DNS 错误，会返回
 		// destination_ip_unroutable，与契约“出口失败一律 502 connection_refused”不符（api/dataplane.md §8）。
@@ -1040,14 +1051,11 @@ func (c *nextHopUDPRelayConn) SetWriteDeadline(t time.Time) error { return nil }
 // deliberately disables IPv6 allocation until a routed public prefix is proven.
 func NewQUICServerWithIPv6Prefix(v *Validator, cl *ConnLimiter, bl *BandwidthLimiter, dg *DialGuard, rl *RateLimiter, ipv6CIDR string) *QUICServer {
 	ipPool, _ := NewIPPool(edgeDefaultPoolCIDR)
-	aiPool, _ := NewIPPool(edgeAIPoolCIDR)
 	var ipv6Pool *IPv6Pool
 	if strings.TrimSpace(ipv6CIDR) != "" {
 		ipv6Pool, _ = newRoutedIPv6Pool(ipv6CIDR)
 	}
-	qs := newQUICServer(v, cl, bl, dg, rl, ipPool, ipv6Pool)
-	qs.aiPool = aiPool
-	return qs
+	return newQUICServer(v, cl, bl, dg, rl, ipPool, ipv6Pool)
 }
 
 func newRoutedIPv6Pool(cidrStr string) (*IPv6Pool, error) {
@@ -1250,39 +1258,6 @@ func (s *QUICServer) releaseUDPSlot(token string) {
 // 4. QUIC Listener & Connection Loop
 // ==========================================
 
-// CongestionControlEnv 与客户端同名：设置后优先于配置文件（测试与临时回退用）。
-const CongestionControlEnv = "AERO_CONGESTION_CONTROL"
-
-// DefaultCongestionControl 是服务端（下行，由节点发送）的默认值：lossy（ADR-0019 方案 B）。
-// 依据：本机 netem 矩阵（往返 190ms、20 Mbit/s 瓶颈）无丢包时与 cubic 持平，0.1% 丢包 cubic 约 4 Mbit/s、lossy 约 18 Mbit/s，1% 丢包 cubic 下载超时、lossy 约 18 Mbit/s。
-// 节点用 `aero config set congestion_control cubic` 回退到上游行为；已显式设置 congestion_control 的节点不受默认值影响。
-const DefaultCongestionControl = "lossy"
-
-// ValidCongestionControl 判断 congestion_control 的取值是否合法。
-func ValidCongestionControl(v string) bool { return v == "lossy" || v == "cubic" }
-
-// ResolveCongestionControl 决定下行使用的拥塞控制：环境变量 > 配置 > 默认（DefaultCongestionControl）；无效的值回落到默认。
-// 背景见 ADR-0019：上游基于丢包的拥塞控制在长距离随机丢包链路上吞吐只有 1~5 Mbit/s；lossy 对随机丢包不敏感。
-func ResolveCongestionControl(cfgValue string) string {
-	if v := os.Getenv(CongestionControlEnv); ValidCongestionControl(v) {
-		return v
-	}
-	if ValidCongestionControl(cfgValue) {
-		return cfgValue
-	}
-	return DefaultCongestionControl
-}
-
-// hopCongestionControl 是入口节点向出口节点拨号时使用的拥塞控制：与本节点监听侧用同一个设置（ADR-0019）。
-// 入口到出口很可能就是跨境的那一段，上行数据由入口发送，不能只改监听侧。
-func (s *QUICServer) hopCongestionControl() string {
-	var v string
-	if s != nil && s.cfg != nil {
-		v = s.cfg.CongestionControl
-	}
-	return ResolveCongestionControl(v)
-}
-
 // DefaultQUICConfig returns the hardened QUIC configuration for AERO edge nodes
 func DefaultQUICConfig() *quic.Config {
 	return &quic.Config{
@@ -1296,6 +1271,7 @@ func DefaultQUICConfig() *quic.Config {
 		InitialConnectionReceiveWindow: 64 * 1024 * 1024,  // 64 MB
 		MaxConnectionReceiveWindow:     128 * 1024 * 1024, // 128 MB connection window (Rule L6)
 		KeepAlivePeriod:                10 * time.Second,  // 10s KeepAlive (beats domestic NAT timeout)
+		NewCongestionController:        bbr.New,           // 旧配置里的 congestion_control 字段会被忽略
 	}
 }
 
@@ -1306,12 +1282,6 @@ func StartQUIC(addr string, tlsConfig *tls.Config, server *QUICServer, ctx conte
 	}
 
 	quicCfg := DefaultQUICConfig()
-	var cfgCC string
-	if server != nil && server.cfg != nil {
-		cfgCC = server.cfg.CongestionControl
-	}
-	quicCfg.CongestionControl = ResolveCongestionControl(cfgCC)
-	log.Printf("[EDGE] QUIC congestion control: %s", quicCfg.CongestionControl)
 
 	// 根据部署 Profile 动态收紧接收窗口，防范 512MB VPS 内存撑爆 (SEC-02)
 	if server != nil && server.cfg != nil {
@@ -1850,6 +1820,10 @@ func (s *QUICServer) relayTCP(w http.ResponseWriter, r *http.Request, token stri
 	if !ok {
 		return
 	}
+	// 取流前显式发出响应头：quic-go 0.67 起 HTTPStream 不再代发。
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
 	var str tcpTunnelStream = streamer.HTTPStream()
 	if capsule {
 		str = newCapsuleTCPStream(str)
@@ -2109,9 +2083,12 @@ func (s *QUICServer) serveConnectUDP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	// 先设响应头并写 200，再取 HTTPStream：取流会立即发出响应头，之后才设的头发不出去。
+	// 先设响应头并写 200、发出，再取 HTTPStream：发出之后才设的头发不出去；quic-go 0.67 起 HTTPStream 不再代发。
 	w.Header().Set("Capsule-Protocol", "?1")
 	w.WriteHeader(http.StatusOK)
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
 	str := streamer.HTTPStream()
 	defer str.Close()
 
@@ -2279,18 +2256,12 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 场景类别（ADR-0017）：缺省 default；无效或保留值 400；token 未授权 403。
-	class, ok := parseConnectIPClass(w, r)
-	if !ok {
+	if !parseConnectIPClass(w, r) {
 		return
 	}
 	qc, _ := r.Context().Value(quicConnKey{}).(*quic.Conn)
-	if !s.classAllowed(token, claims, class.name) {
+	if !s.classAllowed(token, claims, classDefault) {
 		rejectClassNotAllowed(w)
-		return
-	}
-	// 会话序号（ADR-0023）：缺省 0；非法、越界、非 ai 类带序号 400。
-	classIdx, ok := parseClassIndex(w, r, class.name, s.connectIPRSessions())
-	if !ok {
 		return
 	}
 
@@ -2303,7 +2274,7 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pool := s.poolForClass(class.name)
+	pool := s.ipPool
 	if pool == nil {
 		w.Header().Set("Proxy-Status", `aero; error=address_pool_exhausted; details="IP pool not configured"`)
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -2325,37 +2296,30 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 
 	// 会话数上限（L0 §9.2）：每个会话占用地址、64KB 缓冲与多个 goroutine，
 	// 单 QUIC 连接最多可开 1000 个请求流，不加限制可被一个用户耗尽节点资源。
-	sess, ok := s.connectIPSessions.acquireClass(qc, leaseKey, classSlot(class.name, classIdx), perKeyLimit, s.connectIPGlobalLimit())
+	sess, ok := s.connectIPSessions.acquire(qc, leaseKey, perKeyLimit, s.connectIPGlobalLimit())
 	if !ok {
 		rejectLimitExceeded(w)
 		return
 	}
 	defer s.connectIPSessions.release(sess)
 
-	// 地址租约键：default 保持原键（升级后行为不变），其他类别加类别后缀，两个类别的地址互不相同；
-	// ai 类第 k（k≥1）条会话再加 "#k"，第 0 条保持原键（ADR-0023）。
-	addrKey := leaseKey
-	if class.name != classDefault {
-		addrKey += "/" + classSlot(class.name, classIdx)
-	}
-	assignedPrefix, err := pool.AllocateFor(addrKey)
+	assignedPrefix, err := pool.AllocateFor(leaseKey)
 	if err != nil {
 		w.Header().Set("Proxy-Status", "aero; error=address_pool_exhausted; details=\"IP pool exhausted\"")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	defer pool.ReleaseFor(addrKey, assignedPrefix)
+	defer pool.ReleaseFor(leaseKey, assignedPrefix)
 
-	// v1：只有 default 会话分配 IPv6（客户端 TUN 对 IPv6 黑洞，ADR-0017 决定 3）。
 	var assignedIPv6 netip.Prefix
-	if s.ipv6Pool != nil && class.name == classDefault {
+	if s.ipv6Pool != nil {
 		if v6Prefix, err := s.ipv6Pool.Allocate(); err == nil {
 			assignedIPv6 = v6Prefix
 			defer s.ipv6Pool.Release(assignedIPv6)
 		}
 	}
 
-	// 须在 ProxyWithMode（会立即写入 200）之前判定隧道 reader 是否就绪；否则 503 与 Proxy-Status 无效。
+	// 须在 Proxy（会立即写入 200）之前判定隧道 reader 是否就绪；否则 503 与 Proxy-Status 无效。
 	reader := s.globalTunnelReader()
 	if reader == nil && s.ServerConfig() != nil && s.ServerConfig().AllowSelfSignedCertForTest {
 		memDev := newInMemoryTunnelDevice(s)
@@ -2369,8 +2333,8 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set(headerTransport, class.transport)
-	conn, err := s.connectIPProxy.ProxyWithMode(w, proxyReq, class.mode)
+	w.Header().Set(headerTransport, transportDatagram)
+	conn, err := s.connectIPProxy.Proxy(w, proxyReq)
 	if err != nil {
 		return
 	}
@@ -2384,11 +2348,11 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	if err := conn.AssignAddresses(assignedPrefixes); err != nil {
 		return
 	}
-	// 运维可见性（aero log）：哪类会话、什么传输、分到哪个子网的地址。不记录 token 与 uid。
+	// 运维可见性（aero log）：会话分到的隧道地址与时长。不记录 token 与 uid。
 	sessionStart := time.Now()
-	log.Printf("[CONNECT-IP] session up class=%s idx=%d transport=%s addr=%s", class.name, classIdx, class.transport, assignedPrefix.Addr())
+	log.Printf("[CONNECT-IP] session up addr=%s", assignedPrefix.Addr())
 	defer func() {
-		log.Printf("[CONNECT-IP] session down class=%s idx=%d transport=%s addr=%s after=%s", class.name, classIdx, class.transport, assignedPrefix.Addr(), time.Since(sessionStart).Round(time.Second))
+		log.Printf("[CONNECT-IP] session down addr=%s after=%s", assignedPrefix.Addr(), time.Since(sessionStart).Round(time.Second))
 	}()
 	if err := conn.AdvertiseRoute([]connectip.IPRoute{
 		{
@@ -2415,7 +2379,7 @@ func (s *QUICServer) serveConnectIP(w http.ResponseWriter, r *http.Request) {
 	if assignedIPv6.IsValid() {
 		binding.IPv6 = assignedIPv6.Addr()
 	}
-	// 注意：ProxyWithMode 已向客户端发送 HTTP 200；以下 Register/StartBinding 依赖 conn，失败时无法再修改状态码，
+	// 注意：Proxy 已向客户端发送 HTTP 200；以下 Register/StartBinding 依赖 conn，失败时无法再修改状态码，
 	// 只能记日志并 return（由 defer conn.Close 关闭流），让客户端感知流结束并重连。
 	if s.globalRouter != nil {
 		binding.Generation, err = s.globalRouter.Register(binding)
@@ -2527,68 +2491,35 @@ func (s *QUICServer) connectIPGlobalLimit() int {
 type connectIPSession struct {
 	conn     *quic.Conn // 可为 nil（测试中没有 QUIC 连接）
 	key      string
-	class    string // 槽位键（见 acquireClass）
 	released bool
 }
 
 // connectIPSessionTable 登记活动的 CONNECT-IP 会话并执行三层上限（ADR-0017 决定 7）：
-// 每个 QUIC 连接每个槽位（类别，或 ai 类的“类别#序号”，ADR-0023）1 个；每个 uid/token（key）不超过 perKey 个设备（按不同 QUIC 连接计，
-// 同一连接上的两条类别会话算一台）；全局不超过 global 个会话。
+// 每个 QUIC 连接 1 个；每个 uid/token（key）不超过 perKey 个设备（每台设备一条连接、一个会话）；全局不超过 global 个。
 type connectIPSessionTable struct {
 	mu     sync.Mutex
-	byConn map[*quic.Conn]map[string]*connectIPSession
+	byConn map[*quic.Conn]*connectIPSession
 	byKey  map[string]map[*connectIPSession]struct{}
 	total  int
 }
 
-// devicesLocked 返回 key 下的设备数：不同的 QUIC 连接各算一台，没有连接的会话（测试）各算一台。
-func (t *connectIPSessionTable) devicesLocked(key string) int {
-	seen := make(map[*quic.Conn]struct{})
-	n := 0
-	for sess := range t.byKey[key] {
-		if sess.conn == nil {
-			n++
-			continue
-		}
-		if _, dup := seen[sess.conn]; !dup {
-			seen[sess.conn] = struct{}{}
-		}
-	}
-	return n + len(seen)
-}
-
-// hasConnLocked 报告 key 下是否已有来自 conn 的会话。
-func (t *connectIPSessionTable) hasConnLocked(key string, conn *quic.Conn) bool {
-	if conn == nil {
-		return false
-	}
-	for sess := range t.byKey[key] {
-		if sess.conn == conn {
-			return true
-		}
-	}
-	return false
-}
-
-// acquireClass 登记一个会话；任一上限已满返回 false。成功后调用方必须在 defer 中 release。
-// class 是会话在同一连接上的槽位键（classSlot 的结果：类别名或 "类别#序号"），同一连接上同一槽位只能有一条会话。
-func (t *connectIPSessionTable) acquireClass(conn *quic.Conn, key, class string, perKey, global int) (*connectIPSession, bool) {
+// acquire 登记一个会话；任一上限已满返回 false。成功后调用方必须在 defer 中 release。
+func (t *connectIPSessionTable) acquire(conn *quic.Conn, key string, perKey, global int) (*connectIPSession, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.byConn == nil {
-		t.byConn = make(map[*quic.Conn]map[string]*connectIPSession)
+		t.byConn = make(map[*quic.Conn]*connectIPSession)
 		t.byKey = make(map[string]map[*connectIPSession]struct{})
 	}
 	if conn != nil {
-		if _, busy := t.byConn[conn][class]; busy {
+		if _, busy := t.byConn[conn]; busy {
 			return nil, false
 		}
 	}
 	if global > 0 && t.total >= global {
 		return nil, false
 	}
-	// 同一连接已有该 key 的另一类别会话时不增加设备数。
-	if perKey > 0 && !t.hasConnLocked(key, conn) && t.devicesLocked(key) >= perKey {
+	if perKey > 0 && len(t.byKey[key]) >= perKey {
 		// 设备数上限替换旧连接时，旧连接的处理协程可能还没来得及退出：
 		// 先清掉连接已关闭的会话，避免把“换设备重连”误判为超限。
 		for other := range t.byKey[key] {
@@ -2596,16 +2527,13 @@ func (t *connectIPSessionTable) acquireClass(conn *quic.Conn, key, class string,
 				t.removeLocked(other)
 			}
 		}
-		if t.devicesLocked(key) >= perKey {
+		if len(t.byKey[key]) >= perKey {
 			return nil, false
 		}
 	}
-	sess := &connectIPSession{conn: conn, key: key, class: class}
+	sess := &connectIPSession{conn: conn, key: key}
 	if conn != nil {
-		if t.byConn[conn] == nil {
-			t.byConn[conn] = make(map[string]*connectIPSession)
-		}
-		t.byConn[conn][class] = sess
+		t.byConn[conn] = sess
 	}
 	if t.byKey[key] == nil {
 		t.byKey[key] = make(map[*connectIPSession]struct{})
@@ -2630,15 +2558,8 @@ func (t *connectIPSessionTable) removeLocked(sess *connectIPSession) {
 		return
 	}
 	sess.released = true
-	if sess.conn != nil {
-		if m := t.byConn[sess.conn]; m != nil {
-			if m[sess.class] == sess {
-				delete(m, sess.class)
-			}
-			if len(m) == 0 {
-				delete(t.byConn, sess.conn)
-			}
-		}
+	if sess.conn != nil && t.byConn[sess.conn] == sess {
+		delete(t.byConn, sess.conn)
 	}
 	if set := t.byKey[sess.key]; set != nil {
 		delete(set, sess)

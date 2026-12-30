@@ -51,7 +51,6 @@ dist/
 /tools/scorecard/
 /tools/uipreview/
 /tools/udpprobe/
-/.github/workflows/netem.yml
 /docs/ai-channel-verification.md
 /docs/r-sessions-capacity.md
 /docs/host-state-verification.md

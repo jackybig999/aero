@@ -302,14 +302,13 @@ func (s *Session) DialUDP(ctx context.Context, target string) (net.Conn, error) 
 	return newMasqueNetConn(mconn, target), nil
 }
 
-// 传输方式（ADR-0017、ADR-0028、api/dataplane.md §4.1）：客户端只建立 default 会话（QUIC DATAGRAM），
-// 不再建立 ai 会话。节点仍可能认识 Aero-Class: ai（兼容 ≤1.5.5 的旧客户端），但新客户端不请求它。
+// 传输方式（ADR-0017、ADR-0028、api/dataplane.md §4.1）：IP 包只经 QUIC DATAGRAM 承载，客户端不带 Aero-Class。
 const headerTransport = "Aero-Transport"
 
 // ErrTransportMismatch 表示节点返回的 Aero-Transport 不是 datagram。按设计不降级、不按其他方式使用。
 var ErrTransportMismatch = errors.New("CLIENT_TRANSPORT_MISMATCH")
 
-// DialIP establishes a CONNECT-IP tunnel session using connect-ip-go（数据报模式）。
+// DialIP establishes a CONNECT-IP tunnel session using connect-ip-go.
 func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, error) {
 	if s.closed.Load() {
 		return nil, nil, net.ErrClosed
@@ -325,7 +324,7 @@ func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, 
 	s.setAuthHeaders(ipReq.Header())
 
 	ipConn, resp, err := dialWithCtx(ctx, func() (*connectip.Conn, *http.Response, error) {
-		return s.connectIPConn.DialWithMode(ipReq, connectip.DataModeDatagram)
+		return s.connectIPConn.Dial(ipReq)
 	}, func(c *connectip.Conn) { _ = c.Close() })
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusOK { // 库在非 2xx 时返回响应与错误：保留拒绝原因
@@ -350,6 +349,12 @@ func (s *Session) DialIP(ctx context.Context) (*connectip.Conn, []netip.Prefix, 
 	if err != nil {
 		_ = ipConn.Close()
 		return nil, nil, fmt.Errorf("receive address assignment: %w", err)
+	}
+
+	// 等节点下发路由后再交出连接：connect-ip 按路由校验目的地址，0.9 起路由到达前发出的包会被丢弃。
+	if _, err := ipConn.Routes(assignCtx); err != nil {
+		_ = ipConn.Close()
+		return nil, nil, fmt.Errorf("receive route advertisement: %w", err)
 	}
 
 	prefixes := make([]netip.Prefix, len(assigned))
@@ -890,6 +895,7 @@ type h3StreamConn struct {
 	target    string
 	closed    atomic.Bool
 	closeOnce sync.Once
+	wmu       sync.Mutex // http3 流的 Close 不能与 Write 并发
 }
 
 func newH3StreamConn(str *http3.RequestStream, target string) *h3StreamConn {
@@ -907,6 +913,8 @@ func (c *h3StreamConn) Write(b []byte) (int, error) {
 	if c.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	return c.str.Write(b)
 }
 
@@ -916,7 +924,13 @@ func (c *h3StreamConn) Close() error {
 	c.closeOnce.Do(func() {
 		if c.str != nil {
 			c.str.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
-			err = c.str.Close()
+			if c.wmu.TryLock() {
+				defer c.wmu.Unlock()
+				err = c.str.Close()
+			} else {
+				// 有 Write 在途（可能阻塞在流控上）：只能重置发送方向。此时 Close 会在写了一半的 DATA 帧后面发 FIN。
+				c.str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+			}
 		}
 	})
 	return err

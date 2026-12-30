@@ -47,23 +47,22 @@ var coverCSS []byte
 
 // ServerConfig configures the AERO edge server
 type ServerConfig struct {
-	Listen                     string `json:"listen"`                       // e.g. ":443"
-	Domain                     string `json:"domain"`                       // public domain / SNI
-	Token                      string `json:"token"`                        // initial auth token (auto if empty)
-	CertFile                   string `json:"cert_file"`                    // TLS cert PEM
-	KeyFile                    string `json:"key_file"`                     // TLS key PEM
-	DataDir                    string `json:"data_dir"`                     // data dir for users.db / client-sub.json
-	AdminKey                   string `json:"admin_key"`                    // admin auth key
-	Profile                    string `json:"profile"`                      // tiny|small|medium
-	MaxConn                    int    `json:"max_conn"`                     // max tunnels global
-	MaxConnUser                int    `json:"max_conn_user"`                // max tunnels per user
-	RateIP                     int    `json:"rate_ip"`                      // new conns/s/IP
-	BWUser                     int    `json:"bw_user"`                      // bytes/s per token
-	BWTotalMbps                int    `json:"bw_total_mbps,omitempty"`      // 节点出口可用带宽（Mbit/s，上下行合计）；>0 启用自适应公平（ADR-0024），缺省 0 不启用
-	CongestionControl          string `json:"congestion_control,omitempty"` // lossy（默认）|cubic：下行（服务端发送）的 QUIC 拥塞控制，ADR-0019；节点用 aero config set congestion_control cubic 回退
-	AdvertiseHost              string `json:"advertise_host"`               // host in subscription
-	CoverName                  string `json:"cover_name"`                   // cover site title
-	CoverFile                  string `json:"cover_file,omitempty"`         // 自定义伪装页（单个自包含 HTML）的路径；空 = 内置页面
+	Listen                     string `json:"listen"`                  // e.g. ":443"
+	Domain                     string `json:"domain"`                  // public domain / SNI
+	Token                      string `json:"token"`                   // initial auth token (auto if empty)
+	CertFile                   string `json:"cert_file"`               // TLS cert PEM
+	KeyFile                    string `json:"key_file"`                // TLS key PEM
+	DataDir                    string `json:"data_dir"`                // data dir for users.db / client-sub.json
+	AdminKey                   string `json:"admin_key"`               // admin auth key
+	Profile                    string `json:"profile"`                 // tiny|small|medium
+	MaxConn                    int    `json:"max_conn"`                // max tunnels global
+	MaxConnUser                int    `json:"max_conn_user"`           // max tunnels per user
+	RateIP                     int    `json:"rate_ip"`                 // new conns/s/IP
+	BWUser                     int    `json:"bw_user"`                 // bytes/s per token
+	BWTotalMbps                int    `json:"bw_total_mbps,omitempty"` // 节点出口可用带宽（Mbit/s，上下行合计）；>0 启用自适应公平（ADR-0024），缺省 0 不启用
+	AdvertiseHost              string `json:"advertise_host"`          // host in subscription
+	CoverName                  string `json:"cover_name"`              // cover site title
+	CoverFile                  string `json:"cover_file,omitempty"`    // 自定义伪装页（单个自包含 HTML）的路径；空 = 内置页面
 	coverPage                  []byte // 启动时从 CoverFile 读入
 	LineType                   string `json:"line_type,omitempty" yaml:"line_type"`
 	ISPAffinity                string `json:"isp_affinity,omitempty" yaml:"isp_affinity"`
@@ -105,9 +104,6 @@ type ServerConfig struct {
 	// ConnectIP 控制 CONNECT-IP（全局隧道）：未配置时开启，需要 TUN 并修改宿主转发（ADR-0012）；
 	// 显式 false 时只提供 TCP/UDP 代理与 DoH，不创建 TUN、不修改宿主（适合没有 TUN 的 VPS）。
 	ConnectIP *bool `json:"connect_ip,omitempty" yaml:"connect_ip"`
-	// ConnectIPRSessions 是 ai 类每个 QUIC 连接允许的 capsule 会话数（ADR-0023）：0 表示默认（defaultRSessions，
-	// 目前为 1，与旧行为相同）；合法范围 1..maxRSessions。
-	ConnectIPRSessions int `json:"connect_ip_r_sessions,omitempty" yaml:"connect_ip_r_sessions"`
 	// RemoteAdminV1 控制 C13 远程管理接口（api/edge-remote.yaml，ADR-0016）：未配置时开启，显式 false 关闭
 	// （用户决定 2026-11-12）。接口仍需管理密钥，未鉴权返回伪装站。
 	RemoteAdminV1 *bool `json:"remote_admin_v1,omitempty" yaml:"remote_admin_v1"`
@@ -199,12 +195,6 @@ func MaskToken(t string) string {
 	return t[:4] + "…" + t[len(t)-4:]
 }
 
-// maxRSessions 是 connect_ip_r_sessions 的上限：每条会话占一个地址、64KB 缓冲与多个协程（ADR-0023）。
-const maxRSessions = 16
-
-// validRSessions 判断 connect_ip_r_sessions 的取值是否合法（0 表示未配置）。
-func validRSessions(n int) bool { return n >= 0 && n <= maxRSessions }
-
 // NewServer creates a new Server instance from ServerConfig
 // maxBWTotalMbps 是 bw_total_mbps 的上限（Mbit/s，即 1 Tbit/s）：拒绝明显的误配，也保证换算不溢出。
 const maxBWTotalMbps = 1_000_000
@@ -219,9 +209,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		if m, err := readConfigMap(cfg.ConfigPath); err == nil {
 			cfgFileAtStart = m
 		}
-	}
-	if !validRSessions(cfg.ConnectIPRSessions) {
-		return nil, fmt.Errorf("invalid connect_ip_r_sessions %d: must be 1..%d (or unset)", cfg.ConnectIPRSessions, maxRSessions)
 	}
 	if cfg.BWTotalMbps < 0 || cfg.BWTotalMbps > maxBWTotalMbps {
 		return nil, fmt.Errorf("invalid bw_total_mbps %d: must be 0 (off) or 1..%d", cfg.BWTotalMbps, maxBWTotalMbps)
@@ -547,7 +534,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if role == "egress" {
 		quicServer.maxUDPPerToken = int(quicServer.maxGlobalUDP)
 	}
-	quicServer.rSessions = cfg.ConnectIPRSessions
 	quicServer.SetServerConfig(&cfg)
 	if cfg.AuthSignedToken {
 		keys, err := parseTokenIssuers(cfg.TokenIssuers)

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AERO edge remote management API (C13)
-  version: 1.2.0
+  version: 1.2.2
   description: |
     状态：final（2026-11-12，用户确认）。flag `remote_admin_v1` 默认 ON（1.0.2，用户 2026-11-12 决定；显式 false 关闭）。
     用途：中台（sub）管理节点的唯一通道（ADR-0016）。edge 是独立可部署的基石：没有中台也能完整运行；
@@ -17,6 +17,9 @@ info:
     与旧接口的关系：本契约生效后删除 /admin/status、/admin/version、/admin/reload、/admin/tokens、
     /admin/ech 写入；/admin/subs 在签名 token（C3）开启并过渡 30 天后删除（订阅由 sub 签发 token，
     edge 离线验签，不再需要注入用户）。
+    随产品 4.0.0 发布（ADR-0038）：相对 3.2.1，congestion_control 的取值由 lossy/cubic 变为 bbr/cubic，属破坏性变更。
+    1.2.2（2026-12-28，只弃用）：节点删除 ai 类会话（ADR-0028 修订 1），NodeSettings.connect_ip_r_sessions 恒为 1；标记 deprecated，弃用满 90 日后随主版本删除。
+    1.2.1（2026-12-25，只弃用）：NodeSettings.congestion_control 不再可配置，恒为 bbr；标记 deprecated，弃用满 90 日后随主版本删除。
     **1.2.0（2026-12-22，ADR-0034，只补充说明，无字段变化；状态 draft；下面两条分别在 ADR-0034 批次 1、2 实现）**：①中台只向已开启 C4 的节点分配账户——
     `feed_enabled` 为 true 且 `feed_last_ok` 近期有值；否则该节点视为未配置。②节点主端口（`listen_ports` 第一个）
     必须是 443 或 ADR-0005 端口表内的端口；中台按端口表轮试连接节点，发现表外端口只告警。
@@ -541,13 +544,13 @@ components:
         listen: { type: string, description: 主监听，如 ":443" }
         role: { type: string, enum: [single, ingress, egress] }
         profile: { type: string }
-        congestion_control: { type: string, enum: [lossy, cubic] }
+        congestion_control: { type: string, enum: [bbr, cubic], deprecated: true, description: 1.2.1 起恒为 bbr，无替代项；弃用满 90 日后随主版本删除 }
         bw_total_mbps: { type: integer, minimum: 0 }
         max_conn: { type: integer, description: 全局并发隧道上限（生效值） }
         max_conn_user: { type: integer, minimum: 0 }
         rate_ip: { type: integer, minimum: 0 }
         connect_ip: { type: boolean }
-        connect_ip_r_sessions: { type: integer, minimum: 1, description: ai 类会话数（生效值） }
+        connect_ip_r_sessions: { type: integer, minimum: 1, deprecated: true, description: 1.2.2 起恒为 1，无替代项；弃用满 90 日后随主版本删除 }
         ech_enabled: { type: boolean }
         auth_signed_token: { type: boolean }
         remote_admin_v1: { type: boolean }

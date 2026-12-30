@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	ClientVersion = "3.2.1"
+	ClientVersion = "4.0.0"
 	Protocol      = "aero/3.0"
 )
 
@@ -1397,7 +1397,6 @@ func (e *Engine) startLocked(ticket uint64) error {
 	actualPort := cl.ActualPort()
 	rtt := time.Since(start)
 	tr.note("port=%d", actualPort)
-	tr.note("cc=%s", congestionControl()) // 本端上行用的拥塞控制（ADR-0019）
 	tr.enter("connect-ip")
 
 	// 多端口跳频动态对齐 (Port Hopping Alignment Contract)

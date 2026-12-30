@@ -5,7 +5,7 @@
 ## 1. 传输
 - 只用 HTTP/3（QUIC，ALPN `h3`，启用 HTTP Datagrams 与扩展 CONNECT）。**不降级到 TCP**：edge 的 TCP 端口只提供伪装站与控制台，对 CONNECT 返回 405。
 - 节点地址与端口来自订阅（C5 §3）：先连主端口，失败时按 `alt_ports` 依次尝试；证书按 `sni` 严格校验（系统根证书，可选 `pin_spki`）。
-- 一条 QUIC 连接上的各请求共用同一个 token（C3）。CONNECT-IP 每个类别最多一条会话、每条连接最多两条（§4.1）；其余请求类型不受此限。
+- 一条 QUIC 连接上的各请求共用同一个 token（C3）。CONNECT-IP 每条连接最多一条会话（§4.1）；其余请求类型不受此限。
 
 ## 2. 认证（所有请求）
 - `Authorization: Bearer <token>`（C3：`aero1.` 签名 token，或过渡期的不透明 token）。
@@ -29,32 +29,25 @@
 - 抢先发送：客户端可在发出请求头后不等响应就发送 Capsule（受流控限制）；节点缓冲到 TCP 可写，连接失败则丢弃，并按上面的状态码回应。
 
 ## 4. CONNECT-IP（全局隧道）
-- 地址分配：IPv4 `/32`，取自 `10.88.0.0/16`（`10.88.0.1` 为 edge 网关），按类别取自子网（§4.1）；签名 token 按 uid 与类别保持同一地址（token 轮换后隧道地址不变，C3）。
-  节点有公网 IPv6 前缀时，`default` 会话另分配 IPv6；否则只有 IPv4。`ai` 会话只分配 IPv4。
+- 地址分配：IPv4 `/32`，取自 `10.88.0.0/16`（`10.88.0.1` 为 edge 网关），实际取自子网 `10.88.0.0/17`；签名 token 按 uid 保持同一地址（token 轮换后隧道地址不变，C3）。
+  节点有公网 IPv6 前缀时另分配 IPv6；否则只有 IPv4。
 - 路由通告：`0.0.0.0/0` 与 `::/0`。
 - MTU：edge TUN 1360；客户端 TUN 1280（IPv6 最小值），IPv4 路由 MTU 1224。超过 1360 的内层 IPv6 报文由 edge 回 ICMPv6 Packet Too Big。
 - 源地址校验：客户端只能以分配给自己的地址发包，伪造源地址的报文丢弃。
 - 节点配置 `connect_ip=false` 时返回 503 `connect_ip_disabled`（该节点只提供 TCP/UDP 与 DoH）。
 
-### 4.1 场景会话（class）与传输方式（ADR-0017）
+### 4.1 会话、类别与传输方式（ADR-0017、ADR-0028 修订 1）
 
-> **兼容说明（ADR-0028，2026-12-16）**：2.0.0 起客户端只建立 `default` 会话（QUIC DATAGRAM），不再请求 `ai` 类别与 `Aero-Class-Index`。下面关于 `ai` 会话的规则**仅为兼容 ≤1.5.5 的旧客户端**由服务端继续接受（契约兼容性门禁不允许破坏性删除），标记 deprecated，不再扩展。客户端必须仍核对 `Aero-Transport`：出现且不是 `datagram` 一律失败（不降级）。
-同一条 QUIC 连接上可以有两条 CONNECT-IP 会话，各有自己的地址与传输方式：
+一条 QUIC 连接上最多一条 CONNECT-IP 会话，每个 IP 包放进一个 QUIC DATAGRAM（RFC 9484 §6），可能丢包、乱序。
 
-| `Aero-Class` | 传输方式（`Aero-Transport`） | IPv4 子网 | 说明 |
-|---|---|---|---|
-| `default`（缺省） | `datagram`：每个 IP 包放进一个 QUIC DATAGRAM（RFC 9484 §6） | `10.88.0.0/17` | 可能丢包、乱序；低延迟 |
-| `ai` | `capsule`：每个 IP 包放进一个 DATAGRAM capsule（RFC 9297 §3.5），在请求流上收发 | `10.88.128.0/17` | 流可靠有序；同会话内队头阻塞 |
+> **2026-12-28 起不再支持 ≤1.5.5 客户端**：`ai` 类别、DATAGRAM capsule 传输方式与请求头 `Aero-Class-Index` 已删除。`Aero-Class: ai` 按无效类别返回 400；`Aero-Class-Index` 不再读取。
 
-- 请求头 `Aero-Class: default|ai`。缺省等于 `default`，旧客户端不发该头，行为不变。值区分大小写；出现多个值、空值、其他取值一律 400。`browser`、`game` 为保留值，v1 同样返回 400（`unsupported_class`）。
-- 响应头 `Aero-Transport: datagram|capsule`，表示本会话的传输方式。客户端必须核对与预期一致，不一致即失败，不得按其他方式使用（客户端错误码 `CLIENT_TRANSPORT_MISMATCH`）。两端必须使用同一方式，方式不在线上协商。
-- 两种方式都要求 QUIC DATAGRAM 已协商。`capsule` 不是没有数据报时的降级路径：未协商 QUIC DATAGRAM 时两种会话都失败。
-- 授权：签名 token 的 `classes` 必须包含该类别，否则 403 `EDGE_CLASS_NOT_ALLOWED`。不透明 token（过渡期，C3 §8）视为授权全部已实现类别。
-- 请求头 `Aero-Class-Index: k`（ADR-0023）：十进制，不带前导零与符号，0 ≤ k < 节点的 `r_sessions`（订阅 C5，节点配置 `connect_ip_r_sessions`，1..16，缺省 1）。缺省等于 0，旧客户端不发该头，行为不变。只对 `ai` 类有效：`default` 类带该头、出现多个值、取值非法或越界一律 400（`unsupported_class_index`）。同一条连接上 `ai` 类可以开 `r_sessions` 条 capsule 会话，每条是独立的 QUIC 请求流，丢包只拖住落在同一条会话上的连接；每条会话各占一个地址。
-- 同一条 QUIC 连接上，同一类别、同一序号的第二条 CONNECT-IP 请求被拒绝（503 `connection_limit_exceeded`）。`maxDevices` 按不同 QUIC 连接数计，一个设备开两条会话仍算一台；全局会话上限按会话数计。
-- 同一 uid（或不透明 token）重连时，服务端尽量归还该类别（`ai` 类按序号）的原地址；两个类别的地址互不相同（分属各自子网）。服务端沿用按会话的源地址校验。
-- 带宽与流量计量对同一 token 的两条会话合计。
-- 客户端复用层把 `ai` 会话的包源地址改写为该会话地址，下行改回 TUN 地址（客户端内部实现，不属于线上契约）。
+- 请求头 `Aero-Class`：缺省或 `default`。值区分大小写；出现多个值、空值、其他取值（含保留值 `browser`、`game` 与已删除的 `ai`）一律 400（`unsupported_class`）。客户端不带该头。
+- 响应头 `Aero-Transport: datagram`。客户端必须核对：出现且不是 `datagram` 一律失败，不得按其他方式使用（客户端错误码 `CLIENT_TRANSPORT_MISMATCH`，不降级）。
+- 要求 QUIC DATAGRAM 已协商，未协商时会话失败。
+- 授权：签名 token 的 `classes` 必须包含 `default`，否则 403 `EDGE_CLASS_NOT_ALLOWED`。不透明 token（过渡期，C3 §8）不受限制；本地用户按用户行的 `classes`（空 = 不限制）。
+- 同一条 QUIC 连接上的第二条 CONNECT-IP 请求被拒绝（503 `connection_limit_exceeded`）。`maxDevices` 按不同 QUIC 连接数计；另有全局会话上限。
+- 同一 uid（或不透明 token）重连时，服务端尽量归还原地址；按会话做源地址校验。
 
 ## 5. 目的地址策略（TCP、UDP、CONNECT-IP 三条路径相同）
 拒绝（TCP/UDP 返回 403 `destination_ip_prohibited`，CONNECT-IP 静默丢包）：
@@ -86,8 +79,7 @@ edge 以 HTTP 状态 + `Proxy-Status`（未鉴权的 401 除外，见下表；RF
 | 403 | `destination_ip_prohibited` | 目的地址被 §5 拒绝 | 只影响该次请求，不影响会话 |
 | 502 | `connection_refused`、`destination_ip_unroutable` | 目标不可达 | 只影响该次请求 |
 | 400 | `http_request_error`（`details="EDGE_BAD_REQUEST"`） | 请求格式错误：缺少目标、端口不是 1-65535 的数字、URI 无法解析 | 只影响该次请求；属于客户端缺陷，不重试 |
-| 400 | `unsupported_class`（`details="EDGE_UNSUPPORTED_CLASS"`） | `Aero-Class` 取值无效或为保留值（`browser`、`game`） | 属于客户端缺陷，不重试；该类别的流量 fail-closed（ADR-0017） |
-| 400 | `unsupported_class_index`（`details="EDGE_UNSUPPORTED_CLASS"`） | `Aero-Class-Index` 取值非法、不小于节点的 `r_sessions`，或用在了 `ai` 以外的类别上 | 属于客户端缺陷，不重试；该条会话不建立，其余会话不受影响（ADR-0023） |
+| 400 | `unsupported_class`（`details="EDGE_UNSUPPORTED_CLASS"`） | `Aero-Class` 取值不是 `default`（含保留值 `browser`、`game`） | 属于客户端缺陷，不重试；该类别的流量 fail-closed（ADR-0017） |
 | 403 | `class_not_allowed`（`details="EDGE_CLASS_NOT_ALLOWED"`） | token 未授权该类别 | 不重试；该类别的流量 fail-closed，刷新订阅后再试 |
 
 客户端把拒绝原因反映到状态的 `error_code`（取 `details` 中的 `EDGE_*` 错误码，或按上表映射，见 `api/errors.yaml`）。
@@ -124,6 +116,6 @@ edge 以 HTTP 状态 + `Proxy-Status`（未鉴权的 401 除外，见下表；RF
 
 ## 9. 未定稿
 - CONNECT-IP 经入口中继到出口（入口不建 TUN，转发 IP 数据报；涉及地址分配、源地址校验与两跳 MTU）与 UDP 的 QUIC 连接复用：多跳第 2 步（b、c）。
-- 场景 `browser`、`game`（保留值）的会话与出口：待 ADR-0006（出口模块）与 ADR-0017 后续步骤。`default`、`ai` 已按 §4.1 实现。
+- 场景 `browser`、`game`（保留值）的会话与出口：待 ADR-0006（出口模块）与 ADR-0017 后续步骤。`default` 已按 §4.1 实现；`ai` 已删除。
 - 账户状态（C4 `api/sub-revocation.yaml`，2026-12-03）：开启 C4 拉取的节点按账户状态拒绝并在 5 秒内断开已有连接——账户到期 401 `EDGE_AUTH_TOKEN_EXPIRED`；本周期流量用尽（含单节点硬限）403 `EDGE_QUOTA_EXCEEDED`；账户停用或 `jti` 被吊销 401 `EDGE_AUTH_TOKEN_REVOKED`。这三类是已知 token，**不计入**失败封禁；未知 token 仍计入（§7）。不透明 token 已过期同样返回 `EDGE_AUTH_TOKEN_EXPIRED` 且不计封禁。客户端收到这三类错误时退避 60 秒并刷新订阅。
 - 按 uid 的带宽 `bw_bps` 尚未在 edge 执行；token 载荷里的 `quota_bytes` 保留但 edge 忽略（配额经 C4 下发）。

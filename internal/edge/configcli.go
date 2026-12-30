@@ -34,7 +34,7 @@ var (
 const minAdminKeyLen = 32
 
 // configKeys 是允许经命令行修改的配置项（其余配置由 edge 自己维护）。
-var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip", "connect_ip_r_sessions", "bw_total_mbps", "token_issuer", "congestion_control", "feed_url", "feed_key", "cover_file"}
+var configKeys = []string{"domain", "listen", "admin_key", "warp", "usage_api", "remote_admin_v1", "connect_ip", "log_peer_ip", "bw_total_mbps", "token_issuer", "feed_url", "feed_key", "cover_file"}
 
 func readConfigMap(path string) (map[string]any, error) {
 	m := map[string]any{}
@@ -145,17 +145,6 @@ func configSetLocked(path, key, value string) (string, error) {
 			}
 		}
 		m[key] = value
-	case "congestion_control":
-		if !ValidCongestionControl(value) {
-			return "", fmt.Errorf("congestion_control must be lossy or cubic")
-		}
-		m[key] = value
-	case "connect_ip_r_sessions": // ADR-0023：ai 类每个连接的 capsule 会话数；1 即与旧行为相同
-		n, err := strconv.Atoi(value)
-		if err != nil || n < 1 || !validRSessions(n) {
-			return "", fmt.Errorf("connect_ip_r_sessions must be an integer 1..%d", maxRSessions)
-		}
-		m[key] = n
 	case "bw_total_mbps": // ADR-0024：节点出口可用带宽（Mbit/s，上下行合计）；0 关闭自适应公平
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 0 || n > maxBWTotalMbps {
@@ -190,20 +179,6 @@ func ConfigGet(path, key string) (string, error) {
 	switch key {
 	case "warp":
 		return configGetWarp(path, m), nil
-	case "congestion_control": // 未设置或无效时返回默认值（不含环境变量覆盖），方便 aero config get 直接显示当前生效的取值
-		if v, _ := m[key].(string); ValidCongestionControl(v) {
-			return v, nil
-		}
-		return DefaultCongestionControl, nil
-	case "connect_ip_r_sessions": // 未设置时返回默认值，方便直接显示当前生效的取值；文件里是非法值时报错（节点不会用它启动）
-		raw, ok := m[key]
-		if v, isNum := raw.(float64); !ok || raw == nil || (isNum && v == 0) { // 0 与启动时一致：视为未配置
-			return strconv.Itoa(defaultRSessions), nil
-		}
-		if v, isNum := raw.(float64); isNum && v == float64(int(v)) && v >= 1 && validRSessions(int(v)) {
-			return strconv.Itoa(int(v)), nil
-		}
-		return "", fmt.Errorf("connect_ip_r_sessions has invalid value %v in %s (must be an integer 1..%d)", raw, path, maxRSessions)
 	case "bw_total_mbps": // 未设置视为 0（关闭）；文件里是非法值时报错（节点不会用它启动）
 		raw, ok := m[key]
 		if !ok || raw == nil {
@@ -236,32 +211,6 @@ type CheckItem struct {
 	Level, Name, Detail string
 }
 
-// rSessionsCapacity 估算在当前 connect_ip_r_sessions 下节点能同时容纳多少台设备（ADR-0023）。
-// 每台设备占 1 条 default 会话和 N 条 ai 会话（N=0 取默认值）：全局会话上限（max_conn，默认 DefaultMaxGlobal）
-// 按“1+N”折算，ai 地址池按 N 折算；两者取小。只做估算，不看当前在线数。
-func rSessionsCapacity(cfg ServerConfig) string {
-	n := cfg.ConnectIPRSessions
-	if n <= 0 {
-		n = defaultRSessions
-	}
-	global := cfg.MaxConn
-	if global <= 0 {
-		global = DefaultMaxGlobal
-	}
-	poolHosts := 0
-	if pool, err := NewIPPool(edgeAIPoolCIDR); err == nil {
-		poolHosts = int(pool.maxHost) - 1 // 可分配主机号为 [2, maxHost]
-	}
-	byGlobal := global / (1 + n)
-	byPool := poolHosts / n
-	limit, by := byGlobal, "全局会话上限"
-	if byPool < limit {
-		limit, by = byPool, "ai 地址池"
-	}
-	return fmt.Sprintf("N=%d：约可容纳 %d 台设备同时在线（受%s限制；全局会话上限 %d 按每台 %d 条会话折算得 %d，ai 地址池 %d 个地址得 %d）；全局上限由配置文件的 max_conn 决定",
-		n, limit, by, global, 1+n, byGlobal, poolHosts, byPool)
-}
-
 // CheckNode 检查节点是否可以（重新）启动并对外服务：配置、域名、证书、管理密钥、端口、防火墙工具、TUN、WARP。
 // 只读：不修改宿主与配置。有 FAIL 时运维不应重启服务。
 func CheckNode(path string) []CheckItem {
@@ -280,18 +229,6 @@ func CheckNode(path string) []CheckItem {
 		return out
 	}
 	add("OK", "config", "%s", path)
-	if cc := strings.TrimSpace(cfg.CongestionControl); cc != "" && !ValidCongestionControl(cc) {
-		add("FAIL", "congestion_control", "%q is invalid (aero-edge config set congestion_control lossy|cubic)", cc)
-	} else {
-		add("OK", "congestion_control", "%s", ResolveCongestionControl(cc))
-	}
-	if !validRSessions(cfg.ConnectIPRSessions) {
-		add("FAIL", "connect_ip_r_sessions", "%d is invalid (aero-edge config set connect_ip_r_sessions 1..%d)", cfg.ConnectIPRSessions, maxRSessions)
-	} else if cfg.ConnectIPRSessions == 0 {
-		add("OK", "connect_ip_r_sessions", "%d (default)", defaultRSessions)
-	} else {
-		add("OK", "connect_ip_r_sessions", "%d", cfg.ConnectIPRSessions)
-	}
 	if path := strings.TrimSpace(cfg.CoverFile); path == "" {
 		add("OK", "cover_file", "built-in cover page")
 	} else if _, err := loadCoverFile(path); err != nil {
@@ -311,9 +248,6 @@ func CheckNode(path string) []CheckItem {
 		add("OK", "bw_total_mbps", "off (no bandwidth sharing; aero bw measure to enable)")
 	default:
 		add("OK", "bw_total_mbps", "%d Mbit/s (fair sharing starts above 85%% utilisation; admins exempt)", cfg.BWTotalMbps)
-	}
-	if validRSessions(cfg.ConnectIPRSessions) {
-		add("OK", "r_sessions_capacity", "%s", rSessionsCapacity(cfg))
 	}
 	isIngress := strings.EqualFold(strings.TrimSpace(cfg.Role), "ingress")
 	if isIngress {

@@ -96,6 +96,7 @@
           ]
         },
         "transports": {
+          "deprecated": true,
           "type": "array",
           "items": {
             "enum": [
@@ -106,6 +107,7 @@
           "uniqueItems": true
         },
         "r_sessions": {
+          "deprecated": true,
           "type": "integer",
           "minimum": 1,
           "maximum": 16

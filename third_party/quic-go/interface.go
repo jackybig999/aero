@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	extcongestion "github.com/quic-go/quic-go/congestion"
 	"net"
 	"slices"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/congestion"
 	"github.com/quic-go/quic-go/internal/handshake"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/qlogwriter"
@@ -24,6 +26,18 @@ const (
 	Version1 = protocol.Version1
 	// Version2 is RFC 9369
 	Version2 = protocol.Version2
+)
+
+// CongestionControlAlgorithm is a congestion control algorithm.
+type CongestionControlAlgorithm = congestion.Algorithm
+
+const (
+	// CongestionControlNewReno is NewReno (RFC 9002).
+	CongestionControlNewReno = congestion.AlgorithmNewReno
+	// CongestionControlPrague is Prague (draft-briscoe-iccrg-prague-congestion-control).
+	// Prague requires ECN: NewReno is used if the connection's net.PacketConn doesn't support ECN.
+	// Prague support is experimental, and might change or be removed in future versions.
+	CongestionControlPrague = congestion.AlgorithmPrague
 )
 
 // SupportedVersions returns the support versions, sorted in descending order of preference.
@@ -63,6 +77,10 @@ var ErrWouldBlock = errors.New("operation would block")
 
 // ErrWriteLimitReached is returned by [SendStream.WriteWithLimit] when its limiter prevents accepting the entire slice.
 var ErrWriteLimitReached = errors.New("write limit reached")
+
+// ErrStreamClosed is returned when writing to a stream after [SendStream.Close] was called.
+// Closing a stream also cancels its context with this error as the cause.
+var ErrStreamClosed = errors.New("stream closed")
 
 // QUICVersionContextKey can be used to find out the QUIC version of a TLS handshake from the
 // context returned by [tls.ClientHelloInfo.Context].
@@ -159,6 +177,11 @@ type Config struct {
 	// If set to a negative value, it doesn't allow any unidirectional streams.
 	// Values larger than 2^60 will be clipped to that value.
 	MaxIncomingUniStreams int64
+	// RequireStreamCreditRelease requires the application to release the credit of streams opened by the peer.
+	// By default, the peer is allowed to open a new stream as soon as one of its streams completes.
+	// If set, a completed stream keeps counting towards MaxIncomingStreams and MaxIncomingUniStreams
+	// until the application calls ReleaseStreamCredit on it.
+	RequireStreamCreditRelease bool
 	// KeepAlivePeriod defines whether this peer will periodically send a packet to keep the connection alive.
 	// If set to 0, then no keep alive is sent. Otherwise, the keep alive is sent on that period (or at most
 	// every half of MaxIdleTimeout, whichever is smaller).
@@ -167,6 +190,9 @@ type Config struct {
 	// Under most circumstances, it is not necessary to manually set this value,
 	// since path MTU discovery quickly finds the path's MTU.
 	// If set too high, the path might not support packets of that size, leading to a timeout of the QUIC handshake.
+	// If set to 0, it defaults to 1280 bytes and falls back to 1200 bytes if the first write at that size
+	// returns a "message too long" error. An explicitly set value is kept as the lower limit;
+	// a "message too long" error at that size fails the handshake instead.
 	// Values below 1200 are invalid.
 	InitialPacketSize uint16
 	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899).
@@ -178,15 +204,14 @@ type Config struct {
 	Allow0RTT bool
 	// Enable QUIC datagram support (RFC 9221).
 	EnableDatagrams bool
-	// CongestionControl selects the congestion control algorithm (AERO fork, ADR-0019).
-	// "" or "cubic": the upstream behavior (loss-based; every loss reduces the window).
-	// "lossy": CUBIC growth, and losses are not treated as congestion while the recent loss rate is low and
-	// the RTT is not inflated (no queue building up). Meant for long-distance paths with random loss.
-	// Unknown values behave like "cubic". Each endpoint controls the algorithm of the data it sends.
-	CongestionControl string
 	// Enable QUIC Stream Resets with Partial Delivery.
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
+	// CongestionControl is the congestion control algorithm used for sending.
+	// The default is NewReno.
+	CongestionControl CongestionControlAlgorithm
+	// NewCongestionController 不为 nil 时，握手确认后用它替换内置发送方（AERO 补丁，见 congestion 包）。
+	NewCongestionController extcongestion.Factory
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 }
@@ -219,10 +244,10 @@ type ConnectionState struct {
 		// Local is true if support was enabled via Config.EnableStreamResetPartialDelivery.
 		Remote, Local bool
 	}
+	// RequireStreamCreditRelease is true if Config.RequireStreamCreditRelease was set.
+	RequireStreamCreditRelease bool
 	// Used0RTT says if 0-RTT resumption was used.
 	Used0RTT bool
 	// Version is the QUIC version of the QUIC connection.
 	Version Version
-	// GSO says if generic segmentation offload is used.
-	GSO bool
 }

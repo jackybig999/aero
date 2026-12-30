@@ -272,12 +272,9 @@ func runRoot(t *testing.T) {
 		t.Fatalf("client role timed out\n%s", readFile(dir, "role-client.log"))
 	}
 	t.Logf("client role:\n%s", readFile(dir, "role-client.log"))
-	// ADR-0028：客户端不再请求 ai（R）会话。证据在 edge 一侧：edge 日志里有 default 会话建立（TUN 模式确实连上了），
-	// 且没有任何 class=ai 的会话（包括 edge 重启后的重连）。
-	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "[CONNECT-IP] session up class=default") {
-		t.Errorf("edge 日志里没有 default 会话建立记录，无法证明 TUN 数据面：\n%s", readFile(dir, "edge.log"))
-	} else if strings.Contains(string(el), "class=ai") {
-		t.Errorf("取消 R 之后客户端不应请求 ai 会话，edge 日志里却有 class=ai：\n%s", readFile(dir, "edge.log"))
+	// TUN 数据面的证据在 edge 一侧：日志里有 CONNECT-IP 会话建立（TUN 模式确实连上了）。
+	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "[CONNECT-IP] session up addr=") {
+		t.Errorf("edge 日志里没有 CONNECT-IP 会话建立记录，无法证明 TUN 数据面：\n%s", readFile(dir, "edge.log"))
 	}
 	// ADR-0030：节点在订阅里声明 tcp_proxy 含 connect-tcp，客户端的 TCP（含 TUN 内终结的连接）必须真的用了 CONNECT-TCP。
 	if el, _ := os.ReadFile(filepath.Join(dir, "edge.log")); !strings.Contains(string(el), "CONNECT-TCP（draft-ietf-httpbis-connect-tcp）已被客户端使用") {
@@ -394,6 +391,14 @@ func TestRole(t *testing.T) {
 		roleClient(t)
 	case "midclient":
 		roleMidClient(t)
+	case "chaininet":
+		roleChainInet(t)
+	case "chainorigin":
+		roleChainOrigin(t)
+	case "chainclient":
+		roleChainClient(t)
+	case "soakclient":
+		roleSoakClient(t)
 	default:
 		t.Skip("only runs as a helper role")
 	}
@@ -685,7 +690,7 @@ func socksHandshake(c net.Conn, cmd byte, target string) (net.Addr, error) {
 
 // applyNetem 在 dev 上按 AERO_E2E_NETEM（如 "delay 95ms 5ms loss 0.5%"）注入延迟与丢包，用来复现长距离、有丢包的链路；
 // AERO_E2E_TBF（如 "rate 20mbit burst 32kb limit 150kb"）在其后加一个带宽瓶颈（令牌桶，limit 是缓冲区大小），
-// 用来验证拥塞控制在真拥塞时仍会退让。两个都未设置时什么也不做。两端各设一次，所以在两个方向各生效一次。
+// 用来看发送方在瓶颈处过冲多少（瓶颈队列的丢包统计）。两个都未设置时什么也不做。两端各设一次，所以在两个方向各生效一次。
 func applyNetem(t *testing.T, dev string) {
 	t.Helper()
 	netem := strings.Fields(os.Getenv("AERO_E2E_NETEM"))
@@ -828,7 +833,7 @@ func makeCertsWithOuter(t *testing.T, dir string) (caPEM []byte, certFile, keyFi
 	t.Helper()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	caTpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "AERO e2e CA"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTpl, caTpl, &caKey.PublicKey, caKey)
 	if err != nil {
@@ -837,7 +842,7 @@ func makeCertsWithOuter(t *testing.T, dir string) (caPEM []byte, certFile, keyFi
 	ca, _ := x509.ParseCertificate(caDER)
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: nodeDomain}, DNSNames: []string{nodeDomain},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, ca, &key.PublicKey, caKey)
 	if err != nil {
@@ -851,7 +856,7 @@ func makeCertsWithOuter(t *testing.T, dir string) (caPEM []byte, certFile, keyFi
 
 	okey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	otpl := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: echOuter}, DNSNames: []string{echOuter},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	oder, err := x509.CreateCertificate(rand.Reader, otpl, ca, &okey.PublicKey, caKey)
 	if err != nil {
@@ -935,7 +940,7 @@ func envSkip(t *testing.T, format string, a ...any) {
 	t.Skipf(format, a...)
 }
 
-// clientEnv 是客户端进程的环境；设置了 rSessionsE2EEnv 时让客户端也愿意开 N 条 ai 会话。
+// clientEnv 是客户端进程的环境。
 func clientEnv(dir string) []string {
 	env := append(os.Environ(), "SSL_CERT_FILE="+os.Getenv("AERO_E2E_CA"), "AERO_DATA_DIR="+filepath.Join(dir, "client-data"), "HOME="+dir)
 	return env

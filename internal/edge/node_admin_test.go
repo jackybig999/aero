@@ -99,7 +99,6 @@ func TestRemoteNodeSettings(t *testing.T) {
 		c.NextHopAddr = "next.example.com:443"
 		c.TokenIssuers = map[string]string{"k-a": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
 		c.BWTotalMbps = 300
-		c.CongestionControl = "cubic"
 	})
 	if _, _, err := f.srv.consoleHandler.accounts.Init(); err != nil { // 管理员账号初始化后才有管理员订阅码
 		t.Fatal(err)
@@ -110,7 +109,7 @@ func TestRemoteNodeSettings(t *testing.T) {
 	}
 	var ns NodeSettings
 	decodeInto(t, rec, &ns)
-	if ns.Version != Version || ns.Protocol != Protocol || ns.Role != "single" || ns.CongestionControl != "cubic" || ns.BWTotalMbps != 300 ||
+	if ns.Version != Version || ns.Protocol != Protocol || ns.Role != "single" || ns.CongestionControl != "bbr" || ns.BWTotalMbps != 300 ||
 		ns.FeedHost != "center.example.com" || !ns.ConnectIP || !ns.RemoteAdminV1 || ns.ConnectIPRSessions < 1 || ns.MaxConn < 1 {
 		t.Fatalf("settings = %+v", ns)
 	}
@@ -145,7 +144,7 @@ func TestRemoteNodeSettingsDefaultsAndSessionToken(t *testing.T) {
 	}
 	var ns NodeSettings
 	decodeInto(t, rec, &ns)
-	if ns.CongestionControl != "lossy" || ns.Role != "single" || ns.UserDefaultsConfigured || ns.LocalUserCount != 6 {
+	if ns.CongestionControl != "bbr" || ns.Role != "single" || ns.UserDefaultsConfigured || ns.LocalUserCount != 6 {
 		t.Fatalf("defaults = %+v", ns)
 	}
 }

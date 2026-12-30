@@ -35,10 +35,8 @@ func NewIPv6Pool(cidrStr string) (*IPv6Pool, error) {
 // ULA is never advertised as public IPv6 capability.
 func NewQUICServer(v *Validator, cl *ConnLimiter, bl *BandwidthLimiter, dg *DialGuard, rl *RateLimiter) *QUICServer {
 	ipPool, _ := NewIPPool(edgeDefaultPoolCIDR)
-	aiPool, _ := NewIPPool(edgeAIPoolCIDR)
 	ipv6Pool, _ := newIPv6PoolForTests()
 	qs := newQUICServer(v, cl, bl, dg, rl, ipPool, ipv6Pool)
-	qs.aiPool = aiPool
 	return qs
 }
 

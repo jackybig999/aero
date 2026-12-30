@@ -255,14 +255,12 @@
         ].join('');
         $('setPerf').innerHTML = [
           r('出口带宽', n.bw_total_mbps > 0 ? `${n.bw_total_mbps} Mbit/s` : '未设置', n.bw_total_mbps > 0 ? '用户少时不限速，拥塞时按用户公平分配' : '没设置就不做自适应公平限速'),
-          r('拥塞控制', n.congestion_control, 'lossy：为丢包线路优化（默认）；cubic：回退到传统算法'),
           r('全局并发隧道上限', n.max_conn),
           r('每用户并发上限', n.max_conn_user > 0 ? n.max_conn_user : '档位默认'),
           r('每 IP 新连接速率', n.rate_ip > 0 ? `${n.rate_ip}/秒` : '档位默认'),
         ].join('');
         $('setFeat').innerHTML = [
           r('IP 隧道（CONNECT-IP）', yn(n.connect_ip)),
-          r('AI 可靠会话数', n.connect_ip_r_sessions),
           r('ECH（加密 ClientHello）', yn(n.ech_enabled)),
           r('签名 token（中台签发）', yn(n.auth_signed_token)),
           r('管理密钥入口（中台/脚本）', yn(n.remote_admin_v1), '关闭后只有控制台能管理'),

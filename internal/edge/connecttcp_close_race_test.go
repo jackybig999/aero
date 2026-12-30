@@ -137,9 +137,14 @@ func connectTCPOnce(h3 *http3.ClientConn, nodeHost, token, host, port string, up
 	if _, err := rs.Write(capsule(capsuleTypeData, []byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))); err != nil {
 		return "", err
 	}
+	uploaded := make(chan struct{})
+	if uploadChunks == 0 {
+		close(uploaded)
+	}
 	if uploadChunks > 0 { // 客户端不等响应，继续上传；流被对端终止后写会出错，到此为止即可
 		chunk := capsule(capsuleTypeData, make([]byte, 4096))
 		go func() {
+			defer close(uploaded)
 			for i := 0; i < uploadChunks; i++ {
 				if _, err := rs.Write(chunk); err != nil {
 					return
@@ -158,6 +163,8 @@ func connectTCPOnce(h3 *http3.ClientConn, nodeHost, token, host, port string, up
 	cs := newCapsuleTCPStream(rs)
 	got, err := io.ReadAll(cs)
 	rs.CancelRead(0)
+	_ = rs.SetWriteDeadline(time.Now())
+	<-uploaded // Close 不能与 Write 并发
 	_ = rs.Close()
 	return string(got), err
 }

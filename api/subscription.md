@@ -53,8 +53,7 @@
 | `sni` | string | 是 | TLS SNI 与证书校验名，通常等于节点域名。客户端实现：当节点地址（`address`/`host`）是域名时，**SNI 与证书校验名强制取该域名**，订阅里的 `sni` 仅在地址是 IP 时生效（2026-12-01 用户决定保留此行为） |
 | `protocol` | string | 是 | `connect-ip`（HTTP/3 MASQUE；不降级到 TCP） |
 | `alt_ports` | int[] | 否 | 主端口不可用时的候选端口。新生产方不下发（§1.2），消费方用固定端口表 |
-| `transports` | string[] | 否 | 节点支持的 CONNECT-IP 传输方式：`datagram`、`capsule`（C1 §4.1）。缺省表示只支持 `datagram`；客户端不得在没有 `capsule` 的节点上开 `ai` 会话 |
-| `r_sessions` | int | 否 | 节点允许的 `ai` 类 capsule 会话数，1..16（ADR-0023）；edge 一律输出，由节点配置 `connect_ip_r_sessions` 决定（缺省 1）。客户端实际开 `min(自己的上限, r_sessions)` 条；没有该字段的旧节点按 1 条 |
+| `transports`、`r_sessions` | string[]、int | 否 | 已弃用（2026-12-28，ADR-0028 修订 1）：edge 不再下发，消费方忽略；schema 保留定义，只为旧节点生成的订阅仍能通过校验 |
 | `tcp_proxy` | string[] | 否 | 节点支持的 TCP 代理方式：`connect`（RFC 9114 §4.4 标准 CONNECT）、`connect-tcp`（draft-ietf-httpbis-connect-tcp，C1 §3.1，ADR-0030）。缺省表示只支持 `connect`；客户端只在声明了 `connect-tcp` 的节点上使用它，否则用标准 CONNECT（不探测、不降级到别的传输）。edge 一律输出 |
 | `pin_spki` | string[] | 否 | 证书公钥固定（base64 SHA-256）；空表示只做常规校验。edge 不再下发（2026-12-23），消费方仍须支持 |
 | `line_type`、`isp_affinity` | string | 否 | 线路类型与运营商亲和，用于排序 |

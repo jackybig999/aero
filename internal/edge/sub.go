@@ -111,13 +111,8 @@ type SubServer struct {
 	LineType    string   `json:"line_type,omitempty"`
 	ISPAffinity string   `json:"isp_affinity,omitempty"`
 	ECH         string   `json:"ech,omitempty" yaml:"ech"`
-	// Transports 是本节点支持的 CONNECT-IP 传输方式（C5 §3、C1 §4.1）。它由运行中的程序决定，
+	// TCPProxy 是本节点支持的 TCP 代理方式（C5，ADR-0030）：connect、connect-tcp。由运行中的程序决定，
 	// 不写入 sub_meta.json，只在输出订阅时填入，升级后无需迁移。
-	Transports []string `json:"transports,omitempty"`
-	// RSessions 是本节点允许的 ai 类 capsule 会话数（ADR-0023，1..maxRSessions）。同 Transports：由运行中的程序决定，
-	// 不写入 sub_meta.json，只在输出订阅时填入。客户端取 min(自己的上限, RSessions)。
-	RSessions int `json:"r_sessions,omitempty"`
-	// TCPProxy 是本节点支持的 TCP 代理方式（C5，ADR-0030）：connect、connect-tcp。同 Transports：由运行中的程序决定，只在输出订阅时填入。
 	TCPProxy []string `json:"tcp_proxy,omitempty"`
 }
 
@@ -202,7 +197,8 @@ func validateUserSub(u UserSub, now time.Time) error {
 			return fmt.Errorf("%w: duplicate class %q", errInvalidUserField, c)
 		}
 		seen[c] = true
-		if _, ok := connectIPClasses[c]; ok {
+		// ai 已没有对应会话（ADR-0028 修订 1），但 C13 契约与存量用户允许只含它：收紧会让既有数据改不动。
+		if c == classDefault || c == "ai" {
 			implemented = true
 		}
 	}
@@ -302,23 +298,6 @@ type SubStore struct {
 	ownECHSet   bool
 	ownECH      string
 	ownECHHosts map[string]bool // 本节点的主机名（小写、不含端口）
-
-	rSessions int // 订阅里声明的 ai 类会话数（connect_ip_r_sessions）；0 取 defaultRSessions，须与 QUICServer.connectIPRSessions 一致
-}
-
-// SetRSessions 设置订阅里声明的 ai 类会话数（ADR-0023）；构造期调用，须早于首次写 client-sub.json。
-func (s *SubStore) SetRSessions(n int) {
-	s.mu.Lock()
-	s.rSessions = n
-	s.mu.Unlock()
-}
-
-// rSessionsLocked 返回订阅里声明的会话数；调用方须持有 s.mu。
-func (s *SubStore) rSessionsLocked() int {
-	if s.rSessions > 0 {
-		return s.rSessions
-	}
-	return defaultRSessions
 }
 
 // SetOnUsersChange 设置用户订阅变化回调（构造期调用）。
@@ -583,18 +562,16 @@ func stripPort(v string) string {
 	return v
 }
 
-// withCapabilities 返回订阅文档的副本：每个节点都带上本程序支持的传输方式与 ai 类会话数，并去掉端口
+// withCapabilities 返回订阅文档的副本：每个节点都带上本程序支持的 TCP 代理方式，并去掉端口
 // （订阅任何时候不带端口，端口由客户端按固定表对齐，ADR-0034）。所有订阅输出都经这里，落盘的旧条目
 // 里带的端口也在此去掉。不修改原文档。
-func (d SubDocument) withCapabilities(rSessions int) SubDocument {
+func (d SubDocument) withCapabilities() SubDocument {
 	servers := make([]SubServer, len(d.Servers))
 	copy(servers, d.Servers)
 	for i := range servers {
 		servers[i].Host = stripPort(servers[i].Host)
 		servers[i].Address = stripPort(servers[i].Address)
-		servers[i].Transports = supportedTransports()
 		servers[i].TCPProxy = supportedTCPProxy()
-		servers[i].RSessions = rSessions
 		// 不下发证书指纹：客户端照常做系统 CA 与主机名校验；指纹在证书换私钥后会让连接失败，
 		// 多节点时客户端还会要求每个节点命中同一组指纹。
 		servers[i].PinSPKI = nil
@@ -606,7 +583,7 @@ func (d SubDocument) withCapabilities(rSessions int) SubDocument {
 func (s *SubStore) writeClientSubLocked() error {
 	doc := s.meta.Document
 	doc.Servers, _ = s.applyOwnECHLocked(doc.Servers)
-	data, err := json.MarshalIndent(doc.withCapabilities(s.rSessionsLocked()), "", "  ")
+	data, err := json.MarshalIndent(doc.withCapabilities(), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -793,7 +770,7 @@ func (s *SubStore) AdminDocument() SubDocument {
 	doc.ExpireAt = 0          // permanent validity
 	doc.TrafficLimitBytes = 0 // unlimited traffic
 	doc.TrafficUsedBytes = 0
-	return doc.withCapabilities(s.rSessionsLocked())
+	return doc.withCapabilities()
 }
 
 // AdminDocumentJSON formats the admin subscription document into JSON
@@ -881,7 +858,6 @@ func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error
 		servers = s.meta.Document.Servers
 	}
 	servers, _ = s.applyOwnECHLocked(servers) // 本节点条目的 ech 以私钥为准（别的节点的不碰）
-	rSessions := s.rSessionsLocked()
 	s.mu.RUnlock()
 	if len(servers) > 0 { // 无条件覆盖：用节点默认条目时绝不能带出节点自己的 token
 		userServers := make([]SubServer, len(servers))
@@ -902,7 +878,7 @@ func (s *SubStore) UserDocumentJSON(sub UserSub, usedBytes int64) ([]byte, error
 		Failover:          sub.Failover,
 		PaidUntil:         sub.PaidUntil,
 	}
-	return json.Marshal(doc.withCapabilities(rSessions))
+	return json.Marshal(doc.withCapabilities())
 }
 
 // ==========================================
@@ -1074,7 +1050,6 @@ func bootstrapSubscription(cfg ServerConfig, ndb *nodeDB) (*SubStore, string, er
 	if err != nil {
 		return nil, "", err
 	}
-	store.SetRSessions(cfg.ConnectIPRSessions) // 须早于 Ensure：它会写 client-sub.json
 
 	host := strings.TrimSpace(cfg.AdvertiseHost)
 	if host == "" {

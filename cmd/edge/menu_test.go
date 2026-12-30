@@ -37,7 +37,6 @@ func TestSettingCommandsWriteConfigAndRestart(t *testing.T) {
 		{[]string{"domain", "n.example.com"}, "domain", "n.example.com"},
 		{[]string{"port", "8443"}, "listen", "8443"},
 		{[]string{"tunnel", "off"}, "connect_ip", "false"},
-		{[]string{"cc", "cubic"}, "congestion_control", "cubic"},
 		{[]string{"bw", "100"}, "bw_total_mbps", "100"},
 		{[]string{"bw", "off"}, "bw_total_mbps", "0"},
 	} {
@@ -48,7 +47,7 @@ func TestSettingCommandsWriteConfigAndRestart(t *testing.T) {
 		}
 	}
 	m, f, _ := testManager(t)
-	for _, bad := range [][]string{{"tunnel", "x"}, {"cc", "x"}, {"bw", "-1"}} {
+	for _, bad := range [][]string{{"tunnel", "x"}, {"bw", "-1"}} {
 		if code, _ := manageCommand(m, bad); code != 2 {
 			t.Errorf("%v 应报用法错误，得到 %d", bad, code)
 		}
@@ -102,7 +101,7 @@ func TestMenuRunsChosenCommandAndExits(t *testing.T) {
 			ran = append(ran, strings.TrimSpace(c[strings.LastIndex(c, "aero-edge-new")+len("aero-edge-new"):]))
 		}
 	}
-	if !slices.Equal(ran, []string{"status"}) || !strings.Contains(out.String(), "18. 卸载") || !strings.Contains(out.String(), "无效选择: 99") {
+	if !slices.Equal(ran, []string{"status"}) || !strings.Contains(out.String(), "17. 卸载") || !strings.Contains(out.String(), "无效选择: 99") {
 		t.Fatalf("ran=%v out=%s", ran, out)
 	}
 }
@@ -128,7 +127,7 @@ func TestDevNullIsNotATerminal(t *testing.T) {
 // 菜单配色：卸载项红色，分类青色。
 func TestColorMenu(t *testing.T) {
 	out := colorMenu(menuText)
-	for _, want := range []string{cRed + "  18. 卸载 AERO 节点" + cOff, cCyan + "【维护】" + cOff, cGreen + "   0. 退出" + cOff} {
+	for _, want := range []string{cRed + "  17. 卸载 AERO 节点" + cOff, cCyan + "【维护】" + cOff, cGreen + "   0. 退出" + cOff} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q", want)
 		}

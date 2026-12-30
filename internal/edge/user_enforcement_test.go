@@ -219,33 +219,26 @@ func TestLocalUserClassesSameAsSignedToken(t *testing.T) {
 	}
 	now := time.Now().Unix()
 	table.SetLocal(localAccountEntries([]UserSub{
-		{Slug: "alice", Token: "tok-alice", CreatedAt: now, Classes: []string{"default"}},
+		{Slug: "alice", Token: "tok-alice", CreatedAt: now, Classes: []string{"ai"}},
 		{Slug: "bobby", Token: "tok-bobby", CreatedAt: now}, // 空 = 不限制
 	}))
 	f.qs.SetAccountTable(table)
 	f.qs.validator.AddToken("tok-alice", "user:alice", time.Hour)
 	f.qs.validator.AddToken("tok-bobby", "user:bobby", time.Hour)
-	f.qs.ipPool, f.qs.aiPool = nil, nil // 通过类别检查的请求在地址池处停下（503 address_pool_exhausted）
+	f.qs.ipPool = nil // 通过类别检查的请求在地址池处停下（503 address_pool_exhausted）
 
-	serve := func(tok, class string) *httptest.ResponseRecorder {
+	serve := func(tok string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		if class == "" { // 不带 Aero-Class 头 = default
-			f.qs.serveConnectIP(rec, signedClassReq(tok, new(quic.Conn)))
-		} else {
-			f.qs.serveConnectIP(rec, signedClassReq(tok, new(quic.Conn), class))
-		}
+		f.qs.serveConnectIP(rec, signedClassReq(tok, new(quic.Conn)))
 		return rec
 	}
 	isClassDenied := func(rec *httptest.ResponseRecorder) bool {
 		return rec.Code == http.StatusForbidden && strings.Contains(rec.Header().Get("Proxy-Status"), "EDGE_CLASS_NOT_ALLOWED")
 	}
-	if rec := serve("tok-alice", "ai"); !isClassDenied(rec) {
-		t.Fatalf("local user without ai class: %d %q, want 403 EDGE_CLASS_NOT_ALLOWED", rec.Code, rec.Header().Get("Proxy-Status"))
+	if rec := serve("tok-alice"); !isClassDenied(rec) {
+		t.Fatalf("local user without default class: %d %q, want 403 EDGE_CLASS_NOT_ALLOWED", rec.Code, rec.Header().Get("Proxy-Status"))
 	}
-	if rec := serve("tok-alice", ""); isClassDenied(rec) || rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("local user's default class must pass the class gate: %d %q", rec.Code, rec.Header().Get("Proxy-Status"))
-	}
-	if rec := serve("tok-bobby", "ai"); isClassDenied(rec) || rec.Code != http.StatusServiceUnavailable {
+	if rec := serve("tok-bobby"); isClassDenied(rec) || rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("empty classes = unrestricted (legacy behaviour): %d %q", rec.Code, rec.Header().Get("Proxy-Status"))
 	}
 }

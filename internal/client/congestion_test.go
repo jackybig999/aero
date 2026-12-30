@@ -3,14 +3,31 @@
 
 package client
 
-import "testing"
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"testing"
 
-func TestCongestionControlDefaultAndOverride(t *testing.T) {
-	cases := []struct{ env, want string }{{"", "lossy"}, {"lossy", "lossy"}, {"cubic", "cubic"}, {"bbr", "lossy"}, {"CUBIC", "lossy"}}
-	for _, c := range cases {
-		t.Setenv(CongestionControlEnv, c.env)
-		if got := congestionControl(); got != c.want {
-			t.Errorf("env=%q: got %q, want %q", c.env, got, c.want)
-		}
+	"github.com/quic-go/quic-go"
+)
+
+// 没有运行时开关，漏装会静默退回 quic-go 自带的 NewReno，所以在这里钉住拨号时实际用的配置。
+func TestDialUsesBBR(t *testing.T) {
+	var got *quic.Config
+	SetQUICDialHook(func(_ context.Context, _ net.PacketConn, _ net.Addr, _ *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+		got = cfg
+		return nil, errors.New("stop")
+	})
+	defer SetQUICDialHook(nil)
+	cfg := DefaultTransportConfig("127.0.0.1:443", "node.example.com")
+	cfg.RemoteUDPAddr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
+	cfg.PacketConnFactory = func(context.Context, string) (net.PacketConn, error) {
+		return net.ListenPacket("udp4", "127.0.0.1:0")
+	}
+	_, _ = dialOnce(context.Background(), cfg)
+	if got == nil || got.NewCongestionController == nil {
+		t.Fatalf("客户端拨号没有装 BBR: %+v", got)
 	}
 }

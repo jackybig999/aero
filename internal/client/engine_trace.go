@@ -41,7 +41,7 @@ func (t *startTrace) enter(name string) {
 	t.stage = name
 }
 
-// note 给当前阶段附加一条说明，随该阶段的结束行一起输出（如实际使用的端口、ai 会话结果）。
+// note 给当前阶段附加一条说明，随该阶段的结束行一起输出（如实际使用的端口）。
 func (t *startTrace) note(format string, a ...any) {
 	if t == nil {
 		return

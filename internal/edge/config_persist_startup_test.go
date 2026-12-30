@@ -131,7 +131,7 @@ func TestNewServerUsesGuardedStartupPersist(t *testing.T) {
 	s := string(src)
 	i := strings.Index(s, "func NewServer(")
 	snap := strings.Index(s[i:], "cfgFileAtStart := cfg.ConfigAtLoad")
-	valid := strings.Index(s[i:], "validRSessions(cfg.ConnectIPRSessions)")
+	valid := strings.Index(s[i:], "cfg.BWTotalMbps > maxBWTotalMbps")
 	if i < 0 || snap < 0 || valid < 0 || snap > valid {
 		t.Fatal("NewServer must snapshot the config file at its entry (before any slow startup work)")
 	}
